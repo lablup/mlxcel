@@ -649,3 +649,59 @@ fn gemma4_cuda_graph_hazard_is_cleared_only_on_compute_capability_10() {
     // Metal, ROCm and CPU builds report no CUDA capability.
     assert!(!cuda_graph_hazard_cleared_on(None));
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn mistral3_adapter_releases_stacks_on_missing_attention() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::{active_memory, cache_memory, peak_memory, reset_peak_memory};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let config = json!({"model_type":"mistral3","text_config":{
+        "model_type":"mistral4","vocab_size":32,"hidden_size":64,
+        "intermediate_size":32,"moe_intermediate_size":32,"first_k_dense_replace":0,
+        "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,
+        "rms_norm_eps":1e-5,"kv_lora_rank":4,"qk_rope_head_dim":2,
+        "qk_nope_head_dim":2,"v_head_dim":4,"n_routed_experts":2,"num_experts_per_tok":1
+    }});
+    let mut weights = mlxcel_core::weights::WeightMap::new();
+    let prefix = "language_model.model";
+    weights.insert(
+        format!("{prefix}.embed_tokens.weight"),
+        mlxcel_core::full_f32(&[32, 64], 1.0, mlxcel_core::dtype::BFLOAT16),
+    );
+    for e in 0..2 {
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            let shape = if proj == "down_proj" {
+                [64, 32]
+            } else {
+                [32, 64]
+            };
+            weights.insert(
+                format!("{prefix}.layers.0.mlp.experts.{e}.{proj}.weight"),
+                mlxcel_core::full_f32(&shape, 1.0, mlxcel_core::dtype::BFLOAT16),
+            );
+        }
+    }
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let base = active_memory();
+    reset_peak_memory();
+    let err = super::load_llama_family_from_weights(
+        ModelType::Mistral3,
+        std::path::Path::new("."),
+        &config.to_string(),
+        &config,
+        &mut weights,
+    )
+    .err()
+    .expect("incomplete layer");
+    assert!(format!("{err:#}").contains("layers.0"), "{err:#}");
+    mlxcel_core::synchronize_default();
+    assert!(peak_memory() >= base + 3 * 2 * 64 * 32 * 2);
+    assert!(weights.is_empty());
+    assert_eq!(cache_memory(), 0);
+}

@@ -21,7 +21,7 @@
 //! probabilities that sum to < 1, instead of a top-k-only softmax that always
 //! sums to 1.
 
-use super::{ModelArgs, router_topk_scores, sanitize_weights};
+use super::{ModelArgs, build_from_checkpoint, router_topk_scores};
 use mlxcel_core::weights::WeightMap;
 
 /// One expert whose plane differs in shape from expert 0's is a load error
@@ -51,7 +51,7 @@ fn sanitize_weights_refuses_a_mismatched_expert_plane() {
             );
         }
     }
-    let err = sanitize_weights(weights, &args)
+    let err = build_from_checkpoint(weights, &args)
         .err()
         .expect("a mismatched expert must be refused");
     assert!(

@@ -622,9 +622,7 @@ fn load_llama_family_from_weights(
         let args: models::mistral4::Mistral4Config = serde_json::from_value(text_config)
             .map_err(|err| anyhow::anyhow!("Failed to parse text_config: {}", err))?;
         let prefix = wrapper_language_prefix(weights);
-        models::mistral4::sanitize_weights(weights, &args, prefix)
-            .map_err(|err| anyhow::anyhow!("{}", err))?;
-        let model = models::Mistral4Model::from_weights_with_prefix(weights, &args, prefix)
+        let model = models::Mistral4Model::build_from_checkpoint(weights, &args, prefix)
             .map_err(|err| anyhow::anyhow!("{}", err))?;
         return Ok(LoadedModel::Mistral4(model));
     }
@@ -1217,6 +1215,9 @@ fn load_model_with_adapter_unscoped(
 
     // Fuse with adapter weights
     let mut fused_weights = lora::apply_lora_adapters(&base_weights, adapter_path)?;
+    // The fused map holds its own handles. This one would keep every per-expert
+    // source alive while a family sanitizer stacks and evaluates them (#4211).
+    drop(base_weights);
 
     // Build model from fused weights
     let model = load_model_from_weights(model_path, &mut fused_weights)?;

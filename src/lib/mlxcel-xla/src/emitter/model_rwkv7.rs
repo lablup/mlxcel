@@ -291,7 +291,7 @@ pub(super) fn emit_block(
     b: &mut Builder,
     c: &Config,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     state: &mut RecurrentLayers,
@@ -307,9 +307,7 @@ pub(super) fn emit_block(
     let in_ln = lw.in_ln.as_ref().expect("an RWKV7 layer has attn_norm");
     let post_ln = lw.post_ln.as_ref().expect("an RWKV7 layer has ffn_norm");
     let real_len = state.real_len.clone();
-    let row = c
-        .state_layer_index(li)
-        .expect("an RWKV7 layer has a state row");
+    let row = visit.state_row.expect("an RWKV7 layer has a state row");
     let rwkv7 = state
         .rwkv7
         .as_ref()

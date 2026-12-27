@@ -126,6 +126,8 @@ impl std::fmt::Display for EmbdNormalize {
 ///
 /// Returns a fresh f32 array. See the module docs for the zero-vector rule and
 /// for why Euclidean delegates rather than recomputing.
+///
+/// Used by: `EmbeddingEngine::postprocess` in engine.rs for all embedding families.
 pub fn apply_embd_normalize(x: &MlxArray, kind: EmbdNormalize) -> UniquePtr<MlxArray> {
     if kind.is_none() {
         return mlxcel_core::astype(x, dtype::FLOAT32);
@@ -133,7 +135,15 @@ pub fn apply_embd_normalize(x: &MlxArray, kind: EmbdNormalize) -> UniquePtr<MlxA
     if kind == EmbdNormalize::EUCLIDEAN {
         return normalize_l2(x);
     }
-    let x = mlxcel_core::astype(x, dtype::FLOAT32);
+    let mut x = mlxcel_core::astype(x, dtype::FLOAT32);
+    if kind.value() > 2 {
+        // Keep the largest absolute component at 1 so its p-th power stays
+        // representable. Divide directly: a tiny maximum's reciprocal can overflow.
+        let max_abs = mlxcel_core::max_axis(&mlxcel_core::abs(&x), -1, true);
+        let positive = mlxcel_core::greater(&max_abs, &mlxcel_core::zeros_like(&max_abs));
+        let safe = mlxcel_core::where_cond(&positive, &max_abs, &mlxcel_core::ones_like(&max_abs));
+        x = mlxcel_core::divide(&x, &safe);
+    }
     // The divisor, one per row, keeping the axis so it broadcasts back.
     let divisor = if kind == EmbdNormalize::MAX_ABS_INT16 {
         let max_abs = mlxcel_core::max_axis(&mlxcel_core::abs(&x), -1, true);

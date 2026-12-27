@@ -74,9 +74,14 @@ pub(crate) fn load_minimax_m3_vl(model_path: &Path) -> Result<LoadedModel> {
     let vision_encoder = MiniMaxM3VisionEncoder::from_weights(&weights, &vision_config)
         .map_err(|e| anyhow::anyhow!("Failed to load MiniMax-M3-VL vision tower: {}", e))?;
 
-    let text_weights = sanitize_weights(weights, &text_args);
-    let text_model = MiniMaxM3Model::from_weights(&text_weights, &text_args)
-        .map_err(|e| anyhow::anyhow!("Failed to load MiniMax-M3-VL text model: {}", e))?;
+    let mut text_weights = sanitize_weights(weights, &text_args);
+    let text_model = crate::models::switch_layers::build_with_stacked_experts(
+        &mut text_weights,
+        text_args.num_hidden_layers,
+        Some(text_args.num_local_experts),
+        |map| MiniMaxM3Model::from_weights(map, &text_args),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to load MiniMax-M3-VL text model: {}", e))?;
 
     let read_token = |key: &str, default: i64| -> i32 {
         full_config

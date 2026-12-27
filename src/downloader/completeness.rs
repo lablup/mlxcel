@@ -41,7 +41,7 @@ const SNAPSHOT_MARKER: &str = "config.json";
 const SINGLE_WEIGHT_FILE: &str = "model.safetensors";
 
 /// Sharded-weight manifest name.
-const SHARD_INDEX_FILE: &str = "model.safetensors.index.json";
+pub(super) const SHARD_INDEX_FILE: &str = "model.safetensors.index.json";
 
 /// Offline completeness verdict for a candidate local snapshot directory,
 /// produced by [`classify_snapshot`].
@@ -52,9 +52,9 @@ pub(super) enum SnapshotState {
     /// non-zero `*.safetensors` for a single-file / repackaged layout — is
     /// present and non-zero. Safe to hand to the model loader.
     Complete,
-    /// `config.json` is present but one or more weight shards named by the local
-    /// index are missing or zero-byte: the hallmark of an interrupted download.
-    /// Carries the missing shard names for the re-fetch message.
+    /// `config.json` is present but the shard index cannot be read or parsed,
+    /// or required weights are missing or zero-byte. Carries the affected
+    /// filenames for the re-fetch message.
     Incomplete { missing: Vec<String> },
     /// Not a materialized snapshot at all (not a directory, or no `config.json`).
     Absent,
@@ -86,18 +86,11 @@ pub(super) fn classify_snapshot(dir: &Path) -> SnapshotState {
                 }
             }
         }
-        // The index exists but does not parse — often a truncated/zero-byte
-        // index from an interrupted download. Defer to the loader's glob when
-        // any weights are present; otherwise there is nothing loadable.
-        Err(_) => {
-            if has_nonzero_safetensors(dir) {
-                SnapshotState::Complete
-            } else {
-                SnapshotState::Incomplete {
-                    missing: vec![SHARD_INDEX_FILE.to_string()],
-                }
-            }
-        }
+        // The loader's collect_shard_paths propagates parse_shard_index(dir)?
+        // before it can glob past stale shard names (ADR 0006).
+        Err(_) => SnapshotState::Incomplete {
+            missing: vec![SHARD_INDEX_FILE.to_string()],
+        },
     }
 }
 
@@ -378,15 +371,27 @@ mod tests {
     }
 
     #[test]
-    fn complete_malformed_index_with_weights() {
-        // A malformed index but with loadable weights present: defer to the
-        // loader's glob rather than re-fetching a working model.
+    fn incomplete_malformed_index_with_weights() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("snap");
         write(&dir.join("config.json"), b"{}");
-        write(&dir.join(SHARD_INDEX_FILE), b"{ this is not json");
         write(&dir.join("model.safetensors"), b"weights");
-        assert_eq!(classify_snapshot(&dir), SnapshotState::Complete);
+        for index in ["", r#"{"weight_map":{"#, "{ this is not json"] {
+            write(&dir.join(SHARD_INDEX_FILE), index.as_bytes());
+            // The loader fails on the index itself, before opening any weights.
+            let err = mlxcel_core::weights::parse_shard_index(&dir).unwrap_err();
+            assert_eq!(
+                mlxcel_core::weights::load_weights_from_dir(&dir).err(),
+                Some(err)
+            );
+            assert_eq!(
+                classify_snapshot(&dir),
+                SnapshotState::Incomplete {
+                    missing: vec![SHARD_INDEX_FILE.to_string()],
+                },
+                "index: {index:?}"
+            );
+        }
     }
 
     #[test]

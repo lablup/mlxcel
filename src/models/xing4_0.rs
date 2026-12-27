@@ -547,9 +547,8 @@ impl Xing40Model {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let config: Xing40Config = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let weights = Self::sanitize_weights(weights, &config)?;
-        let model = Self::from_weights(&weights, &config)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::build_from_checkpoint(&mut weights, &config)?;
         Ok((model, config))
     }
 
@@ -564,6 +563,17 @@ impl Xing40Model {
         DeepSeekV3Model::sanitize_weights_with_args(weights, &config.base)
     }
 
+    pub(crate) fn build_from_checkpoint(
+        weights: &mut WeightMap,
+        config: &Xing40Config,
+    ) -> Result<Self, String> {
+        crate::models::embedding_sanitize::strip_language_model_wrapper(weights);
+        super::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            DeepSeekV3Model::prepare_checkpoint(weights, &config.base, materialized)?;
+            Self::build(weights, config)
+        })
+    }
+
     /// Build from an already sanitized weight map (the adapter route hands
     /// the raw map, so both layouts are accepted).
     pub fn from_weights(weights: &WeightMap, config: &Xing40Config) -> Result<Self, String> {
@@ -572,8 +582,7 @@ impl Xing40Model {
             for (k, v) in weights.iter() {
                 owned.insert(k.clone(), mlxcel_core::copy(v));
             }
-            let owned = Self::sanitize_weights(owned, config)?;
-            return Self::build(&owned, config);
+            return Self::build_from_checkpoint(&mut owned, config);
         }
         Self::build(weights, config)
     }

@@ -134,7 +134,34 @@ impl Config {
             short_conv.validate()?;
         }
         self.validate_layer_attn()?;
-        self.validate_layer_extras()
+        self.validate_layer_extras()?;
+        self.validate_layer_loop()?;
+        self.check_loop_buffers(1)
+    }
+
+    /// Recheck the visit-dependent f32 byte counts once the runtime has
+    /// selected the actual capacity and number of decode slots.
+    pub(crate) fn check_loop_buffers(&self, rows: usize) -> Result<(), String> {
+        if self.layer_loop.is_none_or(|l| l.passes == 1) {
+            return Ok(());
+        }
+        check_product(
+            "layer loop KV cache bytes",
+            &[
+                rows,
+                self.attn_layer_count(),
+                self.context_capacity,
+                self.cache_heads(),
+                self.cache_dim(),
+                size_of::<f32>(),
+            ],
+        )?;
+        for state in self.state_tensors() {
+            let mut dims = vec![rows, size_of::<f32>()];
+            dims.extend(state.dims);
+            check_product(&format!("layer loop {} bytes", state.name), &dims)?;
+        }
+        Ok(())
     }
 }
 

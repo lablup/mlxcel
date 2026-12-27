@@ -22,7 +22,7 @@
 //! - Softmax routing for expert selection
 
 use crate::models::switch_layers::{
-    drain_numbered_expert_planes, validate_expert_quantization_params,
+    drain_numbered_expert_planes_tracked, eval_stacked_planes, validate_expert_quantization_params,
 };
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
@@ -709,7 +709,13 @@ impl Ernie45MoeModel {
         weights: &mut WeightMap,
         args: &ModelArgs,
     ) -> Result<Self, String> {
-        Self::prepare_checkpoint_weights(weights, args)?;
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            Self::prepare_checkpoint_weights(weights, args, materialized)?;
+            Self::build(weights, args)
+        })
+    }
+
+    fn build(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
         // Every MoE layer has a correction bias or none does; each layer then
         // reads its own, or a zero one.
         ernie_correction_bias(
@@ -752,7 +758,11 @@ impl Ernie45MoeModel {
         })
     }
 
-    fn prepare_checkpoint_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+    fn prepare_checkpoint_weights(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+        materialized: &mut bool,
+    ) -> Result<(), String> {
         // The multi-token prediction head is separate from the text decoder.
         weights.retain(|key, _| {
             !key.split('.').any(|part| {
@@ -799,13 +809,15 @@ impl Ernie45MoeModel {
                         args.moe_num_experts
                     ));
                 }
-                drain_numbered_expert_planes(weights, &experts, proj, &stacked)?;
-                for leaf in ["weight", "scales", "biases"] {
-                    if let Some(plane) = weights.get(&format!("{stacked}.{leaf}")) {
-                        // Release the source planes before stacking the next projection.
-                        mlxcel_core::eval(plane);
-                    }
-                }
+                drain_numbered_expert_planes_tracked(
+                    weights,
+                    &experts,
+                    proj,
+                    &stacked,
+                    materialized,
+                )?;
+                // Release the source planes before stacking the next projection.
+                eval_stacked_planes(weights, &stacked)?;
             }
         }
         Ok(())

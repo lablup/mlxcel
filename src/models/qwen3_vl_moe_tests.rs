@@ -228,6 +228,35 @@ fn insert_router(weights: &mut WeightMap) {
     );
 }
 
+// Call the borrowed loader directly to exercise the lazy fallback even on CUDA.
+#[test]
+fn qwen3_vl_moe_rejects_gaps_in_lazy_numbered_experts() {
+    let _guard = mlx_test_guard();
+    let mut weights = WeightMap::new();
+    insert_router(&mut weights);
+    let config = config_with(None);
+    let leaves = ["gate_proj", "up_proj", "down_proj"];
+    for leaf in leaves {
+        for i in 0..EXPERTS {
+            weights.insert(
+                format!("{LAYER_PREFIX}.mlp.experts.{i}.{leaf}.weight"),
+                mlxcel_core::from_slice_f32(&[0.1; 16], &[OUT, OUT]),
+            );
+        }
+    }
+    SparseMoeBlock::from_weights(&weights, &config, LAYER_PREFIX).expect("complete bank");
+    for leaf in leaves {
+        let key = format!("{LAYER_PREFIX}.mlp.experts.1.{leaf}.weight");
+        let plane = weights.remove(&key).unwrap();
+        let err = SparseMoeBlock::from_weights(&weights, &config, LAYER_PREFIX)
+            .err()
+            .expect("truncated expert bank");
+        assert!(err.contains(&format!("{leaf}.weight")), "{err}");
+        assert!(err.contains("expected 3 experts, found 1"), "{err}");
+        weights.insert(key, plane);
+    }
+}
+
 /// The pair this loader stores is handed straight to `gather_qmm`, which
 /// crosses the cxx bridge as `UniquePtr<MlxArray>` rather than `Result`. A C++
 /// throw there is an uncatchable `std::terminate`,
@@ -335,7 +364,9 @@ fn qwen3_vl_moe_fused_kernel_declines_experts_wider_than_the_dff_bound() {
             format!("{LAYER_PREFIX}.mlp.gate.weight"),
             mlxcel_core::from_slice_f32(&vec![0.1f32; (2 * hidden) as usize], &[2, hidden]),
         );
-        SparseMoeBlock::from_weights(&weights, &config_with(Some((hidden, 4))), LAYER_PREFIX)
+        let mut config = config_with(Some((hidden, 4)));
+        config.num_experts = 2;
+        SparseMoeBlock::from_weights(&weights, &config, LAYER_PREFIX)
             .expect("honest affine 4-bit experts must load")
     };
     let x = mlxcel_core::astype(

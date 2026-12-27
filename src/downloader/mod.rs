@@ -1898,7 +1898,7 @@ fn download_repo_blocking(opts: DownloadOptions, hooks: DownloadHooks) -> Result
             ));
         }
 
-        if !opts.force && file_exists_nonempty(&dest) {
+        if !opts.force && cached_file_is_usable(&local_dir, filename) {
             // Cached-file fast path: emit a single line, do NOT animate a bar.
             // The aggregate bar is not ticked since no bytes are transferred;
             // instead we advance it by the expected file size to keep the total
@@ -1990,7 +1990,18 @@ fn snapshot_complete(local_dir: &Path, wanted: &[String]) -> bool {
     }
     wanted
         .iter()
-        .all(|name| file_exists_nonempty(&local_dir.join(name)))
+        .all(|name| cached_file_is_usable(local_dir, name))
+}
+
+/// True when the cached copy of `name` can be kept instead of fetched again.
+///
+/// A shard index that does not parse is fetched again even though it is not
+/// empty: the resolver reports such a snapshot as incomplete, and keeping the
+/// file would leave it only the forced refresh of every weight.
+fn cached_file_is_usable(local_dir: &Path, name: &str) -> bool {
+    file_exists_nonempty(&local_dir.join(name))
+        && (name != completeness::SHARD_INDEX_FILE
+            || mlxcel_core::weights::parse_shard_index(local_dir).is_ok())
 }
 
 fn file_exists_nonempty(path: &Path) -> bool {

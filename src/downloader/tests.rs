@@ -1093,6 +1093,74 @@ fn anonymous_fd_download_rejects_same_size_checksum_mismatch_before_publish() {
     );
 }
 
+/// A truncated index is not empty, so a resume must check that it parses. It
+/// fetches the index alone: the weights beside it are kept.
+#[test]
+fn resume_refetches_only_a_malformed_shard_index() {
+    use std::io::{Read, Write};
+
+    const INDEX: &str = "model.safetensors.index.json";
+    const GOOD_INDEX: &str = r#"{"weight_map":{"t":"model.safetensors"}}"#;
+
+    let _env_guard = env_lock();
+    let prev_endpoint = std::env::var("HF_ENDPOINT").ok();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = std::thread::spawn(move || {
+        let mut fetched = Vec::new();
+        // One metadata request and one file; a further request is refused.
+        for _ in 0..2 {
+            let mut stream = accept_within(&listener, REQUEST_DEADLINE).expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read request");
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = request.split_whitespace().nth(1).unwrap_or_default();
+            let body = if path.starts_with("/api/models/") {
+                format!(
+                    r#"{{"siblings":[{{"rfilename":"config.json"}},{{"rfilename":"{INDEX}"}},{{"rfilename":"model.safetensors"}}],"sha":"0123456789abcdef0123456789abcdef01234567"}}"#
+                )
+            } else {
+                fetched.push(path.rsplit('/').next().unwrap_or_default().to_string());
+                GOOD_INDEX.to_string()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("response");
+        }
+        fetched
+    });
+
+    let root = tempfile::tempdir().expect("download root");
+    std::fs::write(root.path().join("config.json"), b"{}").unwrap();
+    std::fs::write(root.path().join("model.safetensors"), b"cached").unwrap();
+    std::fs::write(root.path().join(INDEX), br#"{"weight_map":{"#).unwrap();
+    // SAFETY: serialized via the crate-wide ENV_LOCK acquired above.
+    unsafe {
+        std::env::set_var("HF_ENDPOINT", &endpoint);
+    }
+    let result = download_repo(DownloadOptions {
+        repo_id: "owner/model".to_string(),
+        local_dir: Some(root.path().to_path_buf()),
+        models_dir: None,
+        revision: None,
+        token: None,
+        token_mode: TokenMode::Anonymous,
+        include: Vec::new(),
+        force: false,
+    });
+    restore_env("HF_ENDPOINT", prev_endpoint);
+    let fetched = server.join().expect("server thread");
+
+    result.expect("the resume repairs the index");
+    assert_eq!(fetched, [INDEX]);
+    let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
+    assert_eq!(read(INDEX), GOOD_INDEX);
+    assert_eq!(read("model.safetensors"), "cached");
+}
+
 #[test]
 fn token_resolution_hf_token_env() {
     let _env_guard = env_lock();

@@ -36,12 +36,13 @@ pub(super) fn emit_attention(
     c: &Config,
     k: &Consts,
     lw: &LayerW,
-    li: usize,
+    visit: &LayerVisit,
     x: &Val,
     layout: &AttnLayout,
     kcache: &Val,
     vcache: &Val,
 ) -> (Val, Val) {
+    let li = visit.layer;
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     let la = c.layer_attn(li);
     let q = layout.project_q(b, c, &la, &hn, lw);
@@ -60,7 +61,7 @@ pub(super) fn emit_attention(
     } else {
         q
     };
-    let (kslab, vslab) = layout.read_kv(b, c, li, kcache, vcache);
+    let (kslab, vslab) = layout.read_kv(b, c, visit, kcache, vcache);
     let scores = layout.raw_scores(b, c, li, &q, &kslab);
     let scores = apply_scale_and_softcap(b, c, k, scores);
     let scores = layout.add_mask(b, c, li, &scores);

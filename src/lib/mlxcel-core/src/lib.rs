@@ -24,7 +24,7 @@ mod metal_backend_build_policy;
 
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "mlx_cxx")]
-mod ffi {
+mod raw_ffi {
     // Opaque types - these are defined in C++ and we just hold pointers to them
     unsafe extern "C++" {
         include!("mlx_cxx_bridge.h");
@@ -1952,7 +1952,7 @@ mod ffi {
             v: &MlxArray,
             scale: f32,
             mask: *const MlxArray,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fast SDPA with optional attention sinks: an extra per-head logit added to the softmax denominator, with no value row
         /// Used by: GptOss, Laguna, DeepSeekV4, FalconOcr, MiMoV2Flash, OpenAIPrivacyFilter, HyV4
@@ -1964,14 +1964,14 @@ mod ffi {
             scale: f32,
             mask: *const MlxArray,
             sinks: *const MlxArray,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         fn try_cuda_causal_row_products(
             q: &MlxArray,
             k: &MlxArray,
             v: &MlxArray,
             scale: f32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// SDPA with explicit causal masking for prefill
         #[rust_name = "ffi_fast_scaled_dot_product_attention_causal"]
@@ -1980,7 +1980,7 @@ mod ffi {
             k: &MlxArray,
             v: &MlxArray,
             scale: f32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fused paged-attention decode Metal kernel (epic #116 Phase 6, #123).
         ///
@@ -2597,7 +2597,7 @@ mod ffi {
             softcap: f32,
             window_size: i32,
             use_metal4: bool,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Native sliding-window causal SDPA (issue #2621): upstream MLX's
         /// `window_size` with `mask_mode = "causal"`, no mask array. The
@@ -2612,7 +2612,7 @@ mod ffi {
             v: &MlxArray,
             scale: f32,
             window_size: i32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// MLX's own verdict on whether an SDPA over these shapes and dtypes
         /// runs a fused kernel (`true`) or the graph fallback (`false`).
@@ -3352,6 +3352,9 @@ mod ffi {
         // Memory management.
         /// Clear memory cache
         fn clear_memory_cache();
+
+        /// Report allocator exceptions when cleaning up after a failed load.
+        fn try_clear_memory_cache() -> Result<()>;
 
         /// Async eval single array
         fn async_eval(arr: &MlxArray);
@@ -4636,8 +4639,119 @@ mod ffi {
     }
 }
 
+// When the CUDA vector gate rejects mismatched K/V lengths, MLX's fallback
+// validates the score × V product during graph construction. Let cxx catch
+// the exception before it crosses the FFI boundary. Keep the infallible API
+// for callers, including those inside this crate, with a catchable Rust
+// panic instead of C++ terminating the process.
+mod ffi {
+    pub use super::raw_ffi::*;
+    use super::{UniquePtr, raw_ffi};
+
+    /// Fast SDPA with an optional array mask.
+    ///
+    /// # Safety
+    /// `mask` must be null or point to a live array for the duration of the call.
+    pub unsafe fn fast_scaled_dot_product_attention(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides a null or live mask.
+        unsafe { raw_ffi::fast_scaled_dot_product_attention(q, k, v, scale, mask) }
+            .expect("invalid SDPA")
+    }
+
+    /// Fast SDPA with an optional array mask and per-head sinks.
+    ///
+    /// # Safety
+    /// `mask` and `sinks` must each be null or point to a live array during the call.
+    pub unsafe fn fast_scaled_dot_product_attention_with_sinks(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+        sinks: *const MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides null or live mask and sink pointers.
+        unsafe {
+            raw_ffi::fast_scaled_dot_product_attention_with_sinks(q, k, v, scale, mask, sinks)
+        }
+        .expect("invalid SDPA with sinks")
+    }
+
+    // The Metal 4 bridge also calls ordinary fast SDPA on non-Apple GPUs.
+    /// # Safety
+    /// `mask` must be null or point to a live array for the duration of the call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_metal4_attention(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+        softcap: f32,
+        window_size: i32,
+        use_metal4: bool,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides a null or live mask.
+        unsafe {
+            raw_ffi::fused_metal4_attention(q, k, v, scale, mask, softcap, window_size, use_metal4)
+        }
+        .expect("invalid SDPA on the Metal 4 bridge")
+    }
+
+    pub fn try_cuda_causal_row_products(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::try_cuda_causal_row_products(q, k, v, scale)
+            .expect("invalid causal SDPA row products")
+    }
+
+    pub fn ffi_fast_scaled_dot_product_attention_causal(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
+            .expect("invalid causal SDPA")
+    }
+
+    pub fn ffi_fast_scaled_dot_product_attention_causal_window(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        window_size: i32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::ffi_fast_scaled_dot_product_attention_causal_window(q, k, v, scale, window_size)
+            .expect("invalid windowed SDPA")
+    }
+}
+
 // Re-export the FFI types and functions
 pub use ffi::*;
+
+/// Factor the callers of [`fused_moe_nvfp4`] multiply a layer's static
+/// down-projection activation scale (`in2`) by (lablup/mlxcel#4390).
+///
+/// ModelOpt calibrates `input_scale` as amax / (448 * 6) over its calibration
+/// set, and the op quantizes with that scale as given: a 16-value block whose
+/// amax is past 448 * 6 * `in2` gets its E4M3 block scale clamped to 448 and
+/// its FP4 values saturate. On Gemma-4-26B-A4B-NVFP4 the first rows of a
+/// prompt (the BOS side) push `gelu(gate) * up` up to about 10x past that
+/// range, and those rows carry much of a layer's output, so a prefill that
+/// holds them comes out wrong. With 32x the largest such row measured stays
+/// in range and the other rows' error is unchanged; the gate/up scale (`in13`)
+/// is left as calibrated.
+pub const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
 
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.

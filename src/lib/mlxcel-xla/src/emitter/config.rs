@@ -410,11 +410,11 @@ pub enum WeightScheme {
 /// with the spec the shared [`QuantPlan`](mlxcel_model_spec::quant::QuantPlan)
 /// resolves for it from its safetensors header (issue #4193): affine
 /// `q * scale + bias` per group of `group_size` input columns at any loadable
-/// width, or the MXFP4 / NVFP4 block-float decode.
+/// width, or the MXFP4 / NVFP4 / MXFP8 block-float decode.
 ///
 /// `bits` / `group_size` are the top-level pair, which the packed in-graph
 /// paths run when the top-level mode is affine ([`QuantConfig::is_affine`]),
-/// and a MoE expert bank also when it is MXFP4 ([`QuantConfig::packs_experts`]).
+/// and a MoE expert bank also when it is block-float ([`QuantConfig::packs_experts`]).
 /// Built by [`QuantConfig::affine`] or from `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantConfig {
@@ -1088,7 +1088,7 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
-    /// Whether the MoE expert bank keeps the checkpoint's packed affine or MXFP4 tensors
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine or block-float tensors
     /// resident and dequantizes them in the graph (issue #3585). Set by the
     /// loader (`builder::packed_experts_with_override`, on by default for a quantized
     /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
@@ -1182,6 +1182,11 @@ pub struct Config {
     /// every other family, whose graphs then carry no scale. Which layers
     /// apply it is [`Config::layer_scales_query`].
     pub attn_temperature: Option<AttnTemperature>,
+    /// A range of layers that runs more than once (issue #4280). `None` for
+    /// every family so far, which runs each layer once. A reader that sets it
+    /// has it checked by `Config::validate_dimensions`. Read through
+    /// [`Config::layer_visits`].
+    pub layer_loop: Option<super::layer_loop::LayerLoop>,
 }
 
 /// The query scale `log1p(floor((pos + position_offset) / floor_scale)) *
@@ -1289,9 +1294,12 @@ impl Config {
 
     /// Whether the decode's last-built key mask feeds a single attention layer.
     /// The windowed mask is built from the causal one, so when a layer reads
-    /// it, the causal mask has a second reader.
+    /// it, the causal mask has a second reader. Every visit of a looped layer
+    /// is a reader of its own.
     fn key_mask_has_one_reader(&self) -> bool {
-        let (windowed, causal): (Vec<usize>, Vec<usize>) = (0..self.n_layers)
+        let (windowed, causal): (Vec<usize>, Vec<usize>) = self
+            .layer_visits()
+            .map(|visit| visit.layer)
             .filter(|&li| self.layer_mixer(li).has_attention())
             .partition(|&li| self.is_windowed_layer(li));
         windowed.len() == 1 || (windowed.is_empty() && causal.len() == 1)
@@ -1382,6 +1390,7 @@ impl Config {
             layer_mlp_widths: None,
             short_conv: None,
             attn_temperature: None,
+            layer_loop: None,
         }
     }
 
@@ -2662,6 +2671,7 @@ impl Config {
             layer_mlp_widths,
             short_conv: None,
             attn_temperature,
+            layer_loop: None,
         })
     }
 
@@ -2704,13 +2714,15 @@ impl Config {
     /// passes [`METAL_EXPERT_BYTES`] (issue #4452). IREE 3.14.0 addresses the
     /// part past the limit wrong, in the prefill and in the decode of either
     /// engine, so the model would answer with wrong tokens or fail the GPU
-    /// command. Four buffers get there:
+    /// command. The buffers to check are:
     ///
     /// - the token embedding, for example Gemma 4 31B's (5.25 GiB);
     /// - the per-layer embedding of Gemma 4 E2B (8.75 GiB), which never stays
     ///   packed on Metal;
-    /// - each of the K and V caches, which grow with the rows and the context
-    ///   capacity. Gemma 4 12B passes the limit at four rows of 4096 tokens;
+    /// - each of the K and V caches, which grow with the rows, the context
+    ///   capacity and the passes of a [`Config::layer_loop`]. Gemma 4 12B
+    ///   passes the limit at four rows of 4096 tokens;
+    /// - the per-slot recurrent state tensors of a looped decoder;
     /// - a stacked expert weight, which never stays packed on Metal. The one of
     ///   gpt-oss-120b takes 3.96 GiB; its router does not compile either.
     ///
@@ -2745,6 +2757,13 @@ impl Config {
                 "set MLXCEL_XLA_CONTEXT_CAPACITY to a lower multiple of 16, or use the MLX backend",
             ),
         ];
+        if self.layer_loop.is_some_and(|l| l.passes > 1) {
+            for state in self.state_tensors() {
+                let mut shape = vec![rows];
+                shape.extend(state.dims);
+                buffers.push((state.name, shape, METAL_BUFFER_BYTES, OTHER_BACKEND));
+            }
+        }
         if let Some(input) = self.per_layer_input {
             buffers.push((
                 "per-layer embedding",
@@ -2844,7 +2863,7 @@ impl Config {
             && self.short_conv.is_none()
     }
 
-    /// Whether an MLX affine or MXFP4 MoE expert bank can stay packed on device
+    /// Whether an MLX affine or block-float MoE expert bank can stay packed on device
     /// (issues #3585, #4249): a quantized checkpoint with a MoE config, in a
     /// mode the graph dequantizes ([`QuantConfig::packs_experts`]). Independent of
     /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
@@ -2894,7 +2913,7 @@ impl Config {
     }
 
     /// Set [`Self::packed_experts`] with every projection in the top-level spec
-    /// and the scale type its mode implies: uint8 for an MXFP4 bank, unchanged
+    /// and the scale type its mode implies: uint8 for a block-float bank, unchanged
     /// for an affine one. For a config that no checkpoint backs (a fixture or a
     /// graph dump); the loader reads both from the tensors instead.
     pub(crate) fn declare_packed_experts(&mut self, packed: bool) {

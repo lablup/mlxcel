@@ -1649,6 +1649,7 @@ std::unique_ptr<MlxArray> compiled_moe_expert_forward(
 
 // Memory and stream management.
 void clear_memory_cache();
+void try_clear_memory_cache();
 
 // Async evaluation
 void async_eval(const MlxArray& arr);

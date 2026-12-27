@@ -115,8 +115,7 @@ impl std::fmt::Debug for MellumMtpDraftModel {
 impl MellumMtpDraftModel {
     /// Load a split `mellum_mtp` drafter directory.
     pub fn from_path(path: &Path) -> Result<Self, DrafterError> {
-        let (config, weights) = mellum_mtp_config::load_split_dir(path)?;
-        Self::from_weights(&weights, config)
+        Self::load_head(|| mellum_mtp_config::load_split_dir(path))
     }
 
     /// Load the head a `mellum` **target** checkpoint keeps under `mtp.*`.
@@ -126,8 +125,20 @@ impl MellumMtpDraftModel {
     /// size is the head's. A checkpoint without the head is
     /// [`DrafterError::NoEmbeddedMtpHead`].
     pub fn from_target_checkpoint(path: &Path) -> Result<Self, DrafterError> {
-        let (config, weights) = mellum_mtp_config::load_target_dir(path)?;
-        Self::from_weights(&weights, config)
+        Self::load_head(|| mellum_mtp_config::load_target_dir(path))
+    }
+
+    // Drop the owned map before trimming, even if head shape checks fail.
+    fn load_head(
+        load: impl FnOnce() -> Result<(MellumMtpConfig, WeightMap), DrafterError>,
+    ) -> Result<Self, DrafterError> {
+        crate::models::switch_layers::with_model_stack_cache(
+            || {
+                let (config, weights) = load()?;
+                Self::from_weights(&weights, config)
+            },
+            |reason| DrafterError::WeightLoad { reason },
+        )
     }
 
     /// Construct from a sanitized weight map (`mtp.` stripped, experts

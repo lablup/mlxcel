@@ -41,24 +41,25 @@ const CONV_LEAVES: [&str; 3] = ["q_conv1d", "k_conv1d", "v_conv1d"];
 const EXPERT_PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 
 /// Rewrite the checkpoint into the layout `Raon1MiniModel::from_weights` reads.
-pub fn sanitize_weights(
-    mut weights: WeightMap,
+pub(super) fn prepare_checkpoint(
+    weights: &mut WeightMap,
     config: &Raon1MiniConfig,
-) -> Result<WeightMap, String> {
-    drop_extra_layers(&mut weights, config.num_hidden_layers);
-    super::raon1_mini_quant::sanitize_export(&mut weights, config)?;
+    materialized: &mut bool,
+) -> Result<(), String> {
+    drop_extra_layers(weights, config.num_hidden_layers);
+    super::raon1_mini_quant::sanitize_export(weights, config, materialized)?;
     for layer in 0..config.num_hidden_layers {
         let attn = format!("model.layers.{layer}.self_attn");
         if config.is_rda_layer(layer) {
             fuse_rda_convs(
-                &mut weights,
+                weights,
                 &attn,
                 config.rda_projection_dim(),
                 config.rda_config.conv_kernel_size,
             )?;
         } else {
             decompose_kv_b_proj(
-                &mut weights,
+                weights,
                 &attn,
                 layer,
                 config.num_attention_heads as i32,
@@ -69,13 +70,14 @@ pub fn sanitize_weights(
         }
         if config.is_moe_layer(layer) {
             stack_mxfp8_experts(
-                &mut weights,
+                weights,
                 &format!("model.layers.{layer}.moe"),
                 config.num_experts,
+                materialized,
             )?;
         }
     }
-    Ok(weights)
+    Ok(())
 }
 
 fn drop_extra_layers(weights: &mut WeightMap, num_layers: usize) {
@@ -149,6 +151,7 @@ pub fn stack_mxfp8_experts(
     weights: &mut WeightMap,
     moe: &str,
     num_experts: usize,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     for proj in EXPERT_PROJS {
         let first = format!("{moe}.experts.0.{proj}.weight");
@@ -193,11 +196,13 @@ pub fn stack_mxfp8_experts(
         }
         let stacked = stack_arrays(&codes, 0);
         let packed = mlxcel_core::view(&mlxcel_core::contiguous(&stacked, false), dtype::UINT32);
-        weights.insert(format!("{moe}.switch_mlp.{proj}.weight"), packed);
-        weights.insert(
-            format!("{moe}.switch_mlp.{proj}.scales"),
-            stack_arrays(&scales, 0),
-        );
+        let scale_plane = stack_arrays(&scales, 0);
+        drop((codes, scales, stacked));
+        for (leaf, plane) in [("weight", packed), ("scales", scale_plane)] {
+            let key = format!("{moe}.switch_mlp.{proj}.{leaf}");
+            super::switch_layers::materialize_stacked_plane(&key, &plane, materialized)?;
+            weights.insert(key, plane);
+        }
     }
     Ok(())
 }

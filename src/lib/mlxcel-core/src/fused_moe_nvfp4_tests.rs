@@ -256,20 +256,46 @@ fn fixture_with(
     i: i32,
     route: impl Fn(i32, i32) -> i32,
 ) -> Fixture {
+    fixture_with_row0_gain(t, e, k, h, i, route, 1.0)
+}
+
+/// `fixture_with` whose row 0 input is multiplied by `row0_gain`. With a gain
+/// other than 1 the static `in2` is calibrated on rows 1.. only, the way a
+/// checkpoint's calibration can miss a prompt's first rows (#4390).
+fn fixture_with_row0_gain(
+    t: i32,
+    e: i32,
+    k: i32,
+    h: i32,
+    i: i32,
+    route: impl Fn(i32, i32) -> i32,
+    row0_gain: f32,
+) -> Fixture {
     random_seed(4390);
     let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
     let small = |a: &MlxArray| multiply(a, &f32_scalar(0.05));
     let (wg, sg, dg) = quant_experts(&small(&normal(&[e, i, h])), e, i, h);
     let (wu, su, du) = quant_experts(&small(&normal(&[e, i, h])), e, i, h);
     let (wd, sd, dd) = quant_experts(&small(&normal(&[e, h, i])), e, h, i);
-    let x = astype(&normal(&[t, h]), dtype::BFLOAT16);
+    let gains: Vec<f32> = (0..t)
+        .map(|r| if r == 0 { row0_gain } else { 1.0 })
+        .collect();
+    let x = astype(
+        &multiply(&normal(&[t, h]), &from_slice_f32(&gains, &[t, 1])),
+        dtype::BFLOAT16,
+    );
     let xf = astype(&x, dtype::FLOAT32);
     // [E, T, I] = x [T, H] @ W[e]^T [H, I], all experts.
     let per_expert = |w: &MlxArray| matmul(&xf, &transpose_axes(w, &[0, 2, 1]));
     let hid = multiply(&gelu_approx(&per_expert(&dg)), &per_expert(&du));
     let y = matmul(&hid, &transpose_axes(&dd, &[0, 2, 1])); // [E, T, H]
     let enc = |a: &MlxArray| multiply(&max_all(&abs(a)), &f32_scalar(1.0 / (448.0 * 6.0)));
-    let (in13, in2) = (enc(&xf), enc(&hid));
+    let in2 = if row0_gain == 1.0 {
+        enc(&hid)
+    } else {
+        enc(&slice(&hid, &[0, 1, 0], &[e, t, i]))
+    };
+    let in13 = enc(&xf);
     let ids: Vec<i32> = (0..t)
         .flat_map(|r| (0..k).map(move |c| (r, c)))
         .map(|(r, c)| route(r, c))
@@ -620,4 +646,40 @@ fn fused_moe_nvfp4_drops_pairs_with_an_out_of_range_expert() {
 type ArgMutation<'a> = Box<dyn Fn(&mut MoeArgs) + 'a>;
 
 /// Maps (token, slot) to an expert id.
+/// #4390: a row whose down-projection input is about 10x past the range the
+/// static `in2` was calibrated on (Gemma 4's BOS-side prompt rows) stays
+/// within the usual FP4 error once the caller multiplies `in2` by
+/// [`FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`]; with the calibrated scale as is
+/// its block scales clamp at 448 and the row saturates.
+#[test]
+fn fused_moe_nvfp4_keeps_an_out_of_range_row_with_the_down_scale_headroom() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_keeps_an_out_of_range_row_with_the_down_scale_headroom: op not available"
+        );
+        return;
+    }
+    for (name, route) in [
+        ("uniform", (|r, c| (r * 2 + c) % 8) as RouteFn),
+        ("one expert", |_, c| if c == 0 { 3 } else { 5 }),
+    ] {
+        let mut f = fixture_with_row0_gain(8, 8, 2, 256, 128, route, 3.5);
+        f.args.in2 = multiply(
+            &f.args.in2,
+            &f32_scalar(FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM),
+        );
+        let got = moe_run(&f.args);
+        let errs: Vec<f64> = (0..f.t as usize)
+            .map(|row| row_rel_err(&got, &f.want, row, f.h as usize))
+            .collect();
+        eprintln!("{name}: row relative L2 errors {errs:.3?}");
+        for (row, e) in errs.iter().enumerate() {
+            assert!(
+                *e < 0.25,
+                "{name} row {row}: relative L2 error {e} (row 0 is the out-of-range row)"
+            );
+        }
+    }
+}
+
 type RouteFn = fn(i32, i32) -> i32;

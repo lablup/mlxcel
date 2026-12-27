@@ -125,13 +125,13 @@ pub(crate) fn load_deepseek_vl2_vlm(model_path: &Path) -> Result<LoadedModel> {
     let image_token_id = special_id("<image>")?;
     let eos_token_id = special_id("<｜end▁of▁sentence｜>")?;
 
-    let weights = strip_language_model_prefix(remap_deepseek_vl2_weights(load_vlm_weights_common(
-        model_path, None,
-    )?));
+    let mut weights = strip_language_model_prefix(remap_deepseek_vl2_weights(
+        load_vlm_weights_common(model_path, None)?,
+    ));
     let (text_model, hidden_size, gs, bits) = if lc["model_type"] == "deepseek" {
         let args: models::deepseek::ModelArgs = serde_json::from_value(lc)
             .context("Failed to parse DeepSeek-VL2 plain-MHA language_config")?;
-        let model = models::deepseek::DeepSeekModel::from_weights(&weights, &args)
+        let model = models::deepseek::DeepSeekModel::build_from_checkpoint(&mut weights, &args)
             .map_err(anyhow::Error::msg)?;
         (
             TextDecoder::Mha(model),

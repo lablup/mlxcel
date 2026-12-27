@@ -621,8 +621,9 @@ impl SparseMoeBlock {
         let router =
             UnifiedLinear::from_weights(weights, &format!("{}.mlp.gate", prefix), gs, bits)?;
 
-        let experts =
-            SwitchGLU::from_weights(weights, &format!("{prefix}.mlp.switch_mlp"), gs, bits)?;
+        let bank = format!("{prefix}.mlp.switch_mlp");
+        let experts = SwitchGLU::from_weights(weights, &bank, gs, bits)?;
+        experts.check_expert_count(&bank, config.num_experts)?;
 
         Ok(Self {
             router,

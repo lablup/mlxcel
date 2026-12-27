@@ -342,11 +342,16 @@ fn expert_count(weights: &WeightMap, root: &str) -> usize {
 /// `mlp.switch_mlp.{proj}.{leaf}`. The MiMo-V2 release ships `weight` (and,
 /// after [`convert_mxfp4_experts`] or [`dequantize_fp8_weights`], `scales`);
 /// stacking here means the shared expert loader reads one plan per projection.
-pub(crate) fn stack_experts(weights: WeightMap, layers: usize) -> Result<WeightMap, String> {
-    let mut out = weights;
+fn with_experts<T>(
+    mut weights: WeightMap,
+    layers: usize,
+    materialized: &mut bool,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
+    let out = &mut weights;
     for layer in 0..layers {
         let root = format!("model.layers.{layer}.mlp.experts");
-        let experts = expert_count(&out, &root);
+        let experts = expert_count(out, &root);
         if experts == 0 {
             continue;
         }
@@ -376,10 +381,15 @@ pub(crate) fn stack_experts(weights: WeightMap, layers: usize) -> Result<WeightM
                 crate::models::switch_layers::refuse_mismatched_expert_parts(
                     &borrowed, expert_key,
                 )?;
-                out.insert(
-                    format!("model.layers.{layer}.mlp.switch_mlp.{projection}.{leaf}"),
-                    mlxcel_core::stack_owned(&parts, 0),
-                );
+                let stacked = mlxcel_core::stack_owned(&parts, 0);
+                drop(parts);
+                let key = format!("model.layers.{layer}.mlp.switch_mlp.{projection}.{leaf}");
+                crate::models::switch_layers::materialize_stacked_plane(
+                    &key,
+                    &stacked,
+                    materialized,
+                )?;
+                out.insert(key, stacked);
             }
         }
         let leftovers: Vec<String> = out
@@ -391,7 +401,15 @@ pub(crate) fn stack_experts(weights: WeightMap, layers: usize) -> Result<WeightM
             out.remove(&key);
         }
     }
-    Ok(out)
+    build(out)
+}
+
+#[cfg(test)]
+pub(crate) fn stack_experts(weights: WeightMap, layers: usize) -> Result<WeightMap, String> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |m| with_experts(weights, layers, m, |out| Ok(std::mem::take(out))),
+        std::convert::identity,
+    )
 }
 
 /// Rename and reinterpret the native MXFP4 routed experts.
@@ -438,10 +456,12 @@ pub(crate) fn has_mxfp4_expert_weights(weights: &WeightMap) -> bool {
 /// Full MiMo-V2 text-weight normalization: drop the modalities this loader
 /// does not consume (audio, MTP), strip the `language_model.` / `visual.`
 /// checkpoint prefixes, repack MXFP4 experts, then unfuse QKV.
-pub(crate) fn sanitize_text_weights(
+pub(crate) fn with_text_weights<T>(
     weights: WeightMap,
     args: &ModelArgs,
-) -> Result<WeightMap, String> {
+    materialized: &mut bool,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
     let mut normalized = WeightMap::new();
     for (key, value) in weights {
         if key.starts_with("audio_encoder.") || key.starts_with("speech_embeddings.") {
@@ -479,7 +499,18 @@ pub(crate) fn sanitize_text_weights(
         normalized
     };
     let normalized = dequantize_fp8_weights(normalized)?;
-    stack_experts(normalized, args.num_hidden_layers)
+    with_experts(normalized, args.num_hidden_layers, materialized, build)
+}
+
+#[cfg(test)]
+pub(crate) fn sanitize_text_weights(
+    weights: WeightMap,
+    args: &ModelArgs,
+) -> Result<WeightMap, String> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |m| with_text_weights(weights, args, m, |out| Ok(std::mem::take(out))),
+        std::convert::identity,
+    )
 }
 
 /// Split off the vision-tower half of a raw checkpoint, normalizing the

@@ -17,7 +17,8 @@
 //! The affine decoder sits beside this in `weights.rs`. MXFP4 and NVFP4 both
 //! pack E2M1 values eight to a little-endian `u32`, low nibble first, with one
 //! `uint8` scale per group and no biases: an E8M0 exponent over 32 values for
-//! MXFP4, an E4M3 scale over 16 for NVFP4. An NVFP4 plane exported with
+//! MXFP4, an E4M3 scale over 16 for NVFP4. MXFP8 packs four E4M3 bytes
+//! per word, with one E8M0 scale over 32 values. An NVFP4 plane exported with
 //! mlx-lm's `global_scale=True` also carries a per-tensor (per-expert, for a
 //! stacked bank) `f32` global scale, which MLX folds into the block scale as
 //! `global_scale / (448 * 6)`. The values match MLX's `fp_dequantize`
@@ -25,15 +26,12 @@
 //! decoders are the shared spec crate's, which the MLX sanitizers also use.
 
 use mlxcel_model_spec::quant::{
-    QuantMode, QuantSpec, e8m0_to_f32, f8_e4m3_to_f32, fp4_e2m1_to_f32,
+    NVFP4_GLOBAL_SCALE_ENCODING, QuantMode, QuantSpec, e8m0_to_f32, f8_e4m3_to_f32, fp4_e2m1_to_f32,
 };
 
 use super::weights::{conversion_threads, fill_rows_parallel};
 
-/// The `448 * 6` NVFP4 global-scale encoding constant (E4M3 max times E2M1 max).
-const NVFP4_GLOBAL_SCALE_ENCODING: f32 = 448.0 * 6.0;
-
-/// Dequantize one MXFP4 / NVFP4 weight to row-major `[out, in]` f32.
+/// Dequantize one MXFP4 / MXFP8 / NVFP4 weight to row-major `[out, in]` f32.
 ///
 /// `packed` is the row-major `[out, in_packed]` u32 weight (little-endian
 /// bytes), `scales` the row-major `[out, in / group_size]` `uint8` group
@@ -50,19 +48,29 @@ pub(crate) fn dequantize_block_float(
     let decode_scale: fn(u8) -> f32 = match spec.mode {
         QuantMode::Nvfp4 if spec.group_size == 16 && spec.bits == 4 => f8_e4m3_to_f32,
         QuantMode::Mxfp4 if spec.group_size == 32 && spec.bits == 4 => e8m0_to_f32,
+        QuantMode::Mxfp8 if spec.group_size == 32 && spec.bits == 8 => e8m0_to_f32,
         _ => {
             return Err(format!(
-                "block-float dequantization supports nvfp4 (4-bit, group 16) and mxfp4 \
-                 (4-bit, group 32), got {spec}"
+                "block-float dequantization supports nvfp4 (4-bit, group 16), mxfp4 \
+                 (4-bit, group 32) and mxfp8 (8-bit, group 32), got {spec}"
             ));
         }
     };
+    if spec.global_scale && global_scale.is_none() {
+        return Err(format!("{spec} requires a global scale"));
+    }
     if global_scale.is_some() && spec.mode != QuantMode::Nvfp4 {
         return Err(format!("{spec} has no global scale"));
     }
+    let lanes = 32 / spec.bits;
     let in_ = in_packed
-        .checked_mul(8)
+        .checked_mul(lanes)
         .ok_or_else(|| format!("packed width {in_packed} overflows"))?;
+    if in_ == 0 || !in_.is_multiple_of(spec.group_size) {
+        return Err(format!(
+            "input width {in_} does not hold whole groups of {spec}"
+        ));
+    }
     let n_groups = in_ / spec.group_size;
     let expected = out
         .checked_mul(in_packed)
@@ -84,7 +92,9 @@ pub(crate) fn dequantize_block_float(
     // MLX: scales = from_fp8(s) * (global_scale / (448 * 6)) for NVFP4.
     let inv_scale_enc = global_scale.map(|g| g / NVFP4_GLOBAL_SCALE_ENCODING);
     let lut: [f32; 16] = std::array::from_fn(|n| fp4_e2m1_to_f32(n as u8));
-    let group_words = spec.group_size / 8;
+    let bytes_per_group = spec.group_size * spec.bits / 8;
+    static E4M3: std::sync::LazyLock<[f32; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|n| f8_e4m3_to_f32(n as u8)));
     let mut w = vec![0f32; out * in_];
     fill_rows_parallel(
         &mut w,
@@ -99,10 +109,17 @@ pub(crate) fn dequantize_block_float(
                     if let Some(inv) = inv_scale_enc {
                         scale *= inv;
                     }
-                    for p in g * group_words..(g + 1) * group_words {
-                        let u = u32::from_le_bytes(row[p * 4..p * 4 + 4].try_into().unwrap());
-                        for j in 0..8 {
-                            wrow[p * 8 + j] = lut[((u >> (4 * j)) & 0xF) as usize] * scale;
+                    let bytes = &row[g * bytes_per_group..(g + 1) * bytes_per_group];
+                    let dst = &mut wrow[g * spec.group_size..(g + 1) * spec.group_size];
+                    if spec.bits == 8 {
+                        let values = &*E4M3;
+                        for (v, &byte) in dst.iter_mut().zip(bytes) {
+                            *v = values[byte as usize] * scale;
+                        }
+                    } else {
+                        for (pair, &byte) in dst.chunks_exact_mut(2).zip(bytes) {
+                            pair[0] = lut[(byte & 15) as usize] * scale;
+                            pair[1] = lut[(byte >> 4) as usize] * scale;
                         }
                     }
                 }
@@ -112,7 +129,7 @@ pub(crate) fn dequantize_block_float(
     Ok(w)
 }
 
-/// Dequantize a stacked `[experts, out, in_packed]` MXFP4 / NVFP4 expert bank
+/// Dequantize a stacked `[experts, out, in_packed]` MXFP4 / MXFP8 / NVFP4 expert bank
 /// to row-major `[experts, out, in]` f32, one expert slab at a time with
 /// [`dequantize_block_float`]. `global_scales` is the NVFP4 `[experts]` global
 /// scale vector when the bank has one.
@@ -247,6 +264,26 @@ mod tests {
     }
 
     #[test]
+    fn mxfp8_decodes_low_byte_first_with_e8m0_group_scales() {
+        let spec = QuantSpec {
+            mode: QuantMode::Mxfp8,
+            bits: 8,
+            group_size: 32,
+            global_scale: false,
+        };
+        let packed = [0x38, 0xc0, 0x7e, 0x80].repeat(16);
+        let w = dequantize_block_float(&packed, &[126, 128], 1, 16, spec, None).unwrap();
+        for (row, factor) in w.chunks_exact(32).zip([0.5f32, 2.0]) {
+            for word in row.chunks_exact(4) {
+                assert_eq!(word, &[factor, -2.0 * factor, 448.0 * factor, -0.0]);
+                assert_eq!(word[3].to_bits(), (-0.0f32).to_bits());
+            }
+        }
+        assert!(dequantize_block_float(&packed, &[126, 128], 1, 16, spec, Some(1.0)).is_err());
+        assert!(dequantize_block_float(&packed[..60], &[126], 1, 15, spec, None).is_err());
+    }
+
+    #[test]
     fn mismatched_geometry_and_modes_are_errors() {
         let packed = pack(&[0u8; 32]);
         // Wrong scale count.
@@ -254,7 +291,7 @@ mod tests {
             dequantize_block_float(&packed, &[1, 2], 1, 4, spec(QuantMode::Mxfp4, 32), None)
                 .is_err()
         );
-        // mxfp8 and affine are not block-float FP4.
+        // A 4-bit spec cannot be MXFP8, and affine is not block-float.
         assert!(
             dequantize_block_float(&packed, &[1], 1, 4, spec(QuantMode::Mxfp8, 32), None).is_err()
         );

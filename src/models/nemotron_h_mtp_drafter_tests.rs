@@ -268,7 +268,7 @@ fn draft_two(drafter: NemotronHMtpDraftModel) -> Vec<i32> {
 /// The released Super VL layout: the head under `language_model.mtp.*` in
 /// `mtp.safetensors`, the target's tensors in a shard the index points at.
 /// That shard holds invalid bytes, so any attempt to open it fails the load.
-fn write_target_checkpoint(dir: &Path, with_head: bool) {
+fn write_target_checkpoint(dir: &Path, head: Option<Vec<Tensor>>) {
     std::fs::write(
         dir.join("config.json"),
         json!({"model_type": "nemotron_h_omni", "llm_config": text_config()}).to_string(),
@@ -288,8 +288,8 @@ fn write_target_checkpoint(dir: &Path, with_head: bool) {
     ] {
         weight_map.insert(name.to_string(), json!("model-00001-of-00001.safetensors"));
     }
-    if with_head {
-        let tensors: Vec<Tensor> = stacked_head()
+    if let Some(head) = head {
+        let tensors: Vec<Tensor> = head
             .into_iter()
             .map(|(name, shape, values)| (format!("language_model.mtp.{name}"), shape, values))
             .collect();
@@ -306,14 +306,14 @@ fn write_target_checkpoint(dir: &Path, with_head: bool) {
 }
 
 /// The split drafter layout: bare names, the drafter's own config.
-fn write_split_drafter(dir: &Path) {
+fn write_split_drafter(dir: &Path, head: &[Tensor]) {
     std::fs::write(
         dir.join("config.json"),
         json!({"model_type": "nemotron_h_mtp", "block_size": 3, "text_config": text_config()})
             .to_string(),
     )
     .unwrap();
-    write_f32_safetensors(&dir.join("model.safetensors"), &stacked_head());
+    write_f32_safetensors(&dir.join("model.safetensors"), head);
 }
 
 /// A target checkpoint with the head beside it builds the drafter, and the
@@ -324,7 +324,7 @@ fn write_split_drafter(dir: &Path) {
 fn mtp_head_loads_only_mtp_tensors() {
     let _guard = mlx_test_guard();
     let dir = tempfile::tempdir().unwrap();
-    write_target_checkpoint(dir.path(), true);
+    write_target_checkpoint(dir.path(), Some(stacked_head()));
     assert!(
         mlxcel_core::weights::load_weights_from_dir(dir.path()).is_err(),
         "the target shard must be unreadable for this test to mean anything"
@@ -340,7 +340,7 @@ fn mtp_head_loads_only_mtp_tensors() {
     assert_eq!(drafter.configured_block_size(), Some(2));
 
     let split_dir = tempfile::tempdir().unwrap();
-    write_split_drafter(split_dir.path());
+    write_split_drafter(split_dir.path(), &stacked_head());
     let (split, kind) =
         crate::models::drafter_loader::load_drafter(split_dir.path(), None).expect("split");
     assert_eq!(kind, DrafterKind::Mtp);
@@ -357,7 +357,7 @@ fn mtp_head_loads_only_mtp_tensors() {
 #[test]
 fn a_target_without_the_head_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    write_target_checkpoint(dir.path(), false);
+    write_target_checkpoint(dir.path(), None);
     let err = NemotronHMtpDraftModel::from_target_checkpoint(dir.path()).expect_err("no head");
     assert!(
         matches!(err, DrafterError::WeightLoad { ref reason } if reason.contains("without an embedded MTP head")),
@@ -551,6 +551,59 @@ fn prefill_draft_and_accept_keep_the_cache_aligned_with_the_target() {
 /// `eh_proj` must map `2 * hidden_size` to `hidden_size`; a head of another
 /// width is refused at load with the tensor named. A quantized plane packs the
 /// input dim, so only its output dim is compared.
+#[cfg(feature = "cuda")]
+#[test]
+fn malformed_eh_proj_releases_stacked_experts_in_both_head_loaders() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::{active_memory, cache_memory, peak_memory, reset_peak_memory};
+    use mlxcel_core::{clear_memory_cache, synchronize_default};
+
+    let _guard = mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: requires a CUDA default device");
+        return;
+    }
+    const WIDTH: i32 = 32768;
+    const PLANE: u64 = (EXPERTS * WIDTH * 4 * 4) as u64;
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut tensors = native_head();
+        for (key, shape, values) in &mut tensors {
+            if key == "layers.0.eh_proj.weight" {
+                shape[1] = HIDDEN;
+            } else if key.contains(".experts.") {
+                shape[usize::from(key.ends_with("down_proj.weight"))] = WIDTH;
+            }
+            values.resize(shape.iter().product::<i32>() as usize, 0.0);
+        }
+        if split {
+            write_split_drafter(path, &tensors);
+        } else {
+            write_target_checkpoint(path, Some(tensors));
+        }
+        synchronize_default();
+        clear_memory_cache();
+        let base = active_memory();
+        reset_peak_memory();
+        let err = if split {
+            NemotronHMtpDraftModel::from_path(path)
+        } else {
+            NemotronHMtpDraftModel::from_target_checkpoint(path)
+        }
+        .expect_err("narrow eh_proj");
+        synchronize_default();
+        assert!(
+            err.to_string().contains("eh_proj.weight has shape"),
+            "{err}"
+        );
+        let peak = peak_memory().saturating_sub(base);
+        assert!(peak >= 2 * PLANE, "split={split}: peak {peak}");
+        let cached = cache_memory();
+        assert!(cached < PLANE, "split={split}: cached {cached}");
+    }
+}
+
 #[test]
 fn refuses_an_eh_proj_of_the_wrong_shape() {
     let _guard = mlx_test_guard();

@@ -23,7 +23,8 @@
 //! 3. Identify which SafeTensors shard files are required using a weight map
 //!    index ([`identify_required_shards`]).
 //! 4. Filter an already-loaded [`WeightMap`] to drop unneeded tensors
-//!    ([`filter_weight_map`]).
+//!    ([`filter_weight_map`], and `drop_experts_outside_stage` ahead of a
+//!    sanitizer that stacks experts).
 //! 5. Estimate memory for a partial load and validate against device capacity.
 //!
 //! Stage-local LoRA adapter loading lives in
@@ -362,6 +363,27 @@ pub fn filter_weight_map(
         weights.remove(&key);
     }
     count
+}
+
+/// Remove the numbered per-expert tensors (`experts.{e}.*`) of every layer
+/// outside `filter`, whatever prefix the checkpoint keeps its layers under.
+///
+/// For a family whose sanitizer runs on the whole map, before
+/// [`filter_weight_map`]. On a CUDA GPU that sanitizer evaluates the expert
+/// planes it stacks (issue #4211), so without this each stage would read and
+/// hold every other stage's experts until the filter dropped them. Nothing but
+/// the repacking and stacking of those experts reads the tensors removed here,
+/// and the filter would drop the result.
+///
+/// Used by: the DeepSeek-V3, Qwen3.5, Qwen3-Next and Gemma 4 stage loaders
+pub(crate) fn drop_experts_outside_stage(
+    weights: &mut mlxcel_core::weights::WeightMap,
+    filter: &LayerFilter,
+) {
+    weights.retain(|key, _| {
+        crate::models::switch_layers::expert_key_layer(key)
+            .is_none_or(|layer| filter.layer_range.contains(&layer))
+    });
 }
 
 // ---------------------------------------------------------------------------

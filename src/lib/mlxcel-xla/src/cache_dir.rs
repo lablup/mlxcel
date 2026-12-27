@@ -70,6 +70,8 @@ pub(crate) enum XlaCache {
     /// The single-layer gated delta-rule probe (issue #3352).
     #[cfg_attr(not(feature = "iree"), allow(dead_code))]
     DeltaProbe,
+    /// The fixture-based Qwen4 hyper-connection probe (#4277).
+    HyperProbe,
     /// The bounded numeric-oracle probes.
     #[cfg_attr(not(feature = "micro-oracle"), allow(dead_code))]
     NumericProbes,
@@ -91,6 +93,7 @@ impl XlaCache {
             Self::AuxSmoke => "aux-smoke",
             Self::SsmProbe => "ssm-probe",
             Self::DeltaProbe => "delta-probe",
+            Self::HyperProbe => "hyper-probe",
             Self::NumericProbes => "numeric-probes",
         }
     }
