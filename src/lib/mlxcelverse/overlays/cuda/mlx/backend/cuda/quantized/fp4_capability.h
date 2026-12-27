@@ -21,6 +21,7 @@
 namespace mlx::core {
 // Defined by qmm/fp_qmv.cu after its CUTLASS compile gates are known.
 uint64_t mlxcel_nvfp4_dense_compiled_target_mask();
+uint64_t mlxcel_mxfp4_dense_compiled_target_mask();
 }
 
 namespace mlx::core::cu {
@@ -37,15 +38,22 @@ constexpr uint64_t kFp4NvGroupedSm120 = uint64_t{1} << 4;
 constexpr uint64_t kFp4NvGroupedSm121 = uint64_t{1} << 5;
 constexpr uint64_t kFp4NvDenseSm103a = uint64_t{1} << 6;
 constexpr uint64_t kFp4NvGatedSm103a = uint64_t{1} << 7;
+constexpr uint64_t kFp4MxDenseSm100 = uint64_t{1} << 14;
+constexpr uint64_t kFp4MxDenseSm103 = uint64_t{1} << 15;
+constexpr uint64_t kFp4MxDenseSm110 = uint64_t{1} << 16;
+constexpr uint64_t kFp4MxDenseSm120 = uint64_t{1} << 17;
+constexpr uint64_t kFp4MxDenseSm121 = uint64_t{1} << 18;
 
 constexpr uint64_t kFp4NvDenseSymbol = uint64_t{1} << 0;
 constexpr uint64_t kFp4NvGatedSymbol = uint64_t{1} << 1;
 constexpr uint64_t kFp4NvGroupedSymbol = uint64_t{1} << 2;
+constexpr uint64_t kFp4MxDenseSymbol = uint64_t{1} << 3;
 
 enum class Fp4KernelVariant : uint8_t {
   NvDense = 0,
   NvGatedMlp = 1,
   NvGroupedMoe = 2,
+  MxDense = 3,
 };
 
 inline constexpr uint64_t fp4_compiled_target_mask() {
@@ -71,7 +79,8 @@ inline constexpr uint64_t fp4_compiled_target_mask() {
 // The entry points are linked whenever the CUDA overlay is built. Their
 // target-specific device images are represented separately by the mask above.
 inline constexpr uint64_t fp4_kernel_symbol_mask() {
-  return kFp4NvDenseSymbol | kFp4NvGatedSymbol | kFp4NvGroupedSymbol;
+  return kFp4NvDenseSymbol | kFp4NvGatedSymbol | kFp4NvGroupedSymbol |
+      kFp4MxDenseSymbol;
 }
 
 inline bool fp4_kernel_target_matches(
@@ -80,6 +89,8 @@ inline bool fp4_kernel_target_matches(
     int minor) {
   const uint64_t targets = variant == Fp4KernelVariant::NvGroupedMoe
       ? fp4_compiled_target_mask()
+      : variant == Fp4KernelVariant::MxDense
+      ? mlxcel_mxfp4_dense_compiled_target_mask()
       : mlxcel_nvfp4_dense_compiled_target_mask();
   switch (variant) {
     case Fp4KernelVariant::NvDense:
@@ -95,6 +106,12 @@ inline bool fp4_kernel_target_matches(
     case Fp4KernelVariant::NvGroupedMoe:
       return (major == 12 && minor == 0 && (targets & kFp4NvGroupedSm120)) ||
           (major == 12 && minor == 1 && (targets & kFp4NvGroupedSm121));
+    case Fp4KernelVariant::MxDense:
+      return (major == 10 && minor == 0 && (targets & kFp4MxDenseSm100)) ||
+          (major == 10 && minor == 3 && (targets & kFp4MxDenseSm103)) ||
+          (major == 11 && minor == 0 && (targets & kFp4MxDenseSm110)) ||
+          (major == 12 && minor == 0 && (targets & kFp4MxDenseSm120)) ||
+          (major == 12 && minor == 1 && (targets & kFp4MxDenseSm121));
   }
   return false;
 }

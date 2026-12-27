@@ -101,6 +101,39 @@ class Fp4ReferenceTests(unittest.TestCase):
         self.assertEqual(packed.code(0, 34), 3)
         self.assertEqual(packed.value(0, 34), 0.375)
 
+    def test_mxfp4_group32_boundaries_pack_low_nibble_first(self):
+        for k in (31, 32, 33, 63, 64, 65):
+            with self.subTest(k=k):
+                row = [0.0] * k
+                row[0:8] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0]
+                packed = fp4.quantize_mxfp4_dynamic([row])
+                self.assertEqual(packed.blocks_per_row, (k + 31) // 32)
+                self.assertEqual(
+                    [packed.code(0, i) for i in range(8)],
+                    [0x0, 0x2, 0x2, 0x4, 0x4, 0x6, 0x6, 0x7],
+                )
+                self.assertEqual(len(packed.packed), (k + 1) // 2)
+
+    def test_mxfp4_e8m0_transitions_zero_outlier_and_nonfinite_policy(self):
+        below = math.nextafter(6.0, 0.0)
+        above = math.nextafter(6.0, math.inf)
+        cases = [
+            ([0.0] * 32, 0),
+            ([below] + [0.0] * 31, 127),
+            ([6.0] + [0.0] * 31, 127),
+            ([above] + [0.0] * 31, 128),
+            ([math.ldexp(6.0, 127)] + [0.0] * 31, 254),
+        ]
+        for row, scale in cases:
+            with self.subTest(scale=scale, value=row[0]):
+                packed = fp4.quantize_mxfp4_dynamic([row])
+                self.assertEqual(packed.scales, bytes([scale]))
+
+        for value in (math.inf, -math.inf, math.nan):
+            packed = fp4.quantize_mxfp4_dynamic([[value] + [1.0] * 31])
+            self.assertEqual(packed.scales, bytes([0xFF]))
+            self.assertEqual(packed.packed, bytes(16))
+
     def test_final_dtype_conversion_rounds_ties_to_even(self):
         self.assertEqual(fp4.round_output(1.00390625, "bf16"), 1.0)
         self.assertEqual(fp4.round_output(1.01171875, "bf16"), 1.015625)

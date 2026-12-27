@@ -5693,6 +5693,9 @@ pub mod fp4_capability;
 #[cfg(test)]
 #[path = "fp4_capability_tests.rs"]
 mod fp4_capability_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "mxfp4_w4a4_tests.rs"]
+mod mxfp4_w4a4_tests;
 
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.

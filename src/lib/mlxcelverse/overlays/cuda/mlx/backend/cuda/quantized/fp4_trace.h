@@ -47,6 +47,7 @@ enum Site : uint64_t {
   kStaticGatedMlp = uint64_t{1} << 15,
   kDenseFpQmvGeneric = uint64_t{1} << 16,
   kGatherFpQmv = uint64_t{1} << 17,
+  kDenseMxW4a4Cutlass = uint64_t{1} << 18,
 };
 
 inline bool enabled() {

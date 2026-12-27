@@ -480,25 +480,33 @@ if(MLX_BUILD_CUDA)
   foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
     if(_entry STREQUAL "100")
       list(APPEND _mlxcel_fp4_target_definitions
-           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1)
+           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
     elseif(_entry MATCHES "^100f(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM100F_TARGET=1)
     elseif(_entry MATCHES "^100a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
-           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1)
+           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
     elseif(_entry STREQUAL "103" OR _entry MATCHES "^103a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
-           MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1)
+           MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM103_TARGET=1)
+    elseif(_entry STREQUAL "110" OR _entry MATCHES "^110a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_MX_DENSE_SM110_TARGET=1)
     elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
         list(APPEND _mlxcel_fp4_target_definitions
-             MLXCEL_FP4_NV_GROUPED_SM120_TARGET=1)
+             MLXCEL_FP4_NV_GROUPED_SM120_TARGET=1
+             MLXCEL_FP4_MX_DENSE_SM120_TARGET=1)
       endif()
     elseif(_entry MATCHES "^121(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "121" OR _entry MATCHES "^121a")
         list(APPEND _mlxcel_fp4_target_definitions
-             MLXCEL_FP4_NV_GROUPED_SM121_TARGET=1)
+             MLXCEL_FP4_NV_GROUPED_SM121_TARGET=1
+             MLXCEL_FP4_MX_DENSE_SM121_TARGET=1)
       endif()
     endif()
   endforeach()
@@ -510,6 +518,7 @@ if(MLX_BUILD_CUDA)
     set(_mlxcel_fp4_registry_sources
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/quantized.cpp"
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe.cpp"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_dense.cu"
         "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/qmm/fp_qmv.cu")
     foreach(_src IN LISTS _mlxcel_fp4_registry_sources)
       set_property(
@@ -522,6 +531,39 @@ if(MLX_BUILD_CUDA)
   message(
     STATUS
       "FP4 kernel target registry: ${_mlxcel_fp4_target_definitions}")
+
+  # ----------------------- Dense MXFP4 GEMM -------------------------------
+  # This is a separate translation unit because MXFP4 owns group-32 UE8M0
+  # scaling and must never be reached through the NVFP4 cuBLASLt mode. Plain
+  # Blackwell targets receive the architecture-specific image required by the
+  # native block-scaled MMA instruction; already-qualified targets need no
+  # duplicate generate-code entry.
+  set(_mlxcel_mxfp4_dense
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_dense.cu")
+  if(EXISTS "${_mlxcel_mxfp4_dense}")
+    target_sources(mlx PRIVATE "${_mlxcel_mxfp4_dense}")
+    set(_mlxcel_mxfp4_arch_flags "")
+    foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
+      if(_entry MATCHES "^(100|103|110|120|121)$")
+        set(_sm "${CMAKE_MATCH_1}")
+        list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
+        list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a-real" _a_real_index)
+        if(_a_index EQUAL -1 AND _a_real_index EQUAL -1)
+          list(APPEND _mlxcel_mxfp4_arch_flags
+               "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
+        endif()
+      endif()
+    endforeach()
+    set_property(
+      SOURCE "${_mlxcel_mxfp4_dense}"
+      TARGET_DIRECTORY mlx
+      APPEND
+      PROPERTY COMPILE_OPTIONS ${_mlxcel_mxfp4_arch_flags})
+    message(
+      STATUS
+        "Dense MXFP4 kernel: mxfp4_dense.cu extra flags "
+        "'${_mlxcel_mxfp4_arch_flags}'")
+  endif()
 
   # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
   # The overlay copy above puts new files into the MLX source tree, but MLX's

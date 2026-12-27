@@ -35,10 +35,16 @@ pub const NV_GROUPED_SM120: u64 = 1 << 4;
 pub const NV_GROUPED_SM121: u64 = 1 << 5;
 pub const NV_DENSE_SM103A: u64 = 1 << 6;
 pub const NV_GATED_SM103A: u64 = 1 << 7;
+pub const MX_DENSE_SM100: u64 = 1 << 14;
+pub const MX_DENSE_SM103: u64 = 1 << 15;
+pub const MX_DENSE_SM110: u64 = 1 << 16;
+pub const MX_DENSE_SM120: u64 = 1 << 17;
+pub const MX_DENSE_SM121: u64 = 1 << 18;
 
 pub const NV_DENSE_SYMBOL: u64 = 1 << 0;
 pub const NV_GATED_SYMBOL: u64 = 1 << 1;
 pub const NV_GROUPED_SYMBOL: u64 = 1 << 2;
+pub const MX_DENSE_SYMBOL: u64 = 1 << 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -67,6 +73,7 @@ pub enum Fp4KernelVariant {
     NvDenseSm100Cutlass,
     NvGatedMlpSm100Cutlass,
     NvGroupedMoeSm12x,
+    MxDenseBlackwellCutlass,
 }
 
 impl fmt::Display for Fp4KernelVariant {
@@ -75,6 +82,7 @@ impl fmt::Display for Fp4KernelVariant {
             Self::NvDenseSm100Cutlass => f.write_str("nvfp4-dense-sm100-cutlass"),
             Self::NvGatedMlpSm100Cutlass => f.write_str("nvfp4-gated-mlp-sm100-cutlass"),
             Self::NvGroupedMoeSm12x => f.write_str("nvfp4-grouped-moe-sm12x"),
+            Self::MxDenseBlackwellCutlass => f.write_str("mxfp4-dense-blackwell-cutlass"),
         }
     }
 }
@@ -232,11 +240,18 @@ impl fmt::Display for Fp4UnavailableReason {
     }
 }
 
-const fn registered_variant(operation: Fp4Operation) -> Fp4KernelVariant {
-    match operation {
-        Fp4Operation::Dense => Fp4KernelVariant::NvDenseSm100Cutlass,
-        Fp4Operation::GatedMlp => Fp4KernelVariant::NvGatedMlpSm100Cutlass,
-        Fp4Operation::RoutedMoe => Fp4KernelVariant::NvGroupedMoeSm12x,
+const fn registered_variant(
+    format: Fp4Format,
+    operation: Fp4Operation,
+) -> Option<Fp4KernelVariant> {
+    match (format, operation) {
+        (Fp4Format::NvFp4, Fp4Operation::Dense) => Some(Fp4KernelVariant::NvDenseSm100Cutlass),
+        (Fp4Format::NvFp4, Fp4Operation::GatedMlp) => {
+            Some(Fp4KernelVariant::NvGatedMlpSm100Cutlass)
+        }
+        (Fp4Format::NvFp4, Fp4Operation::RoutedMoe) => Some(Fp4KernelVariant::NvGroupedMoeSm12x),
+        (Fp4Format::MxFp4, Fp4Operation::Dense) => Some(Fp4KernelVariant::MxDenseBlackwellCutlass),
+        (Fp4Format::MxFp4, _) => None,
     }
 }
 
@@ -254,6 +269,11 @@ const fn compatible_target_mask(variant: Fp4KernelVariant, cc: (u32, u32)) -> Op
         (Fp4KernelVariant::NvGatedMlpSm100Cutlass, (10, _)) => Some(NV_GATED_SM100F),
         (Fp4KernelVariant::NvGroupedMoeSm12x, (12, 0)) => Some(NV_GROUPED_SM120),
         (Fp4KernelVariant::NvGroupedMoeSm12x, (12, 1)) => Some(NV_GROUPED_SM121),
+        (Fp4KernelVariant::MxDenseBlackwellCutlass, (10, 0)) => Some(MX_DENSE_SM100),
+        (Fp4KernelVariant::MxDenseBlackwellCutlass, (10, 3)) => Some(MX_DENSE_SM103),
+        (Fp4KernelVariant::MxDenseBlackwellCutlass, (11, 0)) => Some(MX_DENSE_SM110),
+        (Fp4KernelVariant::MxDenseBlackwellCutlass, (12, 0)) => Some(MX_DENSE_SM120),
+        (Fp4KernelVariant::MxDenseBlackwellCutlass, (12, 1)) => Some(MX_DENSE_SM121),
         _ => None,
     }
 }
@@ -263,6 +283,7 @@ const fn symbol_bit(variant: Fp4KernelVariant) -> u64 {
         Fp4KernelVariant::NvDenseSm100Cutlass => NV_DENSE_SYMBOL,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass => NV_GATED_SYMBOL,
         Fp4KernelVariant::NvGroupedMoeSm12x => NV_GROUPED_SYMBOL,
+        Fp4KernelVariant::MxDenseBlackwellCutlass => MX_DENSE_SYMBOL,
     }
 }
 
@@ -283,6 +304,11 @@ const fn alignment(variant: Fp4KernelVariant) -> Fp4Alignment {
             output_features: 64,
             reduction_features: 64,
         },
+        Fp4KernelVariant::MxDenseBlackwellCutlass => Fp4Alignment {
+            rows: 1,
+            output_features: 128,
+            reduction_features: 128,
+        },
     }
 }
 
@@ -291,6 +317,7 @@ const fn layout(variant: Fp4KernelVariant) -> Fp4Layout {
         Fp4KernelVariant::NvDenseSm100Cutlass => Fp4Layout::RowMajorTransposedWeight,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass => Fp4Layout::StackedGateUp,
         Fp4KernelVariant::NvGroupedMoeSm12x => Fp4Layout::ExpertMajor,
+        Fp4KernelVariant::MxDenseBlackwellCutlass => Fp4Layout::RowMajorTransposedWeight,
     }
 }
 
@@ -300,6 +327,7 @@ const fn activation(variant: Fp4KernelVariant) -> Fp4ActivationScheme {
         Fp4KernelVariant::NvGatedMlpSm100Cutlass | Fp4KernelVariant::NvGroupedMoeSm12x => {
             Fp4ActivationScheme::Static(Fp4Format::NvFp4)
         }
+        Fp4KernelVariant::MxDenseBlackwellCutlass => Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4),
     }
 }
 
@@ -309,10 +337,9 @@ pub fn resolve(
     build: Fp4BuildCapabilities,
     device: Option<Fp4DeviceCapabilities>,
 ) -> Result<Fp4KernelCapability, Fp4UnavailableReason> {
-    if request.format != Fp4Format::NvFp4 {
-        return Err(Fp4UnavailableReason::UnsupportedFormat);
-    }
-    let variant = registered_variant(request.operation);
+    let Some(variant) = registered_variant(request.format, request.operation) else {
+        return Err(Fp4UnavailableReason::UnsupportedOperation);
+    };
     if request.activation != activation(variant) {
         return Err(Fp4UnavailableReason::UnsupportedActivation);
     }
@@ -366,7 +393,7 @@ pub fn resolve(
 /// Whether the current device has the exact target image and symbol for a
 /// kernel variant. Shape validation remains at the operation entry point.
 ///
-/// Used by: Gemma 4 dense and routed NVFP4 selection.
+/// Used by: dense MXFP4 tests and Gemma 4 dense/routed NVFP4 selection.
 #[must_use]
 pub fn current_variant_available(variant: Fp4KernelVariant) -> bool {
     let Some(device) = current_cuda_device() else {
@@ -397,6 +424,7 @@ pub fn current_summary() -> String {
         Fp4KernelVariant::NvDenseSm100Cutlass,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass,
         Fp4KernelVariant::NvGroupedMoeSm12x,
+        Fp4KernelVariant::MxDenseBlackwellCutlass,
     ]
     .map(|variant| format!("{variant}={}", current_variant_available(variant)))
     .join(",");
