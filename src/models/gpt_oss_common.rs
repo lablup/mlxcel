@@ -187,8 +187,7 @@ impl ExpertLinear {
         let [scale_experts, scale_output, scale_groups] = s_shape[..] else {
             return false;
         };
-        if experts < 1
-            || experts > 1024
+        if !(1..=1024).contains(&experts)
             || output < 8
             || output % 8 != 0
             || packed_reduction < 4

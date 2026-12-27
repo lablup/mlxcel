@@ -5690,6 +5690,58 @@ fn grouped_mxfp4_invalid_or_descending_routes_fail_closed_to_zero() {
     }
 }
 
+/// GPT-OSS 20B uses N=K=2880: 90 logical group-32 scales occupy 92 physical
+/// bytes per CUTLASS tiled row. Poisoning an exactly sized allocator block with
+/// 0xff before every launch makes an uninitialized tail deterministically turn
+/// the second chunk non-finite. The grouped packer must clear the full physical
+/// scale plane, including K tails and 128-row expert padding, on every launch.
+#[test]
+fn grouped_mxfp4_gpt_oss_width_clears_scale_padding_on_repeated_launches() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_gpt_oss_width_clears_scale_padding_on_repeated_launches: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    let (pairs, n, k) = (4, 2880, 2880);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let scale = quantized_weights_scales(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let scales = stack_owned(&[copy(&scale), scale], 0);
+    let x = astype(&ones(&[pairs, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0, 0, 1, 1], &[pairs]);
+
+    // The primitive's conservative upper bound is 384 rows here. K=2880 has
+    // 90 logical groups rounded to 92 physical scale bytes per tiled row.
+    let (padded_rows, groups4) = (384, 92);
+    let mut reference = None;
+    for iteration in 0..3 {
+        {
+            let poison = full_f32(&[padded_rows, groups4], 255.0, dtype::UINT8);
+            eval(&poison);
+        }
+        let out = grouped_mxfp4_qmm(&x, &ids, &packed, &scales)
+            .expect("canonical GPT-OSS width must construct");
+        let out = astype(&out, dtype::FLOAT32);
+        eval(&out);
+        let values = crate::utils::array_to_vec_f32(&out);
+        assert!(
+            values.iter().all(|value| value.is_finite()),
+            "launch {iteration} retained a non-finite activation-scale padding code"
+        );
+        if let Some(expected) = &reference {
+            assert_eq!(
+                &values, expected,
+                "launch {iteration} changed with allocator reuse"
+            );
+        } else {
+            reference = Some(values);
+        }
+    }
+}
+
 /// Dynamic NVFP4 activation packing and the block-scaled dense GEMM cover
 /// decode, verification, the first prefill row beyond the small-row path and a
 /// full prefill tile. The outlier channel makes a wrong tensor-scale factor

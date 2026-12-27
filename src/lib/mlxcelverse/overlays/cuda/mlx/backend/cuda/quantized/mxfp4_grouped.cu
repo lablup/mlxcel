@@ -46,6 +46,14 @@ constexpr int kRowPad = 128;
 constexpr int kThreads = 128;
 constexpr int kMaxGridY = 65535;
 
+__global__ void zero_bytes(uint8_t* data, int64_t size) {
+  for (int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < size;
+       index += int64_t(gridDim.x) * blockDim.x) {
+    data[index] = 0;
+  }
+}
+
 template <typename Id>
 __global__ void sorted_layout(
     const Id* ids,
@@ -561,10 +569,28 @@ bool mlxcel_mxfp4_grouped_quantize(
       (x.dtype() != bfloat16 && x.dtype() != float16)) {
     return false;
   }
+  // CUTLASS's tiled scale layout owns physical padding in both dimensions.
+  // Quantization below writes only routed rows and logical K/32 groups; clear
+  // the whole plane first so K tails (90 -> 92 for GPT-OSS 2880) and padded
+  // expert rows cannot retain 0xff or another stale UE8M0 code across launches.
+  int64_t scale_bytes = tiled_scales.size();
+  const int clear_blocks = int(std::min<int64_t>(
+      (scale_bytes + cu::mxfp4_grouped::kThreads - 1) /
+          cu::mxfp4_grouped::kThreads,
+      cu::mxfp4_grouped::kMaxGridY));
+  encoder.set_output_array(tiled_scales);
+  encoder.add_kernel_node(
+      cu::mxfp4_grouped::zero_bytes,
+      dim3(clear_blocks), dim3(cu::mxfp4_grouped::kThreads),
+      gpu_ptr<uint8_t>(tiled_scales), scale_bytes);
+
   encoder.set_input_array(x);
   encoder.set_input_array(sorted_ids);
   encoder.set_input_array(padded_row_offsets);
   encoder.set_input_array(compact_output_offsets);
+  // The clear and pack are separate command-graph nodes. Declaring the scale
+  // plane as both input and output makes its initialization the dependency.
+  encoder.set_input_array(tiled_scales);
   encoder.set_output_array(packed);
   encoder.set_output_array(tiled_scales);
   const int groups = reduction_features / 32;
