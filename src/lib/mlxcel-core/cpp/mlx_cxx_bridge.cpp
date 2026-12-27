@@ -67,6 +67,8 @@ int mlxcel_mb_per_buffer_override();
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 namespace mlx::core {
 // Defined in the mlxcel overlay of backend/cuda/quantized/quantized.cpp.
+uint64_t mlxcel_fp4_compiled_target_mask();
+uint64_t mlxcel_fp4_kernel_symbol_mask();
 array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
     const array& gate_up_w,
@@ -3258,6 +3260,22 @@ bool fused_moe_nvfp4_available() {
 #endif
 }
 
+uint64_t fp4_compiled_target_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_compiled_target_mask();
+#else
+    return 0;
+#endif
+}
+
+uint64_t fp4_kernel_symbol_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_kernel_symbol_mask();
+#else
+    return 0;
+#endif
+}
+
 std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
     const MlxArray& x,
     const MlxArray& gate_proj,
@@ -5758,6 +5776,13 @@ void set_default_stream(const MlxStream& stream) {
 // Check whether the current default device is GPU
 bool default_device_is_gpu() {
     return mlx::core::default_device() == mlx::core::Device::gpu;
+}
+
+int32_t default_gpu_device_index() {
+    const auto device = mlx::core::default_device();
+    return device.type == mlx::core::Device::gpu
+        ? static_cast<int32_t>(device.index)
+        : -1;
 }
 
 // Whether the active MLX backend exposes at least one usable GPU (issue

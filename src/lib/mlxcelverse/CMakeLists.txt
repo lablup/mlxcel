@@ -429,6 +429,78 @@ if(MLX_BUILD_CUDA)
     endif()
   endif()
 
+  # -------------------- FP4 kernel target registry -------------------------
+  # Blackwell FP4 MMA images do not follow the generic CUDA cubin/PTX
+  # compatibility rules. Record every architecture-specific (`a`) or
+  # family-specific (`f`) image this build emits, so both the low-level
+  # dispatcher and mlxcel-core can distinguish compiled support from the live
+  # device check. With CUDA 12.9 or later a plain 100 gets a 100f image below
+  # (valid on 10.0 and later 10.x devices); older toolkits retain the exact
+  # 100a image they supported before family-specific targets existed. A plain
+  # 103 gets its exact 103a image. Qualified generic entries do not gain an
+  # image implicitly.
+  #
+  # MLX enables the CUDA language in its child directory, so its
+  # CMAKE_CUDA_COMPILER_VERSION does not propagate back into this directory.
+  # Prefer it when a parent project supplied one; otherwise ask the compiler
+  # selected by build.rs. Failure stays on the older 100a spelling.
+  set(_mlxcel_cuda_compiler_version "${CMAKE_CUDA_COMPILER_VERSION}")
+  if(NOT _mlxcel_cuda_compiler_version AND CMAKE_CUDA_COMPILER)
+    execute_process(
+      COMMAND "${CMAKE_CUDA_COMPILER}" --version
+      RESULT_VARIABLE _mlxcel_nvcc_version_result
+      OUTPUT_VARIABLE _mlxcel_nvcc_version_output
+      ERROR_VARIABLE _mlxcel_nvcc_version_error)
+    if(_mlxcel_nvcc_version_result EQUAL 0
+       AND _mlxcel_nvcc_version_output MATCHES
+           "release ([0-9]+\\.[0-9]+)")
+      set(_mlxcel_cuda_compiler_version "${CMAKE_MATCH_1}")
+    endif()
+  endif()
+  set(_mlxcel_cuda_has_family_targets OFF)
+  if(_mlxcel_cuda_compiler_version VERSION_GREATER_EQUAL 12.9)
+    set(_mlxcel_cuda_has_family_targets ON)
+  endif()
+  set(_mlxcel_fp4_target_definitions "")
+  foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
+    if(_entry STREQUAL "100")
+      if(_mlxcel_cuda_has_family_targets)
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_DENSE_SM100F_TARGET=1)
+      else()
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1)
+      endif()
+    elseif(_entry MATCHES "^100f(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM100F_TARGET=1)
+    elseif(_entry MATCHES "^100a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1)
+    elseif(_entry STREQUAL "103" OR _entry MATCHES "^103a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1)
+    elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
+      if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_GROUPED_SM120_TARGET=1)
+      endif()
+    elseif(_entry MATCHES "^121(a(-real|-virtual)?|-real|-virtual)?$")
+      if(_entry STREQUAL "121" OR _entry MATCHES "^121a")
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_GROUPED_SM121_TARGET=1)
+      endif()
+    endif()
+  endforeach()
+  if(_mlxcel_fp4_target_definitions)
+    list(REMOVE_DUPLICATES _mlxcel_fp4_target_definitions)
+    target_compile_definitions(
+      mlx PRIVATE ${_mlxcel_fp4_target_definitions})
+  endif()
+  message(
+    STATUS
+      "FP4 kernel target registry: ${_mlxcel_fp4_target_definitions}")
+
   # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
   # The overlay copy above puts new files into the MLX source tree, but MLX's
   # own CMake lists its CUDA sources by name, so a file with no upstream
@@ -514,17 +586,18 @@ if(MLX_BUILD_CUDA)
   # MLX compiles its hardware NVFP4/MXFP4 converters, the
   # `cvt.rn.satfinite.e2m1x2.f32` family in
   # mlx/backend/cuda/quantized/nvfp4_quantize.cuh, only when nvcc is compiling
-  # for an architecture-specific target, which it signals with
-  # `__CUDA_ARCH_SPECIFIC__` and which CMake spells as the `a` suffix. Every
+  # for an architecture- or family-specific target, signaled by
+  # `__CUDA_ARCH_SPECIFIC__` / `__CUDA_ARCH_FAMILY_SPECIFIC__` and spelled by
+  # CMake with the `a` / `f` suffix. Every
   # architecture list this project shipped named Blackwell plainly, so those
   # converters were compiled out of every release artifact and every test, and
   # block-float quantization silently took a scalar CUTLASS fallback (#1934).
   #
-  # Naming the whole target `<sm>a` fixes that and charges every kernel for it.
-  # CUTLASS derives `CUTLASS_ARCH_MMA_SM121A_ENABLED` from the same macro, so
-  # the decode kernels compile differently too, and on a device the suffix
-  # matches, the architecture-specific image is the one the driver loads rather
-  # than an alternative it can ignore.
+  # Naming the whole target `<sm>a` or `<sm>f` fixes that and charges every
+  # kernel for it. CUTLASS derives its feature gates from the same macros, so
+  # the decode kernels compile differently too, and on a compatible device the
+  # feature-specific image is the one the driver loads rather than an
+  # alternative it can ignore.
   #
   # `fp_quantize.cu` is the only translation unit that can reach the
   # converters: it is the only file that includes `fp_quantize.cuh`, which is
@@ -539,15 +612,18 @@ if(MLX_BUILD_CUDA)
   set(_fp_quantize
       "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fp_quantize.cu")
   #
-  # A capability the list already names architecture-specific needs nothing
+  # A capability the list already names architecture- or family-specific needs nothing
   # added: the whole target is compiled that way for it, and asking nvcc for the
   # same `--generate-code` twice is an error rather than a no-op. This is not
   # hypothetical, it is what an operator following the pre-#1934 advice to build
   # `121a-real;121` by hand would hit.
   set(_already_arch_specific "")
+  set(_already_family_specific "")
   foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
     if(_entry MATCHES "^([0-9][0-9]+)a")
       list(APPEND _already_arch_specific "${CMAKE_MATCH_1}")
+    elseif(_entry MATCHES "^([0-9][0-9]+)f")
+      list(APPEND _already_family_specific "${CMAKE_MATCH_1}")
     endif()
   endforeach()
   set(_fp_quantize_arch_flags "")
@@ -562,12 +638,24 @@ if(MLX_BUILD_CUDA)
     if(_entry MATCHES "^([0-9][0-9]+)$")
       set(_sm "${CMAKE_MATCH_1}")
       list(FIND _already_arch_specific "${_sm}" _sm_index)
-      if(_sm GREATER_EQUAL 100 AND _sm_index EQUAL -1)
+      if(_sm EQUAL 100 AND _mlxcel_cuda_has_family_targets)
+        # The Sm100 CUTLASS template uses only the Blackwell 10.x family
+        # feature set. A family cubin is valid on both B200 (10.0) and B300
+        # (10.3), while an sm_100a cubin is valid on 10.0 only.
+        list(FIND _already_family_specific "100" _sm_family_index)
+        if(_sm_family_index EQUAL -1)
+          list(APPEND _fp_quantize_arch_flags
+               "--generate-code=arch=compute_100f,code=[sm_100f]")
+        endif()
+      elseif(_sm GREATER_EQUAL 100 AND _sm_index EQUAL -1)
         list(APPEND _fp_quantize_arch_flags
              "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
       endif()
     endif()
   endforeach()
+  if(_fp_quantize_arch_flags)
+    list(REMOVE_DUPLICATES _fp_quantize_arch_flags)
+  endif()
   if(_fp_quantize_arch_flags)
     if(NOT EXISTS "${_fp_quantize}")
       # Silence here is the original defect: the capability disappears and

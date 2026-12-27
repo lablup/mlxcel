@@ -735,8 +735,8 @@ fn nvfp4_layer_not_repacked(
     Ok(())
 }
 
-/// Whether the W4A4 NVFP4 MLP is on: by default on CUDA compute capability
-/// 10.x, the only one its CUTLASS block-scaled kernels are built for, and off
+/// Whether the W4A4 NVFP4 MLP is on: by default on a CUDA device with a
+/// compatible SM100f-family or exact SM100a/SM103a kernel image, and off
 /// with `MLXCEL_NVFP4_W4A4_MLP=0`. `MLXCEL_FP4_MODE` overrides the legacy
 /// switch. It keeps each ModelOpt projection's static
 /// `input_scale` through the repack and routes Gemma 4's decode MLP through
@@ -752,21 +752,23 @@ pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
     w4a4_mlp_switch_with_global(
         mlxcel_core::fp4_policy::fp4_mode(),
         legacy,
-        mlxcel_core::cuda_arch::cuda_compute_capability(),
+        mlxcel_core::fp4_capability::current_variant_available(
+            mlxcel_core::fp4_capability::Fp4KernelVariant::NvGatedMlpSm100Cutlass,
+        ),
     )
 }
 
-/// [`nvfp4_w4a4_mlp_enabled`]'s rule: on for compute capability 10.x unless
-/// the switch says `0`, `false`, `off` or `no` (case-insensitive).
+/// [`nvfp4_w4a4_mlp_enabled`]'s switch rule for a capability already validated
+/// by the exact target registry.
 #[cfg(test)]
-pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool {
+pub(crate) fn w4a4_mlp_switch(env: Option<&str>, kernel_available: bool) -> bool {
     w4a4_mlp_switch_with_global(
         mlxcel_core::fp4_policy::Fp4ModeSetting {
             mode: mlxcel_core::fp4_policy::Fp4Mode::Auto,
             source: mlxcel_core::fp4_policy::Fp4ModeSource::Default,
         },
         w4a4_mlp_legacy_enabled(env),
-        cc,
+        kernel_available,
     )
 }
 
@@ -779,23 +781,22 @@ fn w4a4_mlp_legacy_enabled(value: Option<&str>) -> bool {
     })
 }
 
-/// Apply the unified policy to the legacy NVFP4 MLP default.
-/// The supplied compute capability is explicit for tests; the runtime caller
-/// currently receives GPU 0 from `cuda_compute_capability`. Per-device
-/// capability routing belongs to #4537.
+/// Apply the unified policy to the legacy NVFP4 MLP default. The capability
+/// input already combines the exact live device, compiled target image and
+/// linked entry point; tests supply the corresponding synthetic fact.
 ///
 /// Used by: [`nvfp4_w4a4_mlp_enabled`] and precedence table tests.
 pub(crate) fn w4a4_mlp_switch_with_global(
     global: mlxcel_core::fp4_policy::Fp4ModeSetting,
     legacy_w4a4: bool,
-    cc: Option<(u32, u32)>,
+    kernel_available: bool,
 ) -> bool {
-    matches!(cc, Some((10, _))) && global.apply_to_legacy(legacy_w4a4)
+    kernel_available && global.apply_to_legacy(legacy_w4a4)
 }
 
 /// Whether the native NVFP4 repack keeps `{prefix}.input_scale`: for every
-/// linear when the W4A4 MLP is on ([`nvfp4_w4a4_mlp_enabled`], compute
-/// capability 10.x, unchanged), and for a routed expert's projection when the
+/// linear when the W4A4 MLP is on ([`nvfp4_w4a4_mlp_enabled`], compatible
+/// compute capability 10.x image), and for a routed expert's projection when the
 /// fused NVFP4 MoE primitive runs (`MLXCEL_FUSED_MOE_NVFP4=w4a4` on 12.x),
 /// which quantizes the experts' activations with the layer's largest
 /// `input_scale`. Otherwise the key is dropped as before, so with the flag

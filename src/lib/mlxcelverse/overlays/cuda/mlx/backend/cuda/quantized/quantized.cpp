@@ -35,7 +35,9 @@
 // that silently reverts an upstream change is how #830 / #831 happened.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
 #include "mlx/backend/cuda/quantized/fp4_policy.h"
+#include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
 #include "mlx/backend/cuda/quantized/qqmm_impl.h"
@@ -61,6 +63,22 @@
 #include <unordered_map>
 
 namespace mlx::core {
+
+// Build-time FP4 facts exposed through the mlxcel-core bridge. Target images
+// and linked entry points are separate so a reduced build and a missing
+// optional symbol have distinct fallback reasons.
+MLX_API uint64_t mlxcel_fp4_compiled_target_mask() {
+  uint64_t mask = mlxcel_nvfp4_dense_compiled_target_mask();
+  if (mlxcel_moe_sm12x_compiled()) {
+    mask |= cu::fp4_compiled_target_mask() &
+        (cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
+  }
+  return mask;
+}
+
+MLX_API uint64_t mlxcel_fp4_kernel_symbol_mask() {
+  return cu::fp4_kernel_symbol_mask();
+}
 
 // Defined in the mlxcel overlay of qmm/qmv.cu.
 bool affine_qmv_tc(
@@ -137,9 +155,32 @@ array cached_tiled_weight_scales(
     const array& scales,
     cu::CommandEncoder& encoder,
     const Stream& s) {
+  struct Key {
+    int device;
+    const void* buffer;
+    cu::Fp4KernelVariant variant;
+
+    bool operator==(const Key& other) const {
+      return device == other.device && buffer == other.buffer &&
+          variant == other.variant;
+    }
+  };
+  struct KeyHash {
+    size_t operator()(const Key& key) const noexcept {
+      size_t hash = std::hash<int>{}(key.device);
+      hash ^= std::hash<const void*>{}(key.buffer) + 0x9e3779b9 +
+          (hash << 6) + (hash >> 2);
+      hash ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.variant)) +
+          0x9e3779b9 + (hash << 6) + (hash >> 2);
+      return hash;
+    }
+  };
   static std::mutex mu;
-  static std::unordered_map<const void*, std::pair<array, array>> cache;
-  const void* key = scales.buffer().ptr();
+  static std::unordered_map<Key, std::pair<array, array>, KeyHash> cache;
+  const Key key{
+      encoder.device().cuda_device(),
+      scales.buffer().ptr(),
+      cu::Fp4KernelVariant::NvDense};
   {
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);
@@ -379,11 +420,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = x.shape(-1);
   int B = out.size() / M / N;
 
-  // [mlxcel] 2 to 32 NVFP4 rows on compute capability 10.x (speculative
+  // [mlxcel] 2 to 32 NVFP4 rows on a compatible compute capability 10.x image (speculative
   // verify blocks, batched decode): the multi-row tensor-core kernel reads the
   // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
   // Gemma 4 31B MLP projection in the server's batched decode.
-  // [mlxcel] Opt-in W4A4 NVFP4 decode on compute capability 10.x
+  // [mlxcel] Opt-in W4A4 NVFP4 decode on a compatible compute capability 10.x image
   // (MLXCEL_NVFP4_W4A4_DECODE=1), up to 32 rows: one kernel prepares the
   // activation side (mlxcel_nvfp4_act_prep) and CUTLASS's block-scaled FP4
   // GEMM (mlxcel_nvfp4_w4a4_gemm, cuBLASLt for shapes it does not take) runs
@@ -399,7 +440,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w.ndim() == 2 && group_size_ == 16 &&
         (x.dtype() == bfloat16 || x.dtype() == float16) &&
         out.dtype() == x.dtype() && K % 64 == 0 && x.flags().row_contiguous &&
-        encoder.device().compute_capability_major() == 10) {
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvDense, encoder.device())) {
       auto [pad_outer, pad_inner] =
           get_padded_scale_dims(static_cast<int>(rows), K / group_size_);
       array x_q(
@@ -459,7 +501,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // [mlxcel] Opt-in W4A4 NVFP4 prefill on compute capability 10.x
+  // [mlxcel] Opt-in W4A4 NVFP4 prefill on a compatible compute capability 10.x image
   // (MLXCEL_NVFP4_W4A4_PREFILL=1): quantize the activations to NVFP4 with a
   // per-call tensor amax, swizzle both scale planes into cuBLASLt's tiled
   // layout and run the block-scaled FP4 GEMM, as upstream QQMatmul does. The
@@ -483,7 +525,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
         w.ndim() == 2 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
         out.dtype() == x.dtype() && K % 64 == 0 &&
-        encoder.device().compute_capability_major() == 10) {
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvDense, encoder.device())) {
       // x is row-contiguous, so the rowwise quantizer and the amax kernel take
       // it as is.
       const array& x2 = x;
@@ -1266,7 +1309,7 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
 // Inputs: x [..., K] (bf16 or f16); gate and up stacked [2N, K/8] (gate rows
 // first) and down [M, N/8] NVFP4 weights (uint32) with their e4m3 block scales; the static input scales of
 // gate/up and of down; alpha (input_scale * weight_scale_2) for gate/up and
-// for down, all f32 scalars. Requires compute capability 10.x, N and M
+// for down, all f32 scalars. Requires a compatible compute capability 10.x image, N and M
 // multiples of 128 and K and N multiples of 256.
 MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
@@ -1280,6 +1323,12 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& alpha_down,
     StreamOrDevice s_) {
   auto s = to_stream(s_);
+  if (s.device.type != Device::gpu ||
+      !cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGatedMlp, cu::device(s.device))) {
+    throw std::runtime_error(
+        "[mlxcel_nvfp4_w4a4_gelu_mlp] no compatible compiled kernel for device");
+  }
   const int K = x.shape(-1);
   const int N = gate_up_w.shape(0) / 2;
   const int M = down_w.shape(0);
