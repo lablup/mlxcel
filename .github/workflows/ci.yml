@@ -752,6 +752,12 @@ jobs:
           persist-credentials: false
       - name: Check the A/B harness removes its worktrees and rejects lost rounds
         run: bash scripts/ci/ab_decode_pair_worktree_test.sh
+      # `scripts/ab_output_equality.sh` reported EQUAL for replies that differed
+      # in lines it took for CLI framing. Both tests use fake binaries.
+      - name: Check the output equality gate compares replies byte for byte
+        run: bash scripts/ci/ab_output_equality_test.sh
+      - name: Check the A/B scripts handle their output directories
+        run: bash scripts/ci/ab_scripts_outdir_test.sh
 
   binary-assets:
     name: binary assets
