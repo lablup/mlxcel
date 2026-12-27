@@ -24,8 +24,8 @@ use crate::models::mla_rope::MlaRope;
 use crate::models::speculative_exactness_diag as diag;
 use crate::models::switch_layers::validate_expert_quantization_params;
 use crate::models::switch_layers::{
-    EXPERT_PLANE_LEAVES, materialize_stacked_plane, refuse_mismatched_expert_parts,
-    stack_expert_leaf,
+    EXPERT_PLANE_LEAVES, expert_input_scale_bank_usable, materialize_stacked_plane,
+    refuse_mismatched_expert_parts, stack_expert_leaf,
 };
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{
@@ -1740,7 +1740,15 @@ impl DeepSeekV3Model {
                     for m in ["gate_proj", "down_proj", "up_proj"] {
                         for k in EXPERT_PLANE_LEAVES {
                             let check_key = format!("{}.mlp.experts.0.{}.{}", prefix, m, k);
-                            if weights.contains_key(&check_key) {
+                            let has_leaf = weights.contains_key(&check_key)
+                                || (k == "input_scale"
+                                    && (0..n_routed).any(|e| {
+                                        weights.contains_key(&format!(
+                                            "{}.mlp.experts.{}.{}.{}",
+                                            prefix, e, m, k
+                                        ))
+                                    }));
+                            if has_leaf {
                                 let expert_key =
                                     |e: usize| format!("{}.mlp.experts.{}.{}.{}", prefix, e, m, k);
                                 let parts: Vec<(usize, &MlxArray)> = (0..n_routed)
@@ -1756,10 +1764,19 @@ impl DeepSeekV3Model {
                                     .collect();
 
                                 if !parts.is_empty() {
+                                    if k == "input_scale"
+                                        && !expert_input_scale_bank_usable(&parts, n_routed)
+                                    {
+                                        drop(parts);
+                                        for e in 0..n_routed {
+                                            weights.remove(&expert_key(e));
+                                        }
+                                        continue;
+                                    }
                                     // `stack` aborts on a shape mismatch, so
                                     // refuse one before it runs (issue #3320).
                                     // The sidecar is concatenated, not stacked.
-                                    if k != "global_scale" {
+                                    if !matches!(k, "global_scale" | "input_scale") {
                                         refuse_mismatched_expert_parts(&parts, expert_key)?;
                                     }
                                     // Keep shape diagnostics above, but never compact a
