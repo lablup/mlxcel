@@ -226,6 +226,29 @@ class StreamResultTest(unittest.TestCase):
                 self.assertEqual(len(summary.ttft_ms), successes)
 
 
+class PercentileTest(unittest.TestCase):
+    def test_p95_reports_the_tail(self):
+        # Rounding over the n - 1 gaps returned 10 and 30 for these samples.
+        ttft_ms = [1000.0] + [10.0] * 15
+        self.assertEqual(bsc._percentile(ttft_ms, 95), 1000.0)
+        self.assertEqual(ttft_ms, [1000.0] + [10.0] * 15, "input was reordered")
+        self.assertEqual(bsc._percentile(list(range(1, 33)), 95), 31)
+
+    def test_nearest_rank_boundaries(self):
+        # Samples are 1..count, so the expected value is also the rank.
+        for count, pct, expected in (
+            (0, 95, 0.0),
+            (1, 95, 1),
+            (4, 50, 2),
+            (20, 95, 19),  # An integral rank is not rounded up.
+            (32, 0, 1),  # Rank 0 clamps to the minimum, not index -1.
+            (32, 100, 32),
+            (100, 55, 55),  # 55 / 100 * 100 is 55.00000000000001.
+        ):
+            with self.subTest(count=count, pct=pct):
+                self.assertEqual(bsc._percentile(list(range(1, count + 1)), pct), expected)
+
+
 class ParseMetricsTest(unittest.TestCase):
     def test_picks_only_named_samples_and_skips_comments(self):
         got = bsm.parse_metrics(metrics_text(10, 40, 0, 4, 1.5, 44), bsm.BATCH_METRICS)
