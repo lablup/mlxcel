@@ -4751,20 +4751,6 @@ mod ffi {
 // Re-export the FFI types and functions
 pub use ffi::*;
 
-/// Factor the callers of [`fused_moe_nvfp4`] multiply a layer's static
-/// down-projection activation scale (`in2`) by (lablup/mlxcel#4390).
-///
-/// ModelOpt calibrates `input_scale` as amax / (448 * 6) over its calibration
-/// set, and the op quantizes with that scale as given: a 16-value block whose
-/// amax is past 448 * 6 * `in2` gets its E4M3 block scale clamped to 448 and
-/// its FP4 values saturate. On Gemma-4-26B-A4B-NVFP4 the first rows of a
-/// prompt (the BOS side) push `gelu(gate) * up` up to about 10x past that
-/// range, and those rows carry much of a layer's output, so a prefill that
-/// holds them comes out wrong. With 32x the largest such row measured stays
-/// in range and the other rows' error is unchanged; the gate/up scale (`in13`)
-/// is left as calibrated.
-pub const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
-
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
 pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};

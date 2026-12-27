@@ -16,16 +16,18 @@
 //!
 //! The scale checks run everywhere. The `device_*` tests drive the primitive
 //! itself and return early unless `mlxcel_core::fused_moe_nvfp4_available()`
-//! (a compute capability 12.x device with the primitive built in), so on
+//! (an exact SM100/103/110/120/121 device with the primitive built in), so on
 //! Metal and other CUDA architectures they pass without running.
 
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
-use super::{FUSED_MOE_ACTIVATION_GEGLU_TANH, fused_activation_scales};
+use super::{
+    FUSED_MOE_ACTIVATION_GEGLU_TANH, FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM, fused_activation_scales,
+};
 
 #[test]
 fn activation_scales_take_the_larger_of_gate_and_up() {
-    let h = mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
+    let h = FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
     assert_eq!(fused_activation_scales(2.0, 3.0, 5.0), Some((3.0, 5.0 * h)));
     assert_eq!(fused_activation_scales(4.0, 1.0, 0.5), Some((4.0, 0.5 * h)));
 }

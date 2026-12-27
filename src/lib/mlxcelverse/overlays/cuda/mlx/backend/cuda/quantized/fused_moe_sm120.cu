@@ -28,12 +28,20 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
  **************************************************************************************************/
-// Modified from upstream CUTLASS v4.4.2 (da5e086dab31d63815acafdac9a9c5893b1c69e2) examples/79_blackwell_geforce_gemm/79d_blackwell_geforce_nvfp4_grouped_gemm.cu
+// Modified from upstream CUTLASS v4.4.2 (https://github.com/NVIDIA/cutlass,
+// da5e086dab31d63815acafdac9a9c5893b1c69e2)
+// examples/79_blackwell_geforce_gemm/79d_blackwell_geforce_nvfp4_grouped_gemm.cu
+// and examples/75_blackwell_grouped_gemm/75_blackwell_grouped_gemm_block_scaled.cu.
+// Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES; BSD-3-Clause.
+// See the top-level NOTICE.
 //
-// [mlxcel] NVFP4 x NVFP4 grouped GEMM kernels for routed MoE experts on
-// compute capability 12.x (sm_120, sm_121 / GB10). Only the kernel type
-// definitions and the argument construction come from the example; its
-// command line, random initialisation and host allocations are not used.
+// [mlxcel] NVFP4 x NVFP4 grouped GEMM kernels for routed MoE experts on exact
+// SM100a, SM103a, SM110a, SM120a and SM121a images. SM100/103/110 reuse one
+// CUTLASS Sm100 grouped definition, while SM120/121 retain the original Sm120
+// definition.
+// Only the kernel type definitions and argument construction come from the
+// example; its command line, random initialisation and host allocations are
+// not used.
 // The per-group arrays (problem shapes, operand pointers, strides, block
 // scale layouts, alpha pointers) are built on the device by
 // `moe_group_setup`, so no host read of the routing happens and the launch
@@ -63,15 +71,20 @@
 #include <stdexcept>
 #include <type_traits>
 
-// CUTLASS defines CUTLASS_ARCH_MMA_SM12x_SUPPORTED from the nvcc version
-// alone, so it is true in an sm_80/90/100-only build too. The build sets
-// MLXCEL_MOE_SM12X_TARGET on this file only when a 12.x target is listed,
-// and then also compiles it for `120a`/`121a`, the targets on which the
-// block-scaled NVFP4 MMA is enabled (src/lib/mlxcelverse/CMakeLists.txt).
+// CUTLASS support macros follow the nvcc version rather than the target list.
+// The build therefore sets the two MLXCEL_MOE_*_TARGET definitions on this
+// file only when the corresponding exact target is listed, and adds an `a`
+// image for a plain target (src/lib/mlxcelverse/CMakeLists.txt).
+#if defined(MLXCEL_MOE_SM100_TARGET) && \
+    defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
+#define MLXCEL_MOE_SM100 1
+#endif
 #if defined(MLXCEL_MOE_SM12X_TARGET) &&      \
     (defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || \
      defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED))
 #define MLXCEL_MOE_SM12X 1
+#endif
+#if defined(MLXCEL_MOE_SM100) || defined(MLXCEL_MOE_SM12X)
 #include <cute/tensor.hpp>
 #include <cutlass/detail/sm100_blockscaled_layout.hpp>
 #include <cutlass/epilogue/collective/collective_builder.hpp>
@@ -253,7 +266,7 @@ __global__ void tile_weight_scales(
   dst[e * int64_t(npad) * kg4 + tiled_scale_offset(r, c, kg4)] = v;
 }
 
-#if defined(MLXCEL_MOE_SM12X)
+#if defined(MLXCEL_MOE_SM100) || defined(MLXCEL_MOE_SM12X)
 
 using namespace cute;
 
@@ -267,16 +280,19 @@ using LayoutBTag = cutlass::layout::ColumnMajor;
 constexpr int AlignmentB = 32;
 using ElementAccumulator = float;
 using ElementCompute = float;
-using ArchTag = cutlass::arch::Sm120;
 using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
-using ThreadBlockShape = cute::Shape<_128, _128, _128>;
 using ClusterShape = cute::Shape<_1, _1, _1>;
 using LayoutDTag = cutlass::layout::RowMajor;
 
 // D = alpha[g] * acc, no source operand. bf16 output for gate/up, f32 for
 // the down projection, whose rows are summed per token afterwards.
-template <typename ElementD, bool kPingpong>
-struct GroupedGemm {
+template <
+    typename ElementD,
+    typename ArchTag,
+    typename ThreadBlockShape,
+    typename EpilogueSchedule,
+    typename MainloopSchedule>
+struct GroupedGemmImpl {
   static constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
   using FusionOperation = cutlass::epilogue::fusion::
       LinearCombination<ElementD, ElementCompute, ElementD, ElementCompute>;
@@ -295,12 +311,8 @@ struct GroupedGemm {
           ElementD,
           LayoutDTag*,
           AlignmentD,
-          cutlass::epilogue::collective::EpilogueScheduleAuto,
+          EpilogueSchedule,
           FusionOperation>::CollectiveOp;
-  using Schedule = std::conditional_t<
-      kPingpong,
-      cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong,
-      cutlass::gemm::collective::KernelScheduleAuto>;
   using CollectiveMainloop =
       typename cutlass::gemm::collective::CollectiveBuilder<
           ArchTag,
@@ -316,7 +328,7 @@ struct GroupedGemm {
           ClusterShape,
           cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
               sizeof(typename CollectiveEpilogue::SharedStorage))>,
-          Schedule>::CollectiveOp;
+          MainloopSchedule>::CollectiveOp;
   using Kernel = cutlass::gemm::kernel::
       GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue>;
   using StrideA = typename Kernel::InternalStrideA;
@@ -327,6 +339,29 @@ struct GroupedGemm {
   using Sm1xxCfg = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
   using UnderlyingProblemShape = typename ProblemShape::UnderlyingProblemShape;
 };
+
+#if defined(MLXCEL_MOE_SM100)
+template <typename ElementD>
+using GroupedGemmSm100 = GroupedGemmImpl<
+    ElementD,
+    cutlass::arch::Sm100,
+    cute::Shape<_128, _128, _256>,
+    cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm,
+    cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmNvf4Sm100>;
+#endif
+
+#if defined(MLXCEL_MOE_SM12X)
+template <typename ElementD, bool kPingpong>
+using GroupedGemmSm120 = GroupedGemmImpl<
+    ElementD,
+    cutlass::arch::Sm120,
+    cute::Shape<_128, _128, _128>,
+    cutlass::epilogue::collective::EpilogueScheduleAuto,
+    std::conditional_t<
+        kPingpong,
+        cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong,
+        cutlass::gemm::collective::KernelScheduleAuto>>;
+#endif
 
 // Leading dimension of a packed operand whose second mode is contiguous
 // (A row-major [M, K], B as [N, K], D row-major [M, N]).
@@ -510,10 +545,9 @@ int64_t workspace_bytes(int groups, int device) {
 // added, so a second node without its own declaration would get no graph
 // edges at all (it could start before the table setup, and the nodes after
 // it would wait on the setup node instead of the GEMM).
-template <typename TD, bool kPingpong, class Declare>
+template <class G, class Declare>
 bool grouped_gemm_launch(
     GroupInputs in, array& workspace, CommandEncoder& encoder, const Declare& declare) {
-  using G = GroupedGemm<TD, kPingpong>;
   using Kernel = typename G::Kernel;
   const int groups = in.num_experts * in.sets;
   const int device = encoder.device().cuda_device();
@@ -556,14 +590,14 @@ bool grouped_gemm_launch(
   return true;
 }
 
-#endif // MLXCEL_MOE_SM12X
+#endif // MLXCEL_MOE_SM100 || MLXCEL_MOE_SM12X
 
 } // namespace moe
 
 } // namespace cu
 
-bool mlxcel_moe_sm12x_compiled() {
-#if defined(MLXCEL_MOE_SM12X)
+bool mlxcel_moe_sm1xx_compiled() {
+#if defined(MLXCEL_MOE_SM100) || defined(MLXCEL_MOE_SM12X)
   return true;
 #else
   return false;
@@ -579,7 +613,7 @@ int64_t mlxcel_moe_padded_rows_bound(int64_t P, int E) {
   return (rows + pad) / kMoeRowPad * kMoeRowPad;
 }
 
-int64_t mlxcel_moe_sm12x_sf_bytes(int64_t rows, int Kdim) {
+int64_t mlxcel_moe_sm1xx_sf_bytes(int64_t rows, int Kdim) {
   if (rows <= 0 || Kdim <= 0) {
     return 0;
   }
@@ -588,41 +622,63 @@ int64_t mlxcel_moe_sm12x_sf_bytes(int64_t rows, int Kdim) {
   return tiles * kMoeRowPad * k_groups4;
 }
 
-int64_t mlxcel_moe_sm12x_gemm_workspace_bytes(int groups) {
-#if defined(MLXCEL_MOE_SM12X)
+int64_t mlxcel_moe_sm1xx_gemm_workspace_bytes(
+    int groups,
+    cu::CommandEncoder& encoder) {
+#if defined(MLXCEL_MOE_SM100) || defined(MLXCEL_MOE_SM12X)
   if (groups < 1) {
     return 0;
   }
-  int device = 0;
-  CHECK_CUDA_ERROR(cudaGetDevice(&device));
+  const int device = encoder.device().cuda_device();
+  const int major = encoder.device().compute_capability_major();
   using namespace cu::moe;
-  // The largest of the instances, so any tactic and output type fits.
-  return std::max(
-      {workspace_bytes<GroupedGemm<cutlass::bfloat16_t, false>>(groups, device),
-       workspace_bytes<GroupedGemm<cutlass::bfloat16_t, true>>(groups, device),
-       workspace_bytes<GroupedGemm<float, false>>(groups, device),
-       workspace_bytes<GroupedGemm<float, true>>(groups, device)});
+#if defined(MLXCEL_MOE_SM100)
+  if (major == 10 || major == 11) {
+    return std::max(
+        workspace_bytes<GroupedGemmSm100<cutlass::bfloat16_t>>(groups, device),
+        workspace_bytes<GroupedGemmSm100<float>>(groups, device));
+  }
+#endif
+#if defined(MLXCEL_MOE_SM12X)
+  if (major == 12) {
+    // The largest of the instances, so either tactic and output type fits.
+    return std::max(
+        {workspace_bytes<GroupedGemmSm120<cutlass::bfloat16_t, false>>(groups, device),
+         workspace_bytes<GroupedGemmSm120<cutlass::bfloat16_t, true>>(groups, device),
+         workspace_bytes<GroupedGemmSm120<float, false>>(groups, device),
+         workspace_bytes<GroupedGemmSm120<float, true>>(groups, device)});
+  }
+#endif
+  return 0;
 #else
   (void)groups;
+  (void)encoder;
   return 0;
 #endif
 }
 
-int mlxcel_moe_sm12x_num_tactics() {
+int mlxcel_moe_sm1xx_num_tactics(int cc_major) {
+#if defined(MLXCEL_MOE_SM100)
+  if (cc_major == 10 || cc_major == 11) {
+    return 1;
+  }
+#endif
 #if defined(MLXCEL_MOE_SM12X)
-  return 2; // 0: cooperative, 1: pingpong
-#else
-  return 0;
+  if (cc_major == 12) {
+    return 2; // 0: cooperative, 1: pingpong
+  }
 #endif
+  (void)cc_major;
+  return 0;
 }
 
-array mlxcel_moe_sm12x_tile_weight_sf(
+array mlxcel_moe_sm1xx_tile_weight_sf(
     const array& scales,
     cu::CommandEncoder& encoder,
     const Stream&) {
   if (scales.ndim() != 3 || scales.dtype() != uint8) {
     throw std::invalid_argument(
-        "[mlxcel_moe_sm12x_tile_weight_sf] expects uint8 [E, N, K/16]");
+        "[mlxcel_moe_sm1xx_tile_weight_sf] expects uint8 [E, N, K/16]");
   }
   const int e = scales.shape(0);
   const int n = scales.shape(1);
@@ -647,7 +703,7 @@ array mlxcel_moe_sm12x_tile_weight_sf(
   return tiled;
 }
 
-bool mlxcel_moe_sm12x_expand_quant(
+bool mlxcel_moe_sm1xx_expand_quant(
     const array& x,
     const array& pair_token,
     const array& pair_slot,
@@ -665,7 +721,7 @@ bool mlxcel_moe_sm12x_expand_quant(
       pair_token.dtype() != int32 || pair_slot.dtype() != int32 ||
       P_pad < P || P_pad % kMoeRowPad != 0 || P_pad > INT32_MAX ||
       int64_t(aq.nbytes()) != P_pad * (H / 2) ||
-      int64_t(aq_sf.nbytes()) != mlxcel_moe_sm12x_sf_bytes(P_pad, H) ||
+      int64_t(aq_sf.nbytes()) != mlxcel_moe_sm1xx_sf_bytes(P_pad, H) ||
       input_scale.dtype() != float32 || input_scale.size() != 1) {
     return false;
   }
@@ -676,7 +732,7 @@ bool mlxcel_moe_sm12x_expand_quant(
   encoder.set_input_array(input_scale);
   encoder.set_output_array(aq);
   encoder.set_output_array(aq_sf);
-  dispatch_float_types(x.dtype(), "mlxcel_moe_sm12x_expand_quant", [&](auto type_tag) {
+  dispatch_float_types(x.dtype(), "mlxcel_moe_sm1xx_expand_quant", [&](auto type_tag) {
     using T_ = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (std::is_same_v<T_, __nv_bfloat16> || std::is_same_v<T_, __half>) {
       cu::moe::launch_node(
@@ -701,7 +757,7 @@ bool mlxcel_moe_sm12x_expand_quant(
   return true;
 }
 
-bool mlxcel_moe_sm12x_act_quant(
+bool mlxcel_moe_sm1xx_act_quant(
     const array& gate,
     const array& up,
     const array& pair_slot,
@@ -719,7 +775,7 @@ bool mlxcel_moe_sm12x_act_quant(
       int64_t(pair_slot.size()) != P || pair_slot.dtype() != int32 ||
       P_pad < P || P_pad % kMoeRowPad != 0 || P_pad > INT32_MAX ||
       int64_t(hq.nbytes()) != P_pad * (I / 2) ||
-      int64_t(hq_sf.nbytes()) != mlxcel_moe_sm12x_sf_bytes(P_pad, I) ||
+      int64_t(hq_sf.nbytes()) != mlxcel_moe_sm1xx_sf_bytes(P_pad, I) ||
       input_scale.dtype() != float32 || input_scale.size() != 1 ||
       (activation != kMoeGeGluTanh && activation != kMoeSwiGlu)) {
     return false;
@@ -731,7 +787,7 @@ bool mlxcel_moe_sm12x_act_quant(
   encoder.set_input_array(input_scale);
   encoder.set_output_array(hq);
   encoder.set_output_array(hq_sf);
-  dispatch_float_types(gate.dtype(), "mlxcel_moe_sm12x_act_quant", [&](auto type_tag) {
+  dispatch_float_types(gate.dtype(), "mlxcel_moe_sm1xx_act_quant", [&](auto type_tag) {
     using T_ = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (std::is_same_v<T_, __nv_bfloat16> || std::is_same_v<T_, __half>) {
       auto launch = [&](auto kernel) {
@@ -762,7 +818,7 @@ bool mlxcel_moe_sm12x_act_quant(
   return true;
 }
 
-bool mlxcel_moe_sm12x_grouped_gemm(
+bool mlxcel_moe_sm1xx_grouped_gemm(
     const array& aq,
     const array& aq_sf,
     const array& grp_rows,
@@ -777,11 +833,12 @@ bool mlxcel_moe_sm12x_grouped_gemm(
     int tactic,
     array& workspace,
     cu::CommandEncoder& encoder) {
-#if defined(MLXCEL_MOE_SM12X)
+#if defined(MLXCEL_MOE_SM100) || defined(MLXCEL_MOE_SM12X)
+  const int cc_major = encoder.device().compute_capability_major();
   if (sets == nullptr || n_sets < 1 || n_sets > cu::moe::kMaxSets || E < 1 ||
       E > 1024 || N < 1 || N % 8 != 0 || Kdim % 64 != 0 ||
       (out_dtype != bfloat16 && out_dtype != float32) || tactic < 0 ||
-      tactic >= mlxcel_moe_sm12x_num_tactics() ||
+      tactic >= mlxcel_moe_sm1xx_num_tactics(cc_major) ||
       int64_t(grp_rows.size()) != E || int64_t(grp_row_off.size()) != E ||
       int64_t(grp_out_off.size()) != E || grp_rows.dtype() != int32 ||
       grp_row_off.dtype() != int32 || grp_out_off.dtype() != int32 ||
@@ -832,14 +889,37 @@ bool mlxcel_moe_sm12x_grouped_gemm(
       encoder.set_output_array(*sets[i].out);
     }
   };
+  if (cc_major == 10 || cc_major == 11) {
+#if defined(MLXCEL_MOE_SM100)
+    return out_dtype == bfloat16
+        ? cu::moe::grouped_gemm_launch<
+              cu::moe::GroupedGemmSm100<cutlass::bfloat16_t>>(
+              in, workspace, encoder, declare)
+        : cu::moe::grouped_gemm_launch<cu::moe::GroupedGemmSm100<float>>(
+              in, workspace, encoder, declare);
+#else
+    return false;
+#endif
+  }
+#if defined(MLXCEL_MOE_SM12X)
   const bool pingpong = tactic == 1;
   if (out_dtype == bfloat16) {
     return pingpong
-        ? cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, true>(in, workspace, encoder, declare)
-        : cu::moe::grouped_gemm_launch<cutlass::bfloat16_t, false>(in, workspace, encoder, declare);
+        ? cu::moe::grouped_gemm_launch<
+              cu::moe::GroupedGemmSm120<cutlass::bfloat16_t, true>>(
+              in, workspace, encoder, declare)
+        : cu::moe::grouped_gemm_launch<
+              cu::moe::GroupedGemmSm120<cutlass::bfloat16_t, false>>(
+              in, workspace, encoder, declare);
   }
-  return pingpong ? cu::moe::grouped_gemm_launch<float, true>(in, workspace, encoder, declare)
-                  : cu::moe::grouped_gemm_launch<float, false>(in, workspace, encoder, declare);
+  return pingpong
+      ? cu::moe::grouped_gemm_launch<cu::moe::GroupedGemmSm120<float, true>>(
+            in, workspace, encoder, declare)
+      : cu::moe::grouped_gemm_launch<cu::moe::GroupedGemmSm120<float, false>>(
+            in, workspace, encoder, declare);
+#else
+  return false;
+#endif
 #else
   (void)aq, (void)aq_sf, (void)grp_rows, (void)grp_row_off, (void)grp_out_off;
   (void)sets, (void)n_sets, (void)E, (void)N, (void)Kdim, (void)out_dtype;
