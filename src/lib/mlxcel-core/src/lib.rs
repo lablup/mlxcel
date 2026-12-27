@@ -3536,6 +3536,25 @@ mod raw_ffi {
         /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
         fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
 
+        /// Raw counters of the ROCm hipBLASLt GEMM caches (issue #4481).
+        /// Seven zeros off ROCm. Prefer
+        /// [`crate::rocm_hipblaslt_handles::cache_stats`].
+        fn rocm_hipblaslt_cache_stats() -> Vec<u64>;
+
+        /// Test-only (issue #4481): one guarded hipBLASLt product. Errors
+        /// off ROCm. Prefer
+        /// [`crate::rocm_hipblaslt_handles::guarded_gemm_for_test`].
+        fn rocm_hipblaslt_guarded_gemm_for_test(
+            m: i32,
+            n: i32,
+            k: i32,
+            bf16: bool,
+            a: &[u16],
+            b: &[u16],
+            guard: usize,
+            at_start: bool,
+        ) -> Result<Vec<u16>>;
+
         /// Raw counters of the ROCm command encoders (issue #4256): created,
         /// destroyed, reused, idle. Four zeros off ROCm. Prefer
         /// [`crate::rocm_encoders::encoder_stats`].
