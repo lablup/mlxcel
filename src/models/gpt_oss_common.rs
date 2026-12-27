@@ -152,6 +152,73 @@ pub(crate) enum ExpertLinear {
 }
 
 impl ExpertLinear {
+    /// Whether this projection can take the explicit grouped MXFP4 W4A4 path.
+    /// `auto` deliberately resolves a weight-only GPT-OSS plane to W4A16; a
+    /// valid unsupported width also stays on `gather_qmm` before any native
+    /// grouped kernel is constructed.
+    ///
+    /// Used by: GptOssSwitchGLU route sorting and [`Self::forward`].
+    pub(crate) fn uses_grouped_mxfp4_w4a4(&self) -> bool {
+        use mlxcel_core::fp4_policy::{
+            Fp4ActivationKind, Fp4ActivationScheme, Fp4Exclusion, Fp4Format, Fp4KernelCapability,
+            Fp4Operation, Fp4Precision, Fp4Projection, fp4_mode, resolve_fp4_plan,
+        };
+
+        let Self::Quantized {
+            weight,
+            scales,
+            quant_biases: None,
+            group_size: 32,
+            bits: 4,
+            mode,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if mode != "mxfp4" || !mlxcel_core::grouped_mxfp4_qmm_available() {
+            return false;
+        }
+        let w_shape = mlxcel_core::array_shape(weight);
+        let s_shape = mlxcel_core::array_shape(scales);
+        let [experts, output, packed_reduction] = w_shape[..] else {
+            return false;
+        };
+        let [scale_experts, scale_output, scale_groups] = s_shape[..] else {
+            return false;
+        };
+        if !(1..=1024).contains(&experts)
+            || output < 8
+            || output % 8 != 0
+            || packed_reduction < 4
+            || packed_reduction % 4 != 0
+            || scale_experts != experts
+            || scale_output != output
+            || scale_groups * 32 != packed_reduction * 8
+        {
+            return false;
+        }
+        let capability = Fp4KernelCapability {
+            weight_format: Fp4Format::MxFp4,
+            activation_format: Fp4Format::MxFp4,
+            activation_kind: Fp4ActivationKind::Dynamic,
+            operation: Fp4Operation::RoutedMoe,
+        };
+        resolve_fp4_plan(
+            fp4_mode(),
+            Fp4Projection {
+                compatible: true,
+                weight_format: Some(Fp4Format::MxFp4),
+                activation: Fp4ActivationScheme::WeightOnly,
+                operation: Fp4Operation::RoutedMoe,
+                exclusion: Fp4Exclusion::Included,
+            },
+            &[capability],
+        )
+        .precision
+            == Fp4Precision::W4a4
+    }
+
     /// `x` is `[tokens, 1, 1, in]` (or its sorted `[tokens * k, 1, in]`
     /// form) and `indices` the routed expert ids; the output dtype follows
     /// MLX promotion of `x` with the weight (or scales), so an f32 `x` gives
@@ -172,6 +239,20 @@ impl ExpertLinear {
                 mode,
                 ..
             } => {
+                if sorted && self.uses_grouped_mxfp4_w4a4() {
+                    let mut out_shape = mlxcel_core::array_shape(x);
+                    let input_width = *out_shape.last().unwrap_or(&0);
+                    let rows: i32 = out_shape[..out_shape.len() - 1].iter().product();
+                    let flat = mlxcel_core::reshape(x, &[rows, input_width]);
+                    if let Ok(grouped) =
+                        mlxcel_core::grouped_mxfp4_qmm(&flat, indices, weight, scales)
+                    {
+                        let output_axis = out_shape.len() - 1;
+                        out_shape[output_axis] = mlxcel_core::array_shape(weight)[1];
+                        let grouped = mlxcel_core::reshape(&grouped, &out_shape);
+                        return self.add_linear_bias(grouped, indices);
+                    }
+                }
                 let biases_ptr = quant_biases
                     .as_ref()
                     .map(|b| b.as_ref().unwrap() as *const _)
@@ -200,7 +281,12 @@ impl ExpertLinear {
                 }
             }
         };
-        // Add per-expert linear bias if present
+        self.add_linear_bias(out, indices)
+    }
+
+    /// Add the GPT-OSS per-expert `.bias` after either W4A16 `gather_qmm` or
+    /// native grouped W4A4. Quantization zero points remain separate.
+    fn add_linear_bias(&self, out: UniquePtr<MlxArray>, indices: &MlxArray) -> UniquePtr<MlxArray> {
         let linear_bias = match self {
             Self::Quantized { linear_bias, .. } | Self::Regular { linear_bias, .. } => {
                 linear_bias.as_ref()

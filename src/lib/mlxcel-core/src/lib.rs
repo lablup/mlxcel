@@ -1262,6 +1262,24 @@ mod raw_ffi {
         /// default GPU is compute capability 12.x. Always false off CUDA.
         fn fused_moe_nvfp4_available() -> bool;
 
+        /// Sorted MXFP4 expert projection with group-32 dynamic activation
+        /// quantization and native block-scaled grouped GEMM. `x` is `[P, K]`,
+        /// `sorted_ids` is `[P]`, and weight/scales are `[E, N, K/8]` /
+        /// `[E, N, K/32]`. Returns `[P, N]` in the same sorted order. The op
+        /// does not read routing metadata on the host and does not apply the
+        /// model's per-expert linear bias.
+        /// Used by: GPT-OSS explicit MXFP4 W4A4 experts.
+        fn grouped_mxfp4_qmm(
+            x: &MlxArray,
+            sorted_ids: &MlxArray,
+            weight: &MlxArray,
+            scales: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// True when the build and default GPU carry an exact grouped MXFP4
+        /// kernel image.
+        fn grouped_mxfp4_qmm_available() -> bool;
+
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
         /// GeGLU activation into a single `mx::core::compile` window so
