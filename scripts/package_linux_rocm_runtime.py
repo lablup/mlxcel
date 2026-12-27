@@ -320,9 +320,12 @@ def build_plan(
     plan = Plan()
     missing: list[str] = []
 
-    # IREE dlopens the unversioned name; SONAME-only installations cannot work.
-    if with_rccl and not (root / "lib/librccl.so").is_file():
-        missing.append(str(root / "lib/librccl.so"))
+    # IREE's HIP driver dlopens both unversioned names by default.
+    if with_rccl:
+        for name in ("libamdhip64.so", "librccl.so"):
+            path = root / "lib" / name
+            if not path.is_file():
+                missing.append(str(path))
 
     for pattern in libraries:
         matches = sorted((root / "lib").glob(pattern))
