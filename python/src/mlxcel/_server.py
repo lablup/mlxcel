@@ -180,7 +180,8 @@ class ManagedServer:
         use_tcp = _IS_WINDOWS or host is not None or port is not None
         if use_tcp:
             self.host = host or "127.0.0.1"
-            self.port = port if port is not None else _free_tcp_port()
+            # Resolve zero before spawning so the client knows which port to probe.
+            self.port = _free_tcp_port() if port is None or port == 0 else port
         else:
             path = socket_path or _default_socket_path()
             path_bytes = len(os.fsencode(path))
