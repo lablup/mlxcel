@@ -155,6 +155,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=csrc/xla_iree.c");
     println!("cargo:rerun-if-changed=csrc/xla_prefill_chunk.h");
+    println!("cargo:rerun-if-changed=csrc/xla_pool_probe.h");
     println!("cargo:rerun-if-changed=csrc/xla_aux.c");
     println!("cargo:rerun-if-changed=csrc/xla_local_task.c");
     println!("cargo:rerun-if-changed=csrc/xla_local_task.h");
