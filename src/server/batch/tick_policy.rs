@@ -502,7 +502,11 @@ impl BudgetedStep {
 /// The first prompt the step cannot finish ends the plan. That keeps at most
 /// one prompt mid-prefill across steps, which is the scheduler's single
 /// parked slot, and it keeps FIFO order: nothing behind an unfinished prompt
-/// is admitted ahead of it. A prompt that cannot be split (VLM embeddings, a
+/// is admitted ahead of it. A prompt that does not fit the budget left, but
+/// fits a step of its own, is not started once the step has prefill work: it
+/// waits for the next step and runs whole there. Splitting it would spend one
+/// forward on the piece and one on the rest, and a small forward costs nearly
+/// a decode step (issue #4390). A prompt that cannot be split (VLM embeddings, a
 /// model without chunked prefill) is admitted whole when it fits the budget
 /// left, or when it is the first prefill of the step, so a prompt longer than
 /// the budget still makes progress instead of waiting forever.
@@ -513,7 +517,8 @@ pub(crate) fn plan_budgeted_step(state: &BudgetState) -> BudgetedStep {
         decode_rows: state.decode_rows,
         prefill: Vec::new(),
     };
-    let mut left = state.budget.saturating_sub(state.decode_rows);
+    let step_budget = state.budget.saturating_sub(state.decode_rows);
+    let mut left = step_budget;
     let ceiling = if state.chunk_ceiling == 0 {
         usize::MAX
     } else {
@@ -560,7 +565,8 @@ pub(crate) fn plan_budgeted_step(state: &BudgetState) -> BudgetedStep {
             break;
         }
         let take = take_for(candidate, left, step.prefill.is_empty());
-        if take == 0 {
+        let fits_own_step = candidate.remaining <= step_budget.min(ceiling);
+        if take == 0 || (take < candidate.remaining && fits_own_step && !step.prefill.is_empty()) {
             break;
         }
         step.prefill.push(PlannedChunk {

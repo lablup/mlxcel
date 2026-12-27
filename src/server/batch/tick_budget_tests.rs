@@ -115,11 +115,11 @@ fn budget_splits_across_a_parked_prefill_and_two_queued_prompts() {
         remaining: 512,
         chunkable: true,
     });
-    s.queued = vec![prompt(1, 512), prompt(2, 1500), prompt(3, 512)];
+    s.queued = vec![prompt(1, 512), prompt(2, 3000), prompt(3, 512)];
     let step = plan_budgeted_step(&s);
     // 2048 - 32 = 2016 for prefill: 512 to the parked tail, 512 to the first
-    // queued prompt, and the 992 left to the second, which stays partial and
-    // so ends the plan ahead of the third.
+    // queued prompt, and the 992 left to the second, which is longer than any
+    // step's budget, stays partial and so ends the plan ahead of the third.
     assert_eq!(step.decode_rows, 32);
     assert_eq!(
         step.prefill,
@@ -148,6 +148,38 @@ fn budget_splits_across_a_parked_prefill_and_two_queued_prompts() {
         ]
     );
     assert_eq!(step.prefill_tokens() + step.decode_rows, 2048);
+}
+
+#[test]
+fn a_prompt_that_fits_a_step_of_its_own_is_not_split() {
+    // 4096 - 8 leaves room for seven 514-token prompts and 490 tokens of the
+    // eighth. The eighth and everything behind it wait for the next step,
+    // where the eighth is first in line and runs whole.
+    let mut s = state(4096, 8);
+    s.max_prefill_seqs = 32;
+    s.free_slots = 24;
+    s.queued = (1..=9).map(|i| prompt(i, 514)).collect();
+    let step = plan_budgeted_step(&s);
+    assert_eq!(step.prefill.len(), 7);
+    assert!(step.prefill.iter().all(|c| c.completes));
+
+    s.queued.drain(..7);
+    let step = plan_budgeted_step(&s);
+    assert_eq!(step.prefill[0].seq_id, id(8));
+    assert!(step.prefill[0].completes);
+
+    // Nor is it split behind the parked prefill's last piece.
+    s.parked = Some(prompt(100, 3800));
+    let step = plan_budgeted_step(&s);
+    assert_eq!(step.prefill.len(), 1);
+    assert!(!step.prefill[0].admit);
+
+    // First in line it starts even when the decode rows leave too little.
+    let mut s = state(600, 100);
+    s.queued = vec![prompt(1, 514)];
+    let step = plan_budgeted_step(&s);
+    assert_eq!(step.prefill[0].len, 500);
+    assert!(!step.prefill[0].completes);
 }
 
 #[test]
