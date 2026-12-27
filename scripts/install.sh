@@ -193,8 +193,12 @@ report_prerequisites() {
 # --- install --------------------------------------------------------------
 
 link_binary() {
+    target="../lib/mlxcel/bin/$1"
+    # A relative link resolves from the real bin directory, which is elsewhere
+    # when bin is itself a link.
+    [ ! -L "$PREFIX/bin" ] || target="$app/bin/$1"
     # Rename a new link over the old name, so the name never goes missing.
-    ln -s "../lib/mlxcel/bin/$1" "$stage/$1"
+    ln -s "$target" "$stage/$1"
     mv -f "$stage/$1" "$PREFIX/bin/$1"
 }
 

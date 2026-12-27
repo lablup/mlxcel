@@ -161,12 +161,19 @@ finds_jit_headers() {
         [ -f "$(dirname "$(realpath "$prefix/bin/$bin")")/../include/cutlass/cutlass.h" ] || return 1
     done
 }
+links_are_relative() {
+    local bin
+    for bin in mlxcel mlxcel-server; do
+        [ "$(readlink "$prefix/bin/$bin")" = "../lib/mlxcel/bin/$bin" ] || return 1
+    done
+}
 
 # --- install per platform ---------------------------------------------------
 
 run cuda cuda
 check "cuda x86_64 is detected and installed" is_version "linux-x86_64-cuda13 v1"
 check "the CUDA JIT headers sit next to the real binaries" finds_jit_headers
+check "a regular bin gets relative links" links_are_relative
 check "no temporary files stay behind" no_leftovers
 check "a complete host gets no prerequisite report" eval '! says prerequisites'
 check "downloads are restricted to https" grep -q -- '--proto =https' "$work/curl.log"
@@ -175,6 +182,14 @@ check "the default is the latest release" grep -q 'releases/latest/download/mlxc
 run cuda-arm cuda FAKE_UNAME_M=aarch64 MLXCEL_VERSION=v9.9.9
 check "cuda aarch64 installs the aarch64 archives" is_version "linux-aarch64-cuda13 v1"
 check "MLXCEL_VERSION selects the tag" grep -q 'releases/download/v9.9.9/mlxcel-linux' "$work/curl.log"
+
+# A bin that is itself a link: `..` from there is another tree, without a
+# lib/mlxcel. Both paths have a space.
+mkdir -p "$work/linked bin" "$work/other tools/bin"
+ln -s "$work/other tools/bin" "$work/linked bin/bin"
+run "linked bin" cuda
+check "both CUDA binaries run through a linked bin" is_version "linux-x86_64-cuda13 v1"
+check "the CUDA JIT headers are found through a linked bin" finds_jit_headers
 
 run rocm rocm
 check "rocm is detected from the versioned runtime library" is_version "linux-x86_64-rocm v1"
@@ -239,7 +254,13 @@ run cuda cuda
 check "an upgrade installs the new version" is_version "linux-x86_64-cuda13 v2"
 check "an upgrade drops the old release's headers" \
     test ! -e "$prefix/lib/mlxcel/include/cute/only-in-v1.hpp"
+check "an upgrade keeps the CUDA JIT headers next to the real binaries" finds_jit_headers
+check "an upgrade keeps the links of a regular bin relative" links_are_relative
 check "an upgrade leaves no temporary files" no_leftovers
+
+run "linked bin" cuda
+check "an upgrade through a linked bin installs the new version" is_version "linux-x86_64-cuda13 v2"
+check "an upgrade through a linked bin keeps the CUDA JIT headers" finds_jit_headers
 
 mkdir -p "$work/foreign/lib/mlxcel"
 : > "$work/foreign/lib/mlxcel/mine"
