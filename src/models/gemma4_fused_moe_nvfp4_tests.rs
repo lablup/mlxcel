@@ -36,6 +36,8 @@ fn activation_scales_take_the_larger_of_gate_and_up() {
 /// layer on the existing path.
 #[test]
 fn activation_scales_refuse_zero_negative_nan_and_inf() {
+    // A finite calibration can overflow when the down scale gains headroom.
+    assert_eq!(fused_activation_scales(1.0, 1.0, f32::MAX), None);
     for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(fused_activation_scales(bad, 1.0, 1.0), None, "gate {bad}");
         assert_eq!(fused_activation_scales(1.0, bad, 1.0), None, "up {bad}");

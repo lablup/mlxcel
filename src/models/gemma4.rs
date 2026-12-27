@@ -1449,13 +1449,11 @@ const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
 /// checkpoint can carry 0, a negative value, NaN or Inf.
 fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
     let usable = |v: f32| v.is_finite() && v > 0.0;
+    let down = down * mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
     if !usable(gate) || !usable(up) || !usable(down) {
         return None;
     }
-    Some((
-        gate.max(up),
-        down * mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM,
-    ))
+    Some((gate.max(up), down))
 }
 
 impl FusedNvfp4Experts {
