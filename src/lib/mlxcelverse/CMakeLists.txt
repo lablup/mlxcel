@@ -490,16 +490,23 @@ if(MLX_BUILD_CUDA)
     elseif(_entry STREQUAL "103" OR _entry MATCHES "^103a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1)
+    elseif(_entry STREQUAL "110" OR _entry MATCHES "^110a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET=1)
     elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
         list(APPEND _mlxcel_fp4_target_definitions
              MLXCEL_FP4_NV_GROUPED_SM120_TARGET=1)
       endif()
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM120_CUBLAS_TARGET=1)
     elseif(_entry MATCHES "^121(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "121" OR _entry MATCHES "^121a")
         list(APPEND _mlxcel_fp4_target_definitions
              MLXCEL_FP4_NV_GROUPED_SM121_TARGET=1)
       endif()
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM121_CUBLAS_TARGET=1)
     endif()
   endforeach()
   if(_mlxcel_fp4_target_definitions)

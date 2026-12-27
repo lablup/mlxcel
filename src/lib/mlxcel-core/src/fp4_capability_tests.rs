@@ -17,17 +17,25 @@ use std::cell::Cell;
 use super::fp4_capability::{
     Fp4ActivationScheme, Fp4BuildCapabilities, Fp4DType, Fp4DeviceCapabilities, Fp4DispatchRequest,
     Fp4Format, Fp4KernelVariant, Fp4Layout, Fp4Operation, Fp4UnavailableReason, NV_DENSE_SM100A,
-    NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SYMBOL, NV_GATED_SM100A, NV_GATED_SM100F,
-    NV_GATED_SM103A, NV_GATED_SYMBOL, NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL,
-    current_summary, current_variant_available, resolve,
+    NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SM110_CUBLAS, NV_DENSE_SM120_CUBLAS,
+    NV_DENSE_SM121_CUBLAS, NV_DENSE_SYMBOL, NV_GATED_SM100A, NV_GATED_SM100F, NV_GATED_SM103A,
+    NV_GATED_SM110_CUBLAS, NV_GATED_SM120_CUBLAS, NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL,
+    NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL, current_summary,
+    current_variant_available, resolve,
 };
 
 const ALL_TARGETS: u64 = NV_DENSE_SM100A
     | NV_DENSE_SM100F
     | NV_DENSE_SM103A
+    | NV_DENSE_SM110_CUBLAS
+    | NV_DENSE_SM120_CUBLAS
+    | NV_DENSE_SM121_CUBLAS
     | NV_GATED_SM100A
     | NV_GATED_SM100F
     | NV_GATED_SM103A
+    | NV_GATED_SM110_CUBLAS
+    | NV_GATED_SM120_CUBLAS
+    | NV_GATED_SM121_CUBLAS
     | NV_GROUPED_SM120
     | NV_GROUPED_SM121;
 const ALL_SYMBOLS: u64 = NV_DENSE_SYMBOL | NV_GATED_SYMBOL | NV_GROUPED_SYMBOL;
@@ -109,16 +117,29 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
         resolve(grouped(), build(), device(0, (10, 0))),
         Err(Fp4UnavailableReason::UnsupportedDevice)
     );
+    for (cc, expected_dense) in [
+        ((11, 0), Fp4KernelVariant::NvDenseBlackwellCublasLt),
+        ((12, 0), Fp4KernelVariant::NvDenseBlackwellCublasLt),
+        ((12, 1), Fp4KernelVariant::NvDenseBlackwellCublasLt),
+    ] {
+        assert_eq!(
+            resolve(dense(), build(), device(0, cc))
+                .expect("cuBLASLt dense Blackwell target")
+                .variant,
+            expected_dense
+        );
+        assert_eq!(
+            resolve(gated(), build(), device(0, cc)),
+            Err(Fp4UnavailableReason::UnsupportedDevice),
+            "the experimental static cuBLASLt path is not production-registered"
+        );
+    }
     for cc in [(12, 0), (12, 1)] {
         assert_eq!(
             resolve(grouped(), build(), device(0, cc))
                 .expect("grouped Blackwell target")
                 .variant,
             Fp4KernelVariant::NvGroupedMoeSm12x
-        );
-        assert_eq!(
-            resolve(dense(), build(), device(0, cc)),
-            Err(Fp4UnavailableReason::UnsupportedDevice)
         );
     }
 
@@ -133,8 +154,8 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
 }
 
 #[test]
-fn sm90_sm110_and_unknown_future_targets_never_inherit_a_kernel() {
-    for cc in [(9, 0), (11, 0), (12, 2), (13, 0), (99, 9)] {
+fn sm90_unregistered_minors_and_unknown_future_targets_never_inherit_a_kernel() {
+    for cc in [(9, 0), (11, 1), (12, 2), (13, 0), (99, 9)] {
         for request in [dense(), grouped()] {
             assert_eq!(
                 resolve(request, build(), device(0, cc)),
@@ -204,6 +225,18 @@ fn non_cuda_missing_images_and_missing_symbols_have_distinct_reasons() {
         ),
         Err(Fp4UnavailableReason::MissingSymbol)
     );
+    assert_eq!(
+        resolve(
+            dense(),
+            Fp4BuildCapabilities {
+                compiled_targets: NV_DENSE_SM120_CUBLAS,
+                kernel_symbols: ALL_SYMBOLS,
+            },
+            device(0, (12, 1)),
+        ),
+        Err(Fp4UnavailableReason::KernelNotCompiled),
+        "an SM120 library registration must not leak onto SM121"
+    );
 }
 
 #[test]
@@ -211,10 +244,7 @@ fn mixed_devices_are_resolved_by_index_and_exact_target() {
     let sm100 = device(0, (10, 0));
     let sm121 = device(1, (12, 1));
     assert!(resolve(dense(), build(), sm100).is_ok());
-    assert_eq!(
-        resolve(dense(), build(), sm121),
-        Err(Fp4UnavailableReason::UnsupportedDevice)
-    );
+    assert!(resolve(dense(), build(), sm121).is_ok());
     assert!(resolve(grouped(), build(), sm121).is_ok());
     assert_eq!(
         resolve(grouped(), build(), sm100),
@@ -258,6 +288,12 @@ fn format_layout_alignment_workspace_and_capture_are_declared() {
         resolve(misaligned, build(), device(0, (12, 1))),
         Err(Fp4UnavailableReason::Misaligned)
     );
+    let mut dense_misaligned = dense();
+    dense_misaligned.reduction_features = 21505;
+    assert_eq!(
+        resolve(dense_misaligned, build(), device(0, (12, 1))),
+        Err(Fp4UnavailableReason::Misaligned)
+    );
     let mut no_workspace = grouped();
     no_workspace.workspace_available = false;
     assert_eq!(
@@ -275,7 +311,7 @@ fn unavailable_paths_never_reach_the_launch_closure() {
         }
     };
     try_launch(dense(), build(), device(0, (9, 0)));
-    try_launch(dense(), build(), device(0, (11, 0)));
+    try_launch(dense(), build(), device(0, (11, 1)));
     try_launch(dense(), build(), device(0, (13, 0)));
     try_launch(
         dense(),

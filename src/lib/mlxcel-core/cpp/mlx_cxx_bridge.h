@@ -936,6 +936,8 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
 // The bit ABI is documented by mlxcel-core::fp4_capability.
 uint64_t fp4_compiled_target_mask();
 uint64_t fp4_kernel_symbol_mask();
+uint64_t fp4_trace_execution_mask();
+void fp4_trace_reset_execution_mask();
 
 // Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability 10.x
 // (gate and up stacked into one plane). Used by: Gemma 4 dense MLP.

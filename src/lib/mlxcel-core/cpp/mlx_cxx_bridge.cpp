@@ -69,6 +69,8 @@ namespace mlx::core {
 // Defined in the mlxcel overlay of backend/cuda/quantized/quantized.cpp.
 uint64_t mlxcel_fp4_compiled_target_mask();
 uint64_t mlxcel_fp4_kernel_symbol_mask();
+uint64_t mlxcel_fp4_trace_execution_mask();
+void mlxcel_fp4_trace_reset_execution_mask();
 array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
     const array& gate_up_w,
@@ -3273,6 +3275,20 @@ uint64_t fp4_kernel_symbol_mask() {
     return ::mlx::core::mlxcel_fp4_kernel_symbol_mask();
 #else
     return 0;
+#endif
+}
+
+uint64_t fp4_trace_execution_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_trace_execution_mask();
+#else
+    return 0;
+#endif
+}
+
+void fp4_trace_reset_execution_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    ::mlx::core::mlxcel_fp4_trace_reset_execution_mask();
 #endif
 }
 
