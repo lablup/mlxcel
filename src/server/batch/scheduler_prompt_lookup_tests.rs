@@ -1324,14 +1324,15 @@ fn paged_rows_with_free_blocks(
 /// #4456: the tick's reservation covers one position per row, and the
 /// proposing rows run one after another. A verify block that takes the block a
 /// later row was counted for leaves that row's forward an exhausted pool,
-/// which panics. The first row here is mid-block and the others sit on a block
+/// which panics. The first row has two slots left, enough for a plain step
+/// but not even the first Gated verify (width 3). The others sit on a block
 /// boundary, with one free block for each of those others: the first row must
 /// decode one plain token, and the others may still verify. One more block and
 /// every row verifies.
 #[test]
 fn a_verify_block_leaves_the_blocks_of_the_rows_still_to_run() {
     const MAX_TOKENS: usize = 30;
-    for lens in [&[20, 24][..], &[20, 24, 32][..]] {
+    for lens in [&[22, 24][..], &[22, 24, 32][..]] {
         let boundary_rows = lens.len() - 1;
         for free in [boundary_rows, boundary_rows + 1] {
             let (mut sched, ids, rxs) = paged_rows_with_free_blocks(lens, MAX_TOKENS, free);
