@@ -79,6 +79,7 @@ struct Rule {
     targets: Vec<PrefixPattern>,
     weight_format: Option<Fp4Format>,
     activation: Option<Fp4ActivationScheme>,
+    compatible: bool,
 }
 
 impl Rule {
@@ -124,9 +125,9 @@ impl Fp4CheckpointMetadata {
     }
 
     /// Facts for one projection. A conflict in required weight format is a
-    /// load error; conflicting activation declarations fail closed to
-    /// `WeightOnly`, so missing calibration never corrupts otherwise valid
-    /// W4A16 weights.
+    /// load error. Conflicting activation declarations and activation/weight
+    /// format mismatches remain explicit through `compatible = false`, so no
+    /// execution-mode override can promote the projection from W4A16.
     pub(crate) fn projection(
         &self,
         prefix: &str,
@@ -159,11 +160,28 @@ impl Fp4CheckpointMetadata {
             &module_rules
         };
         let weight_format = merge_weight_formats(prefix, weight_rules.iter().copied())?;
-        let module_activation = merge_activations(module_rules.iter().filter_map(|r| r.activation));
-        let group_activation = merge_activations(group_rules.iter().filter_map(|r| r.activation));
-        let activation = module_activation
-            .or(group_activation)
-            .unwrap_or(Fp4ActivationScheme::WeightOnly);
+        let (module_activation, merged_module_compatible) =
+            merge_activations(module_rules.iter().filter_map(|r| r.activation));
+        let module_compatible =
+            merged_module_compatible && module_rules.iter().all(|rule| rule.compatible);
+        let (group_activation, merged_group_compatible) =
+            merge_activations(group_rules.iter().filter_map(|r| r.activation));
+        let group_compatible =
+            merged_group_compatible && group_rules.iter().all(|rule| rule.compatible);
+        let (activation, declarations_compatible) = if let Some(activation) = module_activation {
+            (activation, module_compatible)
+        } else if let Some(activation) = group_activation {
+            (activation, group_compatible)
+        } else {
+            (Fp4ActivationScheme::WeightOnly, true)
+        };
+        let format_compatible = match activation {
+            Fp4ActivationScheme::WeightOnly => true,
+            Fp4ActivationScheme::Static(format) | Fp4ActivationScheme::Dynamic(format) => {
+                weight_format == Some(format)
+            }
+            _ => false,
+        };
         let exclusion = if self
             .exclusions
             .iter()
@@ -178,6 +196,7 @@ impl Fp4CheckpointMetadata {
             activation,
             operation,
             exclusion,
+            compatible: declarations_compatible && format_compatible,
         })
     }
 
@@ -217,28 +236,24 @@ impl Fp4CheckpointMetadata {
                 let Some(weight_format) = weight else {
                     continue;
                 };
-                let declared_activation = if root_weight_only
+                let (declared_activation, compatible) = if root_weight_only
                     || text(group, "quant_algo").is_some_and(|algorithm| {
                         algorithm.trim().to_ascii_uppercase().starts_with("W4A16")
                     }) {
-                    Fp4ActivationScheme::WeightOnly
+                    (Fp4ActivationScheme::WeightOnly, true)
                 } else {
                     activation_scheme(group.get("input_activations"))
                 };
-                let activation = Some(match declared_activation {
-                    Fp4ActivationScheme::Static(format) if format != weight_format => {
-                        Fp4ActivationScheme::WeightOnly
-                    }
-                    Fp4ActivationScheme::Dynamic(format) if format != weight_format => {
-                        Fp4ActivationScheme::WeightOnly
-                    }
-                    activation => activation,
-                });
+                // Keep a mismatching activation format intact. `projection`
+                // records it as incompatible instead of collapsing it to the
+                // explicitly overridable weight-only state.
+                let activation = Some(declared_activation);
                 let targets = parse_patterns(group.get("targets"), true)?;
                 self.groups.push(Rule {
                     targets,
                     weight_format: Some(weight_format),
                     activation,
+                    compatible,
                 });
             }
         } else if let Some(weight_format) = root_hint {
@@ -246,6 +261,7 @@ impl Fp4CheckpointMetadata {
                 targets: Vec::new(),
                 weight_format: Some(weight_format),
                 activation: Some(Fp4ActivationScheme::WeightOnly),
+                compatible: true,
             });
         }
 
@@ -266,6 +282,7 @@ impl Fp4CheckpointMetadata {
                     targets: vec![PrefixPattern::new(path, true)?],
                     weight_format,
                     activation,
+                    compatible: true,
                 });
             }
         }
@@ -279,6 +296,7 @@ impl Fp4CheckpointMetadata {
                 targets: Vec::new(),
                 weight_format: Some(weight_format),
                 activation: Some(Fp4ActivationScheme::WeightOnly),
+                compatible: true,
             });
         }
         let Some(entries) = declaration.as_object() else {
@@ -298,6 +316,7 @@ impl Fp4CheckpointMetadata {
                 targets: vec![PrefixPattern::new(path, true)?],
                 weight_format: mlx_format(entry),
                 activation: Some(Fp4ActivationScheme::WeightOnly),
+                compatible: true,
             });
         }
         Ok(())
@@ -336,10 +355,11 @@ fn merge_weight_formats<'a>(
 
 fn merge_activations(
     values: impl Iterator<Item = Fp4ActivationScheme>,
-) -> Option<Fp4ActivationScheme> {
+) -> (Option<Fp4ActivationScheme>, bool) {
     let values: Vec<_> = values.collect();
     let has_weight_only = values.contains(&Fp4ActivationScheme::WeightOnly);
     let mut resolved = None;
+    let mut compatible = true;
     // A generated MLX `quantization` block describes the stored weights and
     // commonly sits beside the producer's richer `quantization_config`.
     // Its lack of activation metadata must not erase an explicit static or
@@ -352,27 +372,41 @@ fn merge_activations(
         resolved = Some(match resolved {
             None => value,
             Some(current) if current == value => current,
-            Some(_) => Fp4ActivationScheme::WeightOnly,
+            Some(current) => {
+                compatible = false;
+                current
+            }
         });
     }
-    resolved.or(has_weight_only.then_some(Fp4ActivationScheme::WeightOnly))
+    (
+        resolved.or(has_weight_only.then_some(Fp4ActivationScheme::WeightOnly)),
+        compatible,
+    )
 }
 
-fn activation_scheme(value: Option<&Value>) -> Fp4ActivationScheme {
+fn activation_scheme(value: Option<&Value>) -> (Fp4ActivationScheme, bool) {
     let Some(value) = value else {
-        return Fp4ActivationScheme::WeightOnly;
+        return (Fp4ActivationScheme::WeightOnly, true);
     };
-    let Some(format) = vendor_weight_format(value, format_hint(value))
-        .ok()
-        .flatten()
-    else {
-        return Fp4ActivationScheme::WeightOnly;
+    let (format, compatible) = match vendor_weight_format(value, format_hint(value)) {
+        Ok(Some(format)) => (format, true),
+        Ok(None) => return (Fp4ActivationScheme::WeightOnly, true),
+        Err(_) => {
+            // Recover the declaration without its conflicting outer hint so
+            // the normalized projection retains the actual mismatch instead
+            // of becoming an explicitly overridable weight-only plane.
+            let Some(format) = vendor_weight_format(value, None).ok().flatten() else {
+                return (Fp4ActivationScheme::WeightOnly, false);
+            };
+            (format, false)
+        }
     };
-    match value.get("dynamic") {
+    let activation = match value.get("dynamic") {
         Some(Value::Bool(false)) => Fp4ActivationScheme::Static(format),
         Some(Value::Bool(true) | Value::String(_)) => Fp4ActivationScheme::Dynamic(format),
         _ => Fp4ActivationScheme::WeightOnly,
-    }
+    };
+    (activation, compatible)
 }
 
 fn vendor_weight_format(

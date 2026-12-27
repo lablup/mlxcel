@@ -498,9 +498,20 @@ fn write_gemma4_nvfp4_repack_fixture(dir: &Path) -> usize {
 #[test]
 fn sanitize_tied_embeddings_copies_standard_embed_tokens_when_missing() {
     let mut weights = sample_weight_map("model.embed_tokens.weight");
+    weights.insert(
+        format!(
+            "model.embed_tokens{}",
+            mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+        ),
+        mlxcel_core::from_slice_f32(&[1.0], &[1]),
+    );
     sanitize_tied_embeddings(&mut weights, &json!({}));
 
     assert!(weights.contains_key("lm_head.weight"));
+    assert!(weights.contains_key(&format!(
+        "lm_head{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
 }
 
 #[test]
@@ -693,6 +704,10 @@ fn load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint() {
         weights.contains_key(expected_global_scale_key),
         "Direct NVFP4 transcode should emit a global_scale sidecar"
     );
+    assert!(weights.contains_key(&format!(
+        "language_model.model.layers.0.mlp.gate_proj{}",
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+    )));
     assert_eq!(
         mlxcel_core::array_dtype(scales),
         dtype::UINT8,
@@ -2098,6 +2113,10 @@ fn a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4() {
             );
         }
         assert!(weights.contains_key(&format!("{base}.global_scale")));
+        assert!(weights.contains_key(&format!(
+            "{base}{}",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+        )));
 
         // The Llama family's declared default, 64.
         let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 64, 4)
@@ -2107,6 +2126,10 @@ fn a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4() {
             (plane.mode.as_str(), plane.group_size, plane.bits),
             ("nvfp4", 16, 4),
             "{quant_algo}"
+        );
+        assert_eq!(
+            plane.dense_fp4,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
         );
         let y = linear.forward(&x);
         mlxcel_core::eval(&y);
@@ -2245,12 +2268,20 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
             assert!(!weights.contains_key(&format!("{base}.{gone}")), "{gone}");
         }
         assert!(weights.contains_key(&format!("{base}.global_scale")));
+        assert!(weights.contains_key(&format!(
+            "{base}{}",
+            mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
+        )));
         let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 16, 4)
             .expect("the repacked plane loads");
         let plane = linear.as_quantized_weight().expect("a packed plane");
         assert_eq!(
             (plane.mode.as_str(), plane.group_size, plane.bits),
             ("nvfp4", 16, 4)
+        );
+        assert_eq!(
+            plane.dense_fp4,
+            mlxcel_core::layers::DenseFp4Disposition::Dynamic
         );
         let y = linear.forward(&x);
         mlxcel_core::eval(&y);
@@ -2307,7 +2338,94 @@ fn compressed_tensors_static_activation_scale_is_inverted_by_the_text_loader() {
         mlxcel_core::utils::array_to_vec_f32(input_scale),
         [1.0 / 37.5]
     );
+    assert!(weights.contains_key(&format!(
+        "{base}{}",
+        mlxcel_core::layers::DENSE_FP4_STATIC_MARKER
+    )));
+    let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 16, 4)
+        .expect("static NVFP4 plane loads");
+    assert_eq!(
+        linear.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Static
+    );
     drop(weights);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn production_loader_marks_mxfp4_dynamic_and_excluded_dense_projections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = temp_model_dir("mxfp4_dense_execution_metadata");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "qwen2",
+            "tie_word_embeddings": false,
+            "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {"group_0": {
+                    "format": "mxfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 4, "type": "float", "group_size": 32},
+                    "input_activations": {
+                        "num_bits": 4, "type": "float", "group_size": 32,
+                        "dynamic": "local"
+                    }
+                }},
+                "ignore": ["lm_head"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plane = |seed: u32| OwnedTensor {
+        dtype: SafeTensorDtype::U32,
+        shape: vec![8, 8],
+        data: (0..64_u32)
+            .flat_map(|i| i.wrapping_mul(37).wrapping_add(seed).to_le_bytes())
+            .collect(),
+    };
+    let scales = OwnedTensor {
+        dtype: SafeTensorDtype::U8,
+        shape: vec![8, 2],
+        data: vec![127; 16],
+    };
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        &[
+            ("model.layers.0.mlp.gate_proj.weight", plane(3)),
+            ("model.layers.0.mlp.gate_proj.scales", scales.clone()),
+            ("lm_head.weight", plane(7)),
+            ("lm_head.scales", scales),
+        ],
+    );
+
+    let weights = load_text_weights(&dir, None).unwrap();
+    let gate = "model.layers.0.mlp.gate_proj";
+    assert!(weights.contains_key(&format!(
+        "{gate}{}",
+        mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
+    )));
+    assert!(weights.contains_key(&format!(
+        "lm_head{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
+    let gate = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, gate, 32, 4).unwrap();
+    let head =
+        mlxcel_core::layers::UnifiedLinear::from_weights(&weights, "lm_head", 32, 4).unwrap();
+    assert_eq!(
+        gate.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Dynamic
+    );
+    assert_eq!(
+        head.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Excluded
+    );
+
+    drop((gate, head, weights));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

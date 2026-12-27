@@ -1847,7 +1847,142 @@ pub(crate) fn sanitize_modelopt_nvfp4_weights(
     if let Some(mode) = dense_attention_quant_mode() {
         requantize_dense_attention(weights, mode);
     }
+    annotate_dense_fp4_execution(weights, config, None)?;
     Ok(())
+}
+
+/// Counts emitted by [`annotate_dense_fp4_execution`]. Kept as a value so
+/// fixture tests can prove a mixed checkpoint reaches the production loader
+/// with the expected per-projection decisions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DenseFp4ExecutionSummary {
+    pub weight_only: usize,
+    pub dynamic: usize,
+    pub static_calibrated: usize,
+    pub excluded: usize,
+    pub incompatible: usize,
+}
+
+impl DenseFp4ExecutionSummary {
+    fn total(self) -> usize {
+        self.weight_only + self.dynamic + self.static_calibrated + self.excluded + self.incompatible
+    }
+}
+
+/// Attach the normalized dense FP4 contract to every final packed projection.
+///
+/// The value is a unit f32 scalar because a `WeightMap` stores arrays, while
+/// the suffix alone names the disposition and the core loader ignores the
+/// payload. Packed weights are never copied or rewritten. Routed expert
+/// planes are deliberately left to the routed integrations (#4542 and #4543).
+///
+/// Used by: [`sanitize_modelopt_nvfp4_weights`], [`load_text_weights`], and
+/// `loading::vlm::finish_vlm_weights_common`, plus the Gemma 4 and Qwen 3.5
+/// tensor-parallel loaders after their final namespace transforms.
+pub(crate) fn annotate_dense_fp4_execution(
+    weights: &mut mlxcel_core::weights::WeightMap,
+    config: Option<&Value>,
+    model_dir: Option<&Path>,
+) -> Result<DenseFp4ExecutionSummary, String> {
+    use mlxcel_core::fp4_policy::{Fp4ActivationScheme, Fp4Exclusion, Fp4Format, Fp4Operation};
+    use mlxcel_core::layers::{
+        DENSE_FP4_DYNAMIC_MARKER, DENSE_FP4_EXCLUDED_MARKER, DENSE_FP4_INCOMPATIBLE_MARKER,
+        DENSE_FP4_STATIC_MARKER, DENSE_FP4_WEIGHT_ONLY_MARKER,
+    };
+
+    let mut effective = config.cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(model_dir) = model_dir
+        && let Some(modelopt) = modelopt_quantization_config(config, model_dir)
+        && let Some(root) = effective.as_object_mut()
+    {
+        root.entry("quantization_config".to_string())
+            .or_insert(modelopt);
+    }
+    let metadata =
+        crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(Some(&effective))?;
+    if metadata.is_empty() {
+        return Ok(DenseFp4ExecutionSummary::default());
+    }
+
+    const MARKERS: [&str; 5] = [
+        DENSE_FP4_WEIGHT_ONLY_MARKER,
+        DENSE_FP4_DYNAMIC_MARKER,
+        DENSE_FP4_STATIC_MARKER,
+        DENSE_FP4_EXCLUDED_MARKER,
+        DENSE_FP4_INCOMPATIBLE_MARKER,
+    ];
+    let mut planes = Vec::new();
+    for key in weights.keys().filter(|key| key.ends_with(".scales")) {
+        let prefix = key.trim_end_matches(".scales");
+        if is_numbered_expert_projection(prefix)
+            || prefix.contains(".experts.")
+            || prefix.contains(".switch_glu.")
+        {
+            continue;
+        }
+        let (Some(weight), Some(scales)) =
+            (weights.get(&format!("{prefix}.weight")), weights.get(key))
+        else {
+            continue;
+        };
+        let Some((mode, _, _)) = mlxcel_model_spec::quant::block_float_layout(
+            mlxcel_core::array_dtype(scales) == mlxcel_core::dtype::UINT8,
+            &mlxcel_core::array_shape(weight),
+            &mlxcel_core::array_shape(scales),
+        ) else {
+            continue;
+        };
+        let format = match mode {
+            "nvfp4" => Fp4Format::NvFp4,
+            "mxfp4" => Fp4Format::MxFp4,
+            _ => continue,
+        };
+        planes.push((prefix.to_string(), format));
+    }
+
+    let unit = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+    let mut summary = DenseFp4ExecutionSummary::default();
+    for (prefix, actual_format) in planes {
+        for suffix in MARKERS {
+            weights.remove(&format!("{prefix}{suffix}"));
+        }
+        let projection = metadata.projection(&prefix, Fp4Operation::Dense)?;
+        let (suffix, count) = if projection.exclusion == Fp4Exclusion::Excluded {
+            (DENSE_FP4_EXCLUDED_MARKER, &mut summary.excluded)
+        } else if !projection.compatible || projection.weight_format != Some(actual_format) {
+            (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible)
+        } else {
+            match projection.activation {
+                Fp4ActivationScheme::WeightOnly => {
+                    (DENSE_FP4_WEIGHT_ONLY_MARKER, &mut summary.weight_only)
+                }
+                Fp4ActivationScheme::Dynamic(format) if format == actual_format => {
+                    (DENSE_FP4_DYNAMIC_MARKER, &mut summary.dynamic)
+                }
+                Fp4ActivationScheme::Static(format) if format == actual_format => {
+                    (DENSE_FP4_STATIC_MARKER, &mut summary.static_calibrated)
+                }
+                Fp4ActivationScheme::Dynamic(_) | Fp4ActivationScheme::Static(_) => {
+                    (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible)
+                }
+                _ => (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible),
+            }
+        };
+        *count += 1;
+        weights.insert(format!("{prefix}{suffix}"), mlxcel_core::copy(&unit));
+    }
+    if summary.total() > 0 {
+        tracing::info!(
+            target: "mlxcel::fp4",
+            weight_only = summary.weight_only,
+            dynamic = summary.dynamic,
+            static_calibrated = summary.static_calibrated,
+            excluded = summary.excluded,
+            incompatible = summary.incompatible,
+            "normalized dense FP4 execution metadata"
+        );
+    }
+    Ok(summary)
 }
 
 /// Block-float mode `MLXCEL_DENSE_ATTN_QUANT` asks the dense attention
@@ -2935,7 +3070,16 @@ pub fn sanitize_tied_embeddings(
     }
 
     if !weights.contains_key("lm_head.weight") {
-        for suffix in &["weight", "scales", "biases"] {
+        for suffix in &[
+            "weight",
+            "scales",
+            "biases",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_STATIC_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_INCOMPATIBLE_MARKER.trim_start_matches('.'),
+        ] {
             let src = format!("model.embed_tokens.{}", suffix);
             let dst = format!("lm_head.{}", suffix);
             if let Some(w) = weights.get(&src) {
@@ -2945,7 +3089,16 @@ pub fn sanitize_tied_embeddings(
     }
 
     if !weights.contains_key("language_model.lm_head.weight") {
-        for suffix in &["weight", "scales", "biases"] {
+        for suffix in &[
+            "weight",
+            "scales",
+            "biases",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_STATIC_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER.trim_start_matches('.'),
+            mlxcel_core::layers::DENSE_FP4_INCOMPATIBLE_MARKER.trim_start_matches('.'),
+        ] {
             let src = format!("language_model.model.embed_tokens.{}", suffix);
             let dst = format!("language_model.lm_head.{}", suffix);
             if let Some(w) = weights.get(&src) {
@@ -3262,6 +3415,12 @@ pub(super) fn load_text_weights_tracked<P: AsRef<std::path::Path>>(
             warn_bf16_precision();
         }
     }
+
+    // This runs after transforms and dtype normalization so markers describe
+    // the final production prefixes constructors consume. The helper also
+    // recovers ModelOpt metadata from `hf_quant_config.json` when config.json
+    // does not carry it.
+    annotate_dense_fp4_execution(&mut weights, parsed_config.as_ref(), Some(model_dir))?;
 
     Ok(weights)
 }
