@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict, List
 
+import anyio
 import httpx
 import pytest
 
@@ -21,12 +23,12 @@ _LAST_BODY: Dict[str, Dict[str, Any]] = {}
 _LAST_HEADERS: Dict[str, Dict[str, str]] = {}
 
 
-def _models_response() -> httpx.Response:
+def _models_response(model_id: str = MODEL_ID) -> httpx.Response:
     return httpx.Response(
         200,
         json={
             "object": "list",
-            "data": [{"id": MODEL_ID, "object": "model", "created": 1, "owned_by": "user"}],
+            "data": [{"id": model_id, "object": "model", "created": 1, "owned_by": "user"}],
         },
     )
 
@@ -480,8 +482,6 @@ def test_async_generate_top_logprobs() -> None:
 
 
 def _run(coro: Any) -> Any:
-    import asyncio
-
     return asyncio.run(coro)
 
 
@@ -503,6 +503,77 @@ def test_async_generate_and_discovery() -> None:
     assert chat == "chat reply"
     assert model == MODEL_ID
     assert _LAST_BODY["/v1/completions"]["max_tokens"] == 7
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_async_concurrent_generation_discovers_model_once(backend: str) -> None:
+    if backend == "trio":
+        pytest.importorskip("trio")
+
+    async def go() -> None:
+        started = 0
+        all_started = anyio.Event()
+        lookups = 0
+        sent_models: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal lookups
+            if request.url.path == "/v1/models":
+                lookups += 1
+                model_id = f"model-{lookups}"
+                await all_started.wait()
+                return _models_response(model_id)
+            sent_models.append(json.loads(request.content)["model"])
+            return _handler(request)
+
+        async with mlxcel.AsyncLLM(transport=httpx.MockTransport(handler)) as client:
+            # Hold discovery until all callers have entered generation, not
+            # until they have all reached the transport (only one should).
+            async def generate(i: int) -> None:
+                nonlocal started
+                started += 1
+                if started == 8:
+                    all_started.set()
+                assert await client.generate(str(i)) == "generated text"
+
+            with anyio.fail_after(10):
+                async with anyio.create_task_group() as group:
+                    for i in range(8):
+                        group.start_soon(generate, i)
+            assert lookups == 1
+            assert sent_models == ["model-1"] * 8
+            assert await client.models() == ["model-2"]
+            assert await client.models() == ["model-3"]
+            assert client.model == "model-1"
+
+    anyio.run(go, backend=backend)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_async_model_discovery_retries_after_failure(cancel: bool) -> None:
+    async def go() -> None:
+        discovering = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/models" and not discovering.is_set():
+                discovering.set()
+                if cancel:
+                    await asyncio.Event().wait()
+                return httpx.Response(200, json={"object": "list", "data": []})
+            return _handler(request)
+
+        async with mlxcel.AsyncLLM(transport=httpx.MockTransport(handler)) as client:
+            async with asyncio.timeout(5):
+                first = asyncio.create_task(client.generate("first"))
+                await discovering.wait()
+                if cancel:
+                    first.cancel()
+                with pytest.raises(asyncio.CancelledError if cancel else mlxcel.MlxcelError):
+                    await first
+                assert await client.generate("retry") == "generated text"
+                assert client.model == MODEL_ID
+
+    _run(go())
 
 
 def test_async_extra_body_cannot_override_stream() -> None:
