@@ -8,6 +8,8 @@ NVIDIA GB10 (sm_121, 121 GiB of unified memory), IREE 3.14.0, release build with
 
 The host was shared: other sessions were compiling, with a 1-minute load of 11 to 30, after a 30-minute wait for a quiet host. Before and after runs alternate, each in a new process. "First" is the first prefill of a process, which also allocates its buffers. Metal and ROCm were not run.
 
+The sections up to "Greedy output" describe #4417. Since #4469 the chunks of one prefill keep their scratch buffer, and a prompt that fills its capacity no longer pays for mapping it again: see [Scratch kept across the chunks](#scratch-kept-across-the-chunks-4469).
+
 ## Before and after
 
 Server engine, 4 slots, seconds. Three processes per cell with three prefills each; the cell is the median of the second and third prefills of each process, with the range in brackets. Peak is the highest GPU memory `nvidia-smi` reported for the process, sampled during the prefill; with no process it is zero, so it is also the peak over the idle baseline, weights included. System memory is not used for this because other sessions moved it by tens of GiB.
@@ -119,3 +121,70 @@ The prefill is still one compiled module. Its artifact and compile time, one com
 | gemma-3-4b-it-4bit, one image and a long prompt | bidirectional image mask, still one pass | same 48 tokens |
 
 Text rows use `xla_traj_dump` before and `xla_oracle_check` after, which feeds the reference token after a near-tie. Image rows compare the text of `mlxcel generate`.
+
+## Scratch kept across the chunks (#4469)
+
+IREE's CUDA pool returned the scratch buffer to the driver after every chunk and mapped it again for the next one. The pool now keeps it until the prefill ends and is trimmed then. The crate README has the limit and the trim points.
+
+GB10, 2026-12-27 and 28, IREE 3.14.0. The host was shared again: the 1-minute load at the start of a run was 6 to 30, because other sessions were building. Before and after are main at `c321efc5c` without and with the change, in alternating order, each run in a new process. The engine tables come from the first version of the change, which sized the limit for one capacity. The server runs with the default settings use the final version, which counts every bucket; the limit for a single capacity is the same in both. No counted run started with less than 35 GiB of available memory, and swap traffic was at most 45 MiB in and 164 MiB out per run.
+
+### How much of the slowdown was the pool
+
+Measured before the change was written, on main at `86f0b7d55`, with a development build that can set the pool limit. Ministral 3 3B 4-bit, server engine, second and later prefills of three processes, seconds, median and range.
+
+| Capacity, prompt | Chunks, default pool | Chunks, scratch kept | One pass, default pool | One pass, scratch kept |
+|---|---|---|---|---|
+| 2048, 512 | 0.47 (0.46 to 0.48) | 0.47 (0.46 to 0.49) | 0.93 (0.91 to 0.93) | 0.84 (0.83 to 0.85) |
+| 2048, 2047 | 0.93 (0.92 to 0.99) | 0.87 (0.86 to 0.90) | 0.93 (0.91 to 0.94) | 0.83 (0.83 to 0.87) |
+| 4096, 512 | 0.63 (0.63 to 0.65) | 0.66 (0.64 to 0.67) | 2.52 (2.49 to 2.63) | 2.23 (2.19 to 2.33) |
+| 4096, 4079 | 2.56 (2.53 to 2.74) | 2.33 (2.23 to 2.36) | 2.53 (2.49 to 2.61) | 2.24 (2.22 to 2.30) |
+| 16896, 16748 | 38.0 (35.8 to 39.5) | 32.6 (32.4 to 34.0) | 38.9, one first prefill | not run |
+
+- **2048 and 4096.** On this main the chunks are no longer measurably slower than one pass on a full prompt. The pool costs them 0.06 s (6%) and 0.23 s (9%). One pass pays a little more, 0.10 s and 0.29 s. With the scratch kept on both sides the chunks are 0.04 s and 0.09 s slower, which leaves the smaller matmuls as the cause.
+- **16896.** The pool costs the chunks 5.4 s (14%). That covers the whole slowdown of about 4.6 s against the two repeated one-pass prefills of #4417 (32.5 and 34.3 s). This main has no repeated one-pass prefill to compare: the process reached 90 GiB of host memory in its first prefill, a guard stopped it when the host had less than 8 GiB left, and it was not tried again.
+- `nsys` at 4096 with 4079 tokens shows that the setting reaches the pool: allocations take 249 ms with the default and 51 ms with the scratch kept, all of it in the first chunk.
+
+### Before and after
+
+Seconds, median and range of the second and later prefills.
+
+| Checkpoint, engine, capacity | Prompt | Before | After | Peak before | Peak after |
+|---|---|---|---|---|---|
+| ministral-3-3b-instruct-2512-4bit, server, 2048 | 512 | 0.47 (0.46 to 0.49) | 0.48 (0.46 to 0.49) | 9.6 GiB | 9.6 GiB |
+| ministral-3-3b-instruct-2512-4bit, server, 2048 | 2047 | 0.94 (0.93 to 0.96) | 0.89 (0.86 to 0.91) | 9.6 GiB | 9.6 GiB |
+| ministral-3-3b-instruct-2512-4bit, server, 4096 | 512 | 0.65 (0.62 to 0.68) | 0.65 (0.63 to 0.79) | 11.6 GiB | 11.6 GiB |
+| ministral-3-3b-instruct-2512-4bit, server, 4096 | 4079 | 2.58 (2.50 to 2.62) | 2.29 (2.26 to 2.37) | 11.6 GiB | 11.6 GiB |
+| ministral-3-3b-instruct-2512-4bit, server, 16896 | 512 | 2.29 (2.20 to 2.31) | 2.22 (2.18 to 2.23) | 24.4 GiB | 24.4 GiB |
+| ministral-3-3b-instruct-2512-4bit, server, 16896 | 16748 | 36.7 (36.3 to 38.2) | 32.6 (32.3 to 32.9) | 24.4 GiB | 24.4 GiB |
+| ministral-3-3b-instruct-2512-4bit, `mlxcel generate`, 4096 | 512 | 0.63 (0.62 to 0.64) | 0.63 (0.62 to 0.65) | 9.9 GiB | 10.0 GiB |
+| ministral-3-3b-instruct-2512-4bit, `mlxcel generate`, 4096 | 4079 | 2.52 (2.46 to 2.71) | 2.26 (2.24 to 2.29) | 10.4 GiB | 10.4 GiB |
+| ministral-3-3b-instruct-2512-4bit, `mlxcel generate`, 16896, first prefill | 16748 | 37.0 (36.8 to 37.3) | 32.6 (32.4 to 33.0) | 15.1 GiB | 15.1 GiB |
+| gemma-4-e4b-it-4bit, server, 4096 | 512 | 0.65 (0.64 to 0.65) | 0.64 (0.63 to 0.66) | 15.3 GiB | 15.3 GiB |
+| gemma-4-e4b-it-4bit, server, 4096 | 4079 | 2.52 (2.44 to 2.55) | 2.37 (2.35 to 2.42) | 15.3 GiB | 15.3 GiB |
+| llama-3.2-1b-instruct-4bit, server, 4096 | 512 | 0.32 (0.31 to 0.33) | 0.33 (0.32 to 0.36) | 4.8 GiB | 4.8 GiB |
+| llama-3.2-1b-instruct-4bit, server, 4096 | 4079 | 1.29 (1.28 to 1.30) | 1.09 (1.05 to 1.10) | 4.9 GiB | 4.9 GiB |
+
+The 512-token row at 4096 has ten process pairs with six repeated prefills each. The difference of the paired medians is 5 ms (-16 to 34 ms), so a prompt of one chunk neither gains nor loses. The trim at the end of a prefill takes about 20 ms, and the default pool spends a similar time on releasing the scratch during later calls.
+
+A decode step of the server engine allocates new K/V for all rows from the same pool, so it gains too. Tokens/s over all four rows, 16 steps (8 at 16896):
+
+| Checkpoint, engine, capacity | Prompt | Before | After |
+|---|---|---|---|
+| ministral-3-3b-instruct-2512-4bit, server, 4096 | 4079 | 6.07 (5.40 to 6.14) | 10.23 (9.91 to 10.33) |
+| ministral-3-3b-instruct-2512-4bit, server, 16896 | 512 | 1.62 (1.33 to 1.84) | 2.36 (2.30 to 2.44) |
+| gemma-4-e4b-it-4bit, server, 4096 | 4079 | 4.86 (4.66 to 4.94) | 7.70 (7.62 to 7.79) |
+| llama-3.2-1b-instruct-4bit, server, 4096 | 4079 | 18.7 (15.8 to 19.1) | 36.3 (35.7 to 37.1) |
+| ministral-3-3b-instruct-2512-4bit, `mlxcel generate`, 4096 | 4079 | 3.94 (3.91 to 3.98) | 3.99 (3.84 to 4.09) |
+
+The idle GPU memory of the process after a prefill, a decode and a failed prefill is the same as before in all of these runs, to the MiB.
+
+`mlxcel-server` with Ministral 3 3B over `/v1/completions`, median and range. The default settings load the capacity buckets 256 and 4096, and a 3887-token prompt runs in the second one. Two processes per cell at the default settings, one at 16896.
+
+| Setting | Prompt | One token, before | One token, after | Decode tokens/s, before | Decode tokens/s, after |
+|---|---|---|---|---|---|
+| default | 3887 | 2.38 s (2.32 to 2.40) | 2.19 s (2.17 to 2.21) | 1.66 (1.27 to 1.75) | 2.71 (2.65 to 2.73) |
+| `MLXCEL_XLA_CONTEXT_CAPACITY=16896` | 16687 | 35.0 s (34.4 to 35.5) | 30.5 s (30.5 to 30.5) | 0.52 (0.50 to 0.52) | 0.70 (0.69 to 0.71) |
+
+Decode is one request of 48 tokens here, so one of the four rows is in use. The replies are identical before and after. The idle GPU memory of the server is the same to the MiB after a prefill, a decode, four requests at once, a client that disconnected and 30 more requests: 11034 to 11066 MiB with the default settings, 21263 to 21295 MiB at 16896. The highest GPU memory of the whole session with the default settings, decode included, is 14.8 GiB in both builds.
+
+48 greedy tokens after a prompt of four chunks at capacity 4096 are exact against the build before the change, with `xla_traj_dump` and `xla_oracle_check`: ministral-3-3b-instruct-2512-4bit (3887 tokens), gemma-4-e4b-it-4bit (3809) and llama-3.2-1b-instruct-4bit (3729).

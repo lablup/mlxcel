@@ -332,7 +332,10 @@ unsafe extern "C" {
         state_ranks: *const c_int,
         state_dims: *const i64,
         state_elems: *const c_int,
+        pool_bytes: u64,
     ) -> *mut XlaCtx;
+    /// Release the device pool's unused memory (issue #4469).
+    fn xla_llama_trim_pool(c: *mut XlaCtx);
     /// Start a recurrent sequence from the zero state without a prefill (an
     /// empty prompt prefix); the next decode imports it (issue #3339).
     fn xla_llama_state_reset(c: *mut XlaCtx) -> c_int;
@@ -398,6 +401,8 @@ unsafe extern "C" {
     /// Test support: fail the given 1-based chunk of every chunked prefill.
     #[cfg(feature = "test-support")]
     fn xla_test_set_prefill_chunk_failure(c: *mut XlaCtx, chunk: c_int);
+    #[cfg(feature = "test-support")]
+    fn xla_test_pool_probe(c: *const XlaCtx, out: *mut u64) -> c_int;
     /// Test support (issue #3340): allocations of the per-slot recurrent-state
     /// set and their device bytes.
     #[cfg(feature = "test-support")]
@@ -1082,6 +1087,16 @@ impl RuntimeConfig {
 
     fn has_recurrent_state(&self) -> bool {
         !self.state_tensors().is_empty()
+    }
+
+    /// The same model at another context capacity, for its plan and dimensions.
+    fn at_capacity(&self, capacity: usize) -> Self {
+        let mut config = self.clone();
+        match &mut config {
+            Self::Dense(config) => config.context_capacity = capacity,
+            Self::Gemma3n(config) => config.context_capacity = capacity,
+        }
+        config
     }
 
     /// How `entry` runs: in chunks, or in one pass and why (issue #4417).
@@ -2019,6 +2034,16 @@ struct CompiledBundle {
     prefill_chunks: PrefillChunks,
 }
 
+/// Bytes in the device-local CUDA pool, for the device test of issue #4469.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+pub struct PoolProbe {
+    /// The least memory the pool held before a later chunk.
+    pub kept_between_chunks: u64,
+    /// The memory the pool holds now.
+    pub reserved_now: u64,
+}
+
 /// How the bundle's two chunkable prefill entries run, and the KV cache layout
 /// a chunk reads (issue #4417). The shim learns it right after the context is
 /// created.
@@ -2052,6 +2077,63 @@ impl PrefillChunks {
         } else {
             Err(format!("xla_llama_set_prefill_chunks failed (status {rc})"))
         }
+    }
+}
+
+/// Room in the CUDA pool for the scratch and results of one prefill chunk, so
+/// the next chunk reuses them (issue #4469). Ministral 3 3B, 32 query heads,
+/// needs 1.1 GiB at a capacity of 4096 and 3.6 GiB at 16896; its scratch is
+/// 6.4 GiB at 32768. A chunk that needs more maps the rest again.
+const CHUNK_SCRATCH_BYTES: u64 = 8 << 30;
+
+/// Bytes the CUDA pool may hold across synchronizations. `capacities` are those
+/// of every engine on the device: the first one opens it for all of them, and a
+/// server's first engine is usually too small for chunks itself. 0, the
+/// registry's setting, when none of them runs a prefill in chunks.
+///
+/// The driver compares everything in the pool with this limit, and a ragged
+/// decode step leaves the K/V of every row there. A limit for the scratch alone
+/// therefore stops working after the first decode.
+fn pool_bytes(cfg: &RuntimeConfig, rows: usize, capacities: &[usize]) -> u64 {
+    // The embeddings entry never runs in chunks where the token entry does not.
+    let chunked = |&capacity: &usize| {
+        cfg.at_capacity(capacity)
+            .prefill_plan(PrefillEntry::Tokens)
+            .chunk()
+            .is_some()
+    };
+    if !capacities.iter().any(chunked) {
+        return 0;
+    }
+    let positions = capacities
+        .iter()
+        .fold(0, |sum: usize, &capacity| sum.saturating_add(capacity));
+    let [layers, heads, width] = cfg.kv_row();
+    [positions, rows, layers, heads, width]
+        .into_iter()
+        .fold(2 * size_of::<f32>() as u64, |bytes, dim| {
+            bytes.saturating_mul(dim as u64)
+        })
+        .saturating_add(CHUNK_SCRATCH_BYTES)
+}
+
+#[cfg(test)]
+mod pool_bytes_tests {
+    use super::{CHUNK_SCRATCH_BYTES, RuntimeConfig, pool_bytes};
+
+    #[test]
+    fn the_pool_limit_covers_every_engine_of_the_device() {
+        let cfg = RuntimeConfig::Dense(Box::new(crate::emitter::Config::llama_3_2_1b()));
+        // 16 layers, 8 K/V heads of width 64, f32, keys and values.
+        let kv = |positions: u64| 2 * 4 * 4 * positions * 16 * 8 * 64;
+        assert_eq!(pool_bytes(&cfg, 4, &[4096]), kv(4096) + CHUNK_SCRATCH_BYTES);
+        assert_eq!(
+            pool_bytes(&cfg, 4, &[256, 4096]),
+            kv(256 + 4096) + CHUNK_SCRATCH_BYTES,
+            "the default server: its first engine has no chunks"
+        );
+        assert_eq!(pool_bytes(&cfg, 4, &[256, 1024]), 0, "no engine has chunks");
+        assert_eq!(pool_bytes(&cfg, 4, &[usize::MAX]), u64::MAX);
     }
 }
 
@@ -3668,8 +3750,9 @@ fn create_ctx(
     cfg: &RuntimeConfig,
     device: &str,
     bundle: &CompiledBundle,
+    pool_bytes: u64,
 ) -> Result<*mut XlaCtx, String> {
-    create_ctx_with_diagnostics(model_dir, cfg, device, bundle, None)
+    create_ctx_with_diagnostics(model_dir, cfg, device, bundle, None, pool_bytes)
 }
 
 fn create_ctx_with_diagnostics(
@@ -3678,6 +3761,7 @@ fn create_ctx_with_diagnostics(
     device: &str,
     bundle: &CompiledBundle,
     prefill_diagnostics_vmfb: Option<&Path>,
+    pool_bytes: u64,
 ) -> Result<*mut XlaCtx, String> {
     let load_started = std::time::Instant::now();
     // issue #572: the f16 GPU path uploads the projection weights f16-resident to
@@ -3761,6 +3845,7 @@ fn create_ctx_with_diagnostics(
             ffi.state.ranks_ptr(),
             ffi.state.dims_ptr(),
             ffi.state.elems_ptr(),
+            pool_bytes,
         )
     };
     if ctx.is_null() {
@@ -3941,7 +4026,8 @@ impl IreeLlama {
         )?;
         report_load_timing("language-emit-and-compile", compile_started);
         let context_started = std::time::Instant::now();
-        let ctx = create_ctx(model_dir, &cfg, device, &bundle)?;
+        let pool_bytes = pool_bytes(&cfg, 1, &[context_capacity]);
+        let ctx = create_ctx(model_dir, &cfg, device, &bundle, pool_bytes)?;
         report_load_timing("language-context", context_started);
         report_load_timing("language-total", load_started);
         Ok(Self {
@@ -3977,6 +4063,13 @@ impl IreeLlama {
     /// `real_len-1`) is unused by the seed-then-decode drive loop.
     pub fn prefill_seed(&mut self, token_ids: &[i32]) -> Result<(), String> {
         self.prefill_padded(token_ids).map(|_| ())
+    }
+
+    /// Give the pool memory a finished request left behind back to the driver
+    /// (issue #4469).
+    pub(crate) fn release_unused_memory(&mut self) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_llama_trim_pool(self.ctx) };
     }
 
     /// Forget the previous request's recurrent state before a new request
@@ -4490,10 +4583,27 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             false,
             None,
+        )
+    }
+
+    /// Load the engine of `capacities[0]`, on a device sized for engines of all
+    /// `capacities`. The others follow with [`load_bucket`](Self::load_bucket).
+    pub fn load_for_buckets(
+        model_dir: &Path,
+        device: &str,
+        b_max: usize,
+        capacities: &[usize],
+    ) -> Result<Self, String> {
+        let first = *capacities
+            .first()
+            .ok_or("a capacity bucket set needs at least one capacity")?;
+        Self::load_inner(
+            model_dir, device, b_max, first, capacities, false, false, false, None,
         )
     }
 
@@ -4509,6 +4619,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             true,
             false,
             false,
@@ -4528,6 +4639,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             true,
             false,
@@ -4547,6 +4659,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             true,
@@ -4569,6 +4682,7 @@ impl IreeRaggedLlama {
         device: &str,
         b_max: usize,
         context_capacity: usize,
+        device_capacities: &[usize],
         diagnostics: bool,
         all_layer_diagnostics: bool,
         deepstack_diagnostics: bool,
@@ -4726,6 +4840,7 @@ impl IreeRaggedLlama {
         #[cfg(not(feature = "diagnostics"))]
         debug_assert!(!diagnostics && !all_layer_diagnostics && !deepstack_diagnostics);
         let ctx_started = std::time::Instant::now();
+        let pool_bytes = pool_bytes(&cfg, b_max, device_capacities);
         let ctx = match base {
             Some(base) => create_bucket_ctx(base, &bundle, cfg.context_capacity())?,
             None => {
@@ -4737,11 +4852,12 @@ impl IreeRaggedLlama {
                         device,
                         &bundle,
                         diagnostic_vmfb.as_deref(),
+                        pool_bytes,
                     )?
                 }
                 #[cfg(not(feature = "diagnostics"))]
                 {
-                    create_ctx(model_dir, &cfg, device, &bundle)?
+                    create_ctx(model_dir, &cfg, device, &bundle, pool_bytes)?
                 }
             }
         };
@@ -4824,6 +4940,7 @@ impl IreeRaggedLlama {
             device,
             self.b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             false,
@@ -4910,6 +5027,20 @@ impl IreeRaggedLlama {
     pub fn test_set_prefill_chunk_failure(&mut self, chunk: i32) {
         // Safety: `self.ctx` remains valid for the lifetime of this engine.
         unsafe { xla_test_set_prefill_chunk_failure(self.ctx, chunk) };
+    }
+
+    /// Test support (issue #4469): what the CUDA pool held during and after the
+    /// last chunked prefill, `None` without a CUDA pool or a second chunk.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn test_pool_probe(&self) -> Option<PoolProbe> {
+        let mut out = [0u64; 2];
+        // Safety: the shim reads a live context and writes two values.
+        let rc = unsafe { xla_test_pool_probe(self.ctx, out.as_mut_ptr()) };
+        (rc == 0).then(|| PoolProbe {
+            kept_between_chunks: out[0],
+            reserved_now: out[1],
+        })
     }
 
     /// Return `rc` from ragged decode before executing the graph. Zero clears the hook.
@@ -5026,6 +5157,13 @@ impl IreeRaggedLlama {
     #[must_use]
     pub fn hidden_size(&self) -> usize {
         self.hidden_size
+    }
+
+    /// Give the pool memory that finished requests left behind back to the
+    /// driver (issue #4469). For an engine with nothing left to run.
+    pub(crate) fn release_unused_memory(&mut self) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_llama_trim_pool(self.ctx) };
     }
 
     pub(crate) const fn final_logit_softcap(&self) -> Option<f32> {

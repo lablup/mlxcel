@@ -29,6 +29,77 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use crate::cache::{ChunkedKVCache, KVCache, KVCacheMode, RotatingKVCache};
 
+/// Reserved weight-map suffixes carrying the normalized dense FP4 activation
+/// contract from the production loaders into [`UnifiedLinear`] and
+/// [`QuantizedEmbedding`]. Marker payloads are ignored; only their mutually
+/// exclusive suffixes carry meaning.
+pub const DENSE_FP4_WEIGHT_ONLY_MARKER: &str = ".__mlxcel_dense_fp4_weight_only";
+pub const DENSE_FP4_DYNAMIC_MARKER: &str = ".__mlxcel_dense_fp4_dynamic";
+pub const DENSE_FP4_STATIC_MARKER: &str = ".__mlxcel_dense_fp4_static";
+pub const DENSE_FP4_EXCLUDED_MARKER: &str = ".__mlxcel_dense_fp4_excluded";
+pub const DENSE_FP4_INCOMPATIBLE_MARKER: &str = ".__mlxcel_dense_fp4_incompatible";
+
+const DENSE_FP4_MARKERS: [(DenseFp4Disposition, &str); 5] = [
+    (
+        DenseFp4Disposition::WeightOnly,
+        DENSE_FP4_WEIGHT_ONLY_MARKER,
+    ),
+    (DenseFp4Disposition::Dynamic, DENSE_FP4_DYNAMIC_MARKER),
+    (DenseFp4Disposition::Static, DENSE_FP4_STATIC_MARKER),
+    (DenseFp4Disposition::Excluded, DENSE_FP4_EXCLUDED_MARKER),
+    (
+        DenseFp4Disposition::Incompatible,
+        DENSE_FP4_INCOMPATIBLE_MARKER,
+    ),
+];
+
+/// Loader-normalized activation contract for one dense FP4 projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseFp4Disposition {
+    /// No normalized metadata accompanied this plane; preserve the historical
+    /// per-kernel behavior.
+    Legacy,
+    /// FP4 weights with no activation declaration. Explicit W4A4 and the
+    /// existing NVFP4 rollout switches may use dynamic activation packing.
+    WeightOnly,
+    /// The checkpoint declares dynamic FP4 activation packing.
+    Dynamic,
+    /// The checkpoint declares static calibration. The shared dense primitive
+    /// is dynamic, so only a matching dedicated static primitive may consume
+    /// this projection as W4A4.
+    Static,
+    /// Checkpoint metadata explicitly excludes the projection from W4A4.
+    Excluded,
+    /// The declared FP4 format disagrees with the packed plane.
+    Incompatible,
+}
+
+impl DenseFp4Disposition {
+    #[must_use]
+    const fn permits_dynamic_w4a4(self) -> bool {
+        matches!(self, Self::Legacy | Self::WeightOnly | Self::Dynamic)
+    }
+}
+
+fn dense_fp4_marker(
+    weights: &crate::weights::WeightMap,
+    prefix: &str,
+) -> Result<DenseFp4Disposition, String> {
+    let mut found = DENSE_FP4_MARKERS
+        .iter()
+        .filter(|(_, suffix)| weights.contains_key(&format!("{prefix}{suffix}")))
+        .map(|(disposition, suffix)| (*disposition, *suffix));
+    let Some((disposition, suffix)) = found.next() else {
+        return Ok(DenseFp4Disposition::Legacy);
+    };
+    if let Some((_, other)) = found.next() {
+        return Err(format!(
+            "{prefix} carries conflicting dense FP4 execution markers {suffix} and {other}"
+        ));
+    }
+    Ok(disposition)
+}
+
 /// Quantized weight structure for 4-bit/8-bit quantized layers
 /// Supports affine, mxfp4, nvfp4, and mxfp8 quantization modes.
 /// For mxfp4/nvfp4/mxfp8 modes, biases is None.
@@ -55,6 +126,9 @@ pub struct QuantizedWeight {
     /// Applied by [`UnifiedLinear::forward`] after the quantized matmul;
     /// empty for every layer the loader staged no adapter for.
     pub runtime_loras: Vec<crate::runtime_lora::RuntimeLoraTerm>,
+    /// Normalized dense FP4 activation contract. This is metadata only; it
+    /// never changes the packed weight representation.
+    pub dense_fp4: DenseFp4Disposition,
 }
 
 /// The quantized weights of a gate/up/down MLP when one fused kernel can run
@@ -98,7 +172,10 @@ pub fn fused_mlp_quantized_weights<'a>(
     let unscaled = [gate, up, down]
         .iter()
         .all(|weight| weight.global_scale.is_none());
-    (unscaled && same_layout(up) && same_layout(down)).then_some((gate, up, down))
+    let fused_fp4_safe = [gate, up, down]
+        .iter()
+        .all(|weight| !weight.dense_fp4_w4a16_guard_required_for_fused());
+    (unscaled && fused_fp4_safe && same_layout(up) && same_layout(down)).then_some((gate, up, down))
 }
 
 impl QuantizedWeight {
@@ -119,6 +196,7 @@ impl QuantizedWeight {
             mode: "affine".to_string(),
             global_scale: None,
             runtime_loras: Vec::new(),
+            dense_fp4: DenseFp4Disposition::Legacy,
         }
     }
 
@@ -159,6 +237,7 @@ impl QuantizedWeight {
             mode,
             global_scale: None,
             runtime_loras: Vec::new(),
+            dense_fp4: DenseFp4Disposition::Legacy,
         })
     }
 
@@ -229,6 +308,7 @@ impl QuantizedWeight {
             // shared-handle consumers (drafter lm_head binding) serve the
             // base projection.
             runtime_loras: Vec::new(),
+            dense_fp4: self.dense_fp4,
         }
     }
 }
@@ -253,6 +333,195 @@ fn fused_global_scale_disabled() -> bool {
             })
             .unwrap_or(false)
     })
+}
+
+fn fp4_legacy_switch(name: &'static str) -> bool {
+    static NV_DECODE: OnceLock<bool> = OnceLock::new();
+    static NV_PREFILL: OnceLock<bool> = OnceLock::new();
+    let slot = match name {
+        "MLXCEL_NVFP4_W4A4_DECODE" => &NV_DECODE,
+        "MLXCEL_NVFP4_W4A4_PREFILL" => &NV_PREFILL,
+        _ => return false,
+    };
+    *slot.get_or_init(|| std::env::var(name).ok().as_deref() == Some("1"))
+}
+
+fn nvfp4_prefill_min_rows() -> i64 {
+    static MIN_ROWS: OnceLock<i64> = OnceLock::new();
+    *MIN_ROWS.get_or_init(|| {
+        std::env::var("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS")
+            .ok()
+            .map_or(33, |value| value.parse::<i64>().unwrap_or(0))
+    })
+}
+
+fn dense_fp4_rows(x: &MlxArray) -> i64 {
+    let shape = ffi::array_shape(x);
+    shape[..shape.len().saturating_sub(1)]
+        .iter()
+        .fold(1_i64, |rows, dim| rows.saturating_mul(i64::from(*dim)))
+}
+
+fn dense_fp4_w4a4_requested_from(
+    setting: crate::fp4_policy::Fp4ModeSetting,
+    legacy_decode: bool,
+    legacy_prefill: bool,
+    min_prefill_rows: i64,
+    mode: &str,
+    rows: i64,
+) -> bool {
+    match mode {
+        "mxfp4" => setting.apply_to_legacy(false),
+        "nvfp4" if (1..=32).contains(&rows) => setting.apply_to_legacy(legacy_decode),
+        "nvfp4" if rows <= 65_535 => {
+            min_prefill_rows > 0
+                && rows >= min_prefill_rows
+                && setting.apply_to_legacy(legacy_prefill)
+        }
+        _ => false,
+    }
+}
+
+fn dense_fp4_w4a4_requested(mode: &str, rows: i64) -> bool {
+    // The native dense W4A4 selectors live only in the CUDA overlay. Keep the
+    // loader metadata inert on CPU, Metal and ROCm builds.
+    if !cfg!(feature = "cuda") {
+        return false;
+    }
+    dense_fp4_w4a4_requested_from(
+        crate::fp4_policy::fp4_mode(),
+        fp4_legacy_switch("MLXCEL_NVFP4_W4A4_DECODE"),
+        fp4_legacy_switch("MLXCEL_NVFP4_W4A4_PREFILL"),
+        nvfp4_prefill_min_rows(),
+        mode,
+        rows,
+    )
+}
+
+fn dense_fp4_w4a4_may_be_requested(mode: &str) -> bool {
+    if !cfg!(feature = "cuda") {
+        return false;
+    }
+    match mode {
+        "mxfp4" => crate::fp4_policy::fp4_mode().apply_to_legacy(false),
+        "nvfp4" => {
+            let setting = crate::fp4_policy::fp4_mode();
+            setting.apply_to_legacy(fp4_legacy_switch("MLXCEL_NVFP4_W4A4_DECODE"))
+                || (nvfp4_prefill_min_rows() > 0
+                    && setting.apply_to_legacy(fp4_legacy_switch("MLXCEL_NVFP4_W4A4_PREFILL")))
+        }
+        _ => false,
+    }
+}
+
+/// Run the ordinary W4A16 QMM while a process-wide W4A4 request is active.
+///
+/// Dynamic dense FP4 kernels accept only a two-dimensional weight. Adding a
+/// broadcast singleton batch axis is a supported quantized-matmul layout and
+/// preserves the output shape, dtype and packed bytes, but makes those kernels
+/// decline before packing activations. On CUDA, vector and matrix inputs then
+/// recover zero-copy two-dimensional weight views for ordinary W4A16 kernel
+/// selection; genuinely batched inputs keep the supported batched QMM path.
+/// Neither route needs an f32 sentinel multiply or a retained dequantized
+/// weight. This works for both NVFP4 and MXFP4; MLX global scales cannot be
+/// used as a generic guard because they are NVFP4-only.
+///
+/// Used by: tied [`QuantizedEmbedding`] heads and [`UnifiedLinear`] forwards.
+#[derive(Clone, Copy)]
+struct QuantizedLinearLayout<'a> {
+    group_size: i32,
+    bits: i32,
+    mode: &'a str,
+}
+
+fn quantized_linear_forward_w4a16(
+    x: &MlxArray,
+    weight: &MlxArray,
+    scales: &MlxArray,
+    biases: *const MlxArray,
+    linear_bias: *const MlxArray,
+    layout: QuantizedLinearLayout<'_>,
+) -> UniquePtr<MlxArray> {
+    let QuantizedLinearLayout {
+        group_size,
+        bits,
+        mode,
+    } = layout;
+    let w_shape = ffi::array_shape(weight);
+    let s_shape = ffi::array_shape(scales);
+    let x_shape = ffi::array_shape(x);
+    if matches!(mode, "nvfp4" | "mxfp4")
+        && biases.is_null()
+        && w_shape.len() == 2
+        && s_shape.len() == 2
+        && !x_shape.is_empty()
+    {
+        let guarded_weight = ffi::reshape(weight, &[1, w_shape[0], w_shape[1]]);
+        let guarded_scales = ffi::reshape(scales, &[1, s_shape[0], s_shape[1]]);
+        // A vector would otherwise inherit the weight's singleton batch axis.
+        // Make it a matrix, then restore the caller-visible rank. A matrix is
+        // already safe as-is: the CUDA evaluator sees the sentinel 3-D weight
+        // while admitting dynamic W4A4, then removes only that singleton axis
+        // before ordinary W4A16 dispatch. Inputs with two or more leading axes
+        // retain batched semantics and broadcast against `[1, N, K]`.
+        let guarded_x = match x_shape.as_slice() {
+            [k] => Some(ffi::reshape(x, &[1, *k])),
+            _ => None,
+        };
+        let qmm_x = guarded_x
+            .as_ref()
+            .and_then(|array| array.as_ref())
+            .unwrap_or(x);
+        let out = unsafe {
+            ffi::quantized_linear_forward(
+                qmm_x,
+                &guarded_weight,
+                &guarded_scales,
+                biases,
+                linear_bias,
+                group_size,
+                bits,
+                mode,
+            )
+        };
+        return if x_shape.len() == 1 {
+            ffi::reshape(&out, &[w_shape[0]])
+        } else {
+            out
+        };
+    }
+    unsafe {
+        ffi::quantized_linear_forward(
+            x,
+            weight,
+            scales,
+            biases,
+            linear_bias,
+            group_size,
+            bits,
+            mode,
+        )
+    }
+}
+
+impl QuantizedWeight {
+    fn dense_fp4_w4a16_guard_required(&self, x: &MlxArray) -> bool {
+        dense_fp4_w4a4_requested(&self.mode, dense_fp4_rows(x))
+            && (!self.dense_fp4.permits_dynamic_w4a4()
+                || crate::runtime_lora::any_active(&self.runtime_loras))
+    }
+
+    fn dense_fp4_w4a16_guard_required_for_fused(&self) -> bool {
+        dense_fp4_w4a4_may_be_requested(&self.mode)
+            && (!self.dense_fp4.permits_dynamic_w4a4()
+                || crate::runtime_lora::any_active(&self.runtime_loras))
+    }
+
+    fn dense_fp4_w4a4_enabled(&self, x: &MlxArray) -> bool {
+        dense_fp4_w4a4_requested(&self.mode, dense_fp4_rows(x))
+            && self.dense_fp4.permits_dynamic_w4a4()
+            && !crate::runtime_lora::any_active(&self.runtime_loras)
+    }
 }
 
 // Embedding Layers.
@@ -340,6 +609,7 @@ pub struct QuantizedEmbedding {
     /// model-loading dispatchers its own stack slot for them, so a wider table
     /// grows those frames past the 2 MiB default thread stack.
     runtime_loras: Option<Box<crate::runtime_lora::EmbeddingLoraTerms>>,
+    dense_fp4: DenseFp4Disposition,
 }
 
 impl QuantizedEmbedding {
@@ -453,6 +723,7 @@ impl QuantizedEmbedding {
             check_block_float_scales_dtype(&weight_name, &scales_name, ffi::array_dtype(&scales))?;
         }
 
+        let dense_fp4 = dense_fp4_marker(weights, prefix)?;
         Ok(Self {
             weight,
             scales,
@@ -461,6 +732,7 @@ impl QuantizedEmbedding {
             bits: layout.bits,
             mode: mode.to_string(),
             runtime_loras: None,
+            dense_fp4,
         })
     }
 
@@ -493,17 +765,40 @@ impl QuantizedEmbedding {
     /// Use embedding as linear projection (for tied embeddings/lm_head)
     pub fn as_linear(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         // A verify block may need its rows on the decode step's kernel (#4324).
-        let y = crate::row_invariant::quantized_rows(x, |x| unsafe {
-            ffi::quantized_linear_forward(
-                x,
-                &self.weight,
-                &self.scales,
-                self.biases_ptr(),
-                std::ptr::null(),
-                self.group_size,
-                self.bits,
-                &self.mode,
-            )
+        let y = crate::row_invariant::quantized_rows(x, |x| {
+            let adapter_active = self
+                .runtime_loras
+                .as_ref()
+                .is_some_and(|terms| terms.is_active());
+            let guard = dense_fp4_w4a4_requested(&self.mode, dense_fp4_rows(x))
+                && (!self.dense_fp4.permits_dynamic_w4a4() || adapter_active);
+            unsafe {
+                if guard {
+                    quantized_linear_forward_w4a16(
+                        x,
+                        &self.weight,
+                        &self.scales,
+                        self.biases_ptr(),
+                        std::ptr::null(),
+                        QuantizedLinearLayout {
+                            group_size: self.group_size,
+                            bits: self.bits,
+                            mode: &self.mode,
+                        },
+                    )
+                } else {
+                    ffi::quantized_linear_forward(
+                        x,
+                        &self.weight,
+                        &self.scales,
+                        self.biases_ptr(),
+                        std::ptr::null(),
+                        self.group_size,
+                        self.bits,
+                        &self.mode,
+                    )
+                }
+            }
         });
         match &self.runtime_loras {
             Some(terms) => terms.apply_head(x, y),
@@ -526,6 +821,7 @@ impl QuantizedEmbedding {
             bits: self.bits,
             mode: self.mode.clone(),
             runtime_loras: None,
+            dense_fp4: self.dense_fp4,
         }
     }
 }
@@ -3474,6 +3770,7 @@ impl UnifiedLinear {
                 logical_widths(&w_shape, Some((&s_shape, effective_group_size)));
             let runtime_loras =
                 crate::runtime_lora::claim_linear(prefix, in_features, out_features)?;
+            let dense_fp4 = dense_fp4_marker(weights, prefix)?;
 
             let qweight = QuantizedWeight {
                 weight,
@@ -3484,6 +3781,7 @@ impl UnifiedLinear {
                 mode: mode.to_string(),
                 global_scale,
                 runtime_loras,
+                dense_fp4,
             };
 
             let bias_name = format!("{}.bias", prefix);
@@ -3620,6 +3918,14 @@ impl UnifiedLinear {
             // The same fused consumers hand the triple to MLX's
             // `quantized_matmul`, which has no 1-bit kernel (issue #1370).
             UnifiedLinear::Quantized { weight, .. } if weight.is_one_bit() => None,
+            // A fused consumer cannot add the singleton-batch preflight that
+            // keeps an excluded/static FP4 projection on W4A16. Route it to
+            // the composable `forward` path while a W4A4 switch can fire.
+            UnifiedLinear::Quantized { weight, .. }
+                if weight.dense_fp4_w4a16_guard_required_for_fused() =>
+            {
+                None
+            }
             UnifiedLinear::Quantized { weight, .. } => Some(weight),
             // The packed plane is rotated on the input axis. Fused consumers
             // take the triple straight to `quantized_matmul` and would miss
@@ -3697,17 +4003,24 @@ impl UnifiedLinear {
     fn forward_inner(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         match self {
             Self::Quantized { weight, bias } => {
+                let w4a4_enabled = weight.dense_fp4_w4a4_enabled(x);
+                let w4a16_guard_required = weight.dense_fp4_w4a16_guard_required(x);
+                let bias_ptr = bias
+                    .as_ref()
+                    .map(|b| b.as_ref().unwrap() as *const MlxArray)
+                    .unwrap_or(std::ptr::null());
+
                 // Native-NVFP4 global-scale path (issue #693): the per-tensor
                 // `weight_scale_2` multiplies only the matmul output, not the
                 // (rare) dense linear bias, so the C++ helper runs qmm, applies
                 // the scalar, then adds that bias in one FFI call. `y =
                 // (x @ W^T) * s2 + b`. When no sidecar is present this is the
                 // original single fused call, byte-for-byte.
-                if weight.global_scale.is_some() && !fused_global_scale_disabled() {
-                    let bias_ptr = bias
-                        .as_ref()
-                        .map(|b| b.as_ref().unwrap() as *const MlxArray)
-                        .unwrap_or(std::ptr::null());
+                if weight.global_scale.is_some()
+                    && !w4a4_enabled
+                    && !w4a16_guard_required
+                    && !fused_global_scale_disabled()
+                {
                     return unsafe {
                         ffi::quantized_linear_forward_global_scale(
                             x,
@@ -3724,23 +4037,61 @@ impl UnifiedLinear {
                 }
 
                 if weight.global_scale.is_some() {
-                    let mm = unsafe {
-                        ffi::quantized_linear_forward(
+                    // When W4A4 is eligible, or when the global-scale rollback
+                    // switch requests the old op-at-a-time graph, run QMM and
+                    // apply the checkpoint scalar outside it. A
+                    // blocked/excluded/adapter projection first uses the
+                    // singleton-batch W4A16 composition, then applies the real
+                    // tensor scale separately. The helper above has the same
+                    // three-input QMM internally, so it cannot carry this
+                    // guard under an explicit W4A4 request.
+                    let mm = if w4a16_guard_required {
+                        quantized_linear_forward_w4a16(
                             x,
                             &weight.weight,
                             &weight.scales,
                             weight.biases_ptr(),
                             std::ptr::null(),
-                            weight.group_size,
-                            weight.bits,
-                            &weight.mode,
+                            QuantizedLinearLayout {
+                                group_size: weight.group_size,
+                                bits: weight.bits,
+                                mode: &weight.mode,
+                            },
                         )
+                    } else {
+                        unsafe {
+                            ffi::quantized_linear_forward(
+                                x,
+                                &weight.weight,
+                                &weight.scales,
+                                weight.biases_ptr(),
+                                std::ptr::null(),
+                                weight.group_size,
+                                weight.bits,
+                                &weight.mode,
+                            )
+                        }
                     };
                     let scaled = weight.apply_global_scale(mm);
                     return match bias {
                         Some(b) => ffi::add(&scaled, b),
                         None => scaled,
                     };
+                }
+
+                if w4a16_guard_required {
+                    return quantized_linear_forward_w4a16(
+                        x,
+                        &weight.weight,
+                        &weight.scales,
+                        weight.biases_ptr(),
+                        bias_ptr,
+                        QuantizedLinearLayout {
+                            group_size: weight.group_size,
+                            bits: weight.bits,
+                            mode: &weight.mode,
+                        },
+                    );
                 }
 
                 // Large-M prefill on measured hardware: dense f16 GEMM (#1994).
@@ -3751,11 +4102,6 @@ impl UnifiedLinear {
                 {
                     return y;
                 }
-
-                let bias_ptr = bias
-                    .as_ref()
-                    .map(|b| b.as_ref().unwrap() as *const MlxArray)
-                    .unwrap_or(std::ptr::null());
 
                 unsafe {
                     ffi::quantized_linear_forward(
@@ -3906,49 +4252,37 @@ impl UnifiedLinear {
         UniquePtr<MlxArray>,
         UniquePtr<MlxArray>,
     )> {
-        // An active runtime-LoRA term needs the composable path, where
-        // `forward` adds it before the caller's own RoPE (issue #1439).
-        if self.has_active_runtime_lora() {
-            return None;
-        }
-        match self {
-            // The fused launcher calls MLX's `quantized_matmul`, which has no
-            // 1-bit kernel (issue #1370): take the caller's graph path.
-            Self::Quantized { weight, .. } if weight.is_one_bit() => None,
-            Self::Quantized { weight, .. } => {
-                Some(crate::row_invariant::quantized_qkv_rows(x, |x, row| {
-                    let mut q = cxx::UniquePtr::null();
-                    let mut k = cxx::UniquePtr::null();
-                    let mut v = cxx::UniquePtr::null();
-                    unsafe {
-                        ffi::fused_qkv_project_split_su_scaled_rope(
-                            x,
-                            &weight.weight,
-                            &weight.scales,
-                            weight.biases_ptr(),
-                            num_heads,
-                            num_kv_heads,
-                            head_dim,
-                            rope_dims,
-                            rope_freqs,
-                            rope_input_scale,
-                            cache_offset + row,
-                            weight.group_size,
-                            weight.bits,
-                            &weight.mode,
-                            &mut q,
-                            &mut k,
-                            &mut v,
-                        );
-                    }
-                    (q, k, v)
-                }))
+        // This accessor also declines active runtime LoRA, one-bit and
+        // Hadamard planes, and dense FP4 projections whose W4A16 guard the
+        // fused launcher cannot express.
+        let weight = self.as_quantized_weight()?;
+        Some(crate::row_invariant::quantized_qkv_rows(x, |x, row| {
+            let mut q = cxx::UniquePtr::null();
+            let mut k = cxx::UniquePtr::null();
+            let mut v = cxx::UniquePtr::null();
+            unsafe {
+                ffi::fused_qkv_project_split_su_scaled_rope(
+                    x,
+                    &weight.weight,
+                    &weight.scales,
+                    weight.biases_ptr(),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    rope_dims,
+                    rope_freqs,
+                    rope_input_scale,
+                    cache_offset + row,
+                    weight.group_size,
+                    weight.bits,
+                    &weight.mode,
+                    &mut q,
+                    &mut k,
+                    &mut v,
+                );
             }
-            // The fused launcher reads the packed plane without the input
-            // rotation, so a rotated plane takes the caller's graph path.
-            Self::HadamardQuantized { .. } => None,
-            Self::Regular(_) => None,
-        }
+            (q, k, v)
+        }))
     }
 
     /// Get a reference to the inner Linear (if non-quantized)
@@ -4358,6 +4692,25 @@ impl FusedQKVLinear {
                 .map_err(|e| format!("{q_prefix}: {e}"))?;
 
             let plane_prefixes = [q_prefix.as_str(), k_prefix.as_str(), v_prefix.as_str()];
+            let [q_fp4, k_fp4, v_fp4] =
+                plane_prefixes.map(|plane| dense_fp4_marker(weights, plane));
+            let (q_fp4, k_fp4, v_fp4) = (q_fp4?, k_fp4?, v_fp4?);
+            let fp4_marker_coverage = [
+                q_fp4 != DenseFp4Disposition::Legacy,
+                k_fp4 != DenseFp4Disposition::Legacy,
+                v_fp4 != DenseFp4Disposition::Legacy,
+            ];
+            let fp4_permissions = [
+                q_fp4.permits_dynamic_w4a4(),
+                k_fp4.permits_dynamic_w4a4(),
+                v_fp4.permits_dynamic_w4a4(),
+            ];
+            let split_for_fp4_policy = fp4_marker_coverage
+                .iter()
+                .any(|present| *present != fp4_marker_coverage[0])
+                || fp4_permissions
+                    .iter()
+                    .any(|allowed| *allowed != fp4_permissions[0]);
 
             // A ModelOpt NVFP4 plane carries its per-tensor `weight_scale_2` as
             // a `{plane}.global_scale` sidecar (repacked in `sanitize.rs`) that
@@ -4368,9 +4721,10 @@ impl FusedQKVLinear {
             // after the matmul and claims (and width-pins) its own runtime-LoRA
             // terms (issue #2444). Like the mixed-width split below, each plane
             // is built at its own reconciled layout.
-            if plane_prefixes
-                .iter()
-                .any(|p| weights.contains_key(&format!("{p}.global_scale")))
+            if split_for_fp4_policy
+                || plane_prefixes
+                    .iter()
+                    .any(|p| weights.contains_key(&format!("{p}.global_scale")))
             {
                 let layouts =
                     reconciled_qkv_layouts(weights, plane_prefixes, group_size, bits, mode);
@@ -4565,6 +4919,13 @@ impl FusedQKVLinear {
                 }
             };
 
+            let dense_fp4 = if q_fp4 == k_fp4 && q_fp4 == v_fp4 {
+                q_fp4
+            } else if fp4_permissions[0] {
+                DenseFp4Disposition::Dynamic
+            } else {
+                DenseFp4Disposition::Incompatible
+            };
             let qweight = QuantizedWeight {
                 weight: qkv_weight,
                 scales: qkv_scales,
@@ -4578,6 +4939,7 @@ impl FusedQKVLinear {
                 // Per-projection runtime-LoRA terms live on the enclosing
                 // FusedQKVLinear (lora_q/k/v), not on the concatenated plane.
                 runtime_loras: Vec::new(),
+                dense_fp4,
             };
             UnifiedLinear::Quantized {
                 weight: qweight,
@@ -7658,6 +8020,198 @@ pub fn compiled_gelu_mlp_fp16(
 mod tests {
     use super::*;
     use crate::utils::NA_TILE_SIZE;
+
+    #[test]
+    fn dense_fp4_request_preserves_auto_and_legacy_precedence() {
+        use crate::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
+        let setting = |mode, source| Fp4ModeSetting { mode, source };
+        let auto = setting(Fp4Mode::Auto, Fp4ModeSource::Environment);
+        let forced = setting(Fp4Mode::W4a4, Fp4ModeSource::Environment);
+        let disabled = setting(Fp4Mode::W4a16, Fp4ModeSource::Environment);
+        let invalid = setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid);
+
+        assert!(!dense_fp4_w4a4_requested_from(
+            auto, false, false, 33, "nvfp4", 1
+        ));
+        assert!(dense_fp4_w4a4_requested_from(
+            auto, true, false, 33, "nvfp4", 1
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            auto, true, false, 33, "nvfp4", 33
+        ));
+        assert!(dense_fp4_w4a4_requested_from(
+            auto, false, true, 33, "nvfp4", 33
+        ));
+        assert!(dense_fp4_w4a4_requested_from(
+            forced, false, false, 33, "nvfp4", 1
+        ));
+        assert!(dense_fp4_w4a4_requested_from(
+            forced, false, false, 33, "mxfp4", 1
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            auto, true, true, 33, "mxfp4", 1
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            disabled, true, true, 33, "nvfp4", 1
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            invalid, true, true, 33, "nvfp4", 1
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            forced, false, false, 0, "nvfp4", 33
+        ));
+        assert!(!dense_fp4_w4a4_requested_from(
+            forced, false, false, 33, "nvfp4", 65_536
+        ));
+    }
+
+    #[test]
+    fn dense_fp4_w4a16_fallback_preserves_rank_scale_and_dispatch() {
+        const CHILD: &str = "MLXCEL_DENSE_FP4_W4A16_CHILD";
+        const W4A4_TRACE: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 18);
+        const W4A16_FAST_TRACE: u64 =
+            (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 16);
+
+        let Some(phase) = std::env::var_os(CHILD) else {
+            for phase in ["guard", "auto"] {
+                let mut command = std::process::Command::new(
+                    std::env::current_exe().expect("current mlxcel-core test binary"),
+                );
+                command
+                    .args([
+                        "--exact",
+                        "layers::tests::dense_fp4_w4a16_fallback_preserves_rank_scale_and_dispatch",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, phase)
+                    .env("MLXCEL_FP4_TRACE", "1")
+                    .env_remove("MLXCEL_NVFP4_W4A4_DECODE")
+                    .env_remove("MLXCEL_NVFP4_W4A4_PREFILL")
+                    .env_remove("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS")
+                    .env_remove("MLXCEL_DISABLE_FUSED_GLOBAL_SCALE");
+                if phase == "guard" {
+                    command.env("MLXCEL_FP4_MODE", "w4a4");
+                } else {
+                    command.env_remove("MLXCEL_FP4_MODE");
+                }
+                let output = command.output().expect("spawn isolated dense FP4 test");
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                assert!(
+                    output.status.success(),
+                    "isolated dense FP4 {phase} test failed with {}",
+                    output.status
+                );
+            }
+            return;
+        };
+        if !cfg!(feature = "cuda") {
+            eprintln!("SKIP: dense FP4 W4A16 guard is CUDA-only");
+            return;
+        }
+
+        let phase = phase.to_string_lossy();
+        let expected_mode = if phase == "guard" {
+            crate::fp4_policy::Fp4Mode::W4a4
+        } else {
+            crate::fp4_policy::Fp4Mode::Auto
+        };
+        assert_eq!(crate::fp4_policy::fp4_mode().mode, expected_mode);
+
+        use crate::fp4_capability::{Fp4KernelVariant, current_variant_available};
+        let formats = [
+            ("nvfp4", Fp4KernelVariant::NvDenseBlackwellCublasLt, 16),
+            ("mxfp4", Fp4KernelVariant::MxDenseBlackwellCutlass, 32),
+        ];
+        for (mode, variant, group_size) in formats {
+            if !current_variant_available(variant) {
+                eprintln!("SKIP: {variant} is unavailable on this CUDA device");
+                continue;
+            }
+
+            let dense = seeded(&[128, 128], if mode == "nvfp4" { 4541 } else { 4542 });
+            let quant = ffi::quantize_weights_with_mode(&dense, group_size, 4, mode);
+            let mut weight = QuantizedWeight::new_with_mode(
+                ffi::quantized_weights_w(&quant),
+                ffi::quantized_weights_scales(&quant),
+                None,
+                group_size,
+                4,
+                mode.to_string(),
+            )
+            .expect("valid FP4 fixture");
+            weight.dense_fp4 = if phase == "guard" {
+                DenseFp4Disposition::Static
+            } else {
+                DenseFp4Disposition::Dynamic
+            };
+            let unscaled = UnifiedLinear::new(weight.clone_shared(), None);
+            let scale = (mode == "nvfp4").then(|| ffi::from_slice_f32(&[0.5], &[1]));
+            weight.global_scale = scale.as_ref().map(|value| ffi::copy(value));
+            let scaled = UnifiedLinear::new(weight, None);
+            assert_eq!(
+                scaled.as_quantized_weight().is_none(),
+                phase == "guard",
+                "{mode} {phase}: fused-access guard disagrees with the execution policy"
+            );
+
+            let shapes = if phase == "guard" {
+                vec![
+                    (vec![128], vec![128]),
+                    (vec![2, 128], vec![2, 128]),
+                    (vec![1, 2, 128], vec![1, 2, 128]),
+                ]
+            } else {
+                // The ordinary MLX QMM baseline requires at least a matrix;
+                // production linears use [batch, rows, K]. Rank-1/2 coverage
+                // above belongs specifically to the guarded composition.
+                vec![(vec![1, 2, 128], vec![1, 2, 128])]
+            };
+            for (input_shape, output_shape) in shapes {
+                ffi::fp4_trace_reset_execution_mask();
+                let input = ffi::astype(&seeded(&input_shape, 9001), crate::dtype::BFLOAT16);
+                let plain = unscaled.forward(&input);
+                let got = scaled.forward(&input);
+                ffi::eval(&plain);
+                ffi::eval(&got);
+                assert_eq!(
+                    ffi::array_shape(&got),
+                    output_shape,
+                    "{mode} {input_shape:?}"
+                );
+                assert_eq!(
+                    ffi::array_dtype(&got),
+                    crate::dtype::BFLOAT16,
+                    "{mode} {input_shape:?}"
+                );
+                if let Some(scale) = &scale {
+                    let expected =
+                        ffi::astype(&ffi::multiply(&plain, scale), crate::dtype::BFLOAT16);
+                    let same = ffi::array_equal(&got, &expected, false);
+                    ffi::eval(&same);
+                    assert!(
+                        ffi::item_bool(&same),
+                        "{mode} {input_shape:?}: global scale order changed"
+                    );
+                }
+                let format_shift = if mode == "mxfp4" { 32 } else { 0 };
+                let trace = ffi::fp4_trace_execution_mask();
+                assert_eq!(
+                    trace & (W4A4_TRACE << format_shift),
+                    0,
+                    "{mode} {phase} {input_shape:?}: W4A16 fallback reached a W4A4 selector (trace {trace:#x})"
+                );
+                if phase == "guard" && input_shape.len() <= 2 {
+                    assert_ne!(
+                        trace & (W4A16_FAST_TRACE << format_shift),
+                        0,
+                        "{mode} {input_shape:?}: singleton guard did not recover ordinary W4A16 dispatch (trace {trace:#x})"
+                    );
+                }
+            }
+        }
+    }
 
     fn seeded(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {
         let len: usize = shape.iter().map(|d| *d as usize).product();

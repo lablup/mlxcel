@@ -677,6 +677,10 @@ An embeddings prompt still builds its attention bias as `[capacity, capacity]` f
 
 The embeddings entry refuses, before any device call, an attention bias that lets a prompt position attend past the end of its own chunk.
 
+On CUDA the chunks of one prefill share their scratch memory (issue #4469). IREE's registry driver gives freed pool memory back at every synchronization, and each chunk ends with one, so `xla_open_model_device` creates the driver itself with a `release_threshold`. The limit is the K/V of all rows at full capacity plus 8 GiB: `2 * 4 * capacity * rows * layers * heads * width` bytes for the K/V, where `rows` is 1 for `mlxcel generate` and the slot count for the server. The capacity buckets of a server share one device, so `capacity` is their sum. On Ministral 3 3B with four slots the limit is 11.5 GiB for the default buckets (256 and 4096) and 21.4 GiB for one capacity of 16896. The K/V are part of it because the driver compares the limit with everything in the pool, live buffers included, and a ragged decode step leaves its K/V results there. Above the limit the pool returns memory at the next synchronization, as before; a decode step holds the old and the new K/V, so at a large capacity it still does.
+
+The kept memory goes back to the driver (`iree_hal_device_trim`) when a chunked prefill ends or fails, before a bucket allocates its K/V, when no bucket has a request left, and at the end of a `mlxcel generate` request. Until then other allocations cannot use it: an image or audio encoder that starts while a text request decodes has less free GPU memory than with IREE's default, at most the limit minus the K/V in use (8.2 GiB while the 4096 bucket decodes in the example). A device on which no bucket runs in chunks, the encoder contexts of `xla_aux.c` and every other backend keep IREE's defaults. The numbers are in [the benchmark page](../../../docs/benchmark_results/xla-chunked-prefill-gb10-2026-12-25.md#scratch-kept-across-the-chunks-4469).
+
 ### Sampling (Stage 2d)
 
 The engine reads the per-row logits back to the host (the logits graph variant)
