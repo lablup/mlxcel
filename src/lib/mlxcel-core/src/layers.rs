@@ -6964,6 +6964,123 @@ pub(crate) fn chunked_causal_attention(
     unsafe { ffi::concatenate(&ptrs, 2) }
 }
 
+/// Query chunk length for a `[q_len, k_len]` f32 additive prefill mask built
+/// and released one chunk at a time, so the peak mask follows the chunk size
+/// rather than the prompt length (issue #4472).
+///
+/// Uses the same per-backend attention chunk budget and Metal tile alignment as
+/// [`materializing_sdpa_query_chunk`], but measures the mask rows (`k_len * 4`
+/// bytes) instead of the score matmul: the dense mask is a cost even on a fused
+/// native-window route that never materializes scores.
+fn vision_mask_query_chunk(q_len: i32, k_len: i32) -> i32 {
+    if q_len < 2 || k_len <= 0 {
+        return q_len.max(1);
+    }
+    let budget = attention_chunk_budget_bytes();
+    if budget == 0 {
+        return q_len;
+    }
+    let per_row = (k_len as usize).saturating_mul(4);
+    let rows = query_chunk_len(per_row, q_len, budget).unwrap_or(q_len);
+    match chunk_gate_backend() {
+        ChunkGateBackend::Metal => {
+            crate::utils::align_to_na_tile_floor(rows as usize).clamp(1, q_len as usize) as i32
+        }
+        ChunkGateBackend::Cuda => rows.clamp(1, q_len),
+        ChunkGateBackend::Unchunked => q_len,
+    }
+}
+
+/// Query-chunked sliding-window attention with the vision block-wise
+/// bidirectional overlay, for a prefill whose dense `[q, k]` sliding mask would
+/// be too large to retain (issue #4472).
+///
+/// Each query chunk `[start, stop)` builds only its own `[stop - start, k_len]`
+/// additive mask with [`crate::utils::sliding_window_vision_mask_chunk`] and
+/// runs one SDPA over the full key axis, so the peak retained mask follows the
+/// chunk size rather than the prompt length. The per-row result is identical
+/// to running the dense windowed-causal mask with the same block overlay.
+///
+/// `total_q` is the full prefill query length. `window > 0` applies the sliding
+/// band and bounds the overlay behind the query.
+///
+/// The chunk length follows [`vision_mask_query_chunk`]: it budgets the mask
+/// rows (`k_len * 4` bytes each) against the same per-backend attention chunk
+/// budget, so the peak retained mask stays within that budget rather than the
+/// score matrix's.
+///
+/// Used by: Gemma 4 vision prefill (`Attention::attend`, issue #4472).
+pub fn vision_sliding_prefill_attention(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    window: i32,
+    block_ids: &MlxArray,
+    total_q: i32,
+) -> UniquePtr<MlxArray> {
+    let q_len = ffi::array_shape(q)[2];
+    let k_len = ffi::array_shape(k)[2];
+    vision_sliding_prefill_attention_chunked(
+        q,
+        k,
+        v,
+        scale,
+        window,
+        block_ids,
+        total_q,
+        vision_mask_query_chunk(q_len, k_len),
+    )
+}
+
+/// [`vision_sliding_prefill_attention`] with the chunk length supplied, so a
+/// test can force a split the production budget would not choose.
+fn vision_sliding_prefill_attention_chunked(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    scale: f32,
+    window: i32,
+    block_ids: &MlxArray,
+    total_q: i32,
+    chunk: i32,
+) -> UniquePtr<MlxArray> {
+    debug_assert!(chunk > 0, "chunk must be positive, got {chunk}");
+    let q_len = ffi::array_shape(q)[2];
+    let k_len = ffi::array_shape(k)[2];
+    let mut parts: Vec<UniquePtr<MlxArray>> =
+        Vec::with_capacity(((q_len + chunk - 1) / chunk).max(1) as usize);
+    let mut start = 0;
+    while start < q_len {
+        let stop = (start + chunk).min(q_len);
+        let q_c = slice_query_rows(q, start, stop);
+        let mask = crate::utils::sliding_window_vision_mask_chunk(
+            stop - start,
+            k_len,
+            start,
+            total_q,
+            window,
+            block_ids,
+        );
+        let mask = mask_in_score_dtype(mask.as_ref().unwrap(), &q_c, k, v).unwrap_or(mask);
+        parts.push(dispatch_prefill_chunk(
+            &q_c,
+            k,
+            v,
+            scale,
+            Some(mask.as_ref().unwrap()),
+            0.0,
+        ));
+        start = stop;
+    }
+    let ptrs: Vec<*const MlxArray> = parts
+        .iter()
+        .map(|p| p.as_ref().unwrap() as *const MlxArray)
+        .collect();
+    // SAFETY: every pointer references a live array owned by `parts`.
+    unsafe { ffi::concatenate(&ptrs, 2) }
+}
+
 /// Pointer-friendly attention wrapper for existing model call sites.
 ///
 /// Used by: Model attention call sites that still store masks as raw pointers.
@@ -10474,6 +10591,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The chunked vision sliding path must reproduce the dense-mask attention
+    /// it replaces (issue #4472), at a chunk boundary and an image-block
+    /// boundary.
+    #[test]
+    fn vision_sliding_prefill_attention_matches_dense_mask() {
+        let block_ids = [-1i32, -1, 0, 0, 0, -1, -1, 0, 0];
+        let l = block_ids.len() as i32;
+        let window = 4i32;
+        let ids = crate::from_slice_i32(&block_ids, &[l]);
+        let q = test_tensor(&[1, 2, l, 8]);
+        let k = test_tensor(&[1, 2, l, 8]);
+        let v = test_tensor(&[1, 2, l, 8]);
+        let scale = 0.5_f32;
+
+        // Dense reference: the base windowed mask with the block overlay.
+        let base = crate::utils::create_causal_mask_with_window_full(l, 0, Some(window));
+        let dense = dense_vision_overlay(&base, &ids, l, l, window);
+        let want = attention_dispatch(&q, &k, &v, scale, Some(dense.as_ref().unwrap()), 0.0);
+
+        for chunk in [1, 2, 3, 4] {
+            let got = vision_sliding_prefill_attention_chunked(
+                &q,
+                &k,
+                &v,
+                scale,
+                window,
+                ids.as_ref().unwrap(),
+                l,
+                chunk,
+            );
+            assert_eq!(ffi::array_shape(&got), ffi::array_shape(&want));
+            let diff = max_abs_diff(&want, &got);
+            assert!(
+                diff < 1e-5,
+                "chunk={chunk} diverged from the dense-mask attention by {diff}"
+            );
+        }
+    }
+
+    /// The dense overlay the chunked builder replaces: `where(same_block, 0, base)`.
+    fn dense_vision_overlay(
+        base: &MlxArray,
+        ids: &MlxArray,
+        total_q: i32,
+        key_len: i32,
+        window: i32,
+    ) -> UniquePtr<MlxArray> {
+        let q_ids = ffi::reshape(ids, &[total_q, 1]);
+        let k_ids = ffi::reshape(ids, &[1, key_len]);
+        let zero = crate::from_slice_i32(&[0], &[1]);
+        let q_non_neg = ffi::greater_equal(&q_ids, &zero);
+        let mut same_block = ffi::logical_and(&q_non_neg, &ffi::equal(&q_ids, &k_ids));
+        if window > 0 {
+            let q_floor = ffi::reshape(
+                &ffi::arange_i32(-window, total_q - window, 1),
+                &[total_q, 1],
+            );
+            let k_pos = ffi::reshape(&ffi::arange_i32(0, key_len, 1), &[1, key_len]);
+            same_block = ffi::logical_and(&same_block, &ffi::greater(&k_pos, &q_floor));
+        }
+        let zero_f32 = crate::from_slice_f32(&[0.0], &[1]);
+        ffi::where_cond(&same_block, &zero_f32, base)
     }
 
     /// Verify the public causal SDPA wrapper preserves the original shape

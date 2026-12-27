@@ -766,6 +766,56 @@ fn overlay_aligns_block_ids_to_windowed_key_axis() {
 }
 
 // -------------------------------------------------------------------------
+// Chunked vision sliding mask on the second family (issue #4472 AC4)
+// -------------------------------------------------------------------------
+
+/// DiffusionGemma builds its dense `global_mask` / `sliding_mask` with
+/// `create_causal_mask` + `dense_windowed_causal_mask` and then overlays the
+/// vision block ids on BOTH with `overlay_block_bidirectional`. The shared
+/// chunked builder must agree with that composition on the sliding side, so
+/// the same-equivalence contract holds for this family too.
+#[test]
+fn chunked_vision_mask_matches_dense_sliding_mask_on_diffusion_gemma() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // 9-token prompt, one image block at 2..5, sliding window 4.
+    let block_ids = [-1i32, -1, 0, 0, 0, -1, -1, -1, -1];
+    let l = block_ids.len() as i32;
+    let window = 4i32;
+
+    let base = dense_windowed_causal_mask(l, 0, window);
+    let ids = mlxcel_core::from_slice_i32(&block_ids, &[l]);
+    let dense = overlay_block_bidirectional(&base, &ids);
+    mlxcel_core::eval(&dense);
+    let dense_vec = mlxcel_core::utils::array_to_vec_f32(&dense);
+
+    // Build the same mask one query chunk at a time.
+    let mut chunked: Vec<f32> = Vec::new();
+    for start in [0i32, 3, 6] {
+        let size = 3;
+        let chunk = mlxcel_core::utils::sliding_window_vision_mask_chunk(
+            size,
+            l,
+            start,
+            l,
+            window,
+            ids.as_ref().unwrap(),
+        );
+        chunked.extend(mlxcel_core::utils::array_to_vec_f32(&chunk));
+    }
+
+    assert_eq!(chunked.len(), dense_vec.len());
+    let k = l as usize;
+    for (idx, (got, want)) in chunked.iter().zip(dense_vec.iter()).enumerate() {
+        let row = idx / k;
+        let col = idx % k;
+        assert_eq!(got.is_infinite(), want.is_infinite(), "row {row} col {col}");
+        if !got.is_infinite() {
+            assert_eq!(got, want, "row {row} col {col}");
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
 // Sanitize keep/skip rules (phase 2 vision weights)
 // -------------------------------------------------------------------------
 

@@ -630,6 +630,22 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
         .ok_or_else(|| format!("Weight not found: {}", name))
 }
 
+/// Query-chunked sliding-window vision mask context (issue #4472).
+///
+/// When a vision prefill is longer than [`DENSE_PREFILL_MASK_MAX_TOKENS`], the
+/// dense `[l, l]` f32 sliding mask with the block-wise bidirectional overlay
+/// would be retained for the whole forward (4 GiB at 32k tokens). Instead the
+/// forward leaves the sliding mask `None` and hands this context to each
+/// sliding layer, whose `attend` builds one `[chunk, k]` mask per query chunk
+/// through [`mlxcel_core::utils::sliding_window_vision_mask_chunk`].
+#[derive(Clone, Copy)]
+pub(crate) struct VisionSlidingMask<'a> {
+    /// Per-position vision block ids (`-1` outside a vision span).
+    block_ids: &'a MlxArray,
+    /// Full prefill query length the `block_ids` cover.
+    total_q: i32,
+}
+
 /// Overlay a blockwise bidirectional span onto an additive attention mask.
 ///
 /// `base` is an additive f32 mask (`0.0` = attend, `-inf` = masked) of shape
@@ -2685,6 +2701,7 @@ impl Attention {
             divergent_rows,
             tree_positions,
             false,
+            None,
         )
     }
 
@@ -2698,6 +2715,7 @@ impl Attention {
         divergent_rows: Option<&DivergentVerifyRows<'_>>,
         tree_positions: Option<&[i32]>,
         mtp_verify: bool,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
@@ -2838,7 +2856,15 @@ impl Attention {
         if self.is_kv_shared_layer
             && let Some((keys, values)) = shared_kv
         {
-            let attn_out = self.attend(&queries, keys, values, mask, mtp_verify, ring_cursor);
+            let attn_out = self.attend(
+                &queries,
+                keys,
+                values,
+                mask,
+                mtp_verify,
+                ring_cursor,
+                vision,
+            );
             return (self.project_output(&attn_out, b, l), None);
         }
 
@@ -2865,7 +2891,15 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
         let (keys, values) = cache.update_and_fetch(new_keys, new_values);
-        let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
+        let attn_out = self.attend(
+            &queries,
+            &keys,
+            &values,
+            mask,
+            mtp_verify,
+            ring_cursor,
+            vision,
+        );
         let stored = if self.store_full_length_kv {
             Some((keys, values))
         } else {
@@ -2883,6 +2917,7 @@ impl Attention {
         mask: Option<&MlxArray>,
         mtp_verify: bool,
         ring_cursor: Option<i32>,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> UniquePtr<MlxArray> {
         let query_len = mlxcel_core::array_shape(queries)[2];
         let local_mask = trim_mask_to_keys(mask, keys, query_len);
@@ -2908,6 +2943,28 @@ impl Attention {
             )
         {
             return rows;
+        }
+
+        // A vision prefill past the dense-mask limit leaves the sliding mask
+        // `None` and builds one `[chunk, k]` mask per query chunk instead of
+        // retaining a dense `[l, l]` f32 mask for the whole forward (#4472).
+        // A key axis shorter than the full query length cannot be aligned
+        // column-for-column with the block ids; leave it to the maskless
+        // causal path, exactly where `trim_mask_to_keys` discards the dense
+        // mask in that case.
+        if local_mask.is_none()
+            && let Some(vision) = vision
+            && mlxcel_core::array_shape(keys)[2] >= vision.total_q
+        {
+            return mlxcel_core::layers::vision_sliding_prefill_attention(
+                queries,
+                keys,
+                values,
+                self.scale,
+                self.window_size,
+                vision.block_ids,
+                vision.total_q,
+            );
         }
 
         // When mask was discarded (undersized) or originally None,
@@ -3659,6 +3716,7 @@ impl DecoderLayer {
             false,
             None,
             None,
+            None,
         );
         (h, stored_kv)
     }
@@ -3679,6 +3737,7 @@ impl DecoderLayer {
         capture_probe: bool,
         normed_input: Option<UniquePtr<MlxArray>>,
         next_norm: Option<&RMSNorm>,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
@@ -3705,6 +3764,7 @@ impl DecoderLayer {
             divergent_rows,
             tree_positions,
             mtp_verify,
+            vision,
         );
         timer.tick("self_attn", &h_attn);
         if capture_probe {
@@ -4615,6 +4675,25 @@ impl Gemma4TextModel {
             None
         };
 
+        // A vision prefill past the dense-mask limit (issue #4472): keep the
+        // dense `[l, l]` sliding mask out of memory entirely and hand each
+        // sliding layer the block ids to build one `[chunk, k]` mask per query
+        // chunk. Only the plain no-caller-mask prefill branch below qualifies.
+        let vision_sliding = bidirectional_block_ids
+            .filter(|_| {
+                l > 1
+                    && l > DENSE_PREFILL_MASK_MAX_TOKENS
+                    && mask.is_none()
+                    && per_row_valid_end.is_none()
+                    && !has_padding
+                    && divergent_rows.is_none()
+                    && self.first_sliding_attention().is_some()
+            })
+            .map(|block_ids| VisionSlidingMask {
+                block_ids,
+                total_q: l,
+            });
+
         let (global_mask, sliding_mask) = if let Some(ctx) = divergent_rows.as_ref() {
             let sliding_offset = first_cache_offset(caches, "sliding_attention");
             let window = self.config.sliding_window as i32;
@@ -4735,13 +4814,15 @@ impl Gemma4TextModel {
             // layers (they stay causal, see the overlay below) and needs an
             // explicit sliding base for the image-block overlay.
             let sliding_mask = match bidirectional_block_ids {
-                Some(_) if self.first_sliding_attention().is_some() => sliding_mask.or_else(|| {
-                    Some(create_sliding_window_prefill_mask(
-                        l,
-                        first_cache_live_len(caches, "sliding_attention"),
-                        window,
-                    ))
-                }),
+                Some(_) if self.first_sliding_attention().is_some() && vision_sliding.is_none() => {
+                    sliding_mask.or_else(|| {
+                        Some(create_sliding_window_prefill_mask(
+                            l,
+                            first_cache_live_len(caches, "sliding_attention"),
+                            window,
+                        ))
+                    })
+                }
                 _ => sliding_mask,
             };
             (global_mask, sliding_mask)
@@ -4848,7 +4929,7 @@ impl Gemma4TextModel {
         // and cross-block pairs keep the base value. Decode (`l == 1`) leaves
         // the masks `None` and is unaffected.
         let (mut global_mask, mut sliding_mask) = match bidirectional_block_ids {
-            Some(block_ids) if l > 1 => (
+            Some(block_ids) if l > 1 && vision_sliding.is_none() => (
                 global_mask,
                 sliding_mask.as_ref().map(|m| {
                     overlay_block_bidirectional_windowed(
@@ -4877,6 +4958,7 @@ impl Gemma4TextModel {
         // decline the trim.
         let trim_row: Option<i32> = keep_row
             .filter(|_| !kv_shared_tail_trim_disabled())
+            .filter(|_| vision_sliding.is_none())
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
                     && self.config.first_kv_shared_layer_idx() > 0
@@ -4998,6 +5080,12 @@ impl Gemma4TextModel {
                 "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
                 _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
             };
+            // Only the sliding family takes the chunked vision overlay; a
+            // full-attention layer keeps its plain causal mask.
+            let layer_vision = match layer.layer_type.as_str() {
+                "full_attention" => None,
+                _ => vision_sliding,
+            };
 
             let layer_input = per_layer_inputs.as_ref().map(|inputs| {
                 slice_layer_input(
@@ -5066,6 +5154,7 @@ impl Gemma4TextModel {
                     sinks.as_ref().is_some_and(|s| s.capture_probe),
                     normed_input,
                     next_norm,
+                    layer_vision,
                 )
             };
             h = next_h;
