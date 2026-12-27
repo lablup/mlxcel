@@ -72,6 +72,14 @@ def perplexity(rows):
     return math.exp(sum(r[3] for r in rows) / len(rows))
 
 
+def non_finite_count(rows):
+    return sum(
+        not math.isfinite(value)
+        for row in rows
+        for value in (row[3], *row[5])
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("reference")
@@ -128,6 +136,15 @@ def main() -> int:
     if not ref:
         print("both traces are empty: no positions to compare", file=sys.stderr)
         return 2
+    ref_non_finite = non_finite_count(ref)
+    cand_non_finite = non_finite_count(cand)
+    if ref_non_finite or cand_non_finite:
+        print(
+            f"non-finite values: reference {ref_non_finite}, candidate {cand_non_finite}; "
+            "the traces are not numerically valid",
+            file=sys.stderr,
+        )
+        return 2
     for chunk, pos, _, _, _, logits in ref:
         if len(logits) < 2:
             print(
@@ -140,6 +157,7 @@ def main() -> int:
     print(f"reference  {ref_meta.get('model', ['?'])[0]}")
     print(f"candidate  {cand_meta.get('model', ['?'])[0]}")
     print(f"positions  {len(ref)}\n")
+    print("non-finite values                  reference 0  candidate 0\n")
 
     decided = 0
     dis_all = 0

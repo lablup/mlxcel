@@ -81,6 +81,22 @@ class TraceAlignmentTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("no positions to compare", result.stderr)
 
+    def test_reports_zero_non_finite_values_and_rejects_invalid_traces(self):
+        finite = "0\t0\t7\t0.5\t7,8\t3,0\n"
+        result = self.compare_tsv(finite, finite)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("non-finite values", result.stdout)
+        self.assertIn("reference 0", result.stdout)
+        for invalid in (
+            finite.replace("0.5", "nan"),
+            finite.replace("3,0", "3,inf"),
+        ):
+            with self.subTest(invalid=invalid):
+                result = self.compare_tsv(finite, invalid)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("non-finite values", result.stderr)
+                self.assertIn("candidate 1", result.stderr)
+
     def test_rejects_equal_targets_from_different_positions_or_chunks(self):
         for candidate in ([(0, 0), (0, 2)], [(0, 0), (1, 1)]):
             with self.subTest(candidate=candidate):

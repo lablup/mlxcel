@@ -30,6 +30,7 @@
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/backend/gpu/copy.h"
@@ -286,6 +287,21 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     // 6. Unsort + weighted sum.
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     mlxcel_moe_unsort_sum(y, weights, pair_pos, out, T, K, H, encoder);
+    if (fp4_trace::enabled()) {
+      fp4_trace::execution_once(
+          fp4_trace::kFusedMoeSm12x,
+          "nvfp4",
+          "routed_moe",
+          E,
+          T,
+          H,
+          I,
+          encoder.device().compute_capability_major(),
+          encoder.device().compute_capability_minor(),
+          "fused_moe_sm12x",
+          "w4a4",
+          nullptr);
+    }
   }
 
   const char* name() const override {

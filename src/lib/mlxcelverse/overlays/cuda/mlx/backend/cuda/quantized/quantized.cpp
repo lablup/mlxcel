@@ -38,6 +38,7 @@
 #include "mlx/backend/cuda/quantized/fp4_capability.h"
 #include "mlx/backend/cuda/quantized/fp4_policy.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
+#include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
 #include "mlx/backend/cuda/quantized/qqmm_impl.h"
@@ -419,6 +420,32 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+  const int trace_M = M;
+  const int trace_B = B;
+  const char* fp4_format = mode_ == QuantizationMode::Nvfp4
+      ? "nvfp4"
+      : mode_ == QuantizationMode::Mxfp4 ? "mxfp4" : nullptr;
+  auto trace_fp4 = [&](uint64_t site,
+                       const char* kernel,
+                       const char* effective,
+                       bool fallback) {
+    if (!fp4_format || !fp4_trace::enabled()) {
+      return;
+    }
+    fp4_trace::execution_once(
+        site,
+        fp4_format,
+        "dense",
+        trace_B,
+        trace_M,
+        N,
+        K,
+        encoder.device().compute_capability_major(),
+        encoder.device().compute_capability_minor(),
+        kernel,
+        effective,
+        fallback ? fp4_trace::w4a16_reason() : nullptr);
+  };
 
   // [mlxcel] 2 to 32 NVFP4 rows on a compatible compute capability 10.x image (speculative
   // verify blocks, batched decode): the multi-row tensor-core kernel reads the
@@ -473,6 +500,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               N,
               K,
               encoder)) {
+        trace_fp4(
+            fp4_trace::kDenseW4a4Cutlass,
+            "nvfp4_cutlass_block_scaled_gemm",
+            "w4a4",
+            false);
         return;
       }
       GemmScalars scalars{alpha, beta};
@@ -492,12 +524,22 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           scales_w_tiled,
           mode_,
           scalars);
+      trace_fp4(
+          fp4_trace::kDenseW4a4Qqmm,
+          "nvfp4_qqmm_block_scaled",
+          "w4a4",
+          false);
       return;
     }
   }
 
   if (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
       fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    trace_fp4(
+        fp4_trace::kDenseFpQmv,
+        "nvfp4_fp_qmv_tc",
+        "w4a16",
+        true);
     return;
   }
 
@@ -580,6 +622,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           scales_w_tiled,
           mode_,
           scalars);
+      trace_fp4(
+          fp4_trace::kDenseW4a4Prefill,
+          "nvfp4_qqmm_block_scaled_prefill",
+          "w4a4",
+          false);
       return;
     }
   }
@@ -629,6 +676,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           /* a_batch_stride = */ 0,
           /* b_batch_stride = */ 0);
       gemm.run(encoder, out, x, w_deq, {1}, {0}, {0});
+      trace_fp4(
+          fp4_trace::kDenseDequantGemm,
+          "nvfp4_dequant_cublas_gemm",
+          "w4a16",
+          true);
       return;
     }
   }
@@ -777,8 +829,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const int cc_major = encoder.device().compute_capability_major();
   const int cc_minor = encoder.device().compute_capability_minor();
-  auto trace = [&](const char* path) {
+  auto trace = [&](const char* path, uint64_t site) {
     trace_quantized_matmul_path(path, cc_major, cc_minor);
+    trace_fp4(site, path, "w4a16", true);
   };
 
   // [mlxcel] 1 to 64 rows of a 4-bit affine product on compute capability
@@ -786,46 +839,54 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // weight once for every row, in place of qmv, multirow qmv and qmm_sm80.
   if (mode_ == QuantizationMode::Affine && biases && transpose_ &&
       affine_qmv_tc(x, w, scales, *biases, out, bits_, group_size_, encoder)) {
-    trace("affine_qmv_tc");
+    trace("affine_qmv_tc", fp4_trace::kDenseQmv);
     return;
   }
 
   if (can_use_qmm_sm90) {
     if (can_use_qmv && (M == 1 && B == 1 && N <= 16384 && K <= 16384)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_sm90");
       call_qmm_sm90();
+      trace("qmm_sm90", fp4_trace::kDenseQmmSm90);
     }
     return;
   }
 
   if (can_use_qmm_sm80) {
     if (can_use_qmv && (M * B < qmv_below)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_sm80");
       call_qmm_sm80();
+      trace("qmm_sm80", fp4_trace::kDenseQmmSm80);
     }
     return;
   }
 
   if (can_use_qmm_naive) {
     if (can_use_qmv && (M * B < qmv_below)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_naive");
       call_qmm_naive();
+      trace("qmm_naive", fp4_trace::kDenseQmmNaive);
     }
     return;
   }
 
   if (can_use_qmv) {
-    trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
     call_qmv();
+    trace(
+        can_use_fp_qmv ? "fp_qmv" : "qmv",
+        can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     return;
   }
 
@@ -887,6 +948,27 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+  const char* fp4_format = mode_ == QuantizationMode::Nvfp4
+      ? "nvfp4"
+      : mode_ == QuantizationMode::Mxfp4 ? "mxfp4" : nullptr;
+  auto trace_fp4 = [&](uint64_t site, const char* kernel) {
+    if (!fp4_format || !fp4_trace::enabled()) {
+      return;
+    }
+    fp4_trace::execution_once(
+        site,
+        fp4_format,
+        "routed_moe",
+        B,
+        M,
+        N,
+        K,
+        encoder.device().compute_capability_major(),
+        encoder.device().compute_capability_minor(),
+        kernel,
+        "w4a16",
+        fp4_trace::w4a16_reason());
+  };
 
   auto supports = [&](auto&& f) {
     return f(
@@ -1020,6 +1102,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         rhs_indices,
         out,
         encoder);
+    trace_fp4(fp4_trace::kGatherGroupedGemm, "dequant_grouped_gemm");
     return;
   }
 
@@ -1111,14 +1194,19 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         group_size_,
         mode_,
         encoder);
+    trace_fp4(fp4_trace::kGatherQmmRhsSm80, "gather_qmm_rhs_sm80");
     return;
   }
 
   if (can_use_qmm_sm80) {
     if (prefer_qmv) {
       call_qmv();
+      trace_fp4(
+          can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+          can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     } else {
       call_qmm_sm80();
+      trace_fp4(fp4_trace::kGatherQmmSm80, "gather_qmm_sm80");
     }
     return;
   }
@@ -1140,14 +1228,21 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (can_use_qmm_naive) {
     if (prefer_qmv || one_row_qmv) {
       call_qmv();
+      trace_fp4(
+          can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+          can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     } else {
       call_qmm_naive();
+      trace_fp4(fp4_trace::kGatherQmmNaive, "gather_qmm_naive");
     }
     return;
   }
 
   if (can_use_qmv) {
     call_qmv();
+    trace_fp4(
+        can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+        can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     return;
   }
 
@@ -1288,6 +1383,21 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
     if (!mlxcel_nvfp4_w4a4_gemm(
             hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder, pad_down)) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] down GEMM rejected the shape");
+    }
+    if (fp4_trace::enabled()) {
+      fp4_trace::execution_once(
+          fp4_trace::kStaticGatedMlp,
+          "nvfp4",
+          "gated_mlp",
+          1,
+          rows,
+          M,
+          K,
+          encoder.device().compute_capability_major(),
+          encoder.device().compute_capability_minor(),
+          "nvfp4_static_gelu_mlp",
+          "w4a4",
+          nullptr);
     }
   }
 
