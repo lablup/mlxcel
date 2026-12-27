@@ -239,6 +239,9 @@ def convert(src: Path, dst: Path, recipe) -> dict[str, int]:
             f"output directory {dst} already exists; refusing to overwrite it"
         )
     weight_map = read_index(src)
+    # copy_non_weights would recursively copy the output back into itself.
+    if any(p.is_dir() and p.samefile(src) for p in dst.resolve().parents):
+        raise QuantizeError(f"output directory {dst} must be outside the source {src}")
     check_widths(src, weight_map, recipe)
     dst.mkdir(parents=True)
 
@@ -291,7 +294,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--src", required=True, type=Path, help="bf16 Hugging Face checkpoint"
     )
-    parser.add_argument("--dst", required=True, type=Path, help="new output directory")
+    parser.add_argument(
+        "--dst", required=True, type=Path, help="new output directory outside --src"
+    )
     parser.add_argument(
         "--recipe",
         default=None,

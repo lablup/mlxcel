@@ -312,6 +312,21 @@ class QuantizeQwen4MoeTest(unittest.TestCase):
         self.assertNotIn("quantization_config", config)
         self.assertFalse(any(k.endswith(".scales") for k in out))
 
+    def test_output_must_be_outside_source(self):
+        self.build(ALL4, "src-q4")  # A sibling with the same prefix is fine.
+        alias = self.root / "alias"
+        alias.symlink_to(self.src / "tokenizer-compat", target_is_directory=True)
+        destinations = [self.src / "q4", self.src / "outputs" / "q4", alias / "q4"]
+        if (self.root / "SRC").is_dir():  # Case-insensitive filesystem.
+            destinations.append(self.root / "SRC" / "q8")
+        for dst in destinations:
+            with self.subTest(dst=dst):
+                result = run(self.src, dst, ALL4)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("outside the source", result.stderr)
+                self.assertFalse(dst.exists())
+        self.assertFalse((self.src / "outputs").exists())
+
     def test_refusals(self):
         cases = {
             "unknown group": ({"G9": [4, 64]}, "unknown group G9"),
