@@ -924,17 +924,30 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
-            // Block-float scales; `resolve_packed_specs` ties them to an MXFP4 bank.
+            // Block-float scales; `resolve_packed_specs` ties them to a block-float bank.
             Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
     }
-    resolve_quant_scale_dtype(
+    let dtype = resolve_quant_scale_dtype(
         parts
             .iter()
             .map(|(name, dtype, raw)| (*name, *dtype, raw.as_str())),
-    )
+    )?;
+    // This pass reopens the shards after the expert format probe. Never
+    // compile a block-float decoder with floating scales, or vice versa.
+    if let RuntimeConfig::Dense(config) = cfg {
+        for ((layer, slot), spec) in &config.packed_expert_specs {
+            let block_float = spec.mode != mlxcel_model_spec::quant::QuantMode::Affine;
+            if block_float != (dtype == QuantScaleDtype::U8) {
+                return Err(format!(
+                    "layer {layer} {slot:?}: {spec} is incompatible with {dtype:?} scales"
+                ));
+            }
+        }
+    }
+    Ok(dtype)
 }
 
 fn checked_ffi_int(value: usize, name: &str) -> Result<c_int, String> {
@@ -3006,10 +3019,25 @@ fn check_checkpoint_shapes(
             return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
         }
     }
+    // Recheck the mapped shards against the per-projection ABI chosen at
+    // probe time, even if the checkpoint has since been replaced.
+    let mut packed_experts = std::collections::HashMap::new();
+    if let RuntimeConfig::Dense(config) = cfg
+        && config.packed_expert_bank()
+    {
+        for layer in 0..config.n_layers {
+            for (slot, name) in crate::weights::moe_projection_names(config, layer) {
+                if let Some(spec) = config.packed_expert_spec(layer, slot) {
+                    packed_experts.insert(name, spec);
+                }
+            }
+        }
+    }
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
         cfg.moe(),
+        &packed_experts,
         &resolved,
         &|name| {
             Ok(shards
@@ -3161,6 +3189,7 @@ where
                     };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
+                        QuantPart::GlobalScale => (WDT_F32, Dtype::F32),
                         // issue #603: the dtype the emitter declared for this arg.
                         QuantPart::Scales | QuantPart::Biases => {
                             let dtype = cfg.quant_scale_dtype();
@@ -3184,6 +3213,9 @@ where
                     // same row-major bytes flattened to `[E, out * cols]`, the
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
+                        // Header validation requires one f32 per expert
+                        // (one for a shared matrix). Keep the gather axis.
+                        _ if part == QuantPart::GlobalScale => [t.data().len() / 4, 1],
                         [rows, cols] => [*rows, *cols],
                         [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {

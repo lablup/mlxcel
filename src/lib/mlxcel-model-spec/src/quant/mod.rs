@@ -35,6 +35,9 @@ pub use decode::{e8m0_to_f32, f8_e4m3_to_f32, fp4_e2m1_to_f32};
 pub use layout::{LOADABLE_AFFINE_BITS, block_float_layout, infer_quantization_bits};
 pub use plan::{ModuleQuant, QuantPlan, QuantSpec};
 
+/// MLX's NVFP4 tensor-scale divisor (E4M3 maximum times E2M1 maximum).
+pub const NVFP4_GLOBAL_SCALE_ENCODING: f32 = 448.0 * 6.0;
+
 /// A quantization mode, as MLX names it.
 ///
 /// The closed set MLX's `string_to_quantization_mode` parses; the string form

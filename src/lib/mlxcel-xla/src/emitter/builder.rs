@@ -25,7 +25,9 @@
 
 use std::fmt::Write as _;
 
-use mlxcel_model_spec::quant::{e8m0_to_f32, fp4_e2m1_to_f32};
+use mlxcel_model_spec::quant::{
+    NVFP4_GLOBAL_SCALE_ENCODING, QuantMode, QuantSpec, e8m0_to_f32, f8_e4m3_to_f32, fp4_e2m1_to_f32,
+};
 
 use super::gemma3n::{checked_native_i32_dim, checked_native_i32_product};
 
@@ -364,6 +366,13 @@ pub fn target_flags_with_rocm_target(
     }
 }
 
+#[derive(Clone, Copy)]
+enum FloatCode {
+    E2m1,
+    E4m3,
+    E8m0,
+}
+
 pub struct Builder {
     body: String,
     next: usize,
@@ -373,8 +382,8 @@ pub struct Builder {
     native_proj: bool,
     detach_shared_projections: bool,
     packed_operands: std::collections::HashMap<String, PackedOperand>,
-    /// The E2M1 value and E8M0 scale tables, once a graph dequantizes MXFP4.
-    mxfp4_tables: Option<[Val; 2]>,
+    /// A value or scale lookup table per encoding, shared across all chunks.
+    float_tables: [Option<Val>; 3],
 }
 
 /// The packed tensors behind a projection weight that the graph leaves packed
@@ -463,7 +472,7 @@ impl Builder {
             native_proj: false,
             detach_shared_projections: false,
             packed_operands: std::collections::HashMap::new(),
-            mxfp4_tables: None,
+            float_tables: [None, None, None],
         }
     }
 
@@ -1335,17 +1344,20 @@ impl Builder {
         self.add(&scaled, &b_b)
     }
 
-    /// The `[16, 1]` E2M1 and `[256, 1]` E8M0 decode tables, emitted at the first
-    /// use: a prefill graph dequantizes thousands of expert chunks. A graph is one
-    /// straight-line block, so the first definition dominates every later use.
-    fn mxfp4_tables(&mut self) -> [Val; 2] {
-        if self.mxfp4_tables.is_none() {
-            let values: Vec<f32> = (0..16).map(fp4_e2m1_to_f32).collect();
-            let scales: Vec<f32> = (0..=u8::MAX).map(e8m0_to_f32).collect();
-            let tables = [values, scales].map(|t| self.const_tensor_f32(&t, vec![t.len(), 1]));
-            self.mxfp4_tables = Some(tables);
+    /// Emit each table on first use. A graph is one straight-line block, so
+    /// its first definition dominates every later use, even across formats.
+    fn float_table(&mut self, code: FloatCode) -> Val {
+        if let Some(table) = &self.float_tables[code as usize] {
+            return table.clone();
         }
-        self.mxfp4_tables.clone().expect("set above")
+        let data: Vec<f32> = match code {
+            FloatCode::E2m1 => (0..16).map(fp4_e2m1_to_f32).collect(),
+            FloatCode::E4m3 => (0..=u8::MAX).map(f8_e4m3_to_f32).collect(),
+            FloatCode::E8m0 => (0..=u8::MAX).map(e8m0_to_f32).collect(),
+        };
+        let table = self.const_tensor_f32(&data, vec![data.len(), 1]);
+        self.float_tables[code as usize] = Some(table.clone());
+        table
     }
 
     /// Look up every integer code of `codes` in the `[N, 1]` f32 `table`.
@@ -1357,22 +1369,42 @@ impl Builder {
         self.reshape(&values, codes.ty.shape.clone())
     }
 
-    /// Reconstruct a row-major `[out, in]` f32 weight from an MLX MXFP4 pair in
-    /// the graph (issue #4249): `packed` is `[out, in / 8]` `ui32` holding E2M1
-    /// nibbles, lowest first, and `scales` is `[out, in / group_size]` `ui8`
-    /// holding one E8M0 exponent per group. There are no biases. Bit-identical to
-    /// the host decode (`weights_block_float::dequantize_block_float`):
-    ///
-    /// ```text
-    /// w[o,i] = e2m1(nibble[o,i]) * 2^(scale[o, i / group_size] - 127)
-    /// ```
-    pub fn dequant_mxfp4(&mut self, packed: &Val, scales: &Val, group_size: usize) -> Val {
-        assert_eq!(scales.ty.elt, "ui8", "mxfp4 scales are E8M0 bytes");
-        let codes = self.unpack_lanes(packed, 4);
+    /// Decode selected block-float planes as `[experts * out, in]`. The
+    /// optional NVFP4 global is still `[experts, 1]`, one per selected plane.
+    /// Match the host operation order: divide the global, multiply the block
+    /// scale, then multiply the values (not a post-dot rescale).
+    pub fn dequant_block_float(
+        &mut self,
+        packed: &Val,
+        scales: &Val,
+        mode: QuantMode,
+        global: Option<&Val>,
+    ) -> Val {
+        assert_eq!(scales.ty.elt, "ui8", "block-float scales are bytes");
+        let (value_code, scale_code) = match mode {
+            QuantMode::Mxfp4 => (FloatCode::E2m1, FloatCode::E8m0),
+            QuantMode::Mxfp8 => (FloatCode::E4m3, FloatCode::E8m0),
+            QuantMode::Nvfp4 => (FloatCode::E2m1, FloatCode::E4m3),
+            QuantMode::Affine => unreachable!("affine weights use dequant_affine"),
+        };
+        let (group_size, bits) = QuantSpec::mode_defaults(mode);
+        let codes = self.unpack_lanes(packed, bits);
         let in_ = codes.ty.shape[1];
-        let [value_table, scale_table] = self.mxfp4_tables();
+        let value_table = self.float_table(value_code);
+        let scale_table = self.float_table(scale_code);
         let values = self.lookup(&value_table, &codes);
-        let scales = self.lookup(&scale_table, scales);
+        let mut scales = self.lookup(&scale_table, scales);
+        if let Some(global) = global {
+            let experts = global.ty.shape[0];
+            let out = scales.ty.shape[0] / experts;
+            let groups = scales.ty.shape[1];
+            let encoding = self.const_f32(NVFP4_GLOBAL_SCALE_ENCODING);
+            let encoding = self.broadcast(&encoding, &[], global.ty.shape.clone());
+            let factor = self.divide(global, &encoding);
+            let factor = self.broadcast(&factor, &[0, 2], vec![experts, out, groups]);
+            let factor = self.reshape(&factor, scales.ty.shape.clone());
+            scales = self.multiply(&scales, &factor);
+        }
         let scales = self.broadcast_groups(&scales, group_size, in_);
         self.multiply(&values, &scales)
     }
@@ -2950,7 +2982,7 @@ mod tests {
         let mut b = Builder::new();
         let packed = Builder::arg(0, Ty::new(vec![2, 8], "ui32"));
         let scales = Builder::arg(1, Ty::new(vec![2, 2], "ui8"));
-        let w = b.dequant_mxfp4(&packed, &scales, 32);
+        let w = b.dequant_block_float(&packed, &scales, QuantMode::Mxfp4, None);
         assert_eq!((w.ty.shape.as_slice(), w.ty.elt), (&[2, 64][..], "f32"));
         // Each four-word group holds every nibble twice, in its own order.
         let words: Vec<u32> = [

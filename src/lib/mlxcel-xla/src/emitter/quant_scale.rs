@@ -32,7 +32,7 @@ pub enum QuantScaleDtype {
     Bf16,
     /// f32, which the LFM2 / LFM2-MoE conversions store (issue #4250).
     F32,
-    /// uint8 E8M0 exponents, the scales of an MXFP4 expert bank (issue #4249).
+    /// uint8 E8M0 (MXFP4/MXFP8) or E4M3 (NVFP4) group scales.
     U8,
 }
 
@@ -80,7 +80,7 @@ where
         let Some(dtype) = dtype else {
             return Err(format!(
                 "{name} is {raw}; the packed path accepts F16, BF16 or F32 scales/biases, or \
-                 U8 mxfp4 scales"
+                 U8 block-float scales"
             ));
         };
         match first {
