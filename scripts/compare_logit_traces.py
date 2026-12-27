@@ -125,6 +125,18 @@ def main() -> int:
         )
         return 2
 
+    if not ref:
+        print("both traces are empty: no positions to compare", file=sys.stderr)
+        return 2
+    for chunk, pos, _, _, _, logits in ref:
+        if len(logits) < 2:
+            print(
+                f"reference has fewer than two logits at chunk/position {(chunk, pos)}; "
+                "the top-two gap requires TOPK>=2 at every reference position",
+                file=sys.stderr,
+            )
+            return 2
+
     print(f"reference  {ref_meta.get('model', ['?'])[0]}")
     print(f"candidate  {cand_meta.get('model', ['?'])[0]}")
     print(f"positions  {len(ref)}\n")
