@@ -42,7 +42,7 @@ use super::recurrent_batch::{optional_rows_uniform, split_rows, stack_optional_r
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssm_a::ssm_a_from_log;
 use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
-use super::switch_layers::{SwitchGLU, moe_weighted_sum};
+use super::switch_layers::{SwitchGLU, moe_weighted_sum, stack_experts_in_range};
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -1343,6 +1343,13 @@ impl JambaModel {
 
     /// Load model from safetensors files
     pub fn load(model_path: &str) -> Result<(Self, JambaConfig), Box<dyn std::error::Error>> {
+        Self::load_for_layers(model_path, 0..usize::MAX)
+    }
+
+    pub(crate) fn load_for_layers(
+        model_path: &str,
+        layers: std::ops::Range<usize>,
+    ) -> Result<(Self, JambaConfig), Box<dyn std::error::Error>> {
         let path = Path::new(model_path);
 
         // Load config
@@ -1376,7 +1383,7 @@ impl JambaModel {
 
         // Build model
         tracing::info!("[Jamba] Building model...");
-        let model = Self::from_weights(config.clone(), weights)?;
+        let model = Self::build_for_layers(config.clone(), weights, layers)?;
 
         tracing::info!("[Jamba] Model loaded successfully");
         Ok((model, config))
@@ -1405,26 +1412,28 @@ impl JambaModel {
         // The per-expert (`experts.{idx}`) to stacked (`switch_mlp`) remap that
         // used to live here carried `.weight` alone, so a quantized per-expert
         // export lost its `.scales` / `.biases` and the layer was then built
-        // dense from packed `uint32` (#974). `SwitchLinear::from_weights` now
-        // handles both layouts through `switch_layers::stack_individual_experts`,
-        // which stacks all three planes, and it derives the same expert keys
-        // from the `{root}.switch_mlp.{proj}` prefix this loop used to write. It
-        // also runs for `from_weights` callers that never went through
-        // `sanitize_weights`, which this loop did not.
+        // dense from packed `uint32` (#974). `from_weights` now handles both
+        // layouts, through `stack_experts_in_range` on CUDA and
+        // `SwitchLinear::from_weights` elsewhere. Both stack all three planes and
+        // derive the same expert keys from the `{root}.switch_mlp.{proj}` prefix
+        // this loop used to write, and both also run for `from_weights` callers
+        // that never went through `sanitize_weights`, which this loop did not.
 
         weights
     }
 
     pub fn from_weights(
         config: JambaConfig,
-        mut weights: WeightMap,
+        weights: WeightMap,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let layers_block_type = config.get_layers_block_type();
+        Self::build_for_layers(config, weights, 0..usize::MAX)
+    }
 
-        // Get quantization parameters
-        let group_size = config.group_size();
-        let bits = config.bits();
-
+    fn build_for_layers(
+        config: JambaConfig,
+        mut weights: WeightMap,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Bound the declared mode before any loader consumes it (#973, #974).
         // Every Jamba loader below builds affine planes: `UnifiedLinear`,
         // `UnifiedEmbedding` and `SwitchGLU` take the `"affine"` entry points,
@@ -1444,6 +1453,34 @@ impl JambaModel {
             )
             .into());
         }
+
+        // This map is owned but lives until the last layer is built, so on CUDA
+        // the per-expert planes are stacked, and their sources released, here
+        // rather than by the shared `SwitchLinear` loader below (#4211).
+        let stacked = stack_experts_in_range(
+            &mut weights,
+            layers.start..layers.end.min(config.num_hidden_layers),
+            Some(config.num_experts),
+        )?;
+
+        // A malformed quantization config can still reject a stacked bank.
+        // Drop the map and any partially built layers before trimming.
+        let result = Self::build_from_prepared(config, weights);
+        if stacked {
+            return crate::models::switch_layers::finish_stack_cache(result, None);
+        }
+        result
+    }
+
+    fn build_from_prepared(
+        config: JambaConfig,
+        mut weights: WeightMap,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let layers_block_type = config.get_layers_block_type();
+
+        // Get quantization parameters
+        let group_size = config.group_size();
+        let bits = config.bits();
 
         // Build quantized embeddings
         let embed_tokens =

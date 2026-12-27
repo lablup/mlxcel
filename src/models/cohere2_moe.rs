@@ -980,8 +980,14 @@ impl Cohere2MoeModel {
         let config: Cohere2MoeConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &config)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = crate::models::switch_layers::build_with_stacked_experts(
+            &mut weights,
+            config.num_hidden_layers,
+            Some(config.num_experts),
+            |map| Self::from_weights(map, &config),
+        )?;
 
         Ok((model, config))
     }

@@ -436,10 +436,14 @@ impl Qwen2MoeModel {
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = crate::models::switch_layers::build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.num_experts),
+            |map| Self::from_weights(map, &args),
+        )?;
 
         Ok((model, args))
     }

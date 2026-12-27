@@ -25,7 +25,7 @@
 //! - RMSNorm normalization
 
 use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
-use crate::models::switch_layers::SwitchGLU;
+use crate::models::switch_layers::{SwitchGLU, build_with_stacked_experts};
 use mlxcel_core::cache::BatchedAttentionMetadata;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{FusedQKVLinear, KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
@@ -1145,10 +1145,14 @@ impl Qwen3MoeModel {
         args.set_checkpoint_label(model_dir);
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.num_experts),
+            |map| Self::from_weights(map, &args),
+        )?;
 
         Ok((model, args))
     }

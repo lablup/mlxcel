@@ -36,7 +36,9 @@ use std::collections::HashSet;
 
 use super::raon1_mini_config::Raon1MiniConfig;
 use crate::models::modelopt_mixed_precision as mixed;
-use crate::models::switch_layers::{drain_numbered_expert_planes, infer_block_float_layout};
+use crate::models::switch_layers::{
+    drain_numbered_expert_planes_tracked, infer_block_float_layout,
+};
 use mlxcel_core::dtype;
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
@@ -241,6 +243,7 @@ pub(crate) fn linear(weights: &WeightMap, prefix: &str) -> Result<UnifiedLinear,
 pub(super) fn sanitize_export(
     weights: &mut WeightMap,
     config: &Raon1MiniConfig,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     for layer in (0..config.num_hidden_layers).filter(|&l| config.is_moe_layer(l)) {
         let moe = format!("model.layers.{layer}.moe");
@@ -252,18 +255,20 @@ pub(super) fn sanitize_export(
         }
         for proj in EXPERT_PROJS {
             if weights.contains_key(&format!("{moe}.experts.0.{proj}.scales")) {
-                drain_numbered_expert_planes(
+                drain_numbered_expert_planes_tracked(
                     weights,
                     &format!("{moe}.experts"),
                     proj,
                     &format!("{moe}.switch_mlp.{proj}"),
+                    materialized,
                 )?;
             }
         }
     }
     check_global_scaled_linears(weights, config)?;
     check_dense_global_scales(weights)?;
-    check_quantized_planes(weights)
+    check_quantized_planes(weights)?;
+    Ok(())
 }
 
 /// Every quantized plane in the checkpoint, RDA and MLA projections

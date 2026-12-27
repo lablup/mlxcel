@@ -35,7 +35,9 @@ pub(crate) use verify_rows::stack_prefilled_rows;
 
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 #[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::model_owned::KvCacheLayerModes;
@@ -5855,41 +5857,55 @@ impl Gemma4Model {
         // degenerate output (issue #467).
         validate_quantization_scheme(&config_value)?;
 
-        let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
-        if is_quantized {
-            super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
-        }
-        // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
-        // model constructor does not attempt to allocate them.  This applies
-        // on all loader paths including the quantized text-only path above,
-        // which bypasses load_text_weights and therefore does not
-        // benefit from the strip already embedded in that function.
-        crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
-        crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
-        if widen_to_f32 {
-            use mlxcel_core::dtype;
-            for weight in weights.values_mut() {
-                if matches!(
-                    mlxcel_core::array_dtype(weight),
-                    dtype::BFLOAT16 | dtype::FLOAT16
-                ) {
-                    *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
-                    mlxcel_core::eval(weight);
+        super::switch_layers::with_owned_stack_cache(
+            |materialized| {
+                let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
+                let (mut weights, weight_backing) = if is_quantized {
+                    super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
+                } else {
+                    (
+                        super::sanitize::load_text_weights_tracked(
+                            model_dir,
+                            None,
+                            materialized,
+                            None,
+                        )?,
+                        super::sanitize::Gemma4WeightBacking::default(),
+                    )
+                };
+                if is_quantized {
+                    super::sanitize::sanitize_gemma4_nvfp4_weights(
+                        &mut weights,
+                        Some(&config_value),
+                        materialized,
+                    )?;
                 }
-            }
-        }
-        let mut model = Self::from_weights(&weights, &args)?;
-        model._weight_backing = weight_backing;
+                // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
+                // model constructor does not attempt to allocate them.  This applies
+                // on all loader paths including the quantized text-only path above,
+                // which bypasses load_text_weights and therefore does not
+                // benefit from the strip already embedded in that function.
+                crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
+                crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+                if widen_to_f32 {
+                    use mlxcel_core::dtype;
+                    for weight in weights.values_mut() {
+                        if matches!(
+                            mlxcel_core::array_dtype(weight),
+                            dtype::BFLOAT16 | dtype::FLOAT16
+                        ) {
+                            *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
+                            mlxcel_core::eval(weight);
+                        }
+                    }
+                }
+                let mut model = Self::from_weights(&weights, &args)?;
+                model._weight_backing = weight_backing;
 
-        Ok((model, args))
+                Ok((model, args))
+            },
+            std::convert::identity,
+        )
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
@@ -6201,30 +6217,45 @@ impl Gemma4StageModel {
         // degenerate output (issue #467).
         validate_quantization_scheme(&config_value)?;
 
-        let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
-        if is_quantized {
-            super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
-        }
-        // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
-        // model constructor does not attempt to allocate them.  Required on
-        // the quantized path because load_gemma4_text_weights_with_backing
-        // does not run the strip internally.
-        crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
-        crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
-        let mut effective_filter = filter.clone();
-        if filter.has_lm_head {
-            effective_filter.has_embedding = true;
-        }
-        filter_weight_map(&mut weights, &effective_filter);
-        Self::from_filtered_weights(&weights, &args, filter, stage_index, weight_backing)
+        super::switch_layers::with_owned_stack_cache(
+            |materialized| {
+                let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
+                let (mut weights, weight_backing) = if is_quantized {
+                    super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
+                } else {
+                    (
+                        super::sanitize::load_text_weights_tracked(
+                            model_dir,
+                            None,
+                            materialized,
+                            Some(filter),
+                        )?,
+                        super::sanitize::Gemma4WeightBacking::default(),
+                    )
+                };
+                if is_quantized {
+                    drop_experts_outside_stage(&mut weights, filter);
+                    super::sanitize::sanitize_gemma4_nvfp4_weights(
+                        &mut weights,
+                        Some(&config_value),
+                        materialized,
+                    )?;
+                }
+                // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
+                // model constructor does not attempt to allocate them.  Required on
+                // the quantized path because load_gemma4_text_weights_with_backing
+                // does not run the strip internally.
+                crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
+                crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+                let mut effective_filter = filter.clone();
+                if filter.has_lm_head {
+                    effective_filter.has_embedding = true;
+                }
+                filter_weight_map(&mut weights, &effective_filter);
+                Self::from_filtered_weights(&weights, &args, filter, stage_index, weight_backing)
+            },
+            std::convert::identity,
+        )
     }
 
     pub(crate) fn from_filtered_weights(

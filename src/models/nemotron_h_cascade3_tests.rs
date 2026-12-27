@@ -36,6 +36,25 @@ fn config() -> NemotronHConfig {
 }
 
 #[test]
+fn cascade3_rejects_a_gap_in_numbered_experts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg = config();
+    cfg.n_routed_experts = Some(8);
+    let mut weights = mlxcel_core::weights::WeightMap::new();
+    let root = "backbone.layers.0.mixer.experts";
+    for e in (0..8).filter(|&e| e != 3) {
+        weights.insert(
+            format!("{root}.{e}.up_proj.weight"),
+            mlxcel_core::ones(&[2, 2], mlxcel_core::dtype::FLOAT32),
+        );
+    }
+    let err = super::NemotronHModel::sanitize_weights(weights, &cfg)
+        .err()
+        .expect("a missing expert must not truncate the bank");
+    assert!(err.contains(&format!("{root}.3.up_proj.weight")), "{err}");
+}
+
+#[test]
 fn cascade3_config_routes_to_nemotron_h() {
     let detected = get_model_type(std::path::Path::new(FIXTURE_DIR)).expect("detect Cascade-3");
     assert_eq!(detected, ModelType::NemotronH);
@@ -273,12 +292,18 @@ fn cascade3_bf16_residual_stream_stays_bf16() {
 /// CUDA only: on Metal `from_weights` evaluates every weight itself, so the
 /// lazy control arm is stacked before its first forward, and the peak is
 /// process-wide, which only the single-threaded CUDA suite keeps to this test.
+/// A CUDA build whose default device is the CPU has no `gather_mm` for bf16 and
+/// skips.
 #[cfg(feature = "cuda")]
 #[test]
 fn cascade3_bf16_expert_stacks_are_materialized_at_load() {
     use mlxcel_core::memory::{active_memory, peak_memory, reset_peak_memory};
     use mlxcel_core::weights::WeightMap;
     use mlxcel_core::{MlxArray, UniquePtr, dtype};
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: MLX's default device is not a CUDA GPU");
+        return;
+    }
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
 
     let (hidden, experts, ffn) = (64i32, 8i32, 2048i32);
@@ -358,7 +383,8 @@ fn cascade3_bf16_expert_stacks_are_materialized_at_load() {
     };
 
     // Control arm: the same planes stacked lazily, as `sanitize_weights` did
-    // before #4161. Its first forward allocates at least one stacked plane,
+    // before #4161. Built by hand, since the shared drain evaluates its stacks
+    // on CUDA (#4211). Its first forward allocates at least one stacked plane,
     // which shows the measurement sees the failure.
     let mut lazy = WeightMap::new();
     for (k, v) in w.iter() {
@@ -370,13 +396,16 @@ fn cascade3_bf16_expert_stacks_are_materialized_at_load() {
     for layer in 0..2 {
         let mixer = format!("backbone.layers.{layer}.mixer");
         for (proj, fc) in [("up_proj", "fc1"), ("down_proj", "fc2")] {
-            crate::models::switch_layers::drain_numbered_expert_planes(
-                &mut lazy,
-                &format!("{mixer}.experts"),
-                proj,
-                &format!("{mixer}.switch_mlp.{fc}"),
-            )
-            .expect("planes stack");
+            let sources: Vec<UniquePtr<MlxArray>> = (0..experts)
+                .map(|e| {
+                    lazy.remove(&format!("{mixer}.experts.{e}.{proj}.weight"))
+                        .expect("every expert has the plane")
+                })
+                .collect();
+            lazy.insert(
+                format!("{mixer}.switch_mlp.{fc}.weight"),
+                mlxcel_core::stack_owned(&sources, 0),
+            );
         }
     }
     let lazy_model = super::NemotronHModel::from_weights(config.clone(), lazy, block_types.clone())
@@ -388,6 +417,28 @@ fn cascade3_bf16_expert_stacks_are_materialized_at_load() {
         "control: a lazily stacked model allocated only {lazy_extra} bytes in its first \
          forward, under one {plane_bytes}-byte plane; the measurement cannot see the bug"
     );
+
+    // A malformed second projection must not leave the first one cached.
+    let mut bad = WeightMap::new();
+    let root = "backbone.layers.0.mixer.experts";
+    for e in 0..experts {
+        bad.insert(
+            format!("{root}.{e}.up_proj.weight"),
+            bf16(&[ffn, hidden], 0.01),
+        );
+        let width = if e == 3 { ffn / 2 } else { ffn };
+        bad.insert(
+            format!("{root}.{e}.down_proj.weight"),
+            bf16(&[hidden, width], 0.01),
+        );
+    }
+    mlxcel_core::clear_memory_cache();
+    let error = super::NemotronHModel::sanitize_weights(bad, &config)
+        .err()
+        .expect("mismatched second projection");
+    assert!(error.contains("experts.3.down_proj.weight"), "{error}");
+    mlxcel_core::synchronize_default();
+    assert!(mlxcel_core::memory::cache_memory() < plane_bytes);
 
     let w = super::NemotronHModel::sanitize_weights(w, &config).expect("sanitize");
     let model = super::NemotronHModel::from_weights(config, w, block_types).expect("model builds");

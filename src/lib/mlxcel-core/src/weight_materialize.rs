@@ -53,12 +53,23 @@
 //!
 //! A tensor a loader consumed into a lazy repack (expert stacking, a norm
 //! shift, a dtype conversion) is still referenced by the repack's input list,
-//! so its source is materialized here and the repack runs at the first token,
-//! where MLX frees each source as its repacked result is produced. The peak
-//! therefore stays near one copy of the weights; the measurements are in
-//! `docs/benchmark_results/versions/v0.8.0.md#weight-materialization-gb10-2026-10-20`.
+//! so its source is materialized here and the repack runs at the first token.
+//! That does not keep the peak near one copy of the weights. Each repacked
+//! result is a new allocation, and the source it replaces is freed into MLX's
+//! buffer cache, where only a request of about the same size can reuse it. An
+//! expert stack is many times larger than its per-expert sources, so with every
+//! source already resident the first token takes up to a second copy of the
+//! experts, most of it freed sources left in the cache (#4161, #4211).
 //!
-//! `MLXCEL_WEIGHT_MATERIALIZATION=lazy` restores the previous behaviour.
+//! The scope cannot fix that from here: it evaluates the tensors it registered,
+//! not the graph a loader built on top of them. A loader that repacks a large
+//! part of the checkpoint into tensors of another size has to evaluate each
+//! result as it builds it, drop the sources first and clear the buffer cache
+//! once at the end, whichever policy is set. The model crate's expert stacking
+//! does so on CUDA (`src/models/switch_layers_materialize.rs`).
+//!
+//! `MLXCEL_WEIGHT_MATERIALIZATION=lazy` restores the previous behaviour for the
+//! tensors a scope registers.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};

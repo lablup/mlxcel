@@ -813,7 +813,7 @@ pub(crate) fn layer_input_scale_max(values: &[f32]) -> Option<f32> {
 /// out of `weights` and store their maximum ([`layer_input_scale_max`]) as a
 /// `[1]` f32 under `{stacked_prefix}.input_scale`. Nothing is stored when an
 /// expert lacks the scalar, and the fused primitive then declines the layer.
-/// Runs before [`crate::models::switch_layers::drain_numbered_expert_planes`],
+/// Runs before [`crate::models::switch_layers::drain_expert_bank`],
 /// whose loop ends at the first expert without a `weight`.
 ///
 /// Used by: [`stack_gemma4_per_expert_planes`] when the fused NVFP4 MoE
@@ -1435,14 +1435,18 @@ impl Nvfp4RepackProfile {
 pub(crate) fn sanitize_gemma4_nvfp4_weights(
     weights: &mut mlxcel_core::weights::WeightMap,
     config: Option<&Value>,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     // Every Gemma 4 loader comes through here right after reading the
     // checkpoint, so mlx-lm's per-expert tensor scales are resolved against
     // the config on the file's own key names (issue #2351).
     crate::models::switch_layers::apply_native_global_scale_flags(weights, config)?;
     sanitize_modelopt_nvfp4_weights(weights, config)?;
-    stack_gemma4_per_expert_planes(weights)?;
-    Ok(())
+    let expected = config
+        .and_then(|c| c.get("text_config").unwrap_or(c).get("num_experts"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    stack_gemma4_per_expert_planes(weights, expected, materialized)
 }
 
 /// Stack a Gemma 4 MoE export's per-expert linears into the
@@ -1455,7 +1459,7 @@ pub(crate) fn sanitize_gemma4_nvfp4_weights(
 /// (`RedHatAI/gemma-4-26B-A4B-it-NVFP4`), and the model then found no
 /// `switch_glu` plane. Each expert's NVFP4 tensor scale, which the repack
 /// leaves beside its plane, is stacked with it as the per-expert output
-/// multiplier ([`crate::models::switch_layers::drain_numbered_expert_planes`]).
+/// multiplier ([`crate::models::switch_layers::drain_expert_bank`]).
 /// A no-op for a checkpoint without numbered experts.
 ///
 /// Returns `Err` when an expert's plane disagrees in shape or dtype with the
@@ -1464,6 +1468,8 @@ pub(crate) fn sanitize_gemma4_nvfp4_weights(
 /// Used by: [`sanitize_gemma4_nvfp4_weights`]
 fn stack_gemma4_per_expert_planes(
     weights: &mut mlxcel_core::weights::WeightMap,
+    expected: Option<usize>,
+    materialized: &mut bool,
 ) -> Result<(), String> {
     let mut expert_roots: Vec<String> = weights
         .keys()
@@ -1471,6 +1477,7 @@ fn stack_gemma4_per_expert_planes(
         .map(|layer| format!("{layer}.experts"))
         .collect();
     expert_roots.sort();
+
     let keep_input_scale = crate::models::switch_layers::fused_moe_nvfp4_backend()
         == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
     for root in expert_roots {
@@ -1483,11 +1490,13 @@ fn stack_gemma4_per_expert_planes(
                     &format!("{root}.switch_glu.{proj}"),
                 );
             }
-            crate::models::switch_layers::drain_numbered_expert_planes(
+            crate::models::switch_layers::drain_expert_bank(
                 weights,
                 &root,
                 proj,
                 &format!("{root}.switch_glu.{proj}"),
+                materialized,
+                expected,
             )?;
         }
     }
@@ -2656,6 +2665,18 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     model_dir: P,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
 ) -> Result<mlxcel_core::weights::WeightMap, String> {
+    super::switch_layers::with_owned_stack_cache(
+        |m| load_text_weights_tracked(model_dir, transform, m, None),
+        std::convert::identity,
+    )
+}
+
+pub(super) fn load_text_weights_tracked<P: AsRef<std::path::Path>>(
+    model_dir: P,
+    transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
+    materialized: &mut bool,
+    stage: Option<&crate::distributed::pipeline::LayerFilter>,
+) -> Result<mlxcel_core::weights::WeightMap, String> {
     let model_dir = model_dir.as_ref();
     let config_path = model_dir.join("config.json");
     let parsed_config = std::fs::read_to_string(&config_path)
@@ -2736,7 +2757,14 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     // checkpoints before tied-embedding sanitization so that lookups succeed
     // and downstream linears stay on quantized_matmul.
     if is_gemma4 {
-        sanitize_gemma4_nvfp4_weights(&mut weights, parsed_config.as_ref())?;
+        // Discard unowned numbered experts before validation and CUDA eval.
+        if let Some(filter) = stage {
+            crate::distributed::pipeline::partial_loading::drop_experts_outside_stage(
+                &mut weights,
+                filter,
+            );
+        }
+        sanitize_gemma4_nvfp4_weights(&mut weights, parsed_config.as_ref(), materialized)?;
     } else {
         // mlx-lm's per-expert NVFP4 tensor scales, resolved against the
         // config on the file's own key names before any family sanitizer
@@ -4636,7 +4664,10 @@ mod tests {
             );
         }
 
-        stack_gemma4_per_expert_planes(&mut weights).unwrap();
+        crate::models::switch_layers::with_stack_cache(&mut weights, |w, m| {
+            stack_gemma4_per_expert_planes(w, None, m)
+        })
+        .unwrap();
 
         for layer in 0..2usize {
             let glu = format!("language_model.model.layers.{layer}.experts.switch_glu");
@@ -4677,7 +4708,10 @@ mod tests {
             keys.sort();
             keys
         };
-        stack_gemma4_per_expert_planes(&mut weights).unwrap();
+        crate::models::switch_layers::with_stack_cache(&mut weights, |w, m| {
+            stack_gemma4_per_expert_planes(w, None, m)
+        })
+        .unwrap();
         let mut after: Vec<String> = weights.keys().cloned().collect();
         after.sort();
         assert_eq!(before, after);

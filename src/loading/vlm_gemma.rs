@@ -573,6 +573,13 @@ fn sanitize_gemma4_audio_weights(weights: &mut mlxcel_core::weights::WeightMap) 
 
 /// Load a Gemma4 VLM model.
 pub(crate) fn load_gemma4_vlm(model_path: &Path) -> Result<LoadedModel> {
+    models::switch_layers::with_owned_stack_cache(
+        |m| build_gemma4_vlm(model_path, m),
+        anyhow::Error::msg,
+    )
+}
+
+fn build_gemma4_vlm(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
     let args: models::gemma4::ModelArgs = parse_vlm_config(&config_str, "Gemma4 config")?;
     args.validate_text_config()
@@ -586,7 +593,7 @@ pub(crate) fn load_gemma4_vlm(model_path: &Path) -> Result<LoadedModel> {
     // bind on the VLM path (issue #749). This is a no-op for MLX-community
     // Gemma 4 VLM checkpoints: they carry no `model.language_model.` keys and no
     // `weight_scale_2` sidecars, so both stages inside skip immediately.
-    models::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&full_config))
+    models::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&full_config), materialized)
         .map_err(|e| anyhow::anyhow!("Failed to load Gemma4 VLM weights: {}", e))?;
     // Drop k_proj/v_proj/k_norm weight entries for KV-shared layers before
     // building the model.  The weight loader already materialized them via

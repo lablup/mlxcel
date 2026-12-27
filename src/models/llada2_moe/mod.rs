@@ -58,7 +58,7 @@ use mlxcel_core::{MlxArray, UniquePtr, dtype};
 use serde::Deserialize;
 use std::path::Path;
 
-use super::switch_layers::{SwitchGLU, moe_weighted_sum};
+use super::switch_layers::{SwitchGLU, build_with_stacked_experts, moe_weighted_sum};
 
 /// `pad_token_id` fallback when `config.json` omits it (`LLaDA2.0-mini` ships
 /// it, but the default is load-bearing for exports that do not).
@@ -772,8 +772,14 @@ impl Llada2MoeModel {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        Self::from_weights(&weights, &args)
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.num_experts),
+            |map| Self::from_weights(map, &args),
+        )
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {

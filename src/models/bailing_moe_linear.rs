@@ -133,7 +133,7 @@ use crate::models::bailing_moe::{
 };
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::model_owned::KvCacheLayerModes;
-use crate::models::switch_layers::{GroupMaskFill, SwitchGLU};
+use crate::models::switch_layers::{GroupMaskFill, SwitchGLU, build_with_stacked_experts};
 
 /// The GLA linear-attention tensor slot of a recurrent layer, in snapshot order.
 const BAILING_LINEAR_SLOTS: [&str; 1] = ["state"];
@@ -2941,8 +2941,16 @@ impl BailingMoeLinearModel {
         // Reject an impossible config before reading the weights, not after.
         args.validate()?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // Validated in the layout the checkpoint ships first, so a missing or
+        // misshapen expert is still reported under its own key.
+        if crate::models::switch_layers::will_stack_experts(&weights, args.num_hidden_layers) {
+            validate_weights(&weights, &args)?;
+        }
+        let model =
+            build_with_stacked_experts(&mut weights, args.num_hidden_layers, None, |map| {
+                Self::from_weights(map, &args)
+            })?;
 
         Ok((model, args))
     }

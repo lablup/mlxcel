@@ -47,7 +47,7 @@
 //! `ActivationDtypeLinear` that casts the output back to the activation dtype;
 //! [`forward_cast`] does the same here for every linear in the family.
 
-use crate::models::switch_layers::{SwitchGLU, group_mask_scores};
+use crate::models::switch_layers::{SwitchGLU, build_with_stacked_experts, group_mask_scores};
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
@@ -713,8 +713,14 @@ impl MiniCPM5MoeModel {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.n_routed_experts),
+            |map| Self::from_weights(map, &args),
+        )?;
         Ok((model, args))
     }
 

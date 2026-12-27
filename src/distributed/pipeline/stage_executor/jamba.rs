@@ -75,7 +75,8 @@ impl JambaStageExecutor {
             .to_str()
             .ok_or_else(|| anyhow!("jamba model directory path must be valid UTF-8"))?;
         let (model, _config) =
-            models::JambaModel::load(model_dir_str).map_err(|err| anyhow!("{}", err))?;
+            models::JambaModel::load_for_layers(model_dir_str, filter.layer_range.clone())
+                .map_err(|err| anyhow!("{}", err))?;
 
         ensure!(
             filter.layer_range.end <= model.num_layers(),

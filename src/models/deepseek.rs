@@ -149,6 +149,30 @@ impl ModelArgs {
             .unwrap_or(4)
     }
 
+    fn validate_affine_mode(&self) -> Result<(), String> {
+        // Bound the declared mode before any loader below consumes the pair it
+        // sits next to (#973, #975). Every plane this family builds is affine:
+        // `UnifiedEmbedding`, `UnifiedLinear` and `SwitchLinear::Quantized` all
+        // take the affine entry points, and `from_stacked_parts` selects the
+        // quantized arm only when a `.biases` plane is present, which is the
+        // affine layout by construction. A block-float checkpoint would
+        // therefore land on the `Regular` arm with a packed uint32 weight and
+        // be reinterpreted rather than refused, and an unparseable mode string
+        // is the abort-at-first-forward class described on
+        // `ModelArgs::quantization_mode`. Refuse both here, naming the mode.
+        let mode = self.quantization_mode()?;
+        if mode != "affine" {
+            return Err(format!(
+                "quantization.mode is {mode:?}, but every DeepSeek v1 projection, embedding and \
+                 expert plane is built as affine, so a block-float checkpoint would be \
+                 reinterpreted rather than loaded. Only \"affine\" is supported for this \
+                 architecture"
+            ));
+        }
+
+        Ok(())
+    }
+
     /// The declared quantization mode, or `"affine"` when no block names one.
     ///
     /// Fallible because [`QuantizationArgs::get_mode`] validates against
@@ -751,35 +775,28 @@ impl DeepSeekModel {
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::build_from_checkpoint(&mut weights, &args)?;
 
         Ok((model, args))
     }
 
+    pub(crate) fn build_from_checkpoint(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
+        args.validate_affine_mode()?;
+        crate::models::switch_layers::build_with_stacked_experts(
+            weights,
+            args.num_hidden_layers,
+            args.n_routed_experts,
+            |map| Self::from_weights(map, args),
+        )
+    }
+
     /// Create model from loaded weights
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
-        // Bound the declared mode before any loader below consumes the pair it
-        // sits next to (#973, #975). Every plane this family builds is affine:
-        // `UnifiedEmbedding`, `UnifiedLinear` and `SwitchLinear::Quantized` all
-        // take the affine entry points, and `from_stacked_parts` selects the
-        // quantized arm only when a `.biases` plane is present, which is the
-        // affine layout by construction. A block-float checkpoint would
-        // therefore land on the `Regular` arm with a packed uint32 weight and
-        // be reinterpreted rather than refused, and an unparseable mode string
-        // is the abort-at-first-forward class described on
-        // `ModelArgs::quantization_mode`. Refuse both here, naming the mode.
-        let mode = args.quantization_mode()?;
-        if mode != "affine" {
-            return Err(format!(
-                "quantization.mode is {mode:?}, but every DeepSeek v1 projection, embedding and \
-                 expert plane is built as affine, so a block-float checkpoint would be \
-                 reinterpreted rather than loaded. Only \"affine\" is supported for this \
-                 architecture"
-            ));
-        }
+        args.validate_affine_mode()?;
 
         // Load quantized embedding
         let embed_tokens = UnifiedEmbedding::from_weights(

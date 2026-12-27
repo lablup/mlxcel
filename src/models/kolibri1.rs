@@ -528,7 +528,13 @@ impl Kolibri1Model {
     /// pass is idempotent, so an already-stacked map goes through unchanged.
     pub fn from_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<Self, String> {
         args.validate()?;
-        crate::models::kolibri1_weights::sanitize_weights(weights, args)?;
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            crate::models::kolibri1_weights::prepare_checkpoint(weights, args, materialized)?;
+            Self::build(weights, args)
+        })
+    }
+
+    fn build(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
         crate::models::kolibri1_weights::validate_weights(weights, args)?;
 
         let group_size = args.group_size();

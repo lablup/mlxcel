@@ -491,6 +491,27 @@ fn a_checkpoint_with_fewer_expert_planes_than_num_experts_is_refused() {
     assert!(err.contains("exceeds the 3 expert planes"), "{err}");
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn kolibri_releases_stacks_on_short_expert_bank() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let args = args();
+    let mut weights = checkpoint(&args, args.num_experts - 1);
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let err = Kolibri1Model::from_weights(&mut weights, &args)
+        .err()
+        .expect("short expert bank");
+    assert!(err.contains("exceeds the 3 expert planes"), "{err}");
+    mlxcel_core::synchronize_default();
+    assert!(weights.is_empty());
+    assert_eq!(mlxcel_core::memory::cache_memory(), 0);
+}
+
 #[test]
 fn an_expert_plane_of_another_shape_fails_the_load_instead_of_aborting() {
     // `mlxcel_core::stack` aborts the process on a shape mismatch, so the

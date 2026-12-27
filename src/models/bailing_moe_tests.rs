@@ -1728,6 +1728,58 @@ fn a_tiny_model_prefills_then_decodes() {
     assert_eq!(caches[0].offset, 6);
 }
 
+/// `load` stacks the per-expert planes before the model borrows the map (CUDA,
+/// issue #4211), after checking the layout the checkpoint ships: a missing
+/// expert is still reported under its own key, and the stacked model is the one
+/// `from_weights` builds from the same tensors.
+#[test]
+fn loading_a_per_expert_directory_keeps_its_logits_and_its_errors() {
+    use crate::models::embedding_test_support::{temp_dir, to_vec, write_f32_safetensors};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let write = |weights: &WeightMap| {
+        let tensors: Vec<(String, Vec<i32>, Vec<f32>)> = weights
+            .iter()
+            .map(|(name, w)| (name.clone(), mlxcel_core::array_shape(w), to_vec(w)))
+            .collect();
+        let dir = temp_dir("bailing_moe_per_expert");
+        std::fs::write(dir.join("config.json"), TINY_CONFIG).unwrap();
+        write_f32_safetensors(&dir.join("model.safetensors"), &tensors);
+        dir
+    };
+    let logits = |model: &BailingMoeModel| {
+        let prompt = mlxcel_core::from_slice_i32(&[1, 2, 3, 4, 5], &[1, 5]);
+        to_vec(&model.forward(&prompt, &mut model.make_caches(), None))
+    };
+
+    let mut weights = tiny_weights(&args);
+    let dir = write(&weights);
+    let (loaded, _) = BailingMoeModel::load(&dir).unwrap();
+    let direct = BailingMoeModel::from_weights(&weights, &args).unwrap();
+    let (loaded, direct) = (logits(&loaded), logits(&direct));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(loaded.iter().chain(&direct).all(|v| v.is_finite()));
+    let diff = crate::models::embedding_test_support::max_abs_diff(&loaded, &direct);
+    assert!(diff < 1e-5, "the loaded model's logits differ by {diff}");
+
+    let last = args.num_experts() - 1;
+    let missing = format!("model.layers.1.mlp.experts.{last}.up_proj.weight");
+    weights.remove(&missing);
+    let dir = write(&weights);
+    let err = BailingMoeModel::load(&dir).unwrap_err_or_panic("a missing last expert");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(err.contains(&missing), "{err}");
+
+    let err = crate::loading::config_backed::try_load_config_backed_model_from_weights(
+        crate::models::ModelType::BailingMoe,
+        TINY_CONFIG,
+        &mut weights,
+    )
+    .err()
+    .expect("adapter loading must also reject the missing expert");
+    assert!(err.to_string().contains(&missing), "{err}");
+}
+
 #[test]
 fn native_batched_decode_matches_three_routed_rows() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -1825,6 +1877,27 @@ fn the_shared_expert_is_added_at_a_fixed_weight_of_one() {
 
 // Synthetic checkpoints and helpers.
 
+const TINY_CONFIG: &str = r#"{
+    "model_type": "bailing_moe",
+    "hidden_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "intermediate_size": 40,
+    "moe_intermediate_size": 24,
+    "num_experts": 4,
+    "num_shared_experts": 2,
+    "num_experts_per_tok": 2,
+    "norm_topk_prob": true,
+    "first_k_dense_replace": 0,
+    "max_position_embeddings": 64,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 600000,
+    "tie_word_embeddings": false,
+    "vocab_size": 20,
+    "eos_token_id": 19
+}"#;
+
 /// A Bailing MoE small enough to run in a unit test, keeping the real
 /// checkpoint's shape: grouped-query attention (4 query heads over 2 KV heads),
 /// four routed experts with two active per token, and two shared experts.
@@ -1835,29 +1908,7 @@ fn the_shared_expert_is_added_at_a_fixed_weight_of_one() {
 /// shared MLP 24 * 2 = 48, the dense-prefix MLP 40) so a shape assertion cannot
 /// pass by comparing against the wrong one.
 fn tiny_args() -> ModelArgs {
-    serde_json::from_str(
-        r#"{
-            "model_type": "bailing_moe",
-            "hidden_size": 32,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "intermediate_size": 40,
-            "moe_intermediate_size": 24,
-            "num_experts": 4,
-            "num_shared_experts": 2,
-            "num_experts_per_tok": 2,
-            "norm_topk_prob": true,
-            "first_k_dense_replace": 0,
-            "max_position_embeddings": 64,
-            "rms_norm_eps": 1e-06,
-            "rope_theta": 600000,
-            "tie_word_embeddings": false,
-            "vocab_size": 20,
-            "eos_token_id": 19
-        }"#,
-    )
-    .expect("the tiny config parses")
+    serde_json::from_str(TINY_CONFIG).expect("the tiny config parses")
 }
 
 /// A raw `inclusionAI`-layout checkpoint for [`tiny_args`]: `model.word_embeddings`,

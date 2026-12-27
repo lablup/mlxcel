@@ -31,7 +31,7 @@ use mlxcel_core::weight_materialize::MaterializationScope;
 /// failed load drops the scope without evaluating anything.
 pub(crate) fn with_weight_materialization<T>(load: impl FnOnce() -> Result<T>) -> Result<T> {
     let scope = MaterializationScope::begin();
-    let loaded = load()?;
+    let loaded = crate::models::switch_layers::with_model_stack_cache(load, anyhow::Error::msg)?;
     if let Some(report) = scope.finish() {
         report.emit();
     }

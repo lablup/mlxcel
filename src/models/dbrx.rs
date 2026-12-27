@@ -623,10 +623,24 @@ impl DbrxModel {
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let model = Self::build_with_experts(&mut weights, &args)?;
 
         Ok((model, args))
+    }
+
+    /// Shared by directory and adapter loading. A missing projection can
+    /// reject the model after other banks have already been evaluated.
+    pub(crate) fn build_with_experts(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
+        super::switch_layers::build_with_stacked_experts(
+            weights,
+            args.n_layers,
+            args.ffn_config.moe_num_experts,
+            |map| Self::from_weights(map, args),
+        )
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {

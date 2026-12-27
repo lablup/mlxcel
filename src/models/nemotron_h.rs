@@ -24,8 +24,8 @@
 
 use super::recurrent_batch::*;
 use crate::models::switch_layers::{
-    INV_GLOBAL_SCALE_LEAF, SwitchLinear, drain_numbered_expert_planes, gather_sort, scatter_unsort,
-    validate_expert_quantization_params,
+    INV_GLOBAL_SCALE_LEAF, SwitchLinear, drain_expert_bank, eval_stacked_planes, gather_sort,
+    scatter_unsort, validate_expert_quantization_params,
 };
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
 use mlxcel_core::cache::{
@@ -2896,21 +2896,44 @@ impl NemotronHModel {
 
         tracing::info!("[NemotronH] Loading weights from safetensors...");
         let weights = crate::models::load_text_weights(path, None)?;
-        let weights = Self::sanitize_weights(weights, &config)?;
-
-        tracing::info!("[NemotronH] Building model...");
-        let model = Self::from_weights(config.clone(), weights, block_types)?;
+        let model = Self::build_from_checkpoint(config.clone(), weights, block_types)?;
 
         tracing::info!("[NemotronH] Model loaded successfully");
         Ok((model, config))
     }
 
     /// Returns `Err` when the per-expert planes of one MoE projection disagree
-    /// in shape or dtype, with the message `drain_numbered_expert_planes`
+    /// in shape or dtype, with the message `drain_expert_bank`
     /// builds for the offending expert key.
     pub fn sanitize_weights(
+        weights: WeightMap,
+        config: &NemotronHConfig,
+    ) -> Result<WeightMap, String> {
+        super::switch_layers::with_owned_stack_cache(
+            |m| Self::prepare_weights(weights, config, m),
+            std::convert::identity,
+        )
+    }
+
+    pub(crate) fn build_from_checkpoint(
+        config: NemotronHConfig,
+        weights: WeightMap,
+        block_types: Vec<BlockType>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        super::switch_layers::with_owned_stack_cache(
+            |m| {
+                let weights = Self::prepare_weights(weights, &config, m)?;
+                tracing::info!("[NemotronH] Building model...");
+                Self::from_weights(config, weights, block_types)
+            },
+            Into::into,
+        )
+    }
+
+    fn prepare_weights(
         mut weights: WeightMap,
         config: &NemotronHConfig,
+        materialized: &mut bool,
     ) -> Result<WeightMap, String> {
         // Filter out multi-token prediction (mtp.*) weights (NemotronSuper)
         weights.retain(|k, _| !k.starts_with("mtp."));
@@ -2934,17 +2957,12 @@ impl NemotronHModel {
         // each packed weight. Stack them together to preserve the NVFP4 layout.
         //
         // Each stacked plane is evaluated as soon as it is built, which frees
-        // its per-expert sources before the next plane is read (#4161). Left
-        // lazy, every stack ran inside the first forward: the sources were
-        // resident from load, each stack allocated a fresh plane, and the
-        // freed sources stayed in MLX's buffer cache, which no later plane can
-        // reuse. On the 63 GB bf16 Cascade-3 that is a second copy of the
-        // expert weights, and the host ran out of memory on the first token.
-        // Evaluated here, the sources of one plane are freed and their buffers
-        // reused by the next plane's reads, so the peak stays one plane above
-        // the weights.
+        // its per-expert sources before the next plane is read (#4161). On
+        // CUDA the drain does that itself, for the reasons given in
+        // `switch_layers_materialize.rs` (#4211). This family evaluates its
+        // stacks on every other backend too.
         if config.n_routed_experts.unwrap_or(0) > 0 {
-            let mut stacked_any = false;
+            let weights = &mut weights;
             for layer in 0..config.num_hidden_layers {
                 let mixer = format!("backbone.layers.{layer}.mixer");
                 let experts = format!("{mixer}.experts");
@@ -2953,19 +2971,17 @@ impl NemotronHModel {
                         continue;
                     }
                     let stacked_prefix = format!("{mixer}.switch_mlp.{fc}");
-                    drain_numbered_expert_planes(&mut weights, &experts, proj, &stacked_prefix)?;
-                    let leaf_prefix = format!("{stacked_prefix}.");
-                    for (key, plane) in weights.iter() {
-                        if key.starts_with(&leaf_prefix) {
-                            mlxcel_core::try_eval(plane)
-                                .map_err(|e| format!("stacking {key}: {e}"))?;
-                        }
-                    }
-                    stacked_any = true;
+                    drain_expert_bank(
+                        weights,
+                        &experts,
+                        proj,
+                        &stacked_prefix,
+                        materialized,
+                        config.n_routed_experts,
+                    )?;
+                    *materialized = true;
+                    eval_stacked_planes(weights, &stacked_prefix)?;
                 }
-            }
-            if stacked_any {
-                mlxcel_core::clear_memory_cache();
             }
         }
 

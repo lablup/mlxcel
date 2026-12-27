@@ -5440,6 +5440,11 @@ void clear_memory_cache() {
     mlx::core::clear_cache();
 }
 
+// Like try_async_eval, the Result declaration makes cxx catch MLX errors.
+void try_clear_memory_cache() {
+    clear_memory_cache();
+}
+
 void async_eval(const MlxArray& arr) {
     mlx::core::async_eval(const_cast<array&>(arr.inner));
 }
