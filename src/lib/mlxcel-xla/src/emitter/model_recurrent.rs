@@ -16,10 +16,9 @@
 //! issues #3338 and #3348).
 //!
 //! A child of `model`, so it reuses the private weight-argument and layer
-//! plumbing. The state ABI is the one [`Config::state_tensors`] lists: every
-//! state tensor stacks one row per recurrent layer (`[L_ssm, ...]`, per
-//! sequence), so a graph slices the row of each layer before the layer and
-//! writes the advanced row back after it.
+//! plumbing. The state ABI is the one [`Config::state_tensors`] lists. Each tensor
+//! stacks one row per layer that uses it, which need not be every recurrent
+//! layer. Slice the rows before the layer loop and write them back in ABI order.
 //!
 //! - Prefill takes the state tensors as inputs after `real_len` and returns them
 //!   after the logits (and after the KV caches, which an attention-free model
@@ -34,29 +33,46 @@
 
 use super::rwkv7;
 use super::*;
+use crate::emitter::StateTensorSpec;
 
-/// The per-layer lead dims of the two threaded state tensors: each spec's dims
-/// with the leading recurrent-layer axis removed. Mamba2 is `[H,P,N]` / `[K-1,C]`,
-/// Mamba1 `[D,N]` / `[K-1,D]`, RecurrentGemma's RG-LRU `[lru_width,1]` /
-/// `[K-1,lru_width]`, and a delta layer `[Hv,Dk,Dv]` / `[K-1,Cd]`.
-fn lead_dims(specs: &[crate::emitter::StateTensorSpec]) -> (Vec<usize>, Vec<usize>) {
-    (specs[0].dims[1..].to_vec(), specs[1].dims[1..].to_vec())
-}
-
-/// One layer's row `start` of a stacked state tensor `[L, ...lead]`, keeping the
-/// leading layer axis (`[1, ...lead]`).
-fn slice_row(b: &mut Builder, all: &Val, start: usize, lead: &[usize]) -> Val {
-    let mut ranges = vec![(start, start + 1)];
-    ranges.extend(lead.iter().map(|&d| (0, d)));
+/// Slice one layer, retaining a singleton layer axis until both mixer inputs
+/// have been sliced (the order of ops in existing graphs).
+fn slice_row(b: &mut Builder, all: &Val, row: usize, axis: usize) -> Val {
+    let mut ranges: Vec<_> = all.ty.shape.iter().map(|&d| (0, d)).collect();
+    ranges[axis] = (row, row + 1);
     b.slice(all, &ranges)
 }
 
-/// One layer's row `start` of a per-slot state tensor `[B, L, ...lead]`
-/// (`[B, 1, ...lead]`).
-fn slice_row_rows(b: &mut Builder, all: &Val, start: usize, bsz: usize, lead: &[usize]) -> Val {
-    let mut ranges = vec![(0, bsz), (start, start + 1)];
-    ranges.extend(lead.iter().map(|&d| (0, d)));
-    b.slice(all, &ranges)
+/// Prefill drops the layer axis. Single decode reuses it for a batch of one;
+/// ragged decode already has a separate batch axis.
+fn mixer_row(b: &mut Builder, row: Val, axis: usize, prefill: bool) -> Val {
+    if prefill || axis == 1 {
+        let mut shape = row.ty.shape.clone();
+        shape.remove(axis);
+        b.reshape(&row, shape)
+    } else {
+        row
+    }
+}
+
+fn stacked_row(b: &mut Builder, all: &Val, row: &Val, axis: usize) -> Val {
+    let mut shape = all.ty.shape.clone();
+    shape[axis] = 1;
+    b.reshape(row, shape)
+}
+
+fn write_row(b: &mut Builder, all: &mut Val, row: &Val, axis: usize, index: &Val, zero: &Val) {
+    let mut starts = vec![zero; all.ty.shape.len()];
+    starts[axis] = index;
+    *all = b.dynamic_update_slice(all, row, &starts);
+}
+
+/// A named stack outside the typed mixer's state/conv pair. Its layer count
+/// and row shape come from its own spec, not from the mixer.
+pub(super) struct ExtraState {
+    slot: usize,
+    pub(super) name: &'static str,
+    pub(super) rows: Vec<Val>,
 }
 
 /// One recurrent layer's carried state: an SSM mixer (Mamba2/Mamba1/PLaMo 2),
@@ -78,6 +94,9 @@ pub(super) struct RecurrentLayers {
     /// delta layer); single-sequence decode adds a batch of one.
     /// Empty for an RWKV7 config, whose layers live in `rwkv7`.
     layers: Vec<MixerLayerState>,
+    /// ABI slots of the typed mixer state and conv tail, when present.
+    mixer_slots: Option<(usize, usize)>,
+    pub(super) extra: Vec<ExtraState>,
     /// The RWKV7 flavor of the same ABI (issue #3355): a WKV7 matrix state and
     /// the two token-shift vectors per layer, plus the layer-threaded value
     /// residual. `None` for every other config.
@@ -96,6 +115,8 @@ impl RecurrentLayers {
     pub(super) fn none() -> Self {
         Self {
             layers: Vec::new(),
+            mixer_slots: None,
+            extra: Vec::new(),
             rwkv7: None,
             real_len: None,
         }
@@ -110,256 +131,158 @@ impl RecurrentLayers {
         tensors: &[Val],
         real_len: Option<Val>,
     ) -> Self {
-        if c.rwkv7.is_some() && !tensors.is_empty() {
-            let prefill = real_len.is_some();
-            return Self {
-                layers: Vec::new(),
-                rwkv7: Some(rwkv7::Rwkv7State::split(b, c, tensors, prefill)),
-                real_len,
-            };
-        }
-        let specs = c.state_tensors();
-        if tensors.is_empty() || specs.is_empty() {
+        Self::split_named(b, c, &c.state_tensors(), tensors, None, real_len)
+    }
+
+    /// Split per-slot state tensors `[B, L, ...]` for ragged decode.
+    pub(super) fn split_rows(b: &mut Builder, c: &Config, tensors: &[Val], bsz: usize) -> Self {
+        Self::split_named(b, c, &c.state_tensors(), tensors, Some(bsz), None)
+    }
+
+    fn split_named(
+        b: &mut Builder,
+        c: &Config,
+        specs: &[StateTensorSpec],
+        tensors: &[Val],
+        bsz: Option<usize>,
+        real_len: Option<Val>,
+    ) -> Self {
+        if tensors.is_empty() {
             return Self::none();
+        }
+        assert_eq!(tensors.len(), specs.len(), "one input per state spec");
+        let axis = usize::from(bsz.is_some());
+        for (spec, tensor) in specs.iter().zip(tensors) {
+            assert_eq!(&tensor.ty.shape[..axis], bsz.as_slice(), "{}", spec.name);
+            assert_eq!(
+                &tensor.ty.shape[axis..],
+                spec.dims.as_slice(),
+                "{}",
+                spec.name
+            );
+        }
+        let prefill = real_len.is_some();
+        if c.rwkv7.is_some() {
+            let state = match bsz {
+                Some(n) => rwkv7::Rwkv7State::split_rows(b, c, tensors, n),
+                None => rwkv7::Rwkv7State::split(b, c, tensors, prefill),
+            };
+            return Self {
+                rwkv7: Some(state),
+                real_len,
+                ..Self::none()
+            };
         }
         if c.short_conv.is_some() {
             return Self {
-                layers: split_conv_tails(b, c, tensors, None, real_len.is_some()),
-                rwkv7: None,
+                layers: split_conv_tails(b, c, tensors, bsz, prefill),
                 real_len,
+                ..Self::none()
             };
         }
-        // A Qwen3-Next / Qwen3.5 hybrid threads delta state (issue #3353); so
-        // does Kimi-Linear KDA (issue #3354). Both carry `[Hv,Dk,Dv]` plus a
-        // `[K-1,conv_dim]` short-conv tail, and `state_dims`/`conv_state_dims`
-        // size them for either gate.
-        if let Some(delta) = &c.delta {
-            let [s_all, conv_all] = tensors else {
-                panic!("a delta config threads exactly two state tensors");
-            };
-            let state = delta.state_dims();
-            let conv = delta.conv_state_dims();
-            let unbatched = real_len.is_some();
-            let layers = (0..c.recurrent_layer_count())
-                .map(|s| {
-                    let sv = b.slice(
-                        s_all,
-                        &[(s, s + 1), (0, state[0]), (0, state[1]), (0, state[2])],
-                    );
-                    let cv = b.slice(conv_all, &[(s, s + 1), (0, conv[0]), (0, conv[1])]);
-                    MixerLayerState::Delta(delta_model::DeltaLayerState {
-                        s: if unbatched {
-                            b.reshape(&sv, state.clone())
-                        } else {
-                            sv
-                        },
-                        conv: if unbatched {
-                            b.reshape(&cv, conv.clone())
-                        } else {
-                            cv
-                        },
-                    })
-                })
-                .collect();
-            return Self {
-                layers,
-                rwkv7: None,
-                real_len,
-            };
-        }
-        let [h_all, conv_all] = tensors else {
-            panic!("a recurrent config threads exactly two state tensors");
+        let slot = |name: &str| {
+            specs
+                .iter()
+                .position(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("missing mixer state {name}"))
         };
-        let (h_dims, conv_dims) = lead_dims(&specs);
-        let unbatched = real_len.is_some();
-        let layers = (0..c.recurrent_layer_count())
-            .map(|s| {
-                let h = slice_row(b, h_all, s, &h_dims);
-                let conv = slice_row(b, conv_all, s, &conv_dims);
-                let state = if unbatched {
-                    SsmLayerState {
-                        h: b.reshape(&h, h_dims.clone()),
-                        conv: b.reshape(&conv, conv_dims.clone()),
-                    }
+        let (state, conv) = if c.delta.is_some() {
+            (slot("delta_s"), slot("delta_conv"))
+        } else if c.rglru.is_some() {
+            (slot("rglru_h"), slot("rglru_conv"))
+        } else {
+            (slot("ssm_h"), slot("ssm_conv"))
+        };
+        let count = c.recurrent_layer_count();
+        assert_eq!(specs[state].dims[0], count);
+        assert_eq!(specs[conv].dims[0], count);
+        let layers = (0..count)
+            .map(|i| {
+                let h = slice_row(b, &tensors[state], i, axis);
+                let tail = slice_row(b, &tensors[conv], i, axis);
+                let h = mixer_row(b, h, axis, prefill);
+                let conv = mixer_row(b, tail, axis, prefill);
+                if c.delta.is_some() {
+                    MixerLayerState::Delta(DeltaLayerState { s: h, conv })
                 } else {
-                    SsmLayerState { h, conv }
-                };
-                MixerLayerState::Ssm(state)
+                    MixerLayerState::Ssm(SsmLayerState { h, conv })
+                }
             })
             .collect();
+        let mut extra = Vec::new();
+        for (slot, spec) in specs.iter().enumerate() {
+            if slot == state || slot == conv {
+                continue;
+            }
+            let rows = (0..spec.dims[0])
+                .map(|i| {
+                    let row = slice_row(b, &tensors[slot], i, axis);
+                    mixer_row(b, row, axis, prefill)
+                })
+                .collect();
+            extra.push(ExtraState {
+                slot,
+                name: spec.name,
+                rows,
+            });
+        }
         Self {
             layers,
+            mixer_slots: Some((state, conv)),
+            extra,
             rwkv7: None,
             real_len,
         }
     }
 
-    /// Split per-slot state tensors (`[B, L, ...]`, the ragged decode inputs, in
-    /// [`Config::state_tensors`] order) into per-layer `[B, ...]` states for the
-    /// batched mixer step.
-    pub(super) fn split_rows(b: &mut Builder, c: &Config, tensors: &[Val], bsz: usize) -> Self {
-        if c.rwkv7.is_some() && !tensors.is_empty() {
-            return Self {
-                layers: Vec::new(),
-                rwkv7: Some(rwkv7::Rwkv7State::split_rows(b, c, tensors, bsz)),
-                real_len: None,
-            };
-        }
-        let specs = c.state_tensors();
-        if tensors.is_empty() || specs.is_empty() {
-            return Self::none();
-        }
-        if c.short_conv.is_some() {
-            return Self {
-                layers: split_conv_tails(b, c, tensors, Some(bsz), false),
-                rwkv7: None,
-                real_len: None,
-            };
-        }
-        if let Some(delta) = &c.delta {
-            let [s_all, conv_all] = tensors else {
-                panic!("a delta config threads exactly two state tensors");
-            };
-            let state = delta.state_dims();
-            let conv = delta.conv_state_dims();
-            let layers = (0..c.recurrent_layer_count())
-                .map(|s| {
-                    let sv = b.slice(
-                        s_all,
-                        &[
-                            (0, bsz),
-                            (s, s + 1),
-                            (0, state[0]),
-                            (0, state[1]),
-                            (0, state[2]),
-                        ],
-                    );
-                    let cv = b.slice(
-                        conv_all,
-                        &[(0, bsz), (s, s + 1), (0, conv[0]), (0, conv[1])],
-                    );
-                    let mut s_shape = vec![bsz];
-                    s_shape.extend(&state);
-                    let mut conv_shape = vec![bsz];
-                    conv_shape.extend(&conv);
-                    MixerLayerState::Delta(delta_model::DeltaLayerState {
-                        s: b.reshape(&sv, s_shape),
-                        conv: b.reshape(&cv, conv_shape),
-                    })
-                })
-                .collect();
-            return Self {
-                layers,
-                rwkv7: None,
-                real_len: None,
-            };
-        }
-        let [h_all, conv_all] = tensors else {
-            panic!("a recurrent config threads exactly two state tensors");
-        };
-        let (h_dims, conv_dims) = lead_dims(&specs);
-        let with_batch = |dims: &[usize]| {
-            let mut shape = vec![bsz];
-            shape.extend(dims);
-            shape
-        };
-        let layers = (0..c.recurrent_layer_count())
-            .map(|s| {
-                let h = slice_row_rows(b, h_all, s, bsz, &h_dims);
-                let conv = slice_row_rows(b, conv_all, s, bsz, &conv_dims);
-                MixerLayerState::Ssm(SsmLayerState {
-                    h: b.reshape(&h, with_batch(&h_dims)),
-                    conv: b.reshape(&conv, with_batch(&conv_dims)),
-                })
-            })
-            .collect();
-        Self {
-            layers,
-            rwkv7: None,
-            real_len: None,
-        }
-    }
-
-    /// Write every advanced `[B, ...]` layer state back into its row of the
-    /// per-slot tensors `base` (`[B, L, ...]`), in [`Config::state_tensors`]
-    /// order.
+    /// Write the advanced rows back along the layer axis after the batch axis.
     pub(super) fn join_rows(&self, b: &mut Builder, base: &[Val]) -> Vec<Val> {
         if let Some(state) = &self.rwkv7 {
             return state.join_rows(b, base);
         }
-        if let [conv_all] = base {
-            return vec![join_conv_tails(b, &self.layers, conv_all, 1)];
-        }
-        let [state_all, conv_all] = base else {
-            return Vec::new();
-        };
-        let mut state_all = state_all.clone();
-        let mut conv_all = conv_all.clone();
-        let zero = b.const_i32(0);
-        for (s, layer) in self.layers.iter().enumerate() {
-            let row = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
-            let (state, conv) = match layer {
-                MixerLayerState::Ssm(st) => (&st.h, &st.conv),
-                MixerLayerState::Delta(st) => (&st.s, &st.conv),
-                MixerLayerState::Conv(_) => unreachable!("a short-conv config threads one tensor"),
-            };
-            let mut state_shape = vec![state_all.ty.shape[0], 1];
-            state_shape.extend(&state_all.ty.shape[2..]);
-            let mut conv_shape = vec![conv_all.ty.shape[0], 1];
-            conv_shape.extend(&conv_all.ty.shape[2..]);
-            let state_row = b.reshape(state, state_shape);
-            let conv_row = b.reshape(conv, conv_shape);
-            let mut state_starts = vec![zero.clone(); state_all.ty.shape.len()];
-            state_starts[1] = row.clone();
-            let state_starts = state_starts.iter().collect::<Vec<_>>();
-            state_all = b.dynamic_update_slice(&state_all, &state_row, &state_starts);
-            let mut conv_starts = vec![zero.clone(); conv_all.ty.shape.len()];
-            conv_starts[1] = row;
-            let conv_starts = conv_starts.iter().collect::<Vec<_>>();
-            conv_all = b.dynamic_update_slice(&conv_all, &conv_row, &conv_starts);
-        }
-        vec![state_all, conv_all]
+        self.join_named(b, base, 1)
     }
 
-    /// Write every advanced layer state back into the stacked tensors `base`
-    /// (the graph inputs or the loaded globals), in [`Config::state_tensors`]
-    /// order.
+    /// Write the advanced rows back in [`Config::state_tensors`] order.
     pub(super) fn join(&self, b: &mut Builder, base: &[Val]) -> Vec<Val> {
         if let Some(state) = &self.rwkv7 {
             return state.join(b, base);
         }
-        if let [conv_all] = base {
-            return vec![join_conv_tails(b, &self.layers, conv_all, 0)];
-        }
-        let [state_all, conv_all] = base else {
-            return Vec::new();
+        self.join_named(b, base, 0)
+    }
+
+    fn join_named(&self, b: &mut Builder, base: &[Val], axis: usize) -> Vec<Val> {
+        let Some((state, conv)) = self.mixer_slots else {
+            return match base {
+                [] => Vec::new(),
+                [all] => vec![join_conv_tails(b, &self.layers, all, axis)],
+                _ => unreachable!("missing state layout"),
+            };
         };
-        let mut state_all = state_all.clone();
-        let mut conv_all = conv_all.clone();
+        let mut out = base.to_vec();
         let zero = b.const_i32(0);
-        for (s, layer) in self.layers.iter().enumerate() {
-            let row = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
-            let (state, conv) = match layer {
+        for (i, layer) in self.layers.iter().enumerate() {
+            let index = b.const_i32(i32::try_from(i).expect("recurrent layer index fits i32"));
+            let (h, tail) = match layer {
                 MixerLayerState::Ssm(st) => (&st.h, &st.conv),
                 MixerLayerState::Delta(st) => (&st.s, &st.conv),
                 MixerLayerState::Conv(_) => unreachable!("a short-conv config threads one tensor"),
             };
-            let mut state_shape = vec![1];
-            state_shape.extend(&state_all.ty.shape[1..]);
-            let mut conv_shape = vec![1];
-            conv_shape.extend(&conv_all.ty.shape[1..]);
-            let state_row = b.reshape(state, state_shape);
-            let conv_row = b.reshape(conv, conv_shape);
-            let mut state_starts = vec![zero.clone(); state_all.ty.shape.len()];
-            state_starts[0] = row.clone();
-            let state_starts = state_starts.iter().collect::<Vec<_>>();
-            state_all = b.dynamic_update_slice(&state_all, &state_row, &state_starts);
-            let mut conv_starts = vec![zero.clone(); conv_all.ty.shape.len()];
-            conv_starts[0] = row;
-            let conv_starts = conv_starts.iter().collect::<Vec<_>>();
-            conv_all = b.dynamic_update_slice(&conv_all, &conv_row, &conv_starts);
+            let h = stacked_row(b, &out[state], h, axis);
+            let tail = stacked_row(b, &out[conv], tail, axis);
+            write_row(b, &mut out[state], &h, axis, &index, &zero);
+            write_row(b, &mut out[conv], &tail, axis, &index, &zero);
         }
-        vec![state_all, conv_all]
+        for stack in &self.extra {
+            let all = &mut out[stack.slot];
+            assert_eq!(all.ty.shape[axis], stack.rows.len(), "{}", stack.name);
+            for (i, row) in stack.rows.iter().enumerate() {
+                let index = b.const_i32(i32::try_from(i).expect("state row index fits i32"));
+                let value = stacked_row(b, all, row, axis);
+                write_row(b, all, &value, axis, &index, &zero);
+            }
+        }
+        out
     }
 
     /// The delta-rule state row of recurrent layer ordinal `s` (Qwen3
@@ -401,10 +324,7 @@ fn split_conv_tails(
         .state_dims();
     (0..c.recurrent_layer_count())
         .map(|s| {
-            let row = match bsz {
-                Some(bsz) => slice_row_rows(b, all, s, bsz, &lead),
-                None => slice_row(b, all, s, &lead),
-            };
+            let row = slice_row(b, all, s, usize::from(bsz.is_some()));
             let mut shape = match (bsz, unbatched) {
                 (Some(bsz), _) => vec![bsz],
                 (None, true) => Vec::new(),
@@ -425,13 +345,9 @@ fn join_conv_tails(b: &mut Builder, layers: &[MixerLayerState], all: &Val, axis:
         let MixerLayerState::Conv(tail) = layer else {
             unreachable!("a short-conv config carries only conv tails");
         };
-        let mut shape = all.ty.shape.clone();
-        shape[axis] = 1;
-        let row = b.reshape(tail, shape);
-        let mut starts = vec![zero.clone(); all.ty.shape.len()];
-        starts[axis] = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
-        let starts = starts.iter().collect::<Vec<_>>();
-        all = b.dynamic_update_slice(&all, &row, &starts);
+        let row = stacked_row(b, &all, tail, axis);
+        let index = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
+        write_row(b, &mut all, &row, axis, &index, &zero);
     }
     all
 }
@@ -972,3 +888,7 @@ pub(super) fn decode_state_entries(c: &Config) -> (String, String) {
     );
     (globals, import)
 }
+
+#[cfg(test)]
+#[path = "model_recurrent_tests.rs"]
+mod tests;
