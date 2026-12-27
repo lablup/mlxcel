@@ -198,6 +198,13 @@ def _quantize_rows(
         codes: list[int] = []
         for start in range(0, cols, block):
             chunk = row[start : start + block]
+            if format_name == "mxfp4" and any(not math.isfinite(value) for value in chunk):
+                # Production's MX packer makes non-finite input observable to
+                # the MMA without relying on an implementation-defined FP4
+                # conversion: UE8M0 0xff (NaN), with all data nibbles zero.
+                scale_bytes.append(0xFF)
+                codes.extend(0 for _ in chunk)
+                continue
             amax = max(abs(value) for value in chunk)
             if format_name == "nvfp4":
                 scale_code = encode_e4m3(min(amax / (6.0 * tensor_scale), 448.0))

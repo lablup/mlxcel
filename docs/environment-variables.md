@@ -1028,12 +1028,12 @@ Set `MLXCEL_FP4_MODE` before starting the process. Rust caches the setting at th
 
 | Global setting | Effect on the existing CUDA paths |
 |---|---|
-| Unset or `auto` | Keep each path's existing switch and default. The static Gemma 4 MLP on SM10x remains enabled when eligible. Dynamic dense prefill and decode and the SM12x routed path remain opt-in. |
+| Unset or `auto` | Keep each path's existing switch and default. The static Gemma 4 MLP on SM10x remains enabled when eligible. Dynamic dense prefill and decode, dense MXFP4, and the SM12x routed path remain opt-in. |
 | `w4a16` | Disable W4A4 even when a legacy switch enables it. Retain the original weight format and higher precision activations. |
 | `w4a4` | Request FP4 activations even when legacy switches are off. The kernel, device, projection layout and required scales must still be usable. This can change generated tokens, especially on weight-only exports. |
 | Empty or unrecognized | Disable W4A4. Values accept ASCII case variations and surrounding spaces, tabs, CR, LF and form feeds. |
 
-With `auto`, `MLXCEL_NVFP4_W4A4_PREFILL` and `MLXCEL_NVFP4_W4A4_DECODE` control the SM10x dynamic paths independently. `MLXCEL_NVFP4_W4A4_MLP` controls the static MLP and `MLXCEL_FUSED_MOE_NVFP4` controls routed experts. Their individual entries describe behavior without a global override. Shape thresholds and build requirements still apply. The global option does not add an MXFP4 activation kernel. Weight-only MXFP4 experts continue to use their original path.
+With `auto`, `MLXCEL_NVFP4_W4A4_PREFILL` and `MLXCEL_NVFP4_W4A4_DECODE` control the SM10x dynamic paths independently. `MLXCEL_NVFP4_W4A4_MLP` controls the static MLP and `MLXCEL_FUSED_MOE_NVFP4` controls routed experts. Their individual entries describe behavior without a global override. Shape thresholds and build requirements still apply. Dense MXFP4 W4A4 requires the explicit global `w4a4` value; this issue intentionally makes no automatic-default change. Weight-only MXFP4 experts continue to use their original path.
 
 For example, to revert a serving deployment to higher precision activations, restart it with `MLXCEL_FP4_MODE=w4a16`. See the [FP4 consumer inventory](fp4-execution.md) for the current boundaries.
 

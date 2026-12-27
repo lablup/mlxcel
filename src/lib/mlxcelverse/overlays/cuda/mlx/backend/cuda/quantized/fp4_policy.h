@@ -53,4 +53,11 @@ inline bool dense_w4a4(const char* legacy_name) {
   return mode ? enabled(mode, legacy) : legacy;
 }
 
+// Formats without a legacy rollout switch use only the explicit global mode.
+// In particular, `auto` must not silently opt MXFP4 into W4A4.
+inline bool dense_w4a4_forced() {
+  const char* mode = std::getenv("MLXCEL_FP4_MODE");
+  return mode && enabled(mode, false);
+}
+
 } // namespace mlx::core::fp4_policy

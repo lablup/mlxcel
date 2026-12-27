@@ -39,6 +39,7 @@
 #include "mlx/backend/cuda/quantized/fp4_policy.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/fp4_trace.h"
+#include "mlx/backend/cuda/quantized/mxfp4_dense.h"
 #include "mlx/backend/cuda/quantized/nvfp4_dense.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
@@ -70,7 +71,8 @@ namespace mlx::core {
 // and linked entry points are separate so a reduced build and a missing
 // optional symbol have distinct fallback reasons.
 MLX_API uint64_t mlxcel_fp4_compiled_target_mask() {
-  uint64_t mask = mlxcel_nvfp4_dense_compiled_target_mask();
+  uint64_t mask = mlxcel_nvfp4_dense_compiled_target_mask() |
+      mlxcel_mxfp4_dense_compiled_target_mask();
   if (mlxcel_moe_sm12x_compiled()) {
     mask |= cu::fp4_compiled_target_mask() &
         (cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
@@ -112,7 +114,7 @@ bool fp_qmv_tc_rows(
 
 namespace {
 
-// [mlxcel] A weight's NVFP4 block scales in cuBLASLt's tiled layout, swizzled
+// [mlxcel] A weight's FP4 block scales in CUTLASS/cuBLASLt's tiled layout, swizzled
 // on first use and kept for the life of the process. The W4A4 paths below
 // otherwise re-swizzle every weight's scales on every call (5 us per Gemma 4
 // 31B MLP projection, about as long as an activation quantization). The
@@ -121,7 +123,8 @@ namespace {
 array cached_tiled_weight_scales(
     const array& scales,
     cu::CommandEncoder& encoder,
-    const Stream& s) {
+    const Stream& s,
+    cu::Fp4KernelVariant variant) {
   struct Key {
     int device;
     const void* buffer;
@@ -147,7 +150,7 @@ array cached_tiled_weight_scales(
   const Key key{
       encoder.device().cuda_device(),
       scales.buffer().ptr(),
-      cu::Fp4KernelVariant::NvDense};
+      variant};
   {
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);
@@ -413,6 +416,57 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         fallback ? fp4_trace::w4a16_reason() : nullptr);
   };
 
+  // MXFP4 owns group-32 UE8M0 scales on both operands. Unlike NVFP4 there is
+  // no global multiplier and no ModelOpt input_scale: the MX-specific rowwise
+  // packer computes one power-of-two scale per 32 activation values, then
+  // this path feeds both untouched checkpoint bytes and dynamic
+  // activations to CUTLASS's native MX block-scaled MMA. `auto` deliberately
+  // declines this path until the epic's final policy issue changes defaults.
+  {
+    static const bool w4a4 = fp4_policy::dense_w4a4_forced();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4 && mode_ == QuantizationMode::Mxfp4 && inputs.size() == 3 &&
+        transpose_ && w.ndim() == 2 && group_size_ == 32 && bits_ == 4 &&
+        rows >= 1 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && x.flags().row_contiguous &&
+        K % 128 == 0 && N % 128 == 0 &&
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::MxDense, encoder.device())) {
+      array x_q(
+          cu::malloc_async(x.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(rows * (K / group_size_), encoder),
+          {static_cast<int>(rows), K / group_size_},
+          uint8);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      mlxcel_mxfp4_quantize(x, x_q, scales_x, encoder);
+      array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::MxDense);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      if (mlxcel_mxfp4_dense_gemm(
+              x_q,
+              scales_x_tiled,
+              w,
+              scales_w_tiled,
+              out,
+              static_cast<int>(rows),
+              N,
+              K,
+              encoder)) {
+        trace_fp4(
+            fp4_trace::kDenseMxW4a4Cutlass,
+            "mxfp4_cutlass_block_scaled_gemm",
+            "w4a4",
+            false);
+        return;
+      }
+    }
+  }
+
   // [mlxcel] 2 to 32 NVFP4 rows on a compatible exact Blackwell image (speculative
   // verify blocks, batched decode): the multi-row tensor-core kernel reads the
   // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
@@ -453,7 +507,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(beta);
       mlxcel_nvfp4_act_prep(
           x, x_q, scales_x, alpha, beta, group_size_, encoder);
-      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::NvDense);
       out.set_data(cu::malloc_async(out.nbytes(), encoder));
       const auto backend = mlxcel_nvfp4_w4a4_gemm(
               x_q,
@@ -545,7 +600,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(scales_x_tiled);
       mlxcel_nvfp4_quant_dynamic(
           x2, amax, x_q, scales_x_tiled, encoder);
-      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::NvDense);
 
       array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
       array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
@@ -1317,8 +1373,10 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
     auto [xq, sx] = quantized(K, false);
     mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
     array gu = alloc({rows, N2}, x.dtype());
-    array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
-    array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
+    array sgu = cached_tiled_weight_scales(
+        inputs[2], encoder, s, cu::Fp4KernelVariant::NvGatedMlp);
+    array sd = cached_tiled_weight_scales(
+        inputs[4], encoder, s, cu::Fp4KernelVariant::NvGatedMlp);
     const bool pad_down = mlxcel_nvfp4_w4a4_wants_pad32(
         rows, M, N, out.dtype(), wd, sd, inputs[8], encoder);
     auto [hq, sh] = quantized(N, pad_down);

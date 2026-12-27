@@ -16,12 +16,13 @@ use std::cell::Cell;
 
 use super::fp4_capability::{
     Fp4ActivationScheme, Fp4BuildCapabilities, Fp4DType, Fp4DeviceCapabilities, Fp4DispatchRequest,
-    Fp4Format, Fp4KernelVariant, Fp4Layout, Fp4Operation, Fp4UnavailableReason, NV_DENSE_SM100A,
-    NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SM110_CUBLAS, NV_DENSE_SM120_CUBLAS,
-    NV_DENSE_SM121_CUBLAS, NV_DENSE_SYMBOL, NV_GATED_SM100A, NV_GATED_SM100F, NV_GATED_SM103A,
-    NV_GATED_SM110_CUBLAS, NV_GATED_SM120_CUBLAS, NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL,
-    NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL, current_summary,
-    current_variant_available, resolve,
+    Fp4Format, Fp4KernelVariant, Fp4Layout, Fp4Operation, Fp4UnavailableReason, MX_DENSE_SM100,
+    MX_DENSE_SM103, MX_DENSE_SM110, MX_DENSE_SM120, MX_DENSE_SM121, MX_DENSE_SYMBOL,
+    NV_DENSE_SM100A, NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SM110_CUBLAS,
+    NV_DENSE_SM120_CUBLAS, NV_DENSE_SM121_CUBLAS, NV_DENSE_SYMBOL, NV_GATED_SM100A,
+    NV_GATED_SM100F, NV_GATED_SM103A, NV_GATED_SM110_CUBLAS, NV_GATED_SM120_CUBLAS,
+    NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL, NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL,
+    current_summary, current_variant_available, resolve,
 };
 
 const ALL_TARGETS: u64 = NV_DENSE_SM100A
@@ -37,8 +38,13 @@ const ALL_TARGETS: u64 = NV_DENSE_SM100A
     | NV_GATED_SM120_CUBLAS
     | NV_GATED_SM121_CUBLAS
     | NV_GROUPED_SM120
-    | NV_GROUPED_SM121;
-const ALL_SYMBOLS: u64 = NV_DENSE_SYMBOL | NV_GATED_SYMBOL | NV_GROUPED_SYMBOL;
+    | NV_GROUPED_SM121
+    | MX_DENSE_SM100
+    | MX_DENSE_SM103
+    | MX_DENSE_SM110
+    | MX_DENSE_SM120
+    | MX_DENSE_SM121;
+const ALL_SYMBOLS: u64 = NV_DENSE_SYMBOL | NV_GATED_SYMBOL | NV_GROUPED_SYMBOL | MX_DENSE_SYMBOL;
 
 fn build() -> Fp4BuildCapabilities {
     Fp4BuildCapabilities {
@@ -99,6 +105,21 @@ fn grouped() -> Fp4DispatchRequest {
     }
 }
 
+fn mx_dense() -> Fp4DispatchRequest {
+    Fp4DispatchRequest {
+        format: Fp4Format::MxFp4,
+        activation: Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4),
+        operation: Fp4Operation::Dense,
+        dtype: Fp4DType::Bfloat16,
+        layout: Fp4Layout::RowMajorTransposedWeight,
+        rows: 33,
+        output_features: 512,
+        reduction_features: 256,
+        workspace_available: true,
+        capture_required: true,
+    }
+}
+
 #[test]
 fn exact_registered_targets_choose_only_their_kernel_family() {
     assert_eq!(
@@ -151,6 +172,74 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
             Fp4KernelVariant::NvDenseSm100Cutlass
         );
     }
+}
+
+#[test]
+fn mxfp4_dense_resolves_only_exact_native_cutlass_images() {
+    for cc in [(10, 0), (10, 3), (11, 0), (12, 0), (12, 1)] {
+        let capability = resolve(mx_dense(), build(), device(0, cc)).expect("MXFP4 target");
+        assert_eq!(
+            capability.variant,
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+        );
+        assert_eq!(capability.format, Fp4Format::MxFp4);
+        assert_eq!(
+            capability.activation,
+            Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4)
+        );
+        assert_eq!(capability.alignment.output_features, 128);
+        assert_eq!(capability.alignment.reduction_features, 128);
+    }
+    for cc in [(9, 0), (10, 1), (11, 1), (12, 2), (13, 0)] {
+        assert_eq!(
+            resolve(mx_dense(), build(), device(0, cc)),
+            Err(Fp4UnavailableReason::UnsupportedDevice),
+            "{cc:?}"
+        );
+    }
+}
+
+#[test]
+fn mxfp4_dense_requires_group_compatible_shapes_and_its_own_symbol() {
+    let exact = Fp4BuildCapabilities {
+        compiled_targets: MX_DENSE_SM121,
+        kernel_symbols: MX_DENSE_SYMBOL,
+    };
+    assert!(resolve(mx_dense(), exact, device(0, (12, 1))).is_ok());
+
+    for reduction_features in [31, 32, 33, 63, 64, 65] {
+        let mut partial = mx_dense();
+        partial.reduction_features = reduction_features;
+        assert_eq!(
+            resolve(partial, exact, device(0, (12, 1))),
+            Err(Fp4UnavailableReason::Misaligned),
+            "K={reduction_features} must decline before launch"
+        );
+    }
+
+    let mut bad_k = mx_dense();
+    bad_k.reduction_features = 384 + 32;
+    assert_eq!(
+        resolve(bad_k, exact, device(0, (12, 1))),
+        Err(Fp4UnavailableReason::Misaligned)
+    );
+    let mut bad_output = mx_dense();
+    bad_output.output_features = 192;
+    assert_eq!(
+        resolve(bad_output, exact, device(0, (12, 1))),
+        Err(Fp4UnavailableReason::Misaligned)
+    );
+    assert_eq!(
+        resolve(
+            mx_dense(),
+            Fp4BuildCapabilities {
+                compiled_targets: MX_DENSE_SM121,
+                kernel_symbols: 0,
+            },
+            device(0, (12, 1)),
+        ),
+        Err(Fp4UnavailableReason::MissingSymbol)
+    );
 }
 
 #[test]
@@ -280,7 +369,7 @@ fn format_layout_alignment_workspace_and_capture_are_declared() {
     mx.activation = Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4);
     assert_eq!(
         resolve(mx, build(), device(0, (12, 1))),
-        Err(Fp4UnavailableReason::UnsupportedFormat)
+        Err(Fp4UnavailableReason::UnsupportedOperation)
     );
     let mut misaligned = grouped();
     misaligned.output_features = 3585;
