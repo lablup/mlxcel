@@ -1145,7 +1145,15 @@ std::unordered_map<int, CommandEncoder>& get_command_encoders() {
     static auto* encoders = new std::unordered_map<int, CommandEncoder>();
     return *encoders;
   } else {
-    static thread_local std::unordered_map<int, CommandEncoder> encoders;
+    // [mlxcel #4555] `~CommandEncoder` commits at thread exit, and a commit can
+    // call `config::get`, which searches a thread_local list. Thread-locals are
+    // destroyed in reverse order of construction, so build this thread's list
+    // before the map. Call `config::get` itself: `use_cuda_graphs()` reaches it
+    // on only one thread per process.
+    static thread_local std::unordered_map<int, CommandEncoder> encoders = [] {
+      config::get("MLX_USE_CUDA_GRAPHS", true);
+      return std::unordered_map<int, CommandEncoder>();
+    }();
     return encoders;
   }
 }
