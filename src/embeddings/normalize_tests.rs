@@ -112,6 +112,17 @@ fn a_p_norm_above_two_uses_that_p() {
 }
 
 #[test]
+fn large_p_normalizes_each_row_without_overflow_or_underflow() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let rows = [vec![8.0, -4.0], vec![0.125, -0.0625], vec![0.0; 2]];
+    let out = normalized(&rows, EmbdNormalize::new(64).expect("in domain"));
+    assert_eq!(out.len(), 3);
+    assert_close(&out[0], &[1.0, -0.5], "large row");
+    assert_close(&out[1], &[1.0, -0.5], "small row");
+    assert_close(&out[2], &[0.0; 2], "zero row");
+}
+
+#[test]
 fn max_absolute_rescales_into_the_int16_range() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = normalized(&[SAMPLE.to_vec()], EmbdNormalize::MAX_ABS_INT16);
