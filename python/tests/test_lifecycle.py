@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -103,6 +104,56 @@ def test_managed_tcp_lifecycle(fake_binary: str) -> None:
     finally:
         server.close()
     assert server._proc is not None and server._proc.poll() is not None
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "socket_path", "expected_port"),
+    [
+        (None, 0, None, 43210),
+        (None, 0, "/tmp/ignored.sock", 43210),
+        ("localhost", 0, None, 43210),
+        ("localhost", None, None, 43210),
+        (None, 18080, None, 18080),
+    ],
+)
+def test_managed_tcp_port_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    host: str | None,
+    port: int | None,
+    socket_path: str | None,
+    expected_port: int,
+) -> None:
+    free_port = Mock(return_value=43210)
+    monkeypatch.setattr("mlxcel._server._free_tcp_port", free_port)
+    server = ManagedServer(
+        "fake/model", binary=sys.executable, host=host, port=port, socket_path=socket_path
+    )
+    expected_host = host or "127.0.0.1"
+    assert server.uds_path is None
+    assert server.port == expected_port
+    command = server._build_command()
+    assert command[command.index("--host") + 1] == expected_host
+    assert command[command.index("--port") + 1] == str(expected_port)
+    assert server._health_url == f"http://{expected_host}:{expected_port}/health"
+    assert server.base_url == f"http://{expected_host}:{expected_port}/v1"
+    if port == expected_port:
+        free_port.assert_not_called()
+    else:
+        free_port.assert_called_once_with()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="UDS not supported on Windows")
+def test_managed_uds_keeps_zero_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    free_port = Mock()
+    monkeypatch.setattr("mlxcel._server._free_tcp_port", free_port)
+    sock = "/tmp/mlxcel.sock"
+    server = ManagedServer("fake/model", binary=sys.executable, socket_path=sock)
+    assert server.uds_path == sock
+    assert server.port is None
+    command = server._build_command()
+    assert command[command.index("--host") + 1] == sock
+    assert command[command.index("--port") + 1] == "0"
+    free_port.assert_not_called()
 
 
 @pytest.mark.parametrize(
