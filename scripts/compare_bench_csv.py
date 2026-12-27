@@ -8,9 +8,8 @@ in the next. This tool holds all of them in one place:
 
   harness   a VLM row is never paired with a text row
   prompt    prompt_tokens must agree within a tolerance
-  commit    both sides must carry the same mlxcel_commit, unless the comparison
-            is against a reference runtime, where the runtime commit is the
-            thing being compared and only the dates have to be close
+  commit    both sides must carry the same mlxcel_commit unless explicitly allowed
+  reference compare dates instead of commits and reject different known hosts
   roster    non-generative checkpoints are excluded by an explicit list rather
             than by whoever wrote the join that day
 
@@ -179,7 +178,7 @@ def main():
     ap.add_argument(
         "--reference",
         action="store_true",
-        help="the two sides are different runtimes, so compare dates rather than commits",
+        help="compare runtimes on the same host, checking dates rather than commits",
     )
     ap.add_argument(
         "--allow-commit-change",
@@ -202,6 +201,22 @@ def main():
             file=sys.stderr,
         )
         return 2
+
+    if args.reference:
+        _, before_host = runtime_and_host(args.before)
+        _, after_host = runtime_and_host(args.after)
+        # bench_mlxlm.py uses the literal tag "unknown" when detection fails.
+        if (
+            before_host not in (None, "unknown")
+            and after_host not in (None, "unknown")
+            and before_host != after_host
+        ):
+            print(
+                f"error: --reference requires the same host, got {before_host} and {after_host}.\n"
+                f"  before: {args.before}\n  after:  {args.after}",
+                file=sys.stderr,
+            )
+            return 2
 
     alias = load_aliases()
     before = load_rows(args.before, alias)

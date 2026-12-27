@@ -21,30 +21,71 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "compare_bench_csv.py"
 
 
+def run_comparison(
+    before: str,
+    after: str,
+    *options: str,
+    before_date: str = "2026-09-09",
+    after_date: str = "2026-09-09",
+) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        for name, date in ((before, before_date), (after, after_date)):
+            (Path(temp_dir) / name).write_text(
+                f"model,decode_tok_s,prompt_tokens,date\nqwen3-0.6b,100,512,{date}\n",
+                encoding="utf-8",
+            )
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--before", before, "--after", after, *options],
+            cwd=temp_dir,
+            capture_output=True,
+            text=True,
+        )
+
+
+class ReferenceHostTests(unittest.TestCase):
+    def test_rejects_different_known_hosts_before_printing_a_summary(self) -> None:
+        result = run_comparison(
+            "pylm_m5max_vlm_2026-09-09.csv", "metal_m1ultra_vlm_2026-09-09.csv", "--reference"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("same host", result.stderr)
+        self.assertIn("m5max", result.stderr)
+        self.assertIn("m1ultra", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_accepts_different_runtimes_on_the_same_host_or_an_unknown_host(self) -> None:
+        for before, after in (
+            ("pylm_m5max_vlm_2026-09-09.csv", "metal_m5max_vlm_2026-09-09.csv"),
+            ("pylm_strixhalo-gfx1151_2026-09-09.csv", "rocm_strixhalo-gfx1151_2026-09-09.csv"),
+            ("before.csv", "cuda_gb10_2026-09-09.csv"),
+            ("metal_m5max_2026-09-09.csv", "after.csv"),
+            ("pylm_unknown_2026-09-09.csv", "metal_m5max_2026-09-09.csv"),
+        ):
+            with self.subTest(before=before, after=after):
+                result = run_comparison(before, after, "--reference")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("pairs 1 ", result.stdout)
+
+    def test_allows_cross_host_comparisons_without_reference(self) -> None:
+        result = run_comparison("metal_m5max_vlm_2026-09-09.csv", "metal_m1ultra_vlm_2026-09-09.csv")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pairs 1 ", result.stdout)
+
+    def test_reports_harness_mismatch_first(self) -> None:
+        result = run_comparison(
+            "pylm_m5max_vlm_2026-09-09.csv", "metal_m1ultra_2026-09-09.csv", "--reference"
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("vlm harness", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+
 class ReferenceDateTests(unittest.TestCase):
     def compare(self, before_date: str, after_date: str, *options: str) -> str:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            for name, date in (("before.csv", before_date), ("after.csv", after_date)):
-                (Path(temp_dir) / name).write_text(
-                    f"model,decode_tok_s,prompt_tokens,date\nqwen3-0.6b,100,512,{date}\n",
-                    encoding="utf-8",
-                )
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "--before",
-                    "before.csv",
-                    "--after",
-                    "after.csv",
-                    "--reference",
-                    *options,
-                ],
-                cwd=temp_dir,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+        result = run_comparison(
+            "before.csv", "after.csv", "--reference", *options, before_date=before_date, after_date=after_date
+        )
+        result.check_returncode()
         return result.stdout
 
     def test_accepts_one_day_across_month_and_year_boundaries(self) -> None:
