@@ -91,6 +91,19 @@ fn a_reference_without_logits_is_not_judged() {
 }
 
 #[test]
+fn malformed_candidates_are_not_judged() {
+    for reference in [
+        [(1, 18.99), (3, 19.0), (4, 17.9)],
+        [(1, 19.0), (3, 18.99), (4, 20.0)],
+        [(1, 19.0), (3, 18.99), (4, f32::NEG_INFINITY)],
+    ] {
+        assert_eq!(verdict(&logits(), 3, 1, &reference), Verdict::NotJudged);
+    }
+    let equal = [(1, 19.0), (3, 19.0)];
+    assert_eq!(verdict(&logits(), 3, 1, &equal), Verdict::NearTie);
+}
+
+#[test]
 fn any_nan_logit_needs_analysis() {
     let mut broken = logits();
     broken[0] = f32::NAN;
@@ -223,6 +236,24 @@ fn an_oracle_without_logits_still_loads() {
     assert_eq!(reference.candidates, [None]);
     let error = ReferenceStream::from_json(r#"{"prompt_ids": [], "ref_token_ids": [3]}"#);
     assert!(error.unwrap_err().contains("prompt_ids"));
+}
+
+#[test]
+fn malformed_candidates_in_json_only_invalidate_their_step() {
+    let text = r#"{
+        "prompt_ids": [2], "ref_token_ids": [1, 1, 1, 1, 1, 1],
+        "ref_top5_ids": [[1, 3], [1, 3, 4], [1, 3, 4], [1, 3], [1, 3, 4], [1, 3]],
+        "ref_top5_logits": [
+            [18.99, 19.0], [19.0, 18.99, 20.0], [19.0, 18.99],
+            [19.0, 18.99, 17.9], [19.0, 18.99, -1e100], [19.0, 19.0]
+        ]
+    }"#;
+    let reference = ReferenceStream::from_json(text).unwrap();
+    assert!(reference.candidates[..5].iter().all(Option::is_none));
+    assert_eq!(reference.candidates[5], Some(vec![(1, 19.0), (3, 19.0)]));
+    let reversed = text.replace("[19.0, 19.0]", "[19.0, 19.0000001]");
+    let reference = ReferenceStream::from_json(&reversed).unwrap();
+    assert!(reference.candidates[5].is_none());
 }
 
 #[test]
