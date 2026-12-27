@@ -1208,6 +1208,8 @@ mod raw_ffi {
         /// builds and missing optional entry points have different reasons.
         fn fp4_compiled_target_mask() -> u64;
         fn fp4_kernel_symbol_mask() -> u64;
+        fn fp4_trace_execution_mask() -> u64;
+        fn fp4_trace_reset_execution_mask();
 
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
         /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate

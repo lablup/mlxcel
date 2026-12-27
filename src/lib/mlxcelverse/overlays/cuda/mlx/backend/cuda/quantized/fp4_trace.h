@@ -108,6 +108,21 @@ inline const char* w4a16_reason() {
   return "auto_path_not_selected";
 }
 
+inline std::atomic<uint64_t>& execution_sites() {
+  static std::atomic<uint64_t> sites{0};
+  return sites;
+}
+
+// Test/diagnostic observation of the exact dispatch sites reached while
+// tracing is enabled. The disabled hot path still performs no atomic work.
+inline uint64_t execution_mask() {
+  return execution_sites().load(std::memory_order_relaxed);
+}
+
+inline void reset_execution_mask() {
+  execution_sites().store(0, std::memory_order_relaxed);
+}
+
 inline void execution_once(
     uint64_t site,
     const char* format,
@@ -128,8 +143,7 @@ inline void execution_once(
   if (std::string_view(format) == "mxfp4") {
     site <<= 32;
   }
-  static std::atomic<uint64_t> emitted{0};
-  if (emitted.fetch_or(site, std::memory_order_relaxed) & site) {
+  if (execution_sites().fetch_or(site, std::memory_order_relaxed) & site) {
     return;
   }
   std::fprintf(

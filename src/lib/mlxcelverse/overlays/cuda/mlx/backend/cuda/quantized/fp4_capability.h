@@ -38,6 +38,12 @@ constexpr uint64_t kFp4NvGroupedSm120 = uint64_t{1} << 4;
 constexpr uint64_t kFp4NvGroupedSm121 = uint64_t{1} << 5;
 constexpr uint64_t kFp4NvDenseSm103a = uint64_t{1} << 6;
 constexpr uint64_t kFp4NvGatedSm103a = uint64_t{1} << 7;
+constexpr uint64_t kFp4NvDenseSm110Cublas = uint64_t{1} << 8;
+constexpr uint64_t kFp4NvGatedSm110Cublas = uint64_t{1} << 9;
+constexpr uint64_t kFp4NvDenseSm120Cublas = uint64_t{1} << 10;
+constexpr uint64_t kFp4NvGatedSm120Cublas = uint64_t{1} << 11;
+constexpr uint64_t kFp4NvDenseSm121Cublas = uint64_t{1} << 12;
+constexpr uint64_t kFp4NvGatedSm121Cublas = uint64_t{1} << 13;
 constexpr uint64_t kFp4MxDenseSm100 = uint64_t{1} << 14;
 constexpr uint64_t kFp4MxDenseSm103 = uint64_t{1} << 15;
 constexpr uint64_t kFp4MxDenseSm110 = uint64_t{1} << 16;
@@ -67,6 +73,15 @@ inline constexpr uint64_t fp4_compiled_target_mask() {
 #if defined(MLXCEL_FP4_NV_DENSE_SM103A_TARGET)
   mask |= kFp4NvDenseSm103a | kFp4NvGatedSm103a;
 #endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET)
+  mask |= kFp4NvDenseSm110Cublas | kFp4NvGatedSm110Cublas;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM120_CUBLAS_TARGET)
+  mask |= kFp4NvDenseSm120Cublas | kFp4NvGatedSm120Cublas;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM121_CUBLAS_TARGET)
+  mask |= kFp4NvDenseSm121Cublas | kFp4NvGatedSm121Cublas;
+#endif
 #if defined(MLXCEL_FP4_NV_GROUPED_SM120_TARGET)
   mask |= kFp4NvGroupedSm120;
 #endif
@@ -94,15 +109,27 @@ inline bool fp4_kernel_target_matches(
       : mlxcel_nvfp4_dense_compiled_target_mask();
   switch (variant) {
     case Fp4KernelVariant::NvDense:
-      return major == 10 &&
-          ((minor == 0 && (targets & kFp4NvDenseSm100a)) ||
-           (minor == 3 && (targets & kFp4NvDenseSm103a)) ||
-           (targets & kFp4NvDenseSm100f));
+      return (major == 10 &&
+              ((minor == 0 && (targets & kFp4NvDenseSm100a)) ||
+               (minor == 3 && (targets & kFp4NvDenseSm103a)) ||
+               (targets & kFp4NvDenseSm100f))) ||
+          (major == 11 && minor == 0 &&
+           (targets & kFp4NvDenseSm110Cublas)) ||
+          (major == 12 && minor == 0 &&
+           (targets & kFp4NvDenseSm120Cublas)) ||
+          (major == 12 && minor == 1 &&
+           (targets & kFp4NvDenseSm121Cublas));
     case Fp4KernelVariant::NvGatedMlp:
-      return major == 10 &&
-          ((minor == 0 && (targets & kFp4NvGatedSm100a)) ||
-           (minor == 3 && (targets & kFp4NvGatedSm103a)) ||
-           (targets & kFp4NvGatedSm100f));
+      return (major == 10 &&
+              ((minor == 0 && (targets & kFp4NvGatedSm100a)) ||
+               (minor == 3 && (targets & kFp4NvGatedSm103a)) ||
+               (targets & kFp4NvGatedSm100f))) ||
+          (major == 11 && minor == 0 &&
+           (targets & kFp4NvGatedSm110Cublas)) ||
+          (major == 12 && minor == 0 &&
+           (targets & kFp4NvGatedSm120Cublas)) ||
+          (major == 12 && minor == 1 &&
+           (targets & kFp4NvGatedSm121Cublas));
     case Fp4KernelVariant::NvGroupedMoe:
       return (major == 12 && minor == 0 && (targets & kFp4NvGroupedSm120)) ||
           (major == 12 && minor == 1 && (targets & kFp4NvGroupedSm121));
