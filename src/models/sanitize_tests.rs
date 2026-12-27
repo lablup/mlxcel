@@ -2780,31 +2780,29 @@ fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
     assert_eq!(dense_attention_quant_mode_from(None), None);
 }
 
-/// W4A4 is the default for NVFP4 on compute capability 10.x (B200, B300),
-/// the only architecture its CUTLASS kernels are built for, and the switch
-/// turns it off.
+/// W4A4 follows the validated target capability, and the switch turns it off.
+/// Architecture-specific 100a versus family 100f/103a compatibility is tested
+/// by mlxcel-core's capability registry.
 #[test]
-fn w4a4_mlp_is_on_by_default_on_sm100_only() {
+fn w4a4_mlp_follows_exact_capability_and_switch() {
     use super::sanitize::{w4a4_mlp_switch, w4a4_mlp_switch_with_global};
     use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
-    assert!(w4a4_mlp_switch(None, Some((10, 0))));
-    assert!(w4a4_mlp_switch(None, Some((10, 3))));
-    assert!(w4a4_mlp_switch(Some("1"), Some((10, 0))));
+    assert!(w4a4_mlp_switch(None, true));
+    assert!(!w4a4_mlp_switch(None, false));
+    assert!(w4a4_mlp_switch(Some("1"), true));
     for off in ["0", "false", "OFF", " no "] {
-        assert!(!w4a4_mlp_switch(Some(off), Some((10, 0))), "{off}");
+        assert!(!w4a4_mlp_switch(Some(off), true), "{off}");
     }
     // GB10 (12.1), Hopper, and every non-CUDA backend keep W4A16.
-    assert!(!w4a4_mlp_switch(None, Some((12, 1))));
-    assert!(!w4a4_mlp_switch(None, Some((9, 0))));
-    assert!(!w4a4_mlp_switch(Some("1"), Some((12, 1))));
-    assert!(!w4a4_mlp_switch(None, None));
+    assert!(!w4a4_mlp_switch(None, false));
+    assert!(!w4a4_mlp_switch(Some("1"), false));
 
     let setting = |mode, source| Fp4ModeSetting { mode, source };
     assert!(
         w4a4_mlp_switch_with_global(
             setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
             false,
-            Some((10, 0)),
+            true,
         ),
         "global W4A4 bypasses the legacy off switch on a compatible backend"
     );
@@ -2812,13 +2810,13 @@ fn w4a4_mlp_is_on_by_default_on_sm100_only() {
         setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
         setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
     ] {
-        assert!(!w4a4_mlp_switch_with_global(global, true, Some((10, 0))));
+        assert!(!w4a4_mlp_switch_with_global(global, true, true));
     }
     assert!(
         !w4a4_mlp_switch_with_global(
             setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
             true,
-            Some((12, 1)),
+            false,
         ),
         "a global request cannot bypass an incompatible kernel target"
     );

@@ -311,8 +311,8 @@ pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
 
 /// Pure decision behind [`fused_moe_nvfp4_backend`], so the architecture rule
 /// is testable without a device: the primitive runs only when the flag asks
-/// for it, the live device is compute capability 12.x (GB10 is 12.1, RTX 50
-/// series 12.0), and the build carries the primitive. Compute capability 10.x
+/// for it, the live device is an explicitly registered compute capability
+/// 12.0 or 12.1 target, and the build carries the primitive. Compute capability 10.x
 /// (B200), 9.x, 8.x and a non-CUDA backend (`cc = None`: Metal, ROCm, CPU)
 /// keep the existing path whatever the flag says.
 pub(crate) fn fused_moe_nvfp4_backend_from(
@@ -320,7 +320,7 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     cc: Option<(u32, u32)>,
     available: impl FnOnce() -> bool,
 ) -> FusedMoeNvfp4Backend {
-    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, _))) || !available() {
+    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, 0 | 1))) || !available() {
         return FusedMoeNvfp4Backend::None;
     }
     FusedMoeNvfp4Backend::CudaSm12x
@@ -329,16 +329,21 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
 /// Whether Gemma 4's NVFP4 experts run through the fused primitive on the
 /// live device. Environment parsing is process-wide, while device capability
 /// is deliberately resolved on every call so a prior device or checkpoint
-/// cannot leak its selection. The current CUDA capability helper reports GPU
-/// 0; per-device dispatch belongs to #4537.
+/// cannot leak its selection. The capability registry caches attributes per
+/// physical device and reads only the current default device index per call.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
 /// `gemma4::Experts` (`from_weights`)
 pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
     let mode = fused_moe_nvfp4_mode();
-    let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
-    let backend = fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+    let device = mlxcel_core::fp4_capability::current_cuda_device();
+    let cc = device.map(|device| device.compute_capability);
+    let backend = fused_moe_nvfp4_backend_from(mode, cc, || {
+        mlxcel_core::fp4_capability::current_variant_available(
+            mlxcel_core::fp4_capability::Fp4KernelVariant::NvGroupedMoeSm12x,
+        ) && mlxcel_core::fused_moe_nvfp4_available()
+    });
     if mode != FusedMoeNvfp4Mode::Off {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {

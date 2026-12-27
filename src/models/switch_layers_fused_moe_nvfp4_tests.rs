@@ -119,6 +119,9 @@ fn backend_is_none_on_other_architectures_and_off_cuda() {
     for cc in [
         Some((10, 0)),
         Some((10, 3)),
+        Some((11, 0)),
+        Some((12, 2)),
+        Some((13, 0)),
         Some((9, 0)),
         Some((8, 0)),
         Some((8, 9)),
