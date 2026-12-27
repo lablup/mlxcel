@@ -62,7 +62,7 @@ fn quantize_activation(input: &[f32]) -> Vec<f32> {
         output.extend(
             block
                 .iter()
-                .map(|&value| f32::from(E2M1[e2m1_code(value / scale) as usize]) * scale),
+                .map(|&value| E2M1[e2m1_code(value / scale) as usize] * scale),
         );
     }
     output
