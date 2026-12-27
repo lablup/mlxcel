@@ -41,7 +41,7 @@ const SNAPSHOT_MARKER: &str = "config.json";
 const SINGLE_WEIGHT_FILE: &str = "model.safetensors";
 
 /// Sharded-weight manifest name.
-const SHARD_INDEX_FILE: &str = "model.safetensors.index.json";
+pub(super) const SHARD_INDEX_FILE: &str = "model.safetensors.index.json";
 
 /// Offline completeness verdict for a candidate local snapshot directory,
 /// produced by [`classify_snapshot`].
