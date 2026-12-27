@@ -2822,7 +2822,11 @@ pub(crate) struct ServeArgs {
     sleep_idle_seconds: i64,
 
     /// Path to save slot kv cache (default: disabled)
-    #[arg(long = "slot-save-path", value_name = "PATH")]
+    #[arg(
+        long = "slot-save-path",
+        env = "LLAMA_ARG_SLOT_SAVE_PATH",
+        value_name = "PATH"
+    )]
     slot_save_path: Option<PathBuf>,
 
     /// Enable model warmup on startup
@@ -2835,7 +2839,12 @@ pub(crate) struct ServeArgs {
 
     // Default sampling parameters.
     /// Default sampling temperature
-    #[arg(long = "temp", visible_alias = "temperature", default_value_t = 0.8)]
+    #[arg(
+        long = "temp",
+        visible_alias = "temperature",
+        env = "LLAMA_ARG_TEMPERATURE",
+        default_value_t = 0.8
+    )]
     temp: f32,
 
     /// Default top-K sampling
@@ -2843,11 +2852,11 @@ pub(crate) struct ServeArgs {
     top_k: i32,
 
     /// Default top-P (nucleus) sampling
-    #[arg(long, default_value_t = 0.95)]
+    #[arg(long, env = "LLAMA_ARG_TOP_P", default_value_t = 0.95)]
     top_p: f32,
 
     /// Default min-P sampling
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, env = "LLAMA_ARG_MIN_P", default_value_t = 0.05)]
     min_p: f32,
 
     /// Default locally typical sampling, parameter p (1.0 = disabled)
@@ -2908,15 +2917,15 @@ pub(crate) struct ServeArgs {
     repeat_last_n: usize,
 
     /// Default repetition penalty multiplier
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, env = "LLAMA_ARG_REPEAT_PENALTY", default_value_t = 1.0)]
     repeat_penalty: f32,
 
     /// Default presence penalty
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, env = "LLAMA_ARG_PRESENCE_PENALTY", default_value_t = 0.0)]
     presence_penalty: f32,
 
     /// Default frequency penalty
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, env = "LLAMA_ARG_FREQUENCY_PENALTY", default_value_t = 0.0)]
     frequency_penalty: f32,
 
     // DRY sampling parameters.

@@ -5,7 +5,7 @@
 # also records an externally observable divergence from b10621 must be
 # rejected. A rule that only ever runs against a manifest satisfying it is
 # indistinguishable from no rule at all, so this companion test mutates a
-# throwaway copy of compat/llama-server/b10621/ and asserts the validator
+# throwaway copy of compat/llama-server/b13368/ and asserts the validator
 # fails, with the guidance text that tells the author which state to pick.
 #
 # The copy is passed through --manifest-dir; referenced test paths still
@@ -17,7 +17,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 under_test="$script_dir/check_llama_compat_manifest.py"
-manifest="$repo_root/compat/llama-server/b10621"
+manifest="$repo_root/compat/llama-server/b13368"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/llama-compat-manifest-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT

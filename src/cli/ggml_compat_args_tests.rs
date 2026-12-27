@@ -943,3 +943,27 @@ fn control_vector_layer_range_alone_is_inert() {
     args.ensure_inert_before_model()
         .expect("the range alone applies to nothing");
 }
+
+#[test]
+fn v1_2_0_defaults_are_inert_and_connect_reads_its_variable() {
+    let inert = GgmlCompatArgs {
+        lazy_mode: Some("off".to_owned()),
+        moe_cache_mib: Some("0".to_owned()),
+        moe_cache_cpu_share: Some("0.0".to_owned()),
+        n_cpu_ffn: Some("0".to_owned()),
+        gguf_shards: vec![String::new()],
+        connect_code: Some("code".to_owned()),
+        ..args()
+    };
+    assert_eq!(reject_for(inert), None);
+
+    let rejection = with_env(&[("LLAMA_ARG_CONNECT", Some("1"))], || {
+        let mut args = GgmlCompatArgs::default();
+        args.apply_env_bindings().expect("recognized value");
+        args.rejection(Some(32))
+    });
+    assert_eq!(
+        rejection.map(|rejection| rejection.option),
+        Some("--connect")
+    );
+}

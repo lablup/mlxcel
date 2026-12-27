@@ -81,6 +81,13 @@ Both server entry points accept the canonical llama-server b10621 variables belo
 | `LLAMA_ARG_ENDPOINT_PROPS` | `--props` | — |
 | `LLAMA_ARG_ENDPOINT_SLOTS` | `--slots` | — |
 | `LLAMA_ARG_TIMEOUT` | `--timeout` | — |
+| `LLAMA_ARG_TEMPERATURE` | `--temp` | none |
+| `LLAMA_ARG_TOP_P` | `--top-p` | none |
+| `LLAMA_ARG_MIN_P` | `--min-p` | none |
+| `LLAMA_ARG_REPEAT_PENALTY` | `--repeat-penalty` | none |
+| `LLAMA_ARG_PRESENCE_PENALTY` | `--presence-penalty` | none |
+| `LLAMA_ARG_FREQUENCY_PENALTY` | `--frequency-penalty` | none |
+| `LLAMA_ARG_SLOT_SAVE_PATH` | `--slot-save-path` | none |
 | `LLAMA_ARG_API_PREFIX` | `--api-prefix` | — |
 | `LLAMA_ARG_SSE_PING_INTERVAL` | `--sse-ping-interval` | — |
 | `LLAMA_ARG_THREADS_HTTP` | `--threads-http` | — |
@@ -103,6 +110,8 @@ Both server entry points accept the canonical llama-server b10621 variables belo
 | `LLAMA_ARG_MCP_SERVERS_JSON` | `--mcp-servers-json` (rejected without `--mcp-tools`) | none |
 
 `LLAMA_ARG_TIMEOUT` changed meaning in v0.7.0 (#1432). It is now the HTTP socket read/write timeout with llama-server's 3600-second default, matching b10621. The per-request decode watchdog it used to configure moved to `--decode-timeout` / `MLXCEL_DECODE_TIMEOUT`, with its 600-second default unchanged. Setting `--timeout` (or `LLAMA_ARG_TIMEOUT`) without also setting the decode watchdog logs a migration warning at startup.
+
+The sampling variables from `LLAMA_ARG_TEMPERATURE` to `LLAMA_ARG_FREQUENCY_PENALTY`, and `LLAMA_ARG_SLOT_SAVE_PATH`, follow llama-server v1.2.0 (#4562). A sampling variable counts as an explicit setting, so it also replaces the value from the checkpoint's `generation_config.json`.
 
 `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE` are the two exceptions to "an explicit CLI flag wins" (#1437). llama-server applies every environment variable before the command line and both call the same appending handler, so the environment value ADDS a key to the set rather than being replaced by a `--api-key` on the command line. `LLAMA_API_KEY=env-key --api-key cli-key` therefore accepts both keys, on either server. Multiple keys go in one `LLAMA_API_KEY` as a comma-separated list, with llama-server's own splitting rules: a field may be quoted to contain a comma, and whitespace is not trimmed.
 

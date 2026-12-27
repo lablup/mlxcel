@@ -45,6 +45,10 @@ async fn tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope() {
     for (method, path) in [
         ("GET", "/tools"),
         ("POST", "/tools"),
+        ("POST", "/tools/tasks"),
+        ("DELETE", "/tools/tasks"),
+        ("GET", "/tools/tasks/events"),
+        ("GET", "/tools/tasks/output"),
         ("GET", "/cors-proxy"),
         ("POST", "/cors-proxy"),
     ] {

@@ -116,13 +116,13 @@
       ],
       "value_hint": "N",
       "env": "LLAMA_ARG_CACHE_RAM",
-      "default": "8192, -1 - no limit, 0 - disable",
-      "description": "set the maximum cache size in MiB (default: 8192, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391) (env: LLAMA_ARG_CACHE_RAM)",
+      "default": "8192, 0 for decision models, -1 - no limit, 0 - disable",
+      "description": "set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391) (env: LLAMA_ARG_CACHE_RAM)",
       "discovery": "help-entry-head",
       "state": "aliased",
       "issue": 1473,
       "test": "src/cli/cache_args_tests.rs::cache_ram_is_read_in_mebibytes",
-      "notes": "Aliased onto --prompt-cache-capacity-bytes: the value is read in MiB with upstream's -1 (no limit) and 0 (disable) sentinels and converted to the same byte budget, and --prompt-cache-capacity-bytes wins when both are given. A requested value is therefore honored exactly; what differs is the unset default, which stays at mlxcel's own 2048 MiB because changing a memory default is a deployment decision deliberately not made inside a compatibility issue (#1473). Since #1473 the budget bounds the cache on every text route, not just the chat-shaped ones, and -cram rewrites through the argv pre-pass.",
+      "notes": "Aliased onto --prompt-cache-capacity-bytes: the value is read in MiB with upstream's -1 (no limit) and 0 (disable) sentinels and converted to the same byte budget, and --prompt-cache-capacity-bytes wins when both are given. A requested value is therefore honored exactly; what differs is the unset default, which stays at mlxcel's own 2048 MiB because changing a memory default is a deployment decision deliberately not made inside a compatibility issue (#1473). Since #1473 the budget bounds the cache on every text route, not just the chat-shaped ones, and -cram rewrites through the argv pre-pass. v1.2.0 defaults to 0 for decision models, which mlxcel serves on a separate worker without a prompt cache.",
       "divergence": [
         "the unset default is 2048 MiB (mlxcel's --prompt-cache-capacity-bytes default); b10621 defaults to 8192"
       ],
@@ -496,6 +496,31 @@
         "env_binding": "runtime",
         "env_test": "src/server/cli_input_tests.rs"
       }
+    },
+    {
+      "kind": "option",
+      "id": "--kv-unified-per-slot",
+      "section": "example-specific params",
+      "spellings": [
+        "--kv-unified-per-slot"
+      ],
+      "long_spellings": [
+        "--kv-unified-per-slot"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_KV_UNIFIED_PER_SLOT",
+      "default": "unset, behavior unchanged",
+      "description": "context limit per parallel slot (default: unset, behavior unchanged). when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N (env: LLAMA_ARG_KV_UNIFIED_PER_SLOT)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Limits the context of each slot and sizes the shared KV pool from it.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
     },
     {
       "kind": "option",

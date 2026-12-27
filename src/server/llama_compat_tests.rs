@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Route and native request-field conformance for the llama-server b10621
-//! compatibility manifest (`compat/llama-server/b10621/`, issue #1443).
+//! Route and native request-field conformance for the llama-server
+//! compatibility manifest (`compat/llama-server/b13368/`, issue #1443).
 //!
 //! The manifest's route entries claim, via `mlxcel.route`, which b10621
 //! method/path pairs the mlxcel server actually mounts; its native
@@ -55,7 +55,7 @@ use crate::tokenizer::MlxcelTokenizer;
 
 /// Manifest document schema, independent of the pinned llama.cpp release.
 /// Kept in lockstep with `scripts/ci/check_llama_compat_manifest.py`,
-/// `scripts/compat/extract_b10621_manifest.py`, and
+/// `scripts/compat/extract_llama_server_manifest.py`, and
 /// `tests/llama_compat_manifest.rs`; bump all four together. Issue #1443
 /// follow-ups: 2 when pin.json's `shards` field changed from a bare name
 /// list to a mapping of shard name to its owning-issue set, 3 when every
@@ -65,7 +65,7 @@ use crate::tokenizer::MlxcelTokenizer;
 const MANIFEST_SCHEMA_VERSION: i64 = 4;
 
 fn manifest_entries() -> Vec<serde_json::Value> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compat/llama-server/b10621");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("compat/llama-server/b13368");
     let mut entries = Vec::new();
     for path in std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {dir:?}: {e}"))
@@ -421,7 +421,7 @@ fn supported_entries_record_no_divergence_from_b10621() {
         );
     }
     assert_eq!(
-        checked, 376,
-        "the manifest must hold all 376 b10621 entries (249 options, 53 routes,          74 native request fields)"
+        checked, 406,
+        "the manifest must hold all 406 entries (270 options, 66 routes, 70 native request fields)"
     );
 }

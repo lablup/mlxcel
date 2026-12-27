@@ -366,7 +366,7 @@
       "value_hint": "<dev1,dev2,..>",
       "env": null,
       "default": null,
-      "description": "comma-separated list of devices to use for offloading the draft model (none = don't offload) use --list-devices to see a list of available devices",
+      "description": "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device) use --list-devices to see a list of available devices",
       "discovery": "help-entry-head",
       "state": "not_applicable",
       "issue": 1433,
@@ -545,6 +545,38 @@
         "env": "LLAMA_ARG_SPEC_DRAFT_N_MIN",
         "hidden": true,
         "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--spec-draft-n-ubatch",
+      "section": "speculative params",
+      "spellings": [
+        "--spec-draft-n-ubatch"
+      ],
+      "long_spellings": [
+        "--spec-draft-n-ubatch"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_SPEC_DRAFT_N_UBATCH",
+      "default": "0 - same as --n-ubatch",
+      "description": "physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch) (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/spec_compat_args_tests.rs::v1_2_0_draft_tuning_flags_accept_only_their_defaults",
+      "notes": "Shrinks the draft context's batch. mlxcel's drafter has no batch size of its own, so only `0`, \"same as --n-ubatch\", is inert. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Only `0` is accepted."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--spec-draft-n-ubatch"
+        ],
+        "env": "LLAMA_ARG_SPEC_DRAFT_N_UBATCH",
+        "env_binding": "clap",
+        "hidden": true
       }
     },
     {
@@ -808,6 +840,31 @@
     },
     {
       "kind": "option",
+      "id": "--spec-draft-sampling",
+      "section": "speculative params",
+      "spellings": [
+        "--spec-draft-sampling"
+      ],
+      "long_spellings": [
+        "--spec-draft-sampling"
+      ],
+      "value_hint": "{greedy,probabilistic}",
+      "env": "LLAMA_ARG_SPEC_DRAFT_SAMPLING",
+      "default": "greedy",
+      "description": "how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy) (env: LLAMA_ARG_SPEC_DRAFT_SAMPLING)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Chooses whether the drafter proposes its argmax or samples.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--spec-draft-threads",
       "section": "speculative params",
       "spellings": [
@@ -886,7 +943,7 @@
       "value_hint": "TYPE",
       "env": "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K",
       "default": "f16",
-      "description": "KV cache data type for K for the draft model allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K)",
+      "description": "KV cache data type for K for the draft model allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
       "issue": 1433,
@@ -920,7 +977,7 @@
       "value_hint": "TYPE",
       "env": "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V",
       "default": "f16",
-      "description": "KV cache data type for V for the draft model allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V)",
+      "description": "KV cache data type for V for the draft model allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
       "issue": 1433,
@@ -1345,6 +1402,70 @@
     },
     {
       "kind": "option",
+      "id": "--spec-synth-len",
+      "section": "speculative params",
+      "spellings": [
+        "--spec-synth-len"
+      ],
+      "long_spellings": [
+        "--spec-synth-len"
+      ],
+      "value_hint": "L",
+      "env": "LLAMA_ARG_SPEC_SYNTH_LEN",
+      "default": null,
+      "description": "target mean synthetic acceptance length, including the target token (benchmarking only) (env: LLAMA_ARG_SPEC_SYNTH_LEN)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/spec_compat_args_tests.rs::v1_2_0_draft_tuning_flags_accept_only_their_defaults",
+      "notes": "Fakes draft acceptance for llama.cpp benchmarks. mlxcel only accepts verified draft tokens, so any value is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--spec-synth-len"
+        ],
+        "env": "LLAMA_ARG_SPEC_SYNTH_LEN",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--spec-synth-rates",
+      "section": "speculative params",
+      "spellings": [
+        "--spec-synth-rates"
+      ],
+      "long_spellings": [
+        "--spec-synth-rates"
+      ],
+      "value_hint": "P0,P1,...",
+      "env": "LLAMA_ARG_SPEC_SYNTH_RATES",
+      "default": null,
+      "description": "comma-separated unconditional per-position synthetic acceptance probabilities (benchmarking only) (env: LLAMA_ARG_SPEC_SYNTH_RATES)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/spec_compat_args_tests.rs::v1_2_0_draft_tuning_flags_accept_only_their_defaults",
+      "notes": "Fakes draft acceptance for llama.cpp benchmarks. mlxcel only accepts verified draft tokens, so any value is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--spec-synth-rates"
+        ],
+        "env": "LLAMA_ARG_SPEC_SYNTH_RATES",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
       "id": "--spec-type",
       "section": "speculative params",
       "spellings": [
@@ -1353,7 +1474,7 @@
       "long_spellings": [
         "--spec-type"
       ],
-      "value_hint": "none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache",
+      "value_hint": "none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache",
       "env": "LLAMA_ARG_SPEC_TYPE",
       "default": "none",
       "description": "comma-separated list of types of speculative decoding to use (default: none) (env: LLAMA_ARG_SPEC_TYPE)",
@@ -1361,7 +1482,7 @@
       "state": "aliased",
       "issue": 1433,
       "test": "src/cli/spec_compat_args_tests.rs::spec_type_resolves_the_translatable_values_and_rejects_the_rest",
-      "notes": "b10621's speculation-subsystem selector, translated where the algorithms permit: `none` disables speculation exactly as upstream does (an explicit selector stops the draft-sidecar type inference, so a configured draft model runs no speculation and mlxcel drops it with a warning), `draft-mtp` maps onto --draft-kind mtp and `draft-dflash` onto --draft-kind dflash (conflicts with an explicit --draft-kind fail deterministically). The n-gram modes, draft-simple, draft-eagle3, draft-dspark, and multi-subsystem lists fail startup with per-value diagnostics.",
+      "notes": "b10621's speculation-subsystem selector, translated where the algorithms permit: `none` disables speculation exactly as upstream does (an explicit selector stops the draft-sidecar type inference, so a configured draft model runs no speculation and mlxcel drops it with a warning), `draft-mtp` maps onto --draft-kind mtp and `draft-dflash` onto --draft-kind dflash (conflicts with an explicit --draft-kind fail deterministically). The n-gram modes, draft-simple, draft-eagle3, draft-dspark, and multi-subsystem lists fail startup with per-value diagnostics. The `draft-dflash2` and `draft-lilicorr` values v1.2.0 added are rejected the same way; #4563 tracks them.",
       "divergence": [],
       "rationale": null,
       "mlxcel": {

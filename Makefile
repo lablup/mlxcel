@@ -1056,9 +1056,9 @@ verify-report-layout: ## Assert every tracked report sits in its <MAJOR>.<MINOR>
 	@python3 scripts/ci/check_technical_reports_layout.py
 	@python3 scripts/ci/check_technical_reports_layout.py --self-test
 
-# Offline structural half of the llama-server b10621 compatibility gate
+# Offline structural half of the llama-server compatibility gate
 # (issue #1443, epic #1431): validates the checked-in manifest under
-# compat/llama-server/b10621/ without network or the b10621 archive. The
+# compat/llama-server/b13368/ without network or the official archive. The
 # `llama-compat manifest` CI job runs the same script with
 # --check-issues-open added (it has a GH token; a local run may not). The
 # binary-facing half runs inside `verify-test` as
@@ -1068,8 +1068,8 @@ verify-report-layout: ## Assert every tracked report sits in its <MAJOR>.<MINOR>
 # rejects it, so the rules keep failing on a bad manifest rather than only
 # passing on a good one.
 .PHONY: verify-llama-compat
-verify-llama-compat: ## Assert the llama-server b10621 compatibility manifest is structurally valid (issue #1443)
-	@echo "$(CYAN)[verify] llama-server b10621 compatibility manifest...$(RESET)"
+verify-llama-compat: ## Assert the llama-server compatibility manifest is structurally valid (issue #1443)
+	@echo "$(CYAN)[verify] llama-server compatibility manifest...$(RESET)"
 	@python3 scripts/ci/check_llama_compat_manifest.py
 	@bash scripts/ci/check_llama_compat_manifest_test.sh
 

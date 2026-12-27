@@ -364,3 +364,13 @@ fn mcp_bounds_default_to_the_documented_values() {
         (3, 5, 1024)
     );
 }
+
+#[test]
+fn v1_2_0_ui_flags_are_inert() {
+    let args = UiCompatArgs {
+        ui_agent: true,
+        ui_mcp_proxy_allow_private_urls: true,
+        ..UiCompatArgs::default()
+    };
+    assert!(args.ensure_supported().is_ok());
+}

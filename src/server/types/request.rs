@@ -1752,7 +1752,9 @@ pub struct NativeCompletionRequest {
     /// b10621 `speculative.ngram_size_n` (inert upstream and here).
     #[serde(rename = "speculative.ngram_size_n", default)]
     pub speculative_ngram_size_n: Option<serde_json::Value>,
-    /// Repetition penalty
+    /// Repetition penalty. llama-server v1.2.0 added the `repetition_penalty`
+    /// spelling.
+    #[serde(alias = "repetition_penalty")]
     pub repeat_penalty: Option<f32>,
     /// Repetition penalty last N tokens
     pub repeat_last_n: Option<usize>,
@@ -2289,6 +2291,16 @@ mod tests {
         assert_eq!(request.params.thinking_budget_tokens, Some(9));
         assert_eq!(request.params.stop, Some(vec!["END".to_string()]));
         assert_eq!(request.params.seed, None);
+    }
+
+    #[test]
+    fn native_completion_accepts_both_repetition_penalty_spellings() {
+        for key in ["repeat_penalty", "repetition_penalty"] {
+            let request: NativeCompletionRequest =
+                serde_json::from_value(serde_json::json!({"prompt": "hello", (key): 1.3}))
+                    .expect("native request must deserialize");
+            assert_eq!(request.repeat_penalty, Some(1.3), "{key}");
+        }
     }
 
     #[test]

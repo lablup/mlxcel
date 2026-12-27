@@ -355,7 +355,7 @@ The full hosted [Manual](https://www.mlxcel.ai/en/manual/) ([한국어](https://
 - [Server features and route map](docs/server-features.md)
 - [Anthropic Messages API](docs/anthropic-messages.md)
 - [OpenAI Responses API](docs/responses-api.md)
-- [llama-server b10621 compatibility boundary](docs/llama-server-compat.md)
+- [llama-server v1.2.0 compatibility boundary](docs/llama-server-compat.md)
 - [Running mlxcel in Docker](docs/docker.md) ([한국어](docs/docker.ko.md)) and [on Kubernetes](docs/kubernetes.md) ([한국어](docs/kubernetes.ko.md))
 - [Continuous batching and disaggregated serving](docs/CONTINUOUS_BATCHING.md)
 - [Prompt cache: design and operator guide](docs/prompt-cache.md)

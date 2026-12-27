@@ -451,6 +451,33 @@
     },
     {
       "kind": "option",
+      "id": "--log-jsonl",
+      "section": "common params",
+      "spellings": [
+        "--log-jsonl",
+        "--no-log-jsonl"
+      ],
+      "long_spellings": [
+        "--log-jsonl",
+        "--no-log-jsonl"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_LOG_JSONL",
+      "default": "disabled",
+      "description": "Log as JSONL (one JSON object per line) to stdout, this also disables colored logging (default: disabled) (env: LLAMA_ARG_LOG_JSONL)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Writes one JSON object per log line to stdout.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--log-prefix",
       "section": "common params",
       "spellings": [

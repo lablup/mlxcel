@@ -359,7 +359,7 @@ same object rather than the `draft_*` half alone: a client that probes for the
 key and then reads `predicted_per_second` off it finds the key it expects. The
 one difference that remains is presence, upstream emits the block on every chat
 completion while mlxcel emits it only for a drafted request, and it is recorded
-against both chat routes in `compat/llama-server/b10621/routes.json`.
+against both chat routes in `compat/llama-server/b13368/routes.json`.
 
 Only the `finish_reason` chunk carries it: the counters are the run's totals,
 and a mid-stream frame reporting a running `draft_n` would be reporting a total

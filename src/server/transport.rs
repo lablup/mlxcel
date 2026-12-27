@@ -16,7 +16,7 @@
 //!
 //! This module owns the value resolution for the transport-layer options in
 //! the pinned compatibility manifest shard
-//! `compat/llama-server/b10621/transport-tls-cors.json`: the listen target,
+//! `compat/llama-server/b13368/transport-tls-cors.json`: the listen target,
 //! the socket read/write timeout, the API path prefix, the SSE ping interval
 //! and the HTTP worker-thread count. The bind/accept side lives in
 //! [`crate::server::listen`], the TLS material in [`crate::server::tls`] and

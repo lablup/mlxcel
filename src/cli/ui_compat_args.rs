@@ -258,6 +258,15 @@ pub struct UiCompatArgs {
     )]
     pub no_ui_mcp_proxy: bool,
 
+    /// `--ui-mcp-proxy-allow-private-urls` (v1.2.0). Upstream reads it only
+    /// with `--ui-mcp-proxy`, which is rejected, so on its own it is inert.
+    #[arg(long = "ui-mcp-proxy-allow-private-urls", hide = true)]
+    pub ui_mcp_proxy_allow_private_urls: bool,
+
+    /// `--ui-agent` (v1.2.0): deprecated and ignored upstream, ignored here.
+    #[arg(long = "ui-agent", hide = true)]
+    pub ui_agent: bool,
+
     /// b10621 `--agent` (`-ag`): enable the CORS proxy plus every built-in
     /// tool for the browser-UI agent. Rejected at startup.
     #[arg(long = "agent", hide = true, default_value_t = false)]

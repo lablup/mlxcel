@@ -58,6 +58,8 @@ fn spec_type_resolves_the_translatable_values_and_rejects_the_rest() {
         "ngram-mod",
         "draft-eagle3",
         "draft-dspark",
+        "draft-dflash2",
+        "draft-lilicorr",
         "draft-mtp,draft-dflash",
         "none,draft-mtp",
         "wibble",
@@ -283,4 +285,40 @@ fn backend_sampling_positive_half_is_always_inert() {
     a.spec_draft_backend_sampling = true;
     a.ensure_inert()
         .expect("accelerator sampling is what mlxcel already does");
+}
+
+#[test]
+fn v1_2_0_draft_tuning_flags_accept_only_their_defaults() {
+    let inert = SpecCompatArgs {
+        spec_draft_n_ubatch: Some("0".to_owned()),
+        ..SpecCompatArgs::default()
+    };
+    assert!(inert.ensure_inert().is_ok());
+
+    for (args, option) in [
+        (
+            SpecCompatArgs {
+                spec_draft_n_ubatch: Some("128".to_owned()),
+                ..SpecCompatArgs::default()
+            },
+            "--spec-draft-n-ubatch",
+        ),
+        (
+            SpecCompatArgs {
+                spec_synth_len: Some("3".to_owned()),
+                ..SpecCompatArgs::default()
+            },
+            "--spec-synth-len",
+        ),
+        (
+            SpecCompatArgs {
+                spec_synth_rates: Some("0.9,0.5".to_owned()),
+                ..SpecCompatArgs::default()
+            },
+            "--spec-synth-rates",
+        ),
+    ] {
+        let rejection = args.ensure_inert().expect_err("must be rejected");
+        assert_eq!(rejection.option, option);
+    }
 }

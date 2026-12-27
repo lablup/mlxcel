@@ -572,6 +572,24 @@
       }
     },
     {
+      "kind": "route",
+      "id": "POST /v1/systemone",
+      "method": "POST",
+      "path": "/v1/systemone",
+      "source": "tools/server/server.cpp",
+      "condition": null,
+      "discovery": "source-route-registration",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Answers typed questions with a decision model. mlxcel serves decision models on /v1/decisions with its own schema.",
+      "divergence": [
+        "Not mounted; /v1/decisions has a different schema."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
       "kind": "native_request_field",
       "id": "field:n_cmpl",
       "field": "n_cmpl",

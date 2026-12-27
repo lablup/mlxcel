@@ -36,7 +36,7 @@
 //! `mlxcel serve` and `mlxcel-server` all reject identically.
 //!
 //! The b10621 side of the boundary is recorded in
-//! `compat/llama-server/b10621/model-source.json`.
+//! `compat/llama-server/b13368/model-source.json`.
 
 use std::borrow::Cow;
 use std::path::Path;

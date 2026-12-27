@@ -1454,7 +1454,11 @@ struct ServerArgs {
     sleep_idle_seconds: i64,
 
     /// Path to save slot kv cache (default: disabled)
-    #[arg(long = "slot-save-path", value_name = "PATH")]
+    #[arg(
+        long = "slot-save-path",
+        env = "LLAMA_ARG_SLOT_SAVE_PATH",
+        value_name = "PATH"
+    )]
     slot_save_path: Option<PathBuf>,
 
     /// Enable model warmup on startup
@@ -1467,7 +1471,12 @@ struct ServerArgs {
 
     // Default sampling parameters.
     /// Default sampling temperature
-    #[arg(long = "temp", visible_alias = "temperature", default_value_t = 0.8)]
+    #[arg(
+        long = "temp",
+        visible_alias = "temperature",
+        env = "LLAMA_ARG_TEMPERATURE",
+        default_value_t = 0.8
+    )]
     temp: f32,
 
     /// Default top-K sampling
@@ -1475,11 +1484,11 @@ struct ServerArgs {
     top_k: i32,
 
     /// Default top-P (nucleus) sampling
-    #[arg(long = "top-p", default_value_t = 0.95)]
+    #[arg(long = "top-p", env = "LLAMA_ARG_TOP_P", default_value_t = 0.95)]
     top_p: f32,
 
     /// Default min-P sampling
-    #[arg(long = "min-p", default_value_t = 0.05)]
+    #[arg(long = "min-p", env = "LLAMA_ARG_MIN_P", default_value_t = 0.05)]
     min_p: f32,
 
     /// Default locally typical sampling, parameter p (1.0 = disabled)
@@ -1540,15 +1549,27 @@ struct ServerArgs {
     repeat_last_n: usize,
 
     /// Default repetition penalty multiplier
-    #[arg(long = "repeat-penalty", default_value_t = 1.0)]
+    #[arg(
+        long = "repeat-penalty",
+        env = "LLAMA_ARG_REPEAT_PENALTY",
+        default_value_t = 1.0
+    )]
     repeat_penalty: f32,
 
     /// Default presence penalty
-    #[arg(long = "presence-penalty", default_value_t = 0.0)]
+    #[arg(
+        long = "presence-penalty",
+        env = "LLAMA_ARG_PRESENCE_PENALTY",
+        default_value_t = 0.0
+    )]
     presence_penalty: f32,
 
     /// Default frequency penalty
-    #[arg(long = "frequency-penalty", default_value_t = 0.0)]
+    #[arg(
+        long = "frequency-penalty",
+        env = "LLAMA_ARG_FREQUENCY_PENALTY",
+        default_value_t = 0.0
+    )]
     frequency_penalty: f32,
 
     // DRY sampling parameters.
@@ -3328,14 +3349,18 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         warmup: args.warmup,
         no_warmup: args._no_warmup,
         temperature: args.temp,
-        temperature_was_set: long_cli_flag_was_set("temp") || long_cli_flag_was_set("temperature"),
+        temperature_was_set: long_cli_flag_was_set("temp")
+            || long_cli_flag_was_set("temperature")
+            || std::env::var_os("LLAMA_ARG_TEMPERATURE").is_some(),
         top_k: args.top_k,
         top_k_was_set: long_cli_flag_was_set("top-k")
             || std::env::var_os("LLAMA_ARG_TOP_K").is_some(),
         top_p: args.top_p,
-        top_p_was_set: long_cli_flag_was_set("top-p"),
+        top_p_was_set: long_cli_flag_was_set("top-p")
+            || std::env::var_os("LLAMA_ARG_TOP_P").is_some(),
         min_p: args.min_p,
-        min_p_was_set: long_cli_flag_was_set("min-p"),
+        min_p_was_set: long_cli_flag_was_set("min-p")
+            || std::env::var_os("LLAMA_ARG_MIN_P").is_some(),
         typical_p: args.typical_p,
         top_n_sigma: args.top_n_sigma,
         xtc_probability: args.xtc_probability,
@@ -3347,10 +3372,12 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
-        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty")
+            || std::env::var_os("LLAMA_ARG_REPEAT_PENALTY").is_some(),
         repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
-        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
+        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty")
+            || std::env::var_os("LLAMA_ARG_PRESENCE_PENALTY").is_some(),
         frequency_penalty: args.frequency_penalty,
         dry_multiplier: args.dry_multiplier,
         dry_base: args.dry_base,

@@ -288,20 +288,22 @@
         "--frequency-penalty"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_FREQUENCY_PENALTY",
       "default": "0.00, 0.0 = disabled",
-      "description": "repeat alpha frequency penalty (default: 0.00, 0.0 = disabled)",
+      "description": "repeat alpha frequency penalty (default: 0.00, 0.0 = disabled) (env: LLAMA_ARG_FREQUENCY_PENALTY)",
       "discovery": "help-entry-head",
       "state": "supported",
       "issue": 1436,
       "test": "tests/llama_compat_manifest.rs",
-      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history).",
+      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history). LLAMA_ARG_FREQUENCY_PENALTY is bound since the v1.2.0 pin (#4562).",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [
           "--frequency-penalty"
         ],
+        "env": "LLAMA_ARG_FREQUENCY_PENALTY",
+        "env_binding": "clap",
         "defaults": [
           "0"
         ]
@@ -414,7 +416,7 @@
       "value_hint": "SCHEMA",
       "env": null,
       "default": null,
-      "description": "JSON schema to constrain generations (https://json-schema.org/), e.g. `{}` for any JSON object For schemas w/ external $refs, use --grammar + example/json_schema_to_grammar.py instead",
+      "description": "JSON schema to constrain generations (https://json-schema.org/), e.g. `{\"type\": \"object\"}` for any JSON object",
       "discovery": "help-entry-head",
       "state": "supported",
       "issue": 1485,
@@ -442,7 +444,7 @@
       "value_hint": "FILE",
       "env": null,
       "default": null,
-      "description": "File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{}` for any JSON object For schemas w/ external $refs, use --grammar + example/json_schema_to_grammar.py instead",
+      "description": "File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{\"type\": \"object\"}` for any JSON object",
       "discovery": "help-entry-head",
       "state": "supported",
       "issue": 1485,
@@ -495,14 +497,14 @@
         "--min-p"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_MIN_P",
       "default": "0.05, 0.0 = disabled",
-      "description": "min-p sampling (default: 0.05, 0.0 = disabled)",
+      "description": "min-p sampling (default: 0.05, 0.0 = disabled) (env: LLAMA_ARG_MIN_P)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 1436,
       "test": "src/server/startup_tests.rs::model_sampler_fields_it_leaves_out_are_off_unless_a_flag_sets_them",
-      "notes": "Default aligned to 0.05 by #1430. When the flag is absent and the checkpoint's generation_config.json names any of temperature, top_p, top_k or min_p, the server default is that file's min_p, or 0.0 (off) when it names none, matching SGLang's --sampling-defaults model and vLLM's --generation-config auto (resolve_generation_sampling_defaults, src/server/startup.rs). A checkpoint that declares no sampler keeps 0.05. The flag-present behavior matches b10621.",
+      "notes": "Default aligned to 0.05 by #1430. When the flag is absent and the checkpoint's generation_config.json names any of temperature, top_p, top_k or min_p, the server default is that file's min_p, or 0.0 (off) when it names none, matching SGLang's --sampling-defaults model and vLLM's --generation-config auto (resolve_generation_sampling_defaults, src/server/startup.rs). A checkpoint that declares no sampler keeps 0.05. The flag-present behavior matches b10621. LLAMA_ARG_MIN_P is bound since the v1.2.0 pin (#4562).",
       "divergence": [
         "With the flag absent, a checkpoint whose generation_config.json declares a sampler gets min_p from that file, or 0.0 when the file names none, rather than the 0.05 clap default; b10621 always uses its compiled default."
       ],
@@ -515,6 +517,8 @@
         "accepted_spellings": [
           "--min-p"
         ],
+        "env": "LLAMA_ARG_MIN_P",
+        "env_binding": "clap",
         "defaults": [
           "0.05"
         ]
@@ -621,14 +625,14 @@
         "--presence-penalty"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_PRESENCE_PENALTY",
       "default": "0.00, 0.0 = disabled",
-      "description": "repeat alpha presence penalty (default: 0.00, 0.0 = disabled)",
+      "description": "repeat alpha presence penalty (default: 0.00, 0.0 = disabled) (env: LLAMA_ARG_PRESENCE_PENALTY)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 3457,
       "test": "src/server/startup_tests.rs::generation_config_presence_penalty_is_the_server_default_unless_the_flag_is_set",
-      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history). Since #3457, when the flag is absent the effective server default comes from the checkpoint's generation_config.json presence_penalty (resolve_generation_sampling_defaults, src/server/startup.rs), as --temp / --top-k / --top-p already do; a negative or non-numeric value is ignored. The flag-present behavior, including --presence-penalty 0, matches b10621. mlxcel generate keeps 0.0.",
+      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history). Since #3457, when the flag is absent the effective server default comes from the checkpoint's generation_config.json presence_penalty (resolve_generation_sampling_defaults, src/server/startup.rs), as --temp / --top-k / --top-p already do; a negative or non-numeric value is ignored. The flag-present behavior, including --presence-penalty 0, matches b10621. mlxcel generate keeps 0.0. LLAMA_ARG_PRESENCE_PENALTY is bound since the v1.2.0 pin (#4562).",
       "divergence": [
         "With the flag absent the effective server default for presence_penalty comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults) rather than the clap default; b10621 always uses its compiled default (#3457)."
       ],
@@ -641,6 +645,8 @@
         "accepted_spellings": [
           "--presence-penalty"
         ],
+        "env": "LLAMA_ARG_PRESENCE_PENALTY",
+        "env_binding": "clap",
         "defaults": [
           "0"
         ]
@@ -687,20 +693,22 @@
         "--repeat-penalty"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_REPEAT_PENALTY",
       "default": "1.00, 1.0 = disabled",
-      "description": "penalize repeat sequence of tokens (default: 1.00, 1.0 = disabled)",
+      "description": "penalize repeat sequence of tokens (default: 1.00, 1.0 = disabled) (env: LLAMA_ARG_REPEAT_PENALTY)",
       "discovery": "help-entry-head",
       "state": "supported",
       "issue": 1436,
       "test": "tests/llama_compat_manifest.rs",
-      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history).",
+      "notes": "Applied over the --repeat-last-n window since #1436 (previously the whole history). LLAMA_ARG_REPEAT_PENALTY is bound since the v1.2.0 pin (#4562).",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [
           "--repeat-penalty"
         ],
+        "env": "LLAMA_ARG_REPEAT_PENALTY",
+        "env_binding": "clap",
         "defaults": [
           "1"
         ]
@@ -847,14 +855,14 @@
         "--temperature"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_TEMPERATURE",
       "default": "0.80",
-      "description": "temperature (default: 0.80)",
+      "description": "temperature (default: 0.80) (env: LLAMA_ARG_TEMPERATURE)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 1485,
       "test": "src/server/startup_tests.rs::generation_config_sampling_defaults_fill_unset_server_knobs",
-      "notes": "Both spellings (--temp, --temperature) accepted since #1430. When the flag is absent the effective server default comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults, src/server/startup.rs), not from the clap default; b10621 has no such mechanism. #1485 records this as by_design: the checkpoint-default resolution is mlxcel's deliberate mlx-lm-parity behavior. The flag-present behavior matches b10621 (explicit_server_sampling_knobs_override_generation_config in src/server/startup_tests.rs).",
+      "notes": "Both spellings (--temp, --temperature) accepted since #1430. When the flag is absent the effective server default comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults, src/server/startup.rs), not from the clap default; b10621 has no such mechanism. #1485 records this as by_design: the checkpoint-default resolution is mlxcel's deliberate mlx-lm-parity behavior. The flag-present behavior matches b10621 (explicit_server_sampling_knobs_override_generation_config in src/server/startup_tests.rs). LLAMA_ARG_TEMPERATURE is bound since the v1.2.0 pin (#4562).",
       "divergence": [
         "With the flag absent the effective server default for temperature comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults) rather than the clap default; b10621 always uses its compiled default (#1485)."
       ],
@@ -868,6 +876,8 @@
           "--temp",
           "--temperature"
         ],
+        "env": "LLAMA_ARG_TEMPERATURE",
+        "env_binding": "clap",
         "defaults": [
           "0.8"
         ]
@@ -955,14 +965,14 @@
         "--top-p"
       ],
       "value_hint": "N",
-      "env": null,
+      "env": "LLAMA_ARG_TOP_P",
       "default": "0.95, 1.0 = disabled",
-      "description": "top-p sampling (default: 0.95, 1.0 = disabled)",
+      "description": "top-p sampling (default: 0.95, 1.0 = disabled) (env: LLAMA_ARG_TOP_P)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 1485,
       "test": "src/server/startup_tests.rs::generation_config_sampling_defaults_fill_unset_server_knobs",
-      "notes": "Default aligned to 0.95 by #1430. When the flag is absent the effective server default comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults, src/server/startup.rs), not from the clap default; b10621 has no such mechanism. #1485 records this as by_design: the checkpoint-default resolution is mlxcel's deliberate mlx-lm-parity behavior. The flag-present behavior matches b10621 (explicit_server_sampling_knobs_override_generation_config in src/server/startup_tests.rs).",
+      "notes": "Default aligned to 0.95 by #1430. When the flag is absent the effective server default comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults, src/server/startup.rs), not from the clap default; b10621 has no such mechanism. #1485 records this as by_design: the checkpoint-default resolution is mlxcel's deliberate mlx-lm-parity behavior. The flag-present behavior matches b10621 (explicit_server_sampling_knobs_override_generation_config in src/server/startup_tests.rs). LLAMA_ARG_TOP_P is bound since the v1.2.0 pin (#4562).",
       "divergence": [
         "With the flag absent the effective server default for top_p comes from the checkpoint's generation_config.json (resolve_generation_sampling_defaults) rather than the clap default; b10621 always uses its compiled default (#1485)."
       ],
@@ -975,6 +985,8 @@
         "accepted_spellings": [
           "--top-p"
         ],
+        "env": "LLAMA_ARG_TOP_P",
+        "env_binding": "clap",
         "defaults": [
           "0.95"
         ]
@@ -1589,7 +1601,9 @@
       "kind": "native_request_field",
       "id": "field:repeat_penalty",
       "field": "repeat_penalty",
-      "aliases": [],
+      "aliases": [
+        "repetition_penalty"
+      ],
       "parent": null,
       "field_type": "num",
       "description": "Control the repetition of token sequences in the generated text (1.0 = disabled)",
@@ -1597,7 +1611,7 @@
       "state": "supported",
       "issue": 1436,
       "test": "src/server/llama_compat_tests.rs",
-      "notes": "Applied over the repeat_last_n window since #1436.",
+      "notes": "Applied over the repeat_last_n window since #1436. The `repetition_penalty` alias v1.2.0 added is accepted too (#4562).",
       "divergence": [],
       "rationale": null,
       "mlxcel": {

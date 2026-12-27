@@ -2582,7 +2582,7 @@ pub fn resolve_compat_toggle(enabled: bool, disabled: bool) -> bool {
 /// itself warns that setting `enable_thinking` through the kwargs is
 /// deprecated in favour of `--reasoning`. A collision is logged rather than
 /// resolved in silence, and the ordering difference is recorded in
-/// `compat/llama-server/b10621/chat-templates.json`.
+/// `compat/llama-server/b13368/chat-templates.json`.
 ///
 /// Returns `None` only when both sides are empty, matching
 /// [`resolve_server_default_kwargs`]'s "no server-default kwargs" case.
