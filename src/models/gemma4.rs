@@ -1444,11 +1444,14 @@ const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
 
 /// The layer's activation scales from the per-projection maxima the loader
 /// stored (`stack_expert_input_scale_max`): `in13` is the larger of gate and
-/// up, `in2` is down's. `None`, so the layer keeps the existing path, unless
+/// up, `in2` is down's times
+/// [`mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`], so the prompt rows
+/// whose down input runs past the calibrated range do not saturate. `None`, so the layer keeps the existing path, unless
 /// both are finite and positive: the quantize kernels divide by them, and a
 /// checkpoint can carry 0, a negative value, NaN or Inf.
 fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
     let usable = |v: f32| v.is_finite() && v > 0.0;
+    let down = down * mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
     if !usable(gate) || !usable(up) || !usable(down) {
         return None;
     }
