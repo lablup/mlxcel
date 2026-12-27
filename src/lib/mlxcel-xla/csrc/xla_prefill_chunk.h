@@ -301,6 +301,7 @@ static iree_status_t xla_run_prefill_chunk(xla_ctx* c, const xla_chunk_input* in
   if (iree_status_is_ok(status)) {
     status = xla_chunk_store_rows(c, in->chunk, start, rows, fresh, kv);
   }
+  xla_pool_probe_after_chunk(c, fresh[0]);
   for (int32_t i = 0; i < 2; ++i) {
     if (fresh[i]) iree_hal_buffer_view_release(fresh[i]);
   }
@@ -325,6 +326,7 @@ static iree_status_t xla_run_prefill_chunks(xla_ctx* c, const xla_chunk_input* i
       break;
     }
 #endif
+    xla_pool_probe_before_chunk(c, start);
     status = xla_run_prefill_chunk(c, in, &staging, start, kv, &hidden);
     if (in->real_len - start <= in->chunk) break;
     start += in->chunk;
@@ -492,6 +494,9 @@ static int xla_prefill_in_chunks(xla_ctx* c, const char* caller, int32_t slot,
                                  const xla_chunk_output* out) {
   iree_status_t status = slot >= 0 ? xla_prefill_chunks_slot(c, slot, in, out)
                                    : xla_prefill_chunks_single(c, in, out);
+  // The chunks shared one scratch buffer. Nothing uses it any more, also after
+  // a failure.
+  xla_llama_trim_pool(c);
   if (iree_status_is_ok(status)) return 0;
   int code = (int)iree_status_code(status);
   fprintf(stderr, "%s: chunked prefill failed (status %d):\n", caller, code);

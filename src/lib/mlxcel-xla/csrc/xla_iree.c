@@ -112,6 +112,8 @@ typedef struct xla_ctx {
   iree_hal_device_t* device;
   iree_runtime_session_t* session;   // holds the compatible prefill/decode bundle
   iree_hal_allocator_t* allocator;   // device allocator (shared by all calls)
+  // issue #4469: the device's pool keeps freed memory until it is trimmed.
+  bool pool_keeps_memory;
   uint64_t compatibility_fingerprint;
   int32_t n_weights;
   int32_t context_capacity;
@@ -240,6 +242,9 @@ typedef struct xla_ctx {
   iree_device_size_t prefill_kv_bytes;
 #ifdef MLXCEL_XLA_TEST_SUPPORT
   int32_t prefill_fail_chunk;
+  // issue #4469: see xla_pool_probe.h.
+  void* probe_pool;
+  uint64_t probe_kept;
 #endif
   iree_host_size_t rg_per;
   iree_hal_dim_t rg_dims[4];
@@ -1496,7 +1501,8 @@ static iree_status_t xla_llama_create_impl(
     int32_t deepstack_layers, int32_t deepstack_visual_positions,
     const int32_t* deepstack_target_layers, int32_t local_task_workers,
     int32_t has_kv, int32_t n_state, const int32_t* state_ranks,
-    const int64_t* state_dims, const int32_t* state_elems) {
+    const int64_t* state_dims, const int32_t* state_elems,
+    uint64_t pool_bytes) {
   IREE_RETURN_IF_ERROR(xla_set_state_contract(c, has_kv, n_state, state_ranks,
                                               state_dims, state_elems));
   if (context_capacity <= 0 || hidden_size <= 0 ||
@@ -1573,10 +1579,11 @@ static iree_status_t xla_llama_create_impl(
   IREE_RETURN_IF_ERROR(iree_runtime_instance_create(
       &inst_opts, iree_allocator_system(), &c->instance));
 
-  // local-task is built with an explicit executor (issue #2790); every other
-  // driver comes from the registry as before.
-  iree_status_t status = xla_open_device(c->instance, device_uri,
-                                         local_task_workers, &c->device);
+  // local-task is built with an explicit executor (issue #2790) and CUDA with
+  // a pool limit (issue #4469); every other driver comes from the registry.
+  iree_status_t status = xla_open_model_device(
+      c->instance, device_uri, local_task_workers, pool_bytes, &c->device);
+  c->pool_keeps_memory = xla_device_keeps_pool_memory(device_uri, pool_bytes);
   if (!iree_status_is_ok(status)) {
     return iree_status_annotate_f(
         status,
@@ -1740,6 +1747,7 @@ static iree_status_t xla_llama_create_bucket_impl(
   c->instance = base->instance;
   iree_runtime_instance_retain(c->instance);
   c->device = base->device;
+  c->pool_keeps_memory = base->pool_keeps_memory;
   iree_hal_device_retain(c->device);
 
   iree_runtime_session_options_t sess_opts;
@@ -1811,7 +1819,7 @@ xla_ctx* xla_llama_create(const char* device_uri, const char* prefill_vmfb,
                           int32_t local_task_workers, int32_t has_kv,
                           int32_t n_state, const int32_t* state_ranks,
                           const int64_t* state_dims,
-                          const int32_t* state_elems) {
+                          const int32_t* state_elems, uint64_t pool_bytes) {
   xla_ctx* c = (xla_ctx*)calloc(1, sizeof(xla_ctx));
   if (!c) return NULL;
   c->has_adapter_modes = has_adapter_modes != 0;
@@ -1829,7 +1837,7 @@ xla_ctx* xla_llama_create(const char* device_uri, const char* prefill_vmfb,
                             deepstack_visual_positions,
                             deepstack_target_layers, local_task_workers,
                             has_kv, n_state, state_ranks, state_dims,
-                            state_elems);
+                            state_elems, pool_bytes);
   if (!iree_status_is_ok(s)) {
     fprintf(stderr, "xla_llama_create failed (code %d):\n",
             (int)iree_status_code(s));
@@ -1847,6 +1855,19 @@ static int xla_prefill_token_chunks(xla_ctx* c, const char* caller,
                                     const int32_t* positions, int32_t real_len,
                                     int32_t vocab, int32_t* out_token,
                                     float* out_logits);
+
+// Give the pool memory that no buffer uses back to the driver (issue #4469).
+// A no-op on a device whose pool keeps none. A failure costs memory, not the
+// request, so it is reported and dropped.
+void xla_llama_trim_pool(xla_ctx* c) {
+  if (!c || !c->pool_keeps_memory) return;
+  iree_status_t status = iree_hal_device_trim(c->device);
+  if (iree_status_is_ok(status)) return;
+  fprintf(stderr, "xla_llama_trim_pool failed (code %d):\n",
+          (int)iree_status_code(status));
+  iree_status_fprint(stderr, status);
+  iree_status_ignore(status);
+}
 
 // prefill: tokens[lp], positions[lp] or positions[3, lp], real_len -> first token
 // id; the returned KV cache becomes the resident cache decode threads forward.
@@ -2271,6 +2292,9 @@ static iree_status_t xla_ensure_batch_kv_inner(xla_ctx* c) {
   iree_host_size_t bytes = count * sizeof(float);
   iree_hal_dim_t shape5[5] = {(iree_hal_dim_t)c->rg_bsz, c->rg_dims[0],
                               c->rg_dims[1], c->rg_dims[2], c->rg_dims[3]};
+  // This memory does not come from the pool, and the driver does not take kept
+  // pool memory for it. Another engine on the device may have left some.
+  xla_llama_trim_pool(c);
   iree_status_t s = xla_alloc_zeroed_bv(c, 5, shape5,
                                         IREE_HAL_ELEMENT_TYPE_FLOAT_32, bytes,
                                         &c->kcache_b);
@@ -2412,6 +2436,7 @@ static int xla_store_prefill_slot(xla_ctx* c, int32_t slot,
   return 0;
 }
 
+#include "xla_pool_probe.h"
 #include "xla_prefill_chunk.h"
 
 static int xla_prefill_token_chunks(xla_ctx* c, const char* caller,

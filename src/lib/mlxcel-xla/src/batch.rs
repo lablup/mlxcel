@@ -595,7 +595,7 @@ impl XlaBucketSet {
         let mut engines: Vec<XlaBatchEngine> = Vec::with_capacity(wanted.len());
         let mut dropped = Vec::new();
 
-        let base = IreeRaggedLlama::load(model_path, device, b_max, wanted[0])?;
+        let base = IreeRaggedLlama::load_for_buckets(model_path, device, b_max, &wanted)?;
         for (index, capacity) in wanted.iter().enumerate().skip(1) {
             match base.load_bucket(model_path, device, *capacity) {
                 Ok(engine) => engines.push(XlaBatchEngine {
@@ -794,7 +794,14 @@ impl XlaBucketSet {
     /// list. Scan instead: a set holds a handful of buckets, and stale index
     /// arithmetic is not something a cancel path should trust.
     pub fn cancel(&mut self, req_id: u64) -> bool {
-        self.buckets.iter_mut().any(|bucket| bucket.cancel(req_id))
+        let found = self
+            .buckets
+            .iter_mut()
+            .any(|bucket| bucket.sched.cancel(req_id));
+        if found {
+            self.release_memory_if_idle();
+        }
+        found
     }
 
     /// Whether every bucket is idle.
@@ -843,9 +850,20 @@ impl XlaBucketSet {
             if bucket.is_idle() {
                 continue;
             }
-            events.extend(bucket.pump()?);
+            events.extend(bucket.step()?);
         }
+        self.release_memory_if_idle();
         Ok(events)
+    }
+
+    /// The buckets share one device, so one that runs dry leaves the pool to
+    /// the others (issue #4469).
+    fn release_memory_if_idle(&mut self) {
+        if self.is_idle()
+            && let Some(bucket) = self.buckets.first_mut()
+        {
+            bucket.engine.release_unused_memory();
+        }
     }
 }
 
@@ -1081,7 +1099,11 @@ impl XlaBatchEngine {
     /// Cancel a request by id (frees its slot or drops it from the queue).
     /// Returns whether it was found. A cancelled request emits no further events.
     pub fn cancel(&mut self, req_id: u64) -> bool {
-        self.sched.cancel(req_id)
+        let found = self.sched.cancel(req_id);
+        if found {
+            self.release_memory_if_idle();
+        }
+        found
     }
 
     /// Drive one engine step and return the events it produced.
@@ -1099,6 +1121,20 @@ impl XlaBatchEngine {
     ///
     /// Returns a device failure or the third consecutive failed decode step.
     pub fn pump(&mut self) -> Result<Vec<EngineEvent>, String> {
+        let events = self.step();
+        self.release_memory_if_idle();
+        events
+    }
+
+    /// Decode steps reuse the pool memory of the step before. Without a next
+    /// step it is only held (issue #4469).
+    fn release_memory_if_idle(&mut self) {
+        if self.is_idle() {
+            self.engine.release_unused_memory();
+        }
+    }
+
+    fn step(&mut self) -> Result<Vec<EngineEvent>, String> {
         let eos = self.sched.eos.clone();
         let mut events = Vec::new();
 
