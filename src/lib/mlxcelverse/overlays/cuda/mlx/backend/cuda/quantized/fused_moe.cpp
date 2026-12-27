@@ -29,6 +29,8 @@
 // The op reads no environment variable; the opt-in flag is read in Rust.
 
 #include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/backend/gpu/copy.h"
@@ -36,7 +38,6 @@
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
-#include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
 #include <climits>
@@ -133,23 +134,36 @@ void check_vector(const array& a, int64_t n, const char* name) {
   }
 }
 
-int current_device_major() {
-  int dev = 0;
-  int major = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-    return -1;
-  }
-  return major;
-}
-
 // A weight's block scales in the SM120 tile layout, built on first use and
 // kept for the life of the process. The entry holds the source scales array,
 // so its buffer (the key) cannot be freed and reused while the entry exists.
 array cached_tile_weight_sf(const array& scales, cu::CommandEncoder& encoder, const Stream& s) {
+  struct Key {
+    int device;
+    const void* buffer;
+    cu::Fp4KernelVariant variant;
+
+    bool operator==(const Key& other) const {
+      return device == other.device && buffer == other.buffer &&
+          variant == other.variant;
+    }
+  };
+  struct KeyHash {
+    size_t operator()(const Key& key) const noexcept {
+      size_t hash = std::hash<int>{}(key.device);
+      hash ^= std::hash<const void*>{}(key.buffer) + 0x9e3779b9 +
+          (hash << 6) + (hash >> 2);
+      hash ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.variant)) +
+          0x9e3779b9 + (hash << 6) + (hash >> 2);
+      return hash;
+    }
+  };
   static std::mutex mu;
-  static std::unordered_map<const void*, std::pair<array, array>> cache;
-  const void* key = scales.buffer().ptr();
+  static std::unordered_map<Key, std::pair<array, array>, KeyHash> cache;
+  const Key key{
+      encoder.device().cuda_device(),
+      scales.buffer().ptr(),
+      cu::Fp4KernelVariant::NvGroupedMoe};
   {
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);
@@ -177,6 +191,11 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     nvtx3::scoped_range r("MlxcelFusedMoe::eval_gpu");
     auto& s = stream();
     auto& encoder = cu::get_command_encoder(s);
+    if (!cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvGroupedMoe, encoder.device())) {
+      throw std::runtime_error(
+          std::string(kOp) + "no compatible compiled kernel for device");
+    }
     array x = ensure_row_contiguous(inputs[0], encoder, s);
     array ids = ensure_row_contiguous(inputs[1], encoder, s);
     array weights = ensure_row_contiguous(inputs[2], encoder, s);
@@ -268,6 +287,21 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     // 6. Unsort + weighted sum.
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     mlxcel_moe_unsort_sum(y, weights, pair_pos, out, T, K, H, encoder);
+    if (fp4_trace::enabled()) {
+      fp4_trace::execution_once(
+          fp4_trace::kFusedMoeSm12x,
+          "nvfp4",
+          "routed_moe",
+          E,
+          T,
+          H,
+          I,
+          encoder.device().compute_capability_major(),
+          encoder.device().compute_capability_minor(),
+          "fused_moe_sm12x",
+          "w4a4",
+          nullptr);
+    }
   }
 
   const char* name() const override {
@@ -287,7 +321,10 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 // True when this build carries the SM12x kernels and the current GPU is a
 // compute capability 12.x device.
 MLX_API bool mlxcel_fused_moe_nvfp4_available() {
-  return mlxcel_moe_sm12x_compiled() && current_device_major() == 12;
+  auto s = to_stream({});
+  return s.device.type == Device::gpu && mlxcel_moe_sm12x_compiled() &&
+      cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGroupedMoe, cu::device(s.device));
 }
 
 // Inputs (T token rows, K top-k, E experts, H hidden, I expert width):
@@ -354,8 +391,11 @@ MLX_API array mlxcel_fused_moe_nvfp4(
     throw std::runtime_error(std::string(kOp) + "this build has no SM12x kernels");
   }
   auto s = to_stream(s_);
-  if (s.device != Device::gpu || current_device_major() != 12) {
-    throw std::runtime_error(std::string(kOp) + "needs a compute capability 12.x GPU stream");
+  if (s.device.type != Device::gpu ||
+      !cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGroupedMoe, cu::device(s.device))) {
+    throw std::runtime_error(
+        std::string(kOp) + "no compatible compiled kernel for GPU stream");
   }
   auto v1 = [&](const array& a) { return reshape(a, {1}, s); };
   auto vE = [&](const array& a) { return reshape(a, {static_cast<int>(E)}, s); };

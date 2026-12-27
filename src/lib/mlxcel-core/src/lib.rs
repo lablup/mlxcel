@@ -1203,6 +1203,12 @@ mod raw_ffi {
             mode: &str,
         ) -> UniquePtr<MlxArray>;
 
+        /// Exact architecture-specific FP4 target images carried by this
+        /// binary. Kept separate from linked kernel-family symbols so reduced
+        /// builds and missing optional entry points have different reasons.
+        fn fp4_compiled_target_mask() -> u64;
+        fn fp4_kernel_symbol_mask() -> u64;
+
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
         /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate
         /// and up stacked into one plane (gate rows first) as one block-scaled
@@ -3477,6 +3483,10 @@ mod raw_ffi {
         /// Check whether the current default device is GPU
         fn default_device_is_gpu() -> bool;
 
+        /// Index of the current thread's default GPU, or -1 on CPU. This reads
+        /// MLX device state only and performs no CUDA attribute query.
+        fn default_gpu_device_index() -> i32;
+
         /// True when the active MLX backend exposes at least one usable GPU
         /// (issue #1421): the unclamped `device_count(Device::gpu) > 0`, so
         /// a CPU-only build and a CUDA build on a host without a driver both
@@ -5677,6 +5687,12 @@ pub mod rocm_arch;
 // Unified NVFP4 and MXFP4 activation-precision policy (#4535). The environment
 // parser is process-wide; checkpoint, layer and backend facts stay per call.
 pub mod fp4_policy;
+
+// Per-device FP4 kernel capability registry and exact target dispatch (#4537).
+pub mod fp4_capability;
+#[cfg(test)]
+#[path = "fp4_capability_tests.rs"]
+mod fp4_capability_tests;
 
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
