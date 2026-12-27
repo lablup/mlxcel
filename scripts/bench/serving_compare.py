@@ -62,6 +62,7 @@ import hashlib
 import datetime as dt
 import http.client
 import json
+import math
 import os
 import shlex
 import signal
@@ -411,7 +412,7 @@ def comparability_reason(
 
     ``result`` is the JSON ``vllm bench serve --save-result`` wrote.
     ``decode_steps`` is the mlxcel ``/metrics`` decode-step delta around the
-    measured run (``None`` when the scrape was unavailable);
+    measured run (``None`` if either counter sample was unavailable or invalid);
     ``require_decode_steps`` is set for mlxcel only, where a cell that ran no
     decode step did not measure the decode path it claims to.
     """
@@ -436,9 +437,11 @@ def comparability_reason(
         )
 
     if require_decode_steps:
-        if decode_steps is None:
-            return "/metrics is unavailable, so no counter shows the decode path ran"
-        if decode_steps <= 0:
+        if decode_steps is None or not math.isfinite(decode_steps):
+            return "/metrics decode-step counter is unavailable or invalid"
+        if decode_steps < 0:
+            return "/metrics decode-step counter decreased across the cell"
+        if decode_steps == 0:
             return "/metrics shows no decode steps across the cell"
     return None
 
@@ -605,7 +608,12 @@ def scrape_decode_steps(host: str, port: int) -> dict[str, float] | None:
         return None
     if status != 200:
         return None
-    return parse_metrics(body, BATCH_METRICS)
+    metrics = parse_metrics(body, BATCH_METRICS)
+    # batch_delta treats a missing sample as zero; attribution needs both samples.
+    steps = metrics.get("mlxcel_batch_decode_steps_total")
+    if steps is None or not math.isfinite(steps) or steps < 0:
+        return None
+    return metrics
 
 
 # --- cells ------------------------------------------------------------------
