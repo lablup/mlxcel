@@ -1971,13 +1971,14 @@ fn member_compile_flags(
     let flags = bundle_compile_flags(device, cfg, embeds_cuda_ptx, cache)?;
     let decode = decode_compile_flags(cfg, decode_rows, &flags);
     Ok((
-        cuda_target::prefill_flags(device, &flags, capability),
+        cuda_target::prefill_flags(device, flags, capability),
         decode,
     ))
 }
 
 #[path = "iree_cuda_target.rs"]
 mod cuda_target;
+pub(crate) use cuda_target::{device_capability as cuda_device_capability, encoder_flags};
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
 #[path = "iree_packed_ple.rs"]
