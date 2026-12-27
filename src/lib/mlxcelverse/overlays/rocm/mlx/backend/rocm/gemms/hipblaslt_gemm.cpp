@@ -18,12 +18,14 @@ static inline int __builtin_clz(unsigned int x) {
 #endif
 #include <hipblaslt/hipblaslt.h>
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 // Older hipBLASLt lacks some *_EXT epilogue enums (notably
 // HIPBLASLT_EPILOGUE_SIGMOID_BIAS_EXT). Comparisons below are #ifdef-guarded so
@@ -532,15 +534,17 @@ struct PreferenceGuard {
 
 // Persistent GEMM pipeline (layouts + matmul desc + heuristic). Avoids
 // create/destroy + AlgoGetHeuristic on every call — the multi-ms host gaps
-// between dense GEMMs in train profiles. Exact geometry keys (not bucketed):
-// layouts encode real M/N/K. One cache per thread (see the note at the top
+// between dense GEMMs in train profiles. The keys are exact, since the layouts
+// encode the real M/N/K. One cache per thread (see the note at the top
 // of this file): hipBLASLt mutates the descriptor objects during
 // hipblasLtMatmul, so a pipe must not be used by two threads at once. An
 // entry is inserted only after its matmul succeeded, so a stale algorithm is
 // never cached, and a failed cached matmul erases the entry, which destroys
 // its descriptors (nothing else holds them). Each thread's map is leaked so a
 // thread exiting during process teardown never calls into hipBLASLt after it
-// unloaded; entries are freed when erased.
+// unloaded; entries are freed when erased or evicted. Destroying descriptors
+// is safe while their GEMM still runs: hipblasLtMatmul has read them when it
+// returns, and the pipeline-cache-off path always destroyed them right after.
 struct GemmPipeKey {
   int M, N, K, lda, ldb, ldc, batch, dt, ta, tb, dev, epi;
   int64_t sa, sb, sc;
@@ -599,11 +603,26 @@ struct GemmPipe {
       (void)hipblasLtMatmulDescDestroy(desc);
   }
 };
-using GemmPipeCache = std::
-    unordered_map<GemmPipeKey, std::unique_ptr<GemmPipe>, GemmPipeKeyHash>;
+using GemmPipeCache =
+    BoundedLRUMap<GemmPipeKey, std::unique_ptr<GemmPipe>, GemmPipeKeyHash>;
+
+// Limits of the two GEMM caches (lablup/mlxcel#4481). Routing in an
+// unquantized MoE keeps producing new sizes, so neither may grow without one.
+// An algorithm entry is a 56-byte result; a pipe holds about 5 KB of
+// descriptors on hipBLASLt 1.4, so a thread's pipes stay near 10 MB.
+constexpr size_t kMaxAlgoEntries = 8192;
+constexpr size_t kMaxPipeEntries = 2048;
+
+struct GemmCacheCounters {
+  std::atomic<uint64_t> algo_selections{0};
+  std::atomic<uint64_t> algo_entries{0};
+  std::atomic<uint64_t> algo_evictions{0};
+  std::atomic<uint64_t> pipe_evictions{0};
+};
+static GemmCacheCounters g_cache_counters;
 
 GemmPipeCache& thread_pipe_cache() {
-  thread_local auto* cache = new GemmPipeCache();
+  thread_local auto* cache = new GemmPipeCache(kMaxPipeEntries);
   return *cache;
 }
 
@@ -669,9 +688,8 @@ void hipblaslt_gemm_impl(
         stride_b,
         stride_c};
     GemmPipeCache& cache = thread_pipe_cache();
-    auto it = cache.find(pkey);
-    if (it != cache.end()) {
-      GemmPipe* pipe = it->second.get();
+    if (auto* found = cache.find(pkey)) {
+      GemmPipe* pipe = found->get();
       size_t ws_needed = pipe->heuristic.workspaceSize;
       void* ws_ptr = nullptr;
       size_t ws_actual = 0;
@@ -703,10 +721,9 @@ void hipblaslt_gemm_impl(
       if (status == HIPBLAS_STATUS_SUCCESS) {
         return;
       }
-      // Stale/incompatible algo (common when bucketed NN algos were reused for
-      // TN, or dims changed). Drop the pipe entry, which destroys its
-      // descriptors (this thread was their only user), and rebuild below.
-      cache.erase(it);
+      // Drop the pipe entry, which destroys its descriptors (this thread was
+      // their only user), and rebuild below.
+      cache.erase(pkey);
     }
   }
 
@@ -889,69 +906,12 @@ void hipblaslt_gemm_impl(
   // so warm calls skip AlgoGetHeuristic — the dominant per-call cost for the
   // many small GEMMs in a forward pass.
   //
-  // MoE gather_mm / SegmentedMM change M (or K) every step with routing.
-  // Exact-M keys thrash this cache and re-run AlgoGetHeuristic on the host
-  // (tens of ms per miss) — that shows up as ~70–80% GPU idle and sawtooth wall
-  // tok/s (peaks ~11–12k when the cache is warm, mean ~5–6k when thrashing).
-  // Bucket dims upward for the cache key only; the real matmul still uses the
-  // exact layouts below. Algos selected for a nearby larger-or-equal size are
-  // valid at launch (M/N/K live in the layout descriptors). Every stream's
-  // workspace buffer is the full 32 MB cap, so a slightly larger bucket never
-  // under-allocates.
-  // Kill-switch: MLX_HIPBLASLT_EXACT_CACHE=1 restores exact-size keys.
-  auto gemm_dim_bucket = [](int x) -> int {
-    if (x <= 0)
-      return 0;
-    if (x <= 16)
-      return 16;
-    if (x <= 32)
-      return 32;
-    if (x <= 48)
-      return 48;
-    if (x <= 64)
-      return 64;
-    if (x <= 96)
-      return 96;
-    if (x <= 128)
-      return 128;
-    if (x <= 192)
-      return 192;
-    if (x <= 256)
-      return 256;
-    if (x <= 384)
-      return 384;
-    if (x <= 512)
-      return 512;
-    if (x <= 768)
-      return 768;
-    if (x <= 1024)
-      return 1024;
-    if (x <= 1536)
-      return 1536;
-    if (x <= 2048)
-      return 2048;
-    if (x <= 3072)
-      return 3072;
-    if (x <= 4096)
-      return 4096;
-    if (x <= 6144)
-      return 6144;
-    if (x <= 8192)
-      return 8192;
-    return ((x + 1023) / 1024) * 1024;
-  };
-  // Bucket NN only. Transpose (TN/NT/TT) heuristics are NOT portable across
-  // nearby sizes — reusing a bucketed algo under train caused
-  // hipblasLtMatmul status 3 (INVALID_VALUE) for MoE VJP TN GEMMs.
-  // Force exact keys for any transpose; NN keeps bucketing for MoE thrash.
-  static const bool exact_cache =
-      std::getenv("MLX_HIPBLASLT_EXACT_CACHE") != nullptr;
-  const bool has_transpose = (op_a != HIPBLAS_OP_N) || (op_b != HIPBLAS_OP_N);
-  const bool use_exact = exact_cache || has_transpose;
-  const int cache_M = use_exact ? M : gemm_dim_bucket(M);
-  const int cache_N = use_exact ? N : gemm_dim_bucket(N);
-  const int cache_K = use_exact ? K : gemm_dim_bucket(K);
-
+  // M, N and K are exact (lablup/mlxcel#4481). An algorithm is only valid for
+  // the size it was chosen for: this key used to round NN sizes up, and a
+  // kernel picked for 16x16x16 then ran 5x8x8 and read memory in front of the
+  // first operand while hipblasLtMatmul returned success. Leading dimensions and batch
+  // strides are not part of the key, because they do not change the choice.
+  // Choosing costs 0.02 to 0.04 ms per new size on gfx1151.
   struct AlgoKey {
     int M, N, K, batch, dt, ta, tb, dev, epi;
     bool operator==(const AlgoKey& o) const {
@@ -970,14 +930,24 @@ void hipblaslt_gemm_impl(
     }
   };
   static std::mutex algo_mutex;
-  static std::
-      unordered_map<AlgoKey, hipblasLtMatmulHeuristicResult_t, AlgoKeyHash>
-          algo_cache;
+  static auto& algo_cache = *new BoundedLRUMap<
+      AlgoKey,
+      hipblasLtMatmulHeuristicResult_t,
+      AlgoKeyHash>(kMaxAlgoEntries);
+  // Call with algo_mutex held.
+  auto remember_algo = [&](const AlgoKey& k,
+                           const hipblasLtMatmulHeuristicResult_t& result) {
+    const size_t evicted = algo_cache.put(k, result);
+    g_cache_counters.algo_evictions.fetch_add(
+        evicted, std::memory_order_relaxed);
+    g_cache_counters.algo_entries.store(
+        algo_cache.size(), std::memory_order_relaxed);
+  };
 
   AlgoKey key{
-      cache_M,
-      cache_N,
-      cache_K,
+      M,
+      N,
+      K,
       batch_count,
       static_cast<int>(data_type),
       trans_a_val,
@@ -988,9 +958,8 @@ void hipblaslt_gemm_impl(
   bool cache_hit = false;
   {
     std::lock_guard<std::mutex> lock(algo_mutex);
-    auto cached = algo_cache.find(key);
-    if (cached != algo_cache.end()) {
-      heuristic = cached->second;
+    if (const auto* cached = algo_cache.find(key)) {
+      heuristic = *cached;
       cache_hit = true;
     }
   }
@@ -1008,6 +977,7 @@ void hipblaslt_gemm_impl(
         heuristics,
         &returned_algo_count);
 
+    g_cache_counters.algo_selections.fetch_add(1, std::memory_order_relaxed);
     if (status != HIPBLAS_STATUS_SUCCESS || returned_algo_count == 0) {
       throw std::runtime_error(
           "hipblasLtMatmulAlgoGetHeuristic failed (status=" +
@@ -1102,7 +1072,7 @@ void hipblaslt_gemm_impl(
     heuristic = heuristics[best_algo_idx];
     {
       std::lock_guard<std::mutex> lock(algo_mutex);
-      algo_cache[key] = heuristic;
+      remember_algo(key, heuristic);
     }
     // MLX_ROCM_GEMM_DEBUG=1: report what the heuristic asked for, so a host
     // can tell whether the per-stream workspace path runs for its shapes.
@@ -1200,8 +1170,7 @@ void hipblaslt_gemm_impl(
       ws_actual,
       stream);
 
-  // One retry with a fresh exact-size heuristic if the cached algo is bad
-  // (bucketed NN hit used on a slightly different geometry).
+  // One retry with a fresh heuristic if a cached algorithm is refused.
   if (status != HIPBLAS_STATUS_SUCCESS && cache_hit) {
     {
       std::lock_guard<std::mutex> lock(algo_mutex);
@@ -1222,18 +1191,7 @@ void hipblaslt_gemm_impl(
       heuristic = heuristics[0];
       {
         std::lock_guard<std::mutex> lock(algo_mutex);
-        // Store under exact dims so TN never reuses a neighbor's algo.
-        AlgoKey exact_key{
-            M,
-            N,
-            K,
-            batch_count,
-            static_cast<int>(data_type),
-            trans_a_val,
-            trans_b_val,
-            device_id,
-            static_cast<int>(epilogue)};
-        algo_cache[exact_key] = heuristic;
+        remember_algo(key, heuristic);
       }
       size_t ws2 = heuristic.workspaceSize;
       void* wp2 = nullptr;
@@ -1279,7 +1237,9 @@ void hipblaslt_gemm_impl(
   }
   if (pipe) {
     pipe->heuristic = heuristic;
-    thread_pipe_cache()[pipe_key] = std::move(pipe);
+    g_cache_counters.pipe_evictions.fetch_add(
+        thread_pipe_cache().put(pipe_key, std::move(pipe)),
+        std::memory_order_relaxed);
   }
 }
 
@@ -1355,6 +1315,139 @@ HipblasltHandleStats hipblaslt_handle_stats() {
   stats.matmul_failures = c.matmul_failures.load(std::memory_order_relaxed);
   stats.streams_per_handle = static_cast<uint64_t>(streams_per_handle());
   return stats;
+}
+
+HipblasltCacheStats hipblaslt_cache_stats() {
+  HipblasltCacheStats stats{};
+  const auto& c = g_cache_counters;
+  stats.algo_selections = c.algo_selections.load(std::memory_order_relaxed);
+  stats.algo_entries = c.algo_entries.load(std::memory_order_relaxed);
+  stats.algo_evictions = c.algo_evictions.load(std::memory_order_relaxed);
+  stats.algo_limit = kMaxAlgoEntries;
+  stats.pipe_entries = thread_pipe_cache().size();
+  stats.pipe_evictions = c.pipe_evictions.load(std::memory_order_relaxed);
+  stats.pipe_limit = kMaxPipeEntries;
+  return stats;
+}
+
+std::vector<uint16_t> hipblaslt_guarded_gemm_for_test(
+    int M,
+    int N,
+    int K,
+    bool bf16,
+    const std::vector<uint16_t>& a,
+    const std::vector<uint16_t>& b,
+    size_t guard,
+    bool at_start) {
+  if (M <= 0 || N <= 0 || K <= 0 || a.size() != size_t(M) * K ||
+      b.size() != size_t(K) * N) {
+    throw std::invalid_argument("guarded GEMM: sizes do not match the inputs");
+  }
+  auto check = [](hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+      throw std::runtime_error(
+          std::string("guarded GEMM: ") + what + ": " + hipGetErrorString(e));
+    }
+  };
+  // One stream for every call: each stream takes a handle seat for good.
+  static const hipStream_t stream = [&] {
+    hipStream_t s = nullptr;
+    check(hipStreamCreate(&s), "create the stream");
+    return s;
+  }();
+  // Device memory between reserved, unmapped addresses. A buffer at its start
+  // or end makes an access before or past the buffer fault. Mapped once and
+  // kept.
+  struct GuardedRegion {
+    char* base{nullptr};
+    size_t size{0};
+  };
+  static const std::array<GuardedRegion, 3> regions = [&] {
+    constexpr size_t kMapped = size_t(1) << 20;
+    constexpr size_t kUnmapped = size_t(64) << 20;
+    int device = 0;
+    check(hipGetDevice(&device), "get the device");
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = device;
+    size_t unit = 0;
+    check(
+        hipMemGetAllocationGranularity(
+            &unit, &prop, hipMemAllocationGranularityMinimum),
+        "get the granularity");
+    std::array<GuardedRegion, 3> made{};
+    for (auto& region : made) {
+      region.size = (kMapped + unit - 1) / unit * unit;
+      void* va = nullptr;
+      const size_t gap = (kUnmapped + unit - 1) / unit * unit;
+      check(
+          hipMemAddressReserve(&va, region.size + 2 * gap, 0, nullptr, 0),
+          "reserve");
+      va = static_cast<char*>(va) + gap;
+      hipMemGenericAllocationHandle_t memory;
+      check(hipMemCreate(&memory, region.size, &prop, 0), "allocate");
+      check(hipMemMap(va, region.size, 0, memory, 0), "map");
+      hipMemAccessDesc access{};
+      access.location = prop.location;
+      access.flags = hipMemAccessFlagsProtReadWrite;
+      check(hipMemSetAccess(va, region.size, &access, 1), "set access");
+      region.base = static_cast<char*>(va);
+    }
+    return made;
+  }();
+  static std::mutex regions_mutex;
+  std::lock_guard<std::mutex> regions_lock(regions_mutex);
+  // NaN in either format, so a read next to an input shows in the result.
+  constexpr uint16_t kInputGuard = 0x7fff;
+  // Copies `values` to the start or the end of a region, with `guard` fill
+  // values on the other side, and returns where the values start.
+  auto place = [&](const GuardedRegion& region,
+                   uint16_t fill,
+                   const std::vector<uint16_t>& values) {
+    std::vector<uint16_t> host(values);
+    host.insert(at_start ? host.end() : host.begin(), guard, fill);
+    const size_t bytes = host.size() * sizeof(uint16_t);
+    if (bytes > region.size) {
+      throw std::invalid_argument("guarded GEMM: the product is too large");
+    }
+    char* start = region.base + (at_start ? 0 : region.size - bytes);
+    check(
+        hipMemcpy(start, host.data(), bytes, hipMemcpyHostToDevice), "upload");
+    return reinterpret_cast<uint16_t*>(start) + (at_start ? 0 : guard);
+  };
+  std::vector<uint16_t> out(size_t(M) * N, kGemmOutputGuard);
+  const uint16_t* pa = place(regions[0], kInputGuard, a);
+  const uint16_t* pb = place(regions[1], kInputGuard, b);
+  uint16_t* pc = place(regions[2], kGemmOutputGuard, out);
+  out.resize(guard + out.size());
+  const float alpha = 1.0f, beta = 0.0f;
+  hipblaslt_gemm_raw(
+      stream,
+      HIPBLAS_OP_N,
+      HIPBLAS_OP_N,
+      M,
+      N,
+      K,
+      &alpha,
+      pa,
+      M,
+      pb,
+      K,
+      &beta,
+      pc,
+      M,
+      bf16 ? 2 : 1,
+      0);
+  check(hipStreamSynchronize(stream), "run");
+  check(
+      hipMemcpy(
+          out.data(),
+          at_start ? pc : pc - guard,
+          out.size() * sizeof(uint16_t),
+          hipMemcpyDeviceToHost),
+      "download");
+  return out;
 }
 
 void hipblaslt_gemm_ptrs(
