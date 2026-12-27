@@ -207,6 +207,7 @@ impl ExpertLinear {
         resolve_fp4_plan(
             fp4_mode(),
             Fp4Projection {
+                compatible: true,
                 weight_format: Some(Fp4Format::MxFp4),
                 activation: Fp4ActivationScheme::WeightOnly,
                 operation: Fp4Operation::RoutedMoe,
