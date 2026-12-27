@@ -28,12 +28,12 @@ GitHub creates a container package private on its first push, and the maintainer
 - `runtime` (the default tags) is a chiseled Ubuntu root filesystem with no shell, no package manager and no HTTP client. It holds `/opt/mlxcel/{bin,include,lib,share}`, the shared libraries the binaries load, and in `/usr/local/cuda/include` exactly the CUDA headers in [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt), which is what the kernel JIT reads. `/opt/mlxcel/share` has `LICENSE`, `NOTICE`, `cuda-packages.txt` (the NVIDIA package versions) and the OpenBLAS `copyright` files.
 - `debug` (`-debug` tags) is NVIDIA's `nvidia/cuda` `cudnn-devel` image with the same binaries, user, environment and entrypoint, plus a shell and the full CUDA toolkit. Use it to inspect a problem, not to serve.
 
-The base follows the release runners that build each binary:
+The base of each platform runs every published release for it:
 
 | Platform | Ubuntu | CUDA |
 |---|---|---|
 | `linux/arm64` | 24.04 | 13.0 |
-| `linux/amd64` | 26.04 | 13.5 (the x86_64 binaries need glibc 2.43) |
+| `linux/amd64` | 26.04 | 13.5 (x86_64 binaries up to v0.10.0-rc.1 can need glibc 2.43; later ones need 2.39) |
 
 ## Host requirements
 

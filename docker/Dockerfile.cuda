@@ -53,11 +53,12 @@
 #   arm64: the build-linux-cuda job (GB10 runner, Ubuntu 24.04) links against
 #     CUDA 13.0 ("release 13.0" in the v0.9.0-beta.3 binary) and needs at most
 #     GLIBC_2.39, so Ubuntu 24.04 with CUDA 13.0.
-#   amd64: the build-linux-x86_64-cuda job moved to an Ubuntu 26.04 runner with
-#     CUDA 13.5 ("release 13.5" in the v0.9.0-beta.3 binary) and GCC 15.2, and
-#     its binaries need GLIBC_2.43 (math symbols such as log10f), so Ubuntu
-#     26.04 with CUDA 13.5. v0.8.1 and older x86_64 releases need only
-#     GLIBC_2.39 and also run on it.
+#   amd64: CUDA 13.5 on Ubuntu 26.04. Releases built directly on the Ubuntu
+#     26.04 runner (v0.9.0-beta.3 and v0.10.0-rc.1 were measured) need
+#     GLIBC_2.43 for math symbols such as log10f, so an image of them needs this
+#     base. v0.8.1 and older, and releases after v0.10.0-rc.1, which compile in
+#     docker/Dockerfile.cuda-build (issue #4556), need only GLIBC_2.39 and also
+#     run on it.
 # gcr.io/distroless/cc-debian12 (glibc 2.36) and cc-debian13 (2.41) are too
 # old for the amd64 binaries. collect-runtime-libs.sh fails the build, naming
 # the symbol version, when a binary needs a newer glibc or libstdc++ than the

@@ -28,12 +28,12 @@ GitHub는 컨테이너 패키지를 처음 푸시할 때 비공개로 만들고 
 - `runtime`(기본 태그)은 셸, 패키지 관리자, HTTP 클라이언트가 없는 chisel 기반 Ubuntu 루트 파일시스템입니다. `/opt/mlxcel/{bin,include,lib,share}`와 바이너리가 로드하는 공유 라이브러리가 들어 있고 `/usr/local/cuda/include`에는 커널 JIT가 읽는 CUDA 헤더, 곧 [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)에 적힌 헤더만 있습니다. `/opt/mlxcel/share`에는 `LICENSE`, `NOTICE`, `cuda-packages.txt`(NVIDIA 패키지 버전 목록), OpenBLAS `copyright` 파일이 있습니다.
 - `debug`(`-debug` 태그)는 NVIDIA의 `nvidia/cuda` `cudnn-devel` 이미지에 같은 바이너리, 사용자, 환경 변수, 엔트리포인트를 얹고 셸과 전체 CUDA 툴킷을 포함한 이미지입니다. 서비스용이 아니라 문제를 살펴볼 때 씁니다.
 
-베이스는 각 바이너리를 빌드하는 릴리스 러너를 따릅니다.
+각 플랫폼의 베이스는 그 플랫폼으로 배포된 모든 릴리스를 실행할 수 있는 버전입니다.
 
 | 플랫폼 | Ubuntu | CUDA |
 |---|---|---|
 | `linux/arm64` | 24.04 | 13.0 |
-| `linux/amd64` | 26.04 | 13.5 (x86_64 바이너리가 glibc 2.43을 요구) |
+| `linux/amd64` | 26.04 | 13.5 (v0.10.0-rc.1까지의 x86_64 바이너리는 glibc 2.43을 요구할 수 있고 그 뒤 릴리스는 2.39를 요구) |
 
 ## 호스트 요구 사항
 

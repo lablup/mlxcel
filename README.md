@@ -49,6 +49,8 @@ Download an archive from the [latest release](https://github.com/lablup/mlxcel/r
 - **NVIDIA:** Download `mlxcel-linux-*-cuda13.zip` for the CLI or `mlxcel-server-linux-*-cuda13.zip` for the server (both `x86_64` and `aarch64` are published).
 - **AMD (x86_64):** Download `mlxcel-linux-x86_64-rocm.zip` for the CLI or `mlxcel-server-linux-x86_64-rocm.zip` for the server. Both require a [ROCm 10 runtime with hipRTC headers](docs/installation.md#runtime-bundle), OpenBLAS and OpenSSL 3.
 
+The Linux archives need glibc 2.39 or newer, that is Ubuntu 24.04 or later. The `x86_64` CUDA archives up to v0.10.0-rc.1 can need glibc 2.43 (Ubuntu 26.04).
+
 Check each archive with `sha256sum -c` against its `.sha256` file, unpack it, and link `bin/mlxcel` (or `bin/mlxcel-server`) into a directory on your `PATH`. Do not move the binary out of the unpacked directory: the CUDA builds need the `include/` directory beside `bin/` at run time.
 
 </details>
