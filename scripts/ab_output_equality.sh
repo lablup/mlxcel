@@ -49,7 +49,8 @@
 #   /bin/cp target/release/mlxcel target/release/mlxcel.before
 #   git stash pop && cargo build --release --features metal,accelerate --bin mlxcel
 #
-# Exit status: 0 all pairs equal, 1 at least one pair differs, 2 at least one pair
+# Exit status: 0 all pairs equal, 1 at least one pair differs or a run failed (a
+# run whose output has no recognizable text counts as failed), 2 at least one pair
 # inconclusive (unstable baseline) and none differ, or the output directory cannot be created.
 
 set -uo pipefail
@@ -142,23 +143,97 @@ echo "tokens:   $MAX_TOKENS   (temp 0, --show-reasoning forced)"
 echo "outputs:  $OUT_DIR"
 echo
 
-# Run one generation and reduce it to just the generated text.
+# Print the echoed prompt and the reply from one saved stdout, byte for byte.
 #
-# Everything up to and including the last `Generating...` line is loader banner,
-# and the trailing bracketed lines are the timing block. The reasoning notice is
-# stripped too, though `--show-reasoning` means it cannot fire here. Redirecting
-# stdout to a file also makes `is_terminal()` false, so `--show-reasoning` emits
-# no dim SGR codes and the captured text is plain.
+# `mlxcel generate` prints its loader banner and a `Generating...` line before
+# that text, and two newlines, the timing line and a Qwen4 run's PLE and expert
+# arena lines after it. A reply can hold any of those lines itself, so the text
+# is cut out by position: deleting every line that looks like framing would hide
+# a difference in the reply. Output without the whole frame, echo included, is an
+# error, because two empty texts would compare equal.
+extract_text() {
+  python3 - "$1" "$2" "$3" "$MAX_TOKENS" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+out, prompt, loop_model, budget = sys.argv[1:]
+raw_path = Path(out + ".raw")
+# Commit to the first banner before checking the echo. A later one may be
+# reply text. The leading newline also lets the banner start at byte zero.
+banner, _, body = (b"\n" + raw_path.read_bytes()).partition(b"\nGenerating...\n")
+echo = re.escape(os.fsencode(prompt))
+frame = re.fullmatch(
+    rb"(" + echo + rb".*)\n\n"
+    rb"\[Generated \d+ tokens in \d+\.\d\ds = \d+\.\d\d tok/s\]\n"
+    rb"(?:\[PLE table \((?:mmap|direct|ram)\): \d+ lookups, \d+ rows, \d+\.\d% hit, "
+    rb"\d+ misses, \d+\.\d MiB read, \d+\.\d ms, \d+ rows gathered ahead\]\n)?"
+    rb"(?:\[Expert arena: \d+\.\d\d GB, \d+ slots, \d+\.\d% hit, \d+ misses, "
+    rb"\d+\.\d MiB read, \d+\.\d ms I/O, \d+\.\d ms router sync, \d+ windows\]\n)?",
+    body,
+    re.DOTALL,
+)
+if frame is None:
+    sys.exit(f"error: no complete `mlxcel generate` output for this prompt in {raw_path}")
+text = frame.group(1)
+# Only an explicit XLA selection can print this line. A binary built
+# without XLA still loads an MLX model even if the switch is set.
+if (
+    os.environ.get("MLXCEL_BACKEND") == "xla"
+    and "MLXCEL_XLA_CONTEXT_CAPACITY" not in os.environ
+    and b"Loading model from " not in banner
+):
+    text = re.sub(
+        rb"\A(" + echo + rb"\n?)OpenXLA context capacity: \d+ for \d+ prompt "
+        rb"\+ up to \d+ generated tokens \(request-sized; MLXCEL_XLA_CONTEXT_CAPACITY pins one shape\)\n",
+        rb"\1",
+        text,
+    )
+elif loop_model and b"Loading model from " in banner:
+    # Only ACE-Music's looped Qwen 3.5 has a fixed position table. Rebuild
+    # the exact clamp notice from the rendered prompt count, not the reply.
+    # Without both pieces of evidence, keep the line as potential reply text.
+    try:
+        config = json.loads((Path(loop_model) / "config.json").read_bytes())
+    except (OSError, ValueError):
+        config = {}
+    stderr = Path(out + ".err").read_bytes()
+    ids = re.search(rb"^\[prompt ids \((\d+)\): [^\n]*\]$", stderr, re.MULTILINE)
+    if ids and config.get("model_type") in ("qwen3_5", "qwen3_5_text"):
+        limit = 24576
+        room = limit - int(ids.group(1))
+        if 0 < room < int(budget):
+            notice = f"Max tokens: {int(budget)} -> {room} (this model runs at most {limit} tokens)\n"
+            text = re.sub(rb"\A(" + echo + rb"\n?)" + re.escape(notice.encode()), rb"\1", text)
+sys.stdout.buffer.write(text)
+PY
+}
+
+# Run one generation and save its raw stdout, its stderr and the extracted text.
+#
+# Redirecting stdout to a file also makes `is_terminal()` false, so
+# `--show-reasoning` emits no dim SGR codes and the captured text is plain. A
+# failed extraction fails the run and leaves its reason in the stderr file. That
+# file is opened first, so it also says when the text file cannot be opened. The
+# text file is emptied before the run, so a failed run keeps no text from an
+# earlier one in the same --out-dir.
 run_one() {
   local bin="$1" model="$2" prompt="$3" out="$4"
-  "$bin" generate -m "$model" -p "$prompt" -n "$MAX_TOKENS" --temp 0 --show-reasoning \
-    > "$out.raw" 2> "$out.err"
-  local status=$?
-  awk 'f { print } /^Generating\.\.\.$/ { f = 1 }' "$out.raw" \
-    | sed -E '/^\[Generated [0-9]+ tokens in /d; /^\[Profile Results\]$/d; /^\[All [0-9]+ generated tokens went to the reasoning channel;/d' \
-    | sed -e :a -e '/^\n*$/{$d;N;};/\n$/ba' \
-    > "$out"
-  return $status
+  local loop_model="$model"
+  {
+    # Request token IDs on stderr only for checkpoints with ACE loop markers.
+    [[ -f "$model" ]] && loop_model="$(dirname "$model")"
+    if [[ -f "$loop_model/loop/config.json" || -f "$loop_model/loop/weights.safetensors" ]]; then
+      local -x MLXCEL_PRINT_TOKEN_IDS=1
+    else
+      loop_model=""
+    fi
+    "$bin" generate -m "$model" -p "$prompt" -n "$MAX_TOKENS" --temp 0 --show-reasoning \
+      > "$out.raw" \
+      && extract_text "$out" "$prompt" "$loop_model"
+  } 2> "$out.err" > "$out"
 }
 
 fail=0
