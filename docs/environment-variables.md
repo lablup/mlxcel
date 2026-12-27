@@ -414,7 +414,7 @@ The rocBLAS and hipBLASLt GEMM paths, in `matmul.cpp`, `gemms/rocblas_gemm.cpp`,
 | `MLX_ROCM_GEMM_BF16_SOLUTION_INDEX` | same range | `0` | rocBLAS solution index for single bf16 GEMMs. |
 | `MLX_ROCM_GEMM_BF16_BATCHED_SOLUTION_INDEX` | same range | the value of the single bf16 index | Same, for batched bf16 GEMMs. |
 | `MLX_ROCM_GEMM_BF16` | first character `1`, `o` or `O` enables; `true` does not | off | Forces bf16 instead of fp8 e4m3 for half-precision hipBLASLt GEMMs on devices whose hipBLASLt has fp8 kernels (RDNA4). It has no effect elsewhere. |
-| `MLX_ROCM_HIPBLASLT_TUNE` | presence | off | Times every algorithm hipBLASLt returns for a shape and keeps the fastest; costs warm-up time. |
+| `MLX_ROCM_HIPBLASLT_TUNE` | presence | off | Times every algorithm hipBLASLt returns for a shape and keeps the fastest; costs warm-up time for every new shape, so it does not suit an unquantized MoE, whose routing keeps producing new ones. |
 | `MLX_ROCM_GEMM_DEBUG` | presence | off | Prints each hipBLASLt GEMM (`M`, `N`, `K`, transposes, epilogue, bias) and each newly chosen algorithm to stderr. |
 
 ### Unquantized MoE
@@ -463,7 +463,6 @@ Hardware libraries and kernels:
 |----------|--------|---------|---------|
 | `MLX_NO_HIPBLASLT` | presence | hipBLASLt on | Takes the rocBLAS path for every GEMM instead of hipBLASLt (a diagnostic for suspected hipBLASLt numerics). |
 | `MLX_HIPBLASLT_NO_PIPE_CACHE` | presence | pipeline cache on | Turns off the per-thread pipeline cache that serves repeat GEMMs without bias. |
-| `MLX_HIPBLASLT_EXACT_CACHE` | presence | NN GEMM shapes rounded up to fixed buckets | Keys the hipBLASLt algorithm cache on the exact `M`, `N`, `K` for NN GEMMs too. Transposed GEMMs always use exact keys. |
 | `MLX_ROCM_HIPBLASLT_STREAMS_PER_HANDLE` | integer `1`..`4096`, read once | `64` | Streams that share one hipBLASLt matmul handle before a new handle opens. A handle has 64 Stream-K flag regions, one per stream it ever ran a GEMM on, so values above 64 make GEMMs fail once a handle passes 64 streams; lower values cost about 34 MiB of device memory per extra handle. Values above 64 print a one-time stderr warning at first use. A diagnostic, used by `tests/rocm_hipblaslt_stream_slots.rs`. |
 | `MLX_QMV_NO_WIDE` | presence | wide-load kernels on | Turns off the 128-bit wide-load qmv kernels (dense 4- and 8-bit affine decode, and gather 4-bit affine). |
 | `MLX_ROCM_QMV_DIRECT_ROWS` | exactly `1`, read once | off | Read aligned padded activations directly for wave32 wide affine QMV with 2 to 8 rows, 4 or 8 bits and a bias. Existing WMMA, GEMM and wide-load overrides still apply. |

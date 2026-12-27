@@ -28,7 +28,7 @@ use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use sha2::{Digest, Sha256};
 
-use crate::aux_manifest::qualify_auxiliary_artifact;
+use crate::aux_manifest::{AuxiliaryArtifactContract, qualify_auxiliary_artifact};
 use crate::auxiliary::{
     AuxiliaryInput, AuxiliaryOutput, AuxiliaryTensorDType, AuxiliaryWeight, AuxiliaryWeightDType,
     AuxiliaryWeightStorage, IreeAuxiliaryModule,
@@ -40,13 +40,16 @@ use crate::emitter::{
 };
 #[cfg(feature = "diagnostics")]
 use crate::emitter::{Qwen25VlVisionDiagnosticLayout, emit_qwen2_5_vl_diagnostics};
-use crate::iree::{cached_vmfb_path, compile_one_to, iree_compile_bin, target_flags};
+use crate::iree::{
+    cached_vmfb_path, compile_one_to, cuda_device_capability, encoder_flags, iree_compile_bin,
+    target_flags,
+};
 use crate::iree_identity::{
     ProductionNumerics, compiler_version_output, observe_float_tensor, production_artifact_contract,
 };
 use crate::numeric_dtype_contract::NumericDType;
 use crate::operator_numeric_contract::{
-    AffineExecution, CheckpointSourceObserver, DeclaredOperator, qwen2_vl_operators,
+    AffineExecution, CheckpointSourceObserver, qwen2_vl_operators,
 };
 use crate::weights::{bf16_to_f32, dequantize_affine, f16_to_f32, f32_le_to_f32};
 
@@ -759,123 +762,128 @@ fn audit_attention_masks(
     audit
 }
 
-fn qwen2_vl_target_flags(device: &str) -> Result<Vec<String>, String> {
-    let mut flags = target_flags(device)?;
-    if device.trim().eq_ignore_ascii_case("hip") {
-        // IREE 3.12's TileAndFuse matmul heuristic pads unaligned N=3420 to 3456,
-        // falls back to mustBeAligned=false with a 256x256x64 tile (65536 B), and
-        // then GPUReduceBankConflictsPass pads rows to 80 f16 elements (81920 B),
-        // exceeding RDNA3/3.5's 64 KiB workgroup memory limit.
-        flags.push("--iree-codegen-llvmgpu-use-tile-and-fuse-matmul=false".to_string());
-    }
-    Ok(flags)
-}
-
-/// Operator contract inputs for one Qwen2-VL or Qwen2.5-VL vision artifact.
-/// `precision` is the value the emitter received for the same graph.
-fn qwen2_vl_numerics<'a>(
-    config: &Qwen2VlConfig,
-    operators: &'a [DeclaredOperator],
+/// Keep the emitter's precision with its MLIR. Production and diagnostics
+/// differ in outputs and cache identity, not in how they select a GPU (#4441).
+struct VisionGraph<'a> {
+    config: &'a Qwen2VlConfig,
+    patch_bucket: usize,
     precision: Precision,
-    observer: &CheckpointSourceObserver,
-) -> Result<ProductionNumerics<'a>, String> {
-    Ok(ProductionNumerics {
-        family: match config.variant {
-            QwenVlVisionVariant::Qwen2 => "qwen2-vl-vision",
-            QwenVlVisionVariant::Qwen25 { .. } => "qwen2-5-vl-vision",
-        },
-        operators,
-        precision,
-        weights: observer.resolve(AffineExecution::Host)?,
-    })
+    mlir: String,
+    diagnostics: bool,
 }
 
-fn compile_and_load(
-    model_dir: &Path,
-    device: &str,
-    config: &Qwen2VlConfig,
-    processor_identity: &str,
-    patch_bucket: usize,
-) -> Result<IreeAuxiliaryModule, String> {
-    let precision = resolve_precision_checked(device)?;
-    let mlir = emit_qwen2_vl_with(config, patch_bucket, precision);
-    let compiler = iree_compile_bin()?;
-    if !compiler.is_file() {
-        return Err(format!("iree-compile not found at {}", compiler.display()));
+impl<'a> VisionGraph<'a> {
+    fn production(config: &'a Qwen2VlConfig, patch_bucket: usize, precision: Precision) -> Self {
+        Self {
+            config,
+            patch_bucket,
+            precision,
+            mlir: emit_qwen2_vl_with(config, patch_bucket, precision),
+            diagnostics: false,
+        }
     }
-    let flags = qwen2_vl_target_flags(device)?;
-    let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Qwen2Vl)?;
-    let mut observer = CheckpointSourceObserver::default();
-    let (weights, checkpoint_schema) = load_weights(model_dir, config, &mut observer)?;
-    let operators =
-        qwen2_vl_operators(matches!(config.variant, QwenVlVisionVariant::Qwen25 { .. }));
-    let family = match &config.variant {
-        QwenVlVisionVariant::Qwen2 => "qwen2",
-        QwenVlVisionVariant::Qwen25 { .. } => "qwen2-5",
-    };
-    let contract = production_artifact_contract(
-        ENTRY_NAME,
-        format!(
-            "{};{};precision={precision:?};checkpoint_schema_sha256={}",
-            config.fingerprint(patch_bucket),
-            processor_identity,
-            sha256_hex(checkpoint_schema.as_bytes())
-        ),
-        compiler_generation_identity(&compiler, &flags, &mlir)?,
-        &compiler,
-        device,
-        &qwen2_vl_numerics(config, &operators, precision, &observer)?,
-    )?;
-    let tag = format!("{family}-vl-vision-{patch_bucket}");
-    let vmfb = cached_vmfb_path(&compiler, &mlir, &flags, &cache, &tag, 0);
-    let vmfb = qualify_auxiliary_artifact(&vmfb, &contract, &weights, |temporary| {
-        compile_one_to(&compiler, &mlir, &flags, &cache, &tag, 0, temporary)
-    })?;
-    IreeAuxiliaryModule::load(device, &vmfb, &contract, weights)
-}
 
-#[cfg(feature = "diagnostics")]
-fn compile_and_load_diagnostics(
-    model_dir: &Path,
-    device: &str,
-    config: &Qwen2VlConfig,
-    processor_identity: &str,
-    patch_bucket: usize,
-) -> Result<(IreeAuxiliaryModule, Qwen25VlVisionDiagnosticLayout), String> {
-    let precision = resolve_precision_checked(device)?;
-    let (mlir, layout) = emit_qwen2_5_vl_diagnostics(config, patch_bucket, precision)?;
-    let compiler = iree_compile_bin()?;
-    if !compiler.is_file() {
-        return Err(format!("iree-compile not found at {}", compiler.display()));
+    #[cfg(feature = "diagnostics")]
+    fn diagnostics(
+        config: &'a Qwen2VlConfig,
+        patch_bucket: usize,
+        precision: Precision,
+    ) -> Result<(Self, Qwen25VlVisionDiagnosticLayout), String> {
+        let (mlir, layout) = emit_qwen2_5_vl_diagnostics(config, patch_bucket, precision)?;
+        Ok((
+            Self {
+                config,
+                patch_bucket,
+                precision,
+                mlir,
+                diagnostics: true,
+            },
+            layout,
+        ))
     }
-    let flags = qwen2_vl_target_flags(device)?;
-    let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Qwen2Vl)?;
-    let mut observer = CheckpointSourceObserver::default();
-    let (weights, checkpoint_schema) = load_weights(model_dir, config, &mut observer)?;
-    let operators =
-        qwen2_vl_operators(matches!(config.variant, QwenVlVisionVariant::Qwen25 { .. }));
-    let contract = production_artifact_contract(
-        ENTRY_NAME,
-        format!(
-            "{};{};precision={precision:?};diagnostics=window-full-restoration;checkpoint_schema_sha256={}",
-            config.fingerprint(patch_bucket),
+
+    fn compile_and_load(
+        &self,
+        model_dir: &Path,
+        device: &str,
+        processor_identity: &str,
+    ) -> Result<IreeAuxiliaryModule, String> {
+        let compiler = iree_compile_bin()?;
+        if !compiler.is_file() {
+            return Err(format!("iree-compile not found at {}", compiler.display()));
+        }
+        let cache = crate::cache_dir::xla_cache_dir(crate::cache_dir::XlaCache::Qwen2Vl)?;
+        let (vmfb, contract, weights) = self.compile_artifact(
+            &compiler,
+            &cache,
+            device,
             processor_identity,
-            sha256_hex(checkpoint_schema.as_bytes())
-        ),
-        compiler_generation_identity(&compiler, &flags, &mlir)?,
-        &compiler,
-        device,
-        &qwen2_vl_numerics(config, &operators, precision, &observer)?,
-    )?;
-    let tag = format!("qwen2-5-vl-vision-diagnostics-{patch_bucket}");
-    let vmfb = cached_vmfb_path(&compiler, &mlir, &flags, &cache, &tag, 0);
-    let vmfb = qualify_auxiliary_artifact(&vmfb, &contract, &weights, |temporary| {
-        compile_one_to(&compiler, &mlir, &flags, &cache, &tag, 0, temporary)
-    })?;
-    Ok((
-        IreeAuxiliaryModule::load(device, &vmfb, &contract, weights)?,
-        layout,
-    ))
+            cuda_device_capability,
+            |observer| load_weights(model_dir, self.config, observer),
+        )?;
+        IreeAuxiliaryModule::load(device, &vmfb, &contract, weights)
+    }
+
+    fn compile_artifact(
+        &self,
+        compiler: &Path,
+        cache: &Path,
+        device: &str,
+        processor_identity: &str,
+        capability: impl FnOnce() -> Option<(u32, u32)>,
+        load: impl FnOnce(
+            &mut CheckpointSourceObserver,
+        ) -> Result<(Vec<AuxiliaryWeight>, String), String>,
+    ) -> Result<(PathBuf, AuxiliaryArtifactContract, Vec<AuxiliaryWeight>), String> {
+        // Reject an invalid HIP target before decoding the checkpoint into f32.
+        let mut flags = encoder_flags(device, target_flags(device)?, self.precision, capability);
+        if device.trim().eq_ignore_ascii_case("hip") {
+            // IREE 3.12's TileAndFuse matmul heuristic pads unaligned N=3420 to 3456,
+            // falls back to mustBeAligned=false with a 256x256x64 tile (65536 B), and
+            // then GPUReduceBankConflictsPass pads rows to 80 f16 elements (81920 B),
+            // exceeding RDNA3/3.5's 64 KiB workgroup memory limit.
+            flags.push("--iree-codegen-llvmgpu-use-tile-and-fuse-matmul=false".to_string());
+        }
+
+        let mut observer = CheckpointSourceObserver::default();
+        let (weights, checkpoint_schema) = load(&mut observer)?;
+        let qwen25 = matches!(self.config.variant, QwenVlVisionVariant::Qwen25 { .. });
+        let numerics = ProductionNumerics {
+            family: if qwen25 {
+                "qwen2-5-vl-vision"
+            } else {
+                "qwen2-vl-vision"
+            },
+            operators: &qwen2_vl_operators(qwen25),
+            precision: self.precision,
+            weights: observer.resolve(AffineExecution::Host)?,
+        };
+        let (suffix, diagnostic_identity) = if self.diagnostics {
+            ("-diagnostics", ";diagnostics=window-full-restoration")
+        } else {
+            ("", "")
+        };
+        let tag = format!("{}{suffix}-{}", numerics.family, self.patch_bucket);
+        let contract = production_artifact_contract(
+            ENTRY_NAME,
+            format!(
+                "{};{};precision={:?}{diagnostic_identity};checkpoint_schema_sha256={}",
+                self.config.fingerprint(self.patch_bucket),
+                processor_identity,
+                self.precision,
+                sha256_hex(checkpoint_schema.as_bytes())
+            ),
+            compiler_generation_identity(compiler, &flags, &self.mlir)?,
+            compiler,
+            device,
+            &numerics,
+        )?;
+        let vmfb = cached_vmfb_path(compiler, &self.mlir, &flags, cache, &tag, 0);
+        let vmfb = qualify_auxiliary_artifact(&vmfb, &contract, &weights, |temporary| {
+            compile_one_to(compiler, &self.mlir, &flags, cache, &tag, 0, temporary)
+        })?;
+        Ok((vmfb, contract, weights))
+    }
 }
 
 impl IreeQwen2VlProjector {
@@ -903,13 +911,13 @@ impl IreeQwen2VlProjector {
 
     fn ensure_bucket(&mut self, patch_bucket: usize) -> Result<&mut IreeAuxiliaryModule, String> {
         if self.active.as_ref().map(|active| active.patch_bucket) != Some(patch_bucket) {
-            let module = compile_and_load(
-                &self.model_dir,
-                &self.device,
+            let graph = VisionGraph::production(
                 &self.config,
-                &self.processor_identity,
                 patch_bucket,
-            )?;
+                resolve_precision_checked(&self.device)?,
+            );
+            let module =
+                graph.compile_and_load(&self.model_dir, &self.device, &self.processor_identity)?;
             self.active = Some(ActiveModule {
                 patch_bucket,
                 module,
@@ -1079,13 +1087,13 @@ impl IreeQwen25VlDiagnosticProjector {
         patch_bucket: usize,
     ) -> Result<&mut ActiveDiagnosticModule, String> {
         if self.active.as_ref().map(|active| active.patch_bucket) != Some(patch_bucket) {
-            let (module, layout) = compile_and_load_diagnostics(
-                &self.model_dir,
-                &self.device,
+            let (graph, layout) = VisionGraph::diagnostics(
                 &self.config,
-                &self.processor_identity,
                 patch_bucket,
+                resolve_precision_checked(&self.device)?,
             )?;
+            let module =
+                graph.compile_and_load(&self.model_dir, &self.device, &self.processor_identity)?;
             self.active = Some(ActiveDiagnosticModule {
                 patch_bucket,
                 module,
@@ -1358,6 +1366,106 @@ impl IreeQwen25VlDiagnosticProjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn cuda_vision_compiler_cache_and_contract_agree_on_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::aux_manifest::{schema_scoped_vmfb_path, verify_auxiliary_manifest};
+        use crate::operator_numeric_contract::CheckpointDType;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = scratch.path();
+        let compiler = cache.join("iree-compile");
+        // Record the compiler's actual argv as the VMFB. No GPU or IREE tools needed.
+        std::fs::write(
+            &compiler,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo synthetic; exit 0; fi
+for output in "$@"; do :; done
+printf '%s\n' "$@" > "$output"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let qwen2 = tiny_config();
+        let qwen25 = Qwen2VlConfig {
+            variant: QwenVlVisionVariant::Qwen25 {
+                window_size: 8,
+                full_attention_blocks: vec![1],
+            },
+            depth: 2,
+            ..tiny_config()
+        };
+        let compile = |graph: &VisionGraph<'_>,
+                       tag: &str,
+                       capability: fn() -> Option<(u32, u32)>,
+                       flags: &[&str]| {
+            let (vmfb, contract, weights) = graph
+                .compile_artifact(
+                    &compiler,
+                    cache,
+                    "cuda",
+                    "synthetic",
+                    capability,
+                    |observer| {
+                        observer.observe_float(CheckpointDType::F32)?;
+                        let weight = AuxiliaryWeight {
+                            name: "weight".into(),
+                            storage: AuxiliaryWeightStorage::Float32(vec![1.0]),
+                            dtype: AuxiliaryWeightDType::Float32,
+                            shape: vec![1],
+                        };
+                        Ok((vec![weight], "weight:F32".into()))
+                    },
+                )
+                .unwrap();
+            let args = std::fs::read_to_string(&vmfb).unwrap();
+            let mut args = args.lines();
+            assert_eq!(args.next(), Some("--iree-input-type=stablehlo"));
+            let actual: Vec<_> = args.take_while(|arg| arg.starts_with("--")).collect();
+            assert_eq!(actual, flags);
+            let key = cached_vmfb_path(&compiler, &graph.mlir, flags, cache, tag, 0);
+            assert_eq!(vmfb, schema_scoped_vmfb_path(&key, &contract));
+            let expected = format!("flags={flags:?};");
+            assert!(contract.generation_identity.contains(&expected));
+            verify_auxiliary_manifest(&vmfb, &contract, &weights).unwrap();
+            vmfb
+        };
+        let cuda = "--iree-hal-target-device=cuda";
+        let check_narrow = |graph: VisionGraph<'_>, tag: &str| {
+            let fallback = compile(&graph, tag, || None, &[cuda]);
+            let gb10 = compile(
+                &graph,
+                tag,
+                || Some((12, 1)),
+                &[cuda, "--iree-cuda-target=sm_121"],
+            );
+            assert_ne!(fallback, gb10);
+        };
+        check_narrow(
+            VisionGraph::production(&qwen2, 16, Precision::F16),
+            "qwen2-vl-vision-16",
+        );
+        check_narrow(
+            VisionGraph::production(&qwen25, 16, Precision::Bf16),
+            "qwen2-5-vl-vision-16",
+        );
+        #[cfg(feature = "diagnostics")]
+        check_narrow(
+            VisionGraph::diagnostics(&qwen25, 16, Precision::F16)
+                .unwrap()
+                .0,
+            "qwen2-5-vl-vision-diagnostics-16",
+        );
+        compile(
+            &VisionGraph::production(&qwen2, 16, Precision::F32),
+            "qwen2-vl-vision-16",
+            || panic!("unexpected CUDA probe for f32"),
+            &[cuda],
+        );
+    }
 
     #[cfg(feature = "diagnostics")]
     #[test]

@@ -274,6 +274,26 @@ If CUDA is not installed under `/usr/local/cuda`, set `CUDA_HOME`:
 CUDA_HOME=/opt/cuda cargo build --release --features cuda
 ```
 
+### glibc of the release archives
+
+The Linux release archives (CUDA and ROCm) need glibc 2.39 or newer and the
+libstdc++ of Ubuntu 24.04, so they run on Ubuntu 24.04 and later but not on
+22.04. On an older system the binary stops with ``version `GLIBC_2.39' not
+found``; build from source there. `x86_64` CUDA archives up to v0.10.0-rc.1 can
+need glibc 2.43 (Ubuntu 26.04) instead.
+
+A binary needs at least the glibc it was linked against, so a build on a newer
+distribution does not run on 24.04. The release workflow compiles the `x86_64`
+CUDA binaries in an Ubuntu 24.04 container
+([`docker/Dockerfile.cuda-build`](../docker/Dockerfile.cuda-build)) and checks
+every Linux archive with `scripts/ci/check_glibc_baseline.sh`. The same build
+runs locally with Docker and rustup, without a GPU:
+
+```bash
+CARGO_TARGET_DIR="$PWD/target/cuda-container" scripts/build_cuda_release_container.sh
+scripts/ci/check_glibc_baseline.sh target/cuda-container/release/mlxcel
+```
+
 ### CUDA architecture selection
 
 > **Volta (sm_70) requires a CUDA 12.x toolchain.** CUDA 13 removed support for Volta, so its `nvcc` rejects `compute_70` outright with `nvcc fatal : Unsupported gpu architecture 'compute_70'` before compiling anything. The published release archives are built against CUDA 13 and therefore contain no sm_70 code at all, and the project's CUDA CI runners carry CUDA 13, so the repository disables the `cuda-sm70-compile` gate rather than letting it fail on every run. Restoring it needs a CI runner with CUDA 12.x installed. Building for a V100 or any other Volta card means a source build on a host with CUDA 12.x installed. This was verified on CUDA 12.9.41, which compiles sm_70 without complaint.

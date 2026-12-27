@@ -41,6 +41,7 @@ import sys
 from datetime import datetime
 
 CATALOG = "docs/model-catalog.tsv"
+DEFAULT_PROMPT_TOLERANCE = 0.10
 
 # Checkpoints that a generation harness loads but does not meaningfully measure.
 # An embedder or reranker driven through a decode loop produces a number, and
@@ -90,8 +91,7 @@ def runtime_and_host(path):
     return parts[0], parts[1]
 
 
-def load_rows(path, alias):
-    rows = {}
+def iter_rows(path, alias):
     with open(path, encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             name = row.get("model")
@@ -103,7 +103,7 @@ def load_rows(path, alias):
             except (KeyError, TypeError, ValueError):
                 continue
             key = alias.get(name, name)
-            rows[key] = {
+            yield key, {
                 "decode": decode,
                 "prompt": prompt,
                 "prefill": row.get("prefill_tok_s") or "",
@@ -111,10 +111,20 @@ def load_rows(path, alias):
                 "date": row.get("date") or "",
                 "raw_name": name,
             }
-    return rows
 
 
-def newer_readings_elsewhere(before_path, after_path, names, alias, before_rows):
+def load_rows(path, alias):
+    return dict(iter_rows(path, alias))
+
+
+def prompt_mismatch(before, other, tolerance):
+    prompt = before["prompt"]
+    return prompt > 0 and abs(other["prompt"] - prompt) / prompt > tolerance
+
+
+def newer_readings_elsewhere(
+    before_path, after_path, names, alias, before_rows, prompt_tolerance=DEFAULT_PROMPT_TOLERANCE
+):
     """Rows in `before` that some other CSV has measured more recently.
 
     This is the check that matters most. `mistral-small-4-119b-2603-4bit` read
@@ -140,12 +150,16 @@ def newer_readings_elsewhere(before_path, after_path, names, alias, before_rows)
         if harness_of(path) != harness:
             continue
         try:
-            rows = load_rows(path, alias)
+            # Filter before keeping the last reading per model: a sweep can
+            # measure several prompt lengths for the same checkpoint.
+            rows = {
+                name: row
+                for name, row in iter_rows(path, alias)
+                if name in names and not prompt_mismatch(before_rows[name], row, prompt_tolerance)
+            }
         except (OSError, csv.Error):
             continue
         for name, row in rows.items():
-            if name not in names:
-                continue
             # Only a reading taken after the baseline row and before the run
             # being judged supersedes anything. Without the first half of that
             # the scan reports every older file as if it were newer.
@@ -185,7 +199,7 @@ def main():
         action="store_true",
         help="the two sides are the same runtime at different commits, which is the point",
     )
-    ap.add_argument("--prompt-tolerance", type=float, default=0.10)
+    ap.add_argument("--prompt-tolerance", type=float, default=DEFAULT_PROMPT_TOLERANCE)
     ap.add_argument("--max-date-gap-days", type=int, default=1)
     ap.add_argument("--include-non-generative", action="store_true")
     ap.add_argument("--moved-threshold", type=float, default=0.10)
@@ -230,7 +244,7 @@ def main():
         if not args.include_non_generative and any(t in name.lower() for t in NON_GENERATIVE):
             dropped["non_generative"].append(name)
             continue
-        if b["prompt"] > 0 and abs(a["prompt"] - b["prompt"]) / b["prompt"] > args.prompt_tolerance:
+        if prompt_mismatch(b, a, args.prompt_tolerance):
             dropped["prompt"].append((name, b["prompt"], a["prompt"]))
             continue
         if args.reference:
@@ -288,7 +302,9 @@ def main():
 
     if paired:
         paired_names = {p[1] for p in paired}
-        newer = newer_readings_elsewhere(args.before, args.after, paired_names, alias, before)
+        newer = newer_readings_elsewhere(
+            args.before, args.after, paired_names, alias, before, args.prompt_tolerance
+        )
         superseded = []
         for name, (decode, date, src) in newer.items():
             was = before[name]["decode"]

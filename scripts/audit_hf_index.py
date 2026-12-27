@@ -18,8 +18,8 @@ Usage:
     # Audit a slice of the org, most-downloaded first.
     python3 scripts/audit_hf_index.py --search image-text-to-text --limit 60
 
-Exit status is 1 when any audited repository has a stale index, so this can gate
-a check.
+Exit status is 1 if any index is stale or any repository could not be audited.
+An HTTP 404 for the index counts as NO-INDEX, not an error.
 """
 
 import argparse
@@ -27,6 +27,7 @@ import concurrent.futures
 import json
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -56,8 +57,10 @@ def audit(repo):
     }
     try:
         index = json.loads(fetch(f"{API}/{repo}/raw/main/model.safetensors.index.json"))
-    except Exception:
-        return repo, "NO-INDEX", f"{len(shards)} shards, {gb(sum(shards.values()))}"
+    except Exception as exc:
+        if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+            return repo, "NO-INDEX", f"{len(shards)} shards, {gb(sum(shards.values()))}"
+        return repo, "ERROR", f"index: {exc}"
     named = sorted(set((index.get("weight_map") or {}).values()))
     absent = [name for name in named if name not in shards]
     declared = (index.get("metadata") or {}).get("total_size") or 0
@@ -123,7 +126,7 @@ def main():
         if verdict != "CONSISTENT":
             print(f"{verdict:<10} {repo}\n           {detail}")
     print(f"\n{len(results)} audited: " + ", ".join(f"{v} {k}" for k, v in sorted(tally.items())))
-    return 1 if tally.get("STALE") else 0
+    return 1 if "STALE" in tally or "ERROR" in tally else 0
 
 
 if __name__ == "__main__":

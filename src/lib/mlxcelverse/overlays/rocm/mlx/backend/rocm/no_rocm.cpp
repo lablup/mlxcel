@@ -91,6 +91,22 @@ HipblasltHandleStats hipblaslt_handle_stats() {
   return HipblasltHandleStats{};
 }
 
+HipblasltCacheStats hipblaslt_cache_stats() {
+  return HipblasltCacheStats{};
+}
+
+std::vector<uint16_t> hipblaslt_guarded_gemm_for_test(
+    int,
+    int,
+    int,
+    bool,
+    const std::vector<uint16_t>&,
+    const std::vector<uint16_t>&,
+    size_t,
+    bool) {
+  throw std::runtime_error("guarded GEMM: built without ROCm");
+}
+
 EncoderStats encoder_stats() {
   return EncoderStats{};
 }

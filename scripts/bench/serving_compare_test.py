@@ -26,11 +26,13 @@ import argparse
 import contextlib
 import csv
 import io
+import json
 import pathlib
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -94,6 +96,63 @@ class GuardTest(unittest.TestCase):
         self.assertIsNone(
             sc.comparability_reason(res, 16, 128, decode_steps=128, require_decode_steps=True)
         )
+
+    def test_nonfinite_decode_deltas_are_not_comparable(self):
+        for delta in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(delta=delta):
+                reason = sc.comparability_reason(
+                    result_json(), 16, 128, decode_steps=delta, require_decode_steps=True
+                )
+                self.assertIsNotNone(reason)
+
+    def run_benchmark_cell(self, before, after, engine="mlxcel", client_rc=0):
+        def snapshot(value):
+            body = "mlxcel_batch_decode_tokens_total 500\n"
+            if value is not None:
+                body += f"mlxcel_batch_decode_steps_total {value}\n"
+            return 200, body
+
+        def client(cmd, timeout_s, log_path):
+            if "--save-result" not in cmd:
+                return 0  # warmup
+            filename = cmd[cmd.index("--result-filename") + 1]
+            (out_dir / filename).write_text(json.dumps(result_json()))
+            return client_rc
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out_dir = pathlib.Path(tmp)
+            responses = [snapshot(before), snapshot(after)] if engine == "mlxcel" else []
+            with mock.patch.object(sc, "http_get", side_effect=responses), mock.patch.object(
+                sc, "run_client", side_effect=client
+            ):
+                args = args_for("--engine", engine)
+                return sc.run_cell(args, engine, "localhost", 8000, sc.Shape(512, 128), 1, out_dir)
+
+    def test_mlxcel_requires_two_valid_decode_samples(self):
+        for invalid in (None, "bad", "NaN", "+Inf", "-Inf", "-1"):
+            for before, after in ((invalid, "42"), ("0", invalid)):
+                with self.subTest(before=before, after=after):
+                    cell = self.run_benchmark_cell(before, after)
+                    self.assertEqual(cell.status, "not-comparable")
+                    self.assertIn("unavailable", cell.reason)
+
+    def test_mlxcel_requires_counter_growth(self):
+        self.assertEqual(self.run_benchmark_cell("0", "1").status, "ok")
+        for after, reason in (("5", "no decode steps"), ("4", "decreased")):
+            with self.subTest(after=after):
+                cell = self.run_benchmark_cell("5", after)
+                self.assertEqual(cell.status, "not-comparable")
+                self.assertIn(reason, cell.reason)
+
+    def test_client_failure_takes_precedence_over_missing_samples(self):
+        cell = self.run_benchmark_cell(None, None, client_rc=1)
+        self.assertEqual(cell.status, "failed")
+        self.assertIn("client exited", cell.reason)
+
+    def test_other_engines_do_not_scrape_metrics(self):
+        for engine in ("vllm", "sglang"):
+            with self.subTest(engine=engine):
+                self.assertEqual(self.run_benchmark_cell(None, None, engine).status, "ok")
 
     def test_other_engines_skip_the_decode_step_check(self):
         self.assertIsNone(sc.comparability_reason(result_json(), 16, 128, decode_steps=None))

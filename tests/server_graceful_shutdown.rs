@@ -34,6 +34,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,7 @@ const MODELS: &[&str] = &["qwen3-0.6b-4bit", "qwen3-1.7b-4bit"];
 const READY_DEADLINE: Duration = Duration::from_secs(240);
 /// Bound for any exit after a signal. The assertions on timing are tighter;
 /// this only keeps a hung process from hanging the test.
-const EXIT_DEADLINE: Duration = Duration::from_secs(60);
+const EXIT_DEADLINE: Duration = Duration::from_secs(180);
 
 /// Where a test server listens.
 enum Endpoint {
@@ -81,6 +82,9 @@ struct Server {
     endpoint: Endpoint,
     stdout: Option<JoinHandle<String>>,
     stderr: Option<JoinHandle<String>>,
+    /// What the server has written to stderr up to now.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    stderr_so_far: Arc<Mutex<Vec<u8>>>,
 }
 
 struct Exited {
@@ -92,19 +96,26 @@ struct Exited {
 
 impl Server {
     fn spawn(binary: &str, args: &[String], endpoint: Endpoint) -> Self {
-        let mut child = Command::new(repo_binary_path(binary))
-            .args(args)
+        let mut command = Command::new(repo_binary_path(binary));
+        command.args(args);
+        Self::spawn_command(command, endpoint)
+    }
+
+    fn spawn_command(mut command: Command, endpoint: Endpoint) -> Self {
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|err| panic!("spawn {binary}: {err}"));
+            .unwrap_or_else(|err| panic!("spawn {command:?}: {err}"));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let stderr_so_far = Arc::default();
         let mut server = Self {
             child,
             endpoint,
             stdout: Some(read_all(stdout)),
-            stderr: Some(read_all(stderr)),
+            stderr: Some(read_all_into(stderr, Arc::clone(&stderr_so_far))),
+            stderr_so_far,
         };
         server.wait_ready();
         server
@@ -229,6 +240,20 @@ fn read_all(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
         let mut text = String::new();
         let _ = pipe.read_to_string(&mut text);
         text
+    })
+}
+
+/// [`read_all`] that also shows its progress in `so_far`.
+fn read_all_into(
+    mut pipe: impl Read + Send + 'static,
+    so_far: Arc<Mutex<Vec<u8>>>,
+) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            so_far.lock().expect("stderr buffer").extend(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&so_far.lock().expect("stderr buffer")).into_owned()
     })
 }
 
@@ -535,6 +560,62 @@ fn a_second_signal_during_the_drain_exits_one_at_once() {
         "the second signal skips the 30 s drain: {:?}",
         exited.elapsed
     );
+}
+
+/// NVRTC replaces the process's SIGTERM and SIGINT handlers while it compiles,
+/// and its own handler exits with code 4 (#4551). The cache directory is empty,
+/// so the first request compiles however warm the host's cache is.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_signal_during_a_kernel_compile_still_drains() {
+    const COMPILE_NOTICE: &[u8] = b"Compiling CUDA kernels";
+    let Some(model_dir) = skip_without_model() else {
+        return;
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let cache = tempfile::tempdir().expect("temp dir for the kernel cache");
+        let port = free_port();
+        let mut command = Command::new(repo_binary_path("mlxcel-server"));
+        command
+            .arg("-m")
+            .arg(&model_dir)
+            .args(["--host", "127.0.0.1", "--port", &port, "--no-warmup"])
+            // The drain waits for every kernel the request needs.
+            .args(["--shutdown-timeout", "150"])
+            .env("MLX_PTX_CACHE_DIR", cache.path())
+            .env_remove("MLXCEL_QUIET_JIT");
+        let server = Server::spawn_command(command, Endpoint::Tcp(format!("127.0.0.1:{port}")));
+        let stderr = Arc::clone(&server.stderr_so_far);
+        let compiling = || {
+            let text = stderr.lock().expect("stderr buffer");
+            text.windows(COMPILE_NOTICE.len())
+                .any(|window| window == COMPILE_NOTICE)
+        };
+        assert!(!compiling(), "a kernel compiled before the first request");
+
+        let mut client = server.endpoint.connect().expect("connect");
+        let body = r#"{"model":"m","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#;
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
+        let length = body.len();
+        client
+            .write_all(format!("{head}\r\nContent-Length: {length}\r\n\r\n{body}").as_bytes())
+            .expect("send the request");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !compiling() {
+            assert!(Instant::now() < deadline, "the request compiled no kernel");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let reply = read_all(client);
+        let exited = server.stop_with(signal);
+        assert_exit_code(&exited, 0);
+        let reply = reply.join().expect("reply reader");
+        assert!(
+            reply.contains("data: [DONE]"),
+            "the request in progress must finish\n{reply}\n{}",
+            exited.logs
+        );
+    }
 }
 
 #[test]

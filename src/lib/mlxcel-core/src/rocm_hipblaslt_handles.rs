@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Counters of the ROCm hipBLASLt matmul handles (issue #4117).
+//! Counters of the ROCm hipBLASLt matmul handles (issue #4117) and of the
+//! algorithm and pipeline caches of the same GEMM route (issue #4481).
 //!
 //! Every `hipblasLtMatmul` claims one of its handle's Stream-K flag regions
 //! for the stream it runs on and never returns it, and a handle has 64 of
@@ -64,6 +65,65 @@ pub fn handle_stats() -> HandleStats {
     }
 }
 
+/// A snapshot of the two caches of the hipBLASLt GEMM route (issue #4481).
+/// All zero on every backend other than ROCm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheStats {
+    /// Times hipBLASLt was asked to choose an algorithm, one per size the
+    /// process-wide algorithm cache did not hold.
+    pub algo_selections: u64,
+    /// Sizes the algorithm cache holds.
+    pub algo_entries: u64,
+    /// Sizes dropped from the algorithm cache to stay within its limit.
+    pub algo_evictions: u64,
+    /// The algorithm cache's limit.
+    pub algo_limit: u64,
+    /// Pipelines the calling thread's cache holds.
+    pub pipe_entries: u64,
+    /// Pipelines dropped to stay within the limit, over every thread.
+    pub pipe_evictions: u64,
+    /// The pipeline cache's limit per thread.
+    pub pipe_limit: u64,
+}
+
+/// Reads the cache counters.
+pub fn cache_stats() -> CacheStats {
+    let raw = crate::ffi::rocm_hipblaslt_cache_stats();
+    let at = |i: usize| raw.get(i).copied().unwrap_or(0);
+    CacheStats {
+        algo_selections: at(0),
+        algo_entries: at(1),
+        algo_evictions: at(2),
+        algo_limit: at(3),
+        pipe_entries: at(4),
+        pipe_evictions: at(5),
+        pipe_limit: at(6),
+    }
+}
+
+/// What [`guarded_gemm_for_test`] fills the output and the values next to it with.
+#[doc(hidden)]
+pub const GEMM_OUTPUT_GUARD: u16 = 0x7a7a;
+
+/// Test-only: the column-major product `C[m, n] = A[m, k] * B[k, n]` of raw
+/// bf16 or f16 values through the production hipBLASLt route. Each buffer starts
+/// (`at_start`) or ends where mapped memory does, so an access beyond that side
+/// is a GPU memory fault, and has `guard` fill values on the other side
+/// (NaN for the inputs). Returns `C` with its fill values, which hold
+/// [`GEMM_OUTPUT_GUARD`] unless the kernel wrote there.
+#[doc(hidden)]
+pub fn guarded_gemm_for_test(
+    (m, n, k): (i32, i32, i32),
+    bf16: bool,
+    a: &[u16],
+    b: &[u16],
+    guard: usize,
+    at_start: bool,
+) -> Result<Vec<u16>, String> {
+    crate::ffi::rocm_hipblaslt_guarded_gemm_for_test(m, n, k, bf16, a, b, guard, at_start)
+        .map_err(|e| e.to_string())
+}
+
 /// Test-only: destroys every MLX stream's command encoder
 /// (`mlx::core::clear_streams()`), which on ROCm releases each stream's
 /// handle seat, so a full handle with no streams left is destroyed. Later
@@ -92,6 +152,8 @@ mod tests {
             return;
         }
         assert_eq!(handle_stats(), HandleStats::default());
+        assert_eq!(cache_stats(), CacheStats::default());
+        assert!(guarded_gemm_for_test((1, 1, 1), true, &[0], &[0], 1, true).is_err());
     }
 
     #[test]

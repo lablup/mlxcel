@@ -20,9 +20,11 @@
 #       [--target-group-size 64] [--match REGEX]
 #
 # --match limits requantization to module names matching REGEX (e.g.
-# 'mlp\.(gate|up)_proj$' keeps down_proj at 8-bit). Modules whose resulting
-# (bits, group_size) equal the config's global values lose their override;
-# others get an explicit override entry.
+# 'mlp\.(gate|up)_proj$' keeps down_proj at 8-bit). In each MLX quantization
+# block, top-level or under text_config, modules whose resulting (bits,
+# group_size) equal the block's own affine defaults lose their override; others
+# get an explicit override entry. A block that declares an external scheme (OptiQ,
+# AWQ, GPTQ, ...) is left alone; as the top-level `quantization` it is refused.
 
 import argparse
 import json
@@ -34,6 +36,9 @@ from pathlib import Path
 import numpy as np
 
 TARGET_BITS = 4
+# Schemes the loaders read as MLX (SUPPORTED_QUANTIZATION_MODES); any other name
+# marks an external format.
+MLX_SCHEMES = {"affine", "mxfp4", "mxfp8", "nvfp4"}
 
 
 def bf16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -111,6 +116,16 @@ def requant_module(w_u32, w_shape, sc_u16, sc_shape, bi_u16, src_gs, tgt_gs):
     return packed4, [out, inp // 8], sc4_u16, bi4_u16, [out, g_tgt], err
 
 
+def declared_schemes(block: dict) -> set:
+    """Schemes a quantization block names in `mode` or `quant_method`; none means affine."""
+    # Gemma4 normalizes only quant_method. MLX takes mode literally, even "".
+    method = str(block.get("quant_method") or "").strip().lower()
+    schemes = {method} if method else set()
+    if block.get("mode") is not None:
+        schemes.add(str(block["mode"]))
+    return schemes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", required=True, type=Path)
@@ -119,10 +134,15 @@ def main():
     ap.add_argument("--match", default=None, help="regex limiting which 8-bit modules are requantized")
     args = ap.parse_args()
 
+    if args.dst.exists() and args.dst.samefile(args.src):
+        ap.error("--dst must be a different directory from --src")
+
     cfg = json.loads((args.src / "config.json").read_text())
     q = cfg["quantization"]
-    global_bits = q.get("bits")
-    global_gs = q.get("group_size")
+    external = declared_schemes(q) - MLX_SCHEMES
+    if external:
+        sys.exit(f"only MLX quantization sources are supported, got {external}")
+    global_gs = q.get("group_size", 64)
     pat = re.compile(args.match) if args.match else None
     targets = {
         k: v
@@ -144,6 +164,8 @@ def main():
     new_total = 0
     max_err = 0.0
     n_done = 0
+    converted = []  # targets whose tensors were rewritten
+    modules = {}  # tensor shapes of every module found in the shards
 
     for shard in sorted(shards):
         header, buf, meta = read_safetensors(args.src / shard)
@@ -153,6 +175,7 @@ def main():
             s, e = info["data_offsets"]
             raw = buf[s:e]
             prefix, _, suffix = name.rpartition(".")
+            modules.setdefault(prefix, {})[suffix] = info["shape"]
             if prefix in targets and suffix in ("weight", "scales", "biases"):
                 out_tensors[name] = ("PENDING", prefix, suffix, info, raw)
             else:
@@ -176,6 +199,7 @@ def main():
             out_tensors[bn] = ("BF16", sb_shape, b4.tobytes())
             max_err = max(max_err, err)
             n_done += 1
+            converted.append(p)
 
         new_total += write_safetensors(args.dst / shard, out_tensors, meta)
         print(f"wrote {shard} ({n_done}/{len(targets)} modules done)")
@@ -183,17 +207,66 @@ def main():
     idx["metadata"]["total_size"] = new_total
     (args.dst / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2))
 
-    for key in ("quantization", "quantization_config"):
-        if key in cfg and isinstance(cfg[key], dict):
-            for t in targets:
-                if t not in cfg[key]:
-                    continue
-                if TARGET_BITS == cfg[key].get("bits", global_bits) and tgs == cfg[key].get(
-                    "group_size", global_gs
-                ):
-                    del cfg[key][t]
-                else:
-                    cfg[key][t] = {"bits": TARGET_BITS, "group_size": tgs}
+    kept = {m: shapes for m, shapes in modules.items() if m not in converted}
+    # The loader prefers a text_config block over the top-level one, so every MLX
+    # block must describe the new tensors.
+    for scope in (cfg, cfg.get("text_config") or {}):
+        for key in ("quantization", "quantization_config"):
+            block = scope.get(key)
+            if not isinstance(block, dict) or declared_schemes(block) - MLX_SCHEMES:
+                continue
+            # Gemma4 QuantizationArgs fills omitted fields even in an empty
+            # quantization object. Do not infer defaults for inactive HF metadata.
+            fields = ("bits", "group_size", "mode", "global_scale")
+            defaults = {k: block[k] for k in fields if k in block}
+            if key == "quantization":
+                defaults.setdefault("bits", 4)
+                defaults.setdefault("group_size", 64)
+            has_defaults = {"bits", "group_size"} <= defaults.keys()
+            affine_defaults = None
+            if has_defaults and declared_schemes(block) <= {"affine"}:
+                affine_defaults = (defaults["bits"], defaults["group_size"])
+            defaults_match = affine_defaults == (TARGET_BITS, tgs)
+            for t in converted:
+                # The loader also matches a key with the wrapper prefix added or removed.
+                bare = t.removeprefix("language_model.")
+                alias = bare if bare != t else f"language_model.{t}"
+                shapes = kept.get(alias, {})
+                if "scales" in shapes and block.get(alias, True) is True:
+                    # When both tensors exist, Gemma4 uses the wrapped one
+                    # and an explicit true means its block defaults. XLA reads
+                    # the bare one; QuantPlan skips true and checks its alias.
+                    prior = block.get(t, True)
+                    if alias != bare and block.get(alias) is True:
+                        prior = defaults
+                    if prior is True and has_defaults:
+                        prior = defaults
+                    # Preserve a partial override as-is. Gemma4 inherits
+                    # its block's group size; QuantPlan uses the mode default.
+                    if (
+                        isinstance(prior, dict)
+                        and prior.get("group_size")
+                        # Keep the source declaration for repacked affine NVFP4.
+                        # The loader recovers the group size, not the bit width.
+                        and prior["group_size"] != 16
+                        and "biases" in shapes
+                        and declared_schemes(prior) <= {"affine"}
+                    ):
+                        gs = prior["group_size"]
+                        bits = 32 * shapes["weight"][-1] // (gs * shapes["scales"][-1])
+                        prior = {**prior, "bits": bits, "group_size": gs}
+                        if (bits, gs) == affine_defaults:
+                            prior = defaults
+                    if prior is not True and not (defaults_match and prior == defaults):
+                        block[alias] = prior
+                # A key that belongs to a kept module stays, and t needs its own.
+                names = {t, alias} & block.keys()
+                others = names & kept.keys()
+                for name in (names - others) or {t}:
+                    if defaults_match and not others:
+                        block.pop(name, None)
+                    elif names or has_defaults:
+                        block[name] = {"bits": TARGET_BITS, "group_size": tgs}
     (args.dst / "config.json").write_text(json.dumps(cfg, indent=2))
 
     for f in args.src.iterdir():

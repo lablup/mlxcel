@@ -8,6 +8,7 @@ without the real Rust binary or a model.
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import logging
 import os
 import socket
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -97,12 +99,62 @@ def test_managed_tcp_lifecycle(fake_binary: str) -> None:
     server.start()
     try:
         assert server.port is not None and server.port > 0
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
             resp = client.get(f"http://127.0.0.1:{server.port}/health")
             assert resp.status_code == 200
     finally:
         server.close()
     assert server._proc is not None and server._proc.poll() is not None
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "socket_path", "expected_port"),
+    [
+        (None, 0, None, 43210),
+        (None, 0, "/tmp/ignored.sock", 43210),
+        ("localhost", 0, None, 43210),
+        ("localhost", None, None, 43210),
+        (None, 18080, None, 18080),
+    ],
+)
+def test_managed_tcp_port_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    host: str | None,
+    port: int | None,
+    socket_path: str | None,
+    expected_port: int,
+) -> None:
+    free_port = Mock(return_value=43210)
+    monkeypatch.setattr("mlxcel._server._free_tcp_port", free_port)
+    server = ManagedServer(
+        "fake/model", binary=sys.executable, host=host, port=port, socket_path=socket_path
+    )
+    expected_host = host or "127.0.0.1"
+    assert server.uds_path is None
+    assert server.port == expected_port
+    command = server._build_command()
+    assert command[command.index("--host") + 1] == expected_host
+    assert command[command.index("--port") + 1] == str(expected_port)
+    assert server._health_url == f"http://{expected_host}:{expected_port}/health"
+    assert server.base_url == f"http://{expected_host}:{expected_port}/v1"
+    if port == expected_port:
+        free_port.assert_not_called()
+    else:
+        free_port.assert_called_once_with()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="UDS not supported on Windows")
+def test_managed_uds_keeps_zero_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    free_port = Mock()
+    monkeypatch.setattr("mlxcel._server._free_tcp_port", free_port)
+    sock = "/tmp/mlxcel.sock"
+    server = ManagedServer("fake/model", binary=sys.executable, socket_path=sock)
+    assert server.uds_path == sock
+    assert server.port is None
+    command = server._build_command()
+    assert command[command.index("--host") + 1] == sock
+    assert command[command.index("--port") + 1] == "0"
+    free_port.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -171,6 +223,82 @@ def test_async_managed_ipv6_client(
     asyncio.run(go())
 
 
+@pytest.fixture(params=["HTTP_PROXY", "ALL_PROXY"])
+def proxy_requests(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> collections.abc.Iterator[list[str]]:
+    """Record proxy traffic without forwarding anything, even to the fake server."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests: list[str] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            # A proxy can falsely signal readiness or advertise a different model.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"object":"list","data":[{"id":"proxy-model","object":"model",'
+                b'"created":0,"owned_by":"proxy"}]}'
+            )
+
+        def do_POST(self) -> None:
+            requests.append(self.path)
+            self.send_error(403)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        # urllib also recognizes mixed-case proxy variables.
+        for name in list(os.environ):
+            if name.lower().endswith("_proxy"):
+                monkeypatch.delenv(name, raising=False)
+        for name in (request.param, request.param.lower()):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+        thread = threading.Thread(target=proxy.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield requests
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+def test_tcp_proxy_only_in_connect_mode(fake_binary: str, proxy_requests: list[str]) -> None:
+    with mlxcel.LLM("fake/model", binary=fake_binary, host="127.0.0.1", startup_timeout=10) as llm:
+        assert proxy_requests == []  # /health and model discovery
+        assert llm.model == "fake-model"
+        assert llm.tokenize("hi") == [104, 105]
+        assert llm.generate("hi") == "hello world"
+        assert proxy_requests == []
+
+        # The same URL supplied explicitly must still honor the proxy setting.
+        assert llm._server is not None
+        with mlxcel.LLM(base_url=llm._server.base_url) as connected:
+            assert connected.model == "proxy-model"
+        assert proxy_requests == [f"{llm._server.base_url}/models"]
+
+
+def test_async_tcp_proxy_only_in_connect_mode(fake_binary: str, proxy_requests: list[str]) -> None:
+    async def go() -> None:
+        async with mlxcel.AsyncLLM(
+            "fake/model", binary=fake_binary, host="127.0.0.1", startup_timeout=10
+        ) as llm:
+            assert proxy_requests == []  # /health
+            assert await llm.tokenize("hi") == [104, 105]
+            assert await llm.generate("hi") == "hello world"
+            assert llm.model == "fake-model"
+            assert proxy_requests == []
+
+            assert llm._server is not None
+            async with mlxcel.AsyncLLM(base_url=llm._server.base_url) as connected:
+                assert await connected.models() == ["proxy-model"]
+            assert proxy_requests == [f"{llm._server.base_url}/models"]
+
+    asyncio.run(go())
+
+
 def test_early_exit_raises_with_stderr(fake_binary: str, tmp_path: Path) -> None:
     sock = _short_socket(tmp_path)
     server = ManagedServer(
@@ -185,6 +313,27 @@ def test_early_exit_raises_with_stderr(fake_binary: str, tmp_path: Path) -> None
     # The captured stderr tail must be attached.
     assert "simulated startup failure" in str(excinfo.value)
     server.close()
+
+
+def test_undecodable_stderr_does_not_stop_log_forwarding(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Popen decodes with the locale's encoding; some (Latin-1) accept every byte.
+    monkeypatch.setattr("locale.getencoding", lambda: "utf-8")
+    caplog.set_level(logging.INFO, logger="mlxcel.server")
+    server = ManagedServer("fake/model")
+    child = r"import os; os.write(2, b'bad byte: \xff\nnext line\n')"
+    monkeypatch.setattr(server, "_build_command", lambda: [sys.executable, "-c", child])
+
+    with pytest.raises(MlxcelServerError, match="exited with code 0"):
+        server.start()
+    # The failed start() waited only briefly for the forwarder; let it reach EOF.
+    assert server._log_thread is not None
+    server._log_thread.join(timeout=30.0)
+    assert not server._log_thread.is_alive()
+
+    assert "bad byte: \N{REPLACEMENT CHARACTER}" in caplog.messages
+    assert "next line" in caplog.messages
 
 
 def test_binary_not_found() -> None:

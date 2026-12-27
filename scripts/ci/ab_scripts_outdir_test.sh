@@ -29,8 +29,8 @@ write_fake_mlxcel() {
     'case "${1:-}" in' \
     '  generate)' \
     '    printf "Generating...\\n"' \
-    '    printf "same generated text\\n"' \
-    '    printf "[Generated 1 tokens in 0.01s]\\n"' \
+    '    printf "test\\nsame generated text"' \
+    '    printf "\\n\\n[Generated 1 tokens in 0.01s = 100.00 tok/s]\\n"' \
     '    ;;' \
     '  serve)' \
     '    while :; do sleep 1; done' \

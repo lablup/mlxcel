@@ -1791,6 +1791,24 @@ rust::Vec<uint64_t> rocm_host_shadow_stats();
 // ROCm.
 rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
 
+// `mlx::core::rocm::hipblaslt_cache_stats()` (lablup/mlxcel#4481): algorithm
+// selections, entries, evictions and limit, then the calling thread's pipeline
+// entries, all pipeline evictions and the per-thread limit. Seven zeros off
+// ROCm.
+rust::Vec<uint64_t> rocm_hipblaslt_cache_stats();
+
+// Test-only (lablup/mlxcel#4481):
+// `mlx::core::rocm::hipblaslt_guarded_gemm_for_test()`. Throws off ROCm.
+rust::Vec<uint16_t> rocm_hipblaslt_guarded_gemm_for_test(
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    bool bf16,
+    rust::Slice<const uint16_t> a,
+    rust::Slice<const uint16_t> b,
+    size_t guard,
+    bool at_start);
+
 // Counters of the ROCm command encoders (lablup/mlxcel#4256), as
 // `mlx::core::rocm::encoder_stats()` returns them: created, destroyed,
 // reused, idle, in that order. Four zeros off ROCm.

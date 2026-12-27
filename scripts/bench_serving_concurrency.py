@@ -42,6 +42,7 @@ import argparse
 import asyncio
 import http.client
 import json
+import math
 import socket
 import statistics
 import threading
@@ -131,7 +132,8 @@ def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    rank = max(0, min(len(ordered) - 1, int(round(pct / 100.0 * (len(ordered) - 1)))))
+    # Multiply first: an inexact pct / 100 can push ceil() up one rank.
+    rank = max(0, min(len(ordered) - 1, math.ceil(pct * len(ordered) / 100) - 1))
     return ordered[rank]
 
 
