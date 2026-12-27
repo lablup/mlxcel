@@ -21,3 +21,77 @@ This table tracks integration work for [the FP4 epic](https://github.com/lablup/
 ## Validation
 
 Compare clean processes with the same checkpoint, token sequence, graph settings and row widths. Record the actual kernel as well as the requested mode. A fallback can produce identical logits while bypassing the path under test. Include an independently computed reference for quantized activation arithmetic and compare against W4A16 separately to quantify the user-visible change. See [benchmark guidance](benchmarks.md).
+
+## Independent arithmetic reference
+
+[`scripts/fp4_reference.py`](../scripts/fp4_reference.py) is a CPU-only oracle with no MLX, mlxcel, NumPy or production-decoder import. It manually decodes packed E2M1, E4M3 and E8M0, applies NVFP4 block-16 plus tensor scales or MXFP4 block-32 scales, quantizes static NV and dynamic MX activations, accumulates each product in FP32 and converts the final output to FP32, FP16 or BF16. Its committed vectors include zeros, signed values, round-to-even ties, clipping, the smallest and largest scale codes, partial K blocks and shuffled expert routes.
+
+The fused NVFP4 MoE test adds the backend-facing handoff: it reads the packed weight and scale bytes produced by the real MLX quantizer, manually decodes those bytes instead of calling production `dequantize`, independently quantizes the static activations and compares the fused output against the FP32 host result. This makes the standalone vectors and an actual packed backend artifact cover each side of the boundary.
+
+Run both format vectors and the unit tests without a GPU:
+
+```bash
+python3 scripts/fp4_reference.py golden --format nvfp4
+python3 scripts/fp4_reference.py golden --format mxfp4
+python3 -m unittest tests.test_fp4_reference
+```
+
+The oracle vectors are exact because their inputs, scale bytes, FP32 operation boundaries and final BF16 bytes are fixed. A production result may reassociate the FP32 reduction. Before seeing a candidate, set its operation-level tolerance to `gamma(K) * sum(abs(a_i * w_i)) + one ULP of the declared output dtype`, where `gamma(K) = K * 2^-24 / (1 - K * 2^-24)`. Use one BF16 ULP for BF16, one FP16 ULP for FP16 and one FP32 ULP for FP32. Do not widen this bound from a candidate result; a wider bound needs a separately justified accumulation contract.
+
+The scale-block negative control must fail against the committed output:
+
+```bash
+! python3 scripts/fp4_reference.py golden --format nvfp4 --negative-control swap-scales
+! python3 scripts/fp4_reference.py golden --format mxfp4 --negative-control swap-scales
+```
+
+## Execution evidence
+
+Set `MLXCEL_FP4_TRACE=1` before the process starts. CUDA emits a bounded JSON-lines trace to stderr from the dispatch site that actually enqueues work. The disabled path performs only a cached boolean check; it does not allocate, query the device, execute an atomic, or synchronize. Enabled records use `stage=execution` to distinguish them from load-time selection and contain `format`, `op`, `shape`, `requested_mode`, `effective_mode`, `device`, `kernel` and `fallback_reason`.
+
+Require the expected execution rather than grepping a load message:
+
+```bash
+python3 scripts/fp4_reference.py validate-trace candidate.trace --format nvfp4 --op dense --effective w4a4
+python3 scripts/fp4_reference.py validate-trace candidate.trace --format nvfp4 --op gated_mlp --effective w4a4
+python3 scripts/fp4_reference.py validate-trace candidate.trace --format nvfp4 --op routed_moe --effective w4a4
+```
+
+The validator rejects a matching format and operation that executed only W4A16. This is the dispatch negative control: request W4A4 on a deliberately unsupported format, operation, shape or build, confirm its record says `effective_mode=w4a16` with a non-null fallback reason, then confirm the W4A4 requirement fails. MXFP4 has no activation kernel at the time of this issue, so it is a repeatable current control:
+
+```bash
+MLXCEL_FP4_MODE=w4a4 MLXCEL_FP4_TRACE=1 ./target/test-fast/examples/logit_trace models/gpt-oss-20b-mxfp4-q4 docs/architecture.md 1 1 8 512 > mxfp4-fallback.tsv 2> mxfp4-fallback.trace
+python3 scripts/fp4_reference.py validate-trace mxfp4-fallback.trace --format mxfp4 --op routed_moe --effective w4a16
+! python3 scripts/fp4_reference.py validate-trace mxfp4-fallback.trace --format mxfp4 --op routed_moe --effective w4a4
+```
+
+On a shared GB10 host, wrap the `logit_trace` command in `gpu-lock run --tag fp4-evidence --`; the CPU oracle and trace validator need no lock.
+
+## Repeatable correctness and quality evidence
+
+Use the same revision, checkpoint path, corpus, 512-token context, 256 teacher-forced target tokens, top eight logits and chunk width in each pair. Run widths 1, 4 and 32 in separate clean processes; these cover decode, a verify block and a wider continuation without changing the scored token stream. Record `git rev-parse HEAD`, `nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader`, the checkpoint path and every command beside the results.
+
+```bash
+MODEL=models/gemma-4-26b-a4b-it-nvfp4
+OP=routed_moe
+CORPUS=docs/architecture.md
+TOKENS=256
+TOPK=8
+PREFILL=512
+
+for WIDTH in 1 4 32; do
+  CHUNKS=$((TOKENS / WIDTH))
+  MLXCEL_FP4_MODE=w4a16 MLXCEL_FP4_TRACE=1 \
+    gpu-lock run --tag fp4-w4a16 -- ./target/test-fast/examples/logit_trace "$MODEL" "$CORPUS" "$WIDTH" "$CHUNKS" "$TOPK" "$PREFILL" \
+    > "w4a16-w${WIDTH}.tsv" 2> "w4a16-w${WIDTH}.trace"
+  MLXCEL_FP4_MODE=w4a4 MLXCEL_FP4_TRACE=1 \
+    gpu-lock run --tag fp4-w4a4 -- ./target/test-fast/examples/logit_trace "$MODEL" "$CORPUS" "$WIDTH" "$CHUNKS" "$TOPK" "$PREFILL" \
+    > "w4a4-w${WIDTH}.tsv" 2> "w4a4-w${WIDTH}.trace"
+  python3 scripts/fp4_reference.py validate-trace "w4a4-w${WIDTH}.trace" --format nvfp4 --op "$OP" --effective w4a4
+  python3 scripts/compare_logit_traces.py "w4a16-w${WIDTH}.tsv" "w4a4-w${WIDTH}.tsv" --decided 2.0 | tee "compare-w${WIDTH}.txt"
+done
+```
+
+That fixture targets the SM12x routed path. On SM10x, use `models/gemma-4-31b-it-nvfp4` with `OP=dense`; require `OP=gated_mlp` as an additional assertion when the static GeGLU path is the subject. Do not substitute one operation's record for another.
+
+Freeze the arithmetic tolerance above and the decision margin (`2.0` logits here) before running. Every comparison must report zero non-finite NLL/logit values. Preserve the report's decided-position disagreement, largest disagreement margin, reference-choice logit-error p50/p90/p99/max and perplexity change; those measure the user-visible W4A4 tradeoff and are not substitutes for the arithmetic oracle. A downstream kernel or default-enablement PR must state its acceptance threshold for those quality metrics before evaluating its candidate. Report an unavailable checkpoint, unsupported device or missing kernel as skipped, never passed.
