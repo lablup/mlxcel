@@ -35,6 +35,7 @@
 // that silently reverts an upstream change is how #830 / #831 happened.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
+#include "mlx/backend/cuda/quantized/fp4_policy.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
 #include "mlx/backend/cuda/quantized/qqmm_impl.h"
@@ -390,10 +391,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // vLLM serves ModelOpt NVFP4 checkpoints (CUTLASS block-scaled GEMM on FP4
   // activations); it changes the numerics, so it is off by default.
   {
-    static const bool w4a4_decode = [] {
-      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_DECODE");
-      return e && e[0] == '1' && e[1] == '\0';
-    }();
+    static const bool w4a4_decode =
+        fp4_policy::dense_w4a4("MLXCEL_NVFP4_W4A4_DECODE");
     const int64_t rows = static_cast<int64_t>(x.size()) / K;
     if (w4a4_decode && rows >= 1 && rows <= 32 &&
         mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
@@ -470,10 +469,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // lose precision), so it is off by default. Same row threshold as the
   // dequantize path below.
   {
-    static const bool w4a4 = [] {
-      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_PREFILL");
-      return e && e[0] == '1' && e[1] == '\0';
-    }();
+    static const bool w4a4 =
+        fp4_policy::dense_w4a4("MLXCEL_NVFP4_W4A4_PREFILL");
     static const int w4a4_min_rows = [] {
       const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
       if (!e || !*e) {

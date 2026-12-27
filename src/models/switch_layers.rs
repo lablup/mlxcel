@@ -235,8 +235,8 @@ pub(crate) fn fused_moe_max_dff_from(env: Option<&str>, metal_available: bool) -
         })
 }
 
-/// The opt-in numeric mode of the fused NVFP4 MoE primitive,
-/// `MLXCEL_FUSED_MOE_NVFP4`.
+/// The numeric mode of the fused NVFP4 MoE primitive after applying the
+/// process-wide `MLXCEL_FP4_MODE` override to `MLXCEL_FUSED_MOE_NVFP4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FusedMoeNvfp4Mode {
     /// Unset, `0`, or an unknown value: the experts keep the W4A16
@@ -270,16 +270,38 @@ pub(crate) fn fused_moe_nvfp4_mode_from(value: Option<&str>) -> (FusedMoeNvfp4Mo
     }
 }
 
-/// `MLXCEL_FUSED_MOE_NVFP4`, read once. The only reader of the variable.
+/// Apply the process-wide FP4 mode to the legacy fused-MoE switch.
+///
+/// Used by: [`fused_moe_nvfp4_mode`] and precedence table tests.
+pub(crate) fn fused_moe_nvfp4_mode_with_global(
+    global: mlxcel_core::fp4_policy::Fp4ModeSetting,
+    legacy: Option<&str>,
+) -> (FusedMoeNvfp4Mode, bool) {
+    let (legacy, unknown) = fused_moe_nvfp4_mode_from(legacy);
+    let enabled = global.apply_to_legacy(legacy == FusedMoeNvfp4Mode::W4a4);
+    (
+        if enabled {
+            FusedMoeNvfp4Mode::W4a4
+        } else {
+            FusedMoeNvfp4Mode::Off
+        },
+        unknown,
+    )
+}
+
+/// The environment settings are read once. Device and backend capability are
+/// intentionally resolved separately on every call.
 pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
     static MODE: std::sync::OnceLock<FusedMoeNvfp4Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("MLXCEL_FUSED_MOE_NVFP4").ok();
-        let (mode, unknown) = fused_moe_nvfp4_mode_from(value.as_deref());
+        let (mode, unknown) = fused_moe_nvfp4_mode_with_global(
+            mlxcel_core::fp4_policy::fp4_mode(),
+            value.as_deref(),
+        );
         if unknown {
             eprintln!(
-                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; the fused NVFP4 MoE \
-                 primitive stays off",
+                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; ignoring the legacy setting",
                 value.unwrap_or_default()
             );
         }
@@ -304,26 +326,26 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     FusedMoeNvfp4Backend::CudaSm12x
 }
 
-/// Whether Gemma 4's NVFP4 experts run through the fused primitive in this
-/// process. Decided once from `MLXCEL_FUSED_MOE_NVFP4`, the live device and
-/// `mlxcel_core::fused_moe_nvfp4_available()`, and logged in one line when
-/// the flag is set, since the flag changes the output numerics.
+/// Whether Gemma 4's NVFP4 experts run through the fused primitive on the
+/// live device. Environment parsing is process-wide, while device capability
+/// is deliberately resolved on every call so a prior device or checkpoint
+/// cannot leak its selection. The current CUDA capability helper reports GPU
+/// 0; per-device dispatch belongs to #4537.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
-/// `gemma4::Experts` (`from_weights` and `forward`)
+/// `gemma4::Experts` (`from_weights`)
 pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
-    static BACKEND: std::sync::OnceLock<FusedMoeNvfp4Backend> = std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| {
-        let mode = fused_moe_nvfp4_mode();
-        let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
-        let backend =
-            fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
-        if mode != FusedMoeNvfp4Mode::Off {
+    let mode = fused_moe_nvfp4_mode();
+    let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
+    let backend = fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+    if mode != FusedMoeNvfp4Mode::Off {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
             eprintln!("{}", fused_moe_nvfp4_log_line(mode, cc, backend));
-        }
-        backend
-    })
+        });
+    }
+    backend
 }
 
 /// The startup line [`fused_moe_nvfp4_backend`] logs: the selected backend,

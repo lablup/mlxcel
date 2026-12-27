@@ -19,7 +19,7 @@ use mlxcel_core::weights::WeightMap;
 
 use super::{
     FusedMoeNvfp4Backend, FusedMoeNvfp4Mode, fused_moe_nvfp4_backend_from,
-    fused_moe_nvfp4_log_line, fused_moe_nvfp4_mode_from,
+    fused_moe_nvfp4_log_line, fused_moe_nvfp4_mode_from, fused_moe_nvfp4_mode_with_global,
 };
 use crate::models::sanitize::{
     is_numbered_expert_projection, layer_input_scale_max, stack_expert_input_scale_max,
@@ -54,6 +54,38 @@ fn flag_is_off_unless_it_says_w4a4() {
             fused_moe_nvfp4_mode_from(Some(other)),
             (FusedMoeNvfp4Mode::Off, true),
             "{other}"
+        );
+    }
+}
+
+#[test]
+fn global_mode_precedes_the_legacy_fused_moe_switch() {
+    use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
+    let setting = |mode, source| Fp4ModeSetting { mode, source };
+    let auto = setting(Fp4Mode::Auto, Fp4ModeSource::Environment);
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(auto, Some("w4a4")).0,
+        FusedMoeNvfp4Mode::W4a4
+    );
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(auto, Some("0")).0,
+        FusedMoeNvfp4Mode::Off
+    );
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            Some("0"),
+        )
+        .0,
+        FusedMoeNvfp4Mode::W4a4
+    );
+    for global in [
+        setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
+        setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
+    ] {
+        assert_eq!(
+            fused_moe_nvfp4_mode_with_global(global, Some("w4a4")).0,
+            FusedMoeNvfp4Mode::Off
         );
     }
 }
