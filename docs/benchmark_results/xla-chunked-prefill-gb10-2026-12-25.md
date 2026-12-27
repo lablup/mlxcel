@@ -126,7 +126,7 @@ Text rows use `xla_traj_dump` before and `xla_oracle_check` after, which feeds t
 
 IREE's CUDA pool returned the scratch buffer to the driver after every chunk and mapped it again for the next one. The pool now keeps it until the prefill ends and is trimmed then. The crate README has the limit and the trim points.
 
-GB10, 2026-12-27 and 28, IREE 3.14.0. The host was shared again: the 1-minute load at the start of a run was 6 to 30, because other sessions were building. Before and after are main at `c321efc5c` without and with the change, in alternating order, each run in a new process. No counted run started with less than 35 GiB of available memory, and swap traffic was at most 45 MiB in and 164 MiB out per run.
+GB10, 2026-12-27 and 28, IREE 3.14.0. The host was shared again: the 1-minute load at the start of a run was 6 to 30, because other sessions were building. Before and after are main at `c321efc5c` without and with the change, in alternating order, each run in a new process. The engine tables come from the first version of the change, which sized the limit for one capacity. The server runs with the default settings use the final version, which counts every bucket; the limit for a single capacity is the same in both. No counted run started with less than 35 GiB of available memory, and swap traffic was at most 45 MiB in and 164 MiB out per run.
 
 ### How much of the slowdown was the pool
 
@@ -140,7 +140,7 @@ Measured before the change was written, on main at `86f0b7d55`, with a developme
 | 4096, 4079 | 2.56 (2.53 to 2.74) | 2.33 (2.23 to 2.36) | 2.53 (2.49 to 2.61) | 2.24 (2.22 to 2.30) |
 | 16896, 16748 | 38.0 (35.8 to 39.5) | 32.6 (32.4 to 34.0) | 38.9, one first prefill | not run |
 
-- **2048 and 4096.** On this main the chunks are no longer measurably slower than one pass on a full prompt. The pool costs them 0.06 s (6%) and 0.23 s (9%). One pass pays the same cost, 0.10 s and 0.29 s. With the scratch kept on both sides the chunks are 0.04 s and 0.09 s slower, which leaves the smaller matmuls as the cause.
+- **2048 and 4096.** On this main the chunks are no longer measurably slower than one pass on a full prompt. The pool costs them 0.06 s (6%) and 0.23 s (9%). One pass pays a little more, 0.10 s and 0.29 s. With the scratch kept on both sides the chunks are 0.04 s and 0.09 s slower, which leaves the smaller matmuls as the cause.
 - **16896.** The pool costs the chunks 5.4 s (14%). That covers the whole slowdown of about 4.6 s against the two repeated one-pass prefills of #4417 (32.5 and 34.3 s). This main has no repeated one-pass prefill to compare: the process reached 90 GiB of host memory in its first prefill, a guard stopped it when the host had less than 8 GiB left, and it was not tried again.
 - `nsys` at 4096 with 4079 tokens shows that the setting reaches the pool: allocations take 249 ms with the default and 51 ms with the scratch kept, all of it in the first chunk.
 
