@@ -42,12 +42,8 @@ pub(super) fn validate_xla_output_features(logprobs: bool, structured: bool) -> 
     Ok(())
 }
 
-/// The #1485 sampler surfaces (mirostat, dynamic temperature, adaptive-p,
-/// `min_keep`, logit bias, string DRY breakers) exist only on the MLX
-/// serving path: the XLA parity sampler has no feedback state, no extended
-/// filter chain and no token-bias path, so a request that asked for any of
-/// them must fail loudly instead of sampling with different arithmetic than
-/// requested.
+/// Reject active MLX-only samplers before converting to XLA `SampleParams`,
+/// which cannot represent them.
 pub(super) fn validate_xla_sampler_surfaces(options: &ServerGenerateOptions) -> Result<(), String> {
     let sampling = &options.sampling;
     if sampling.effective_mirostat() != 0 {
@@ -61,6 +57,23 @@ pub(super) fn validate_xla_sampler_surfaces(options: &ServerGenerateOptions) -> 
             "the OpenXLA backend does not support dynamic temperature, adaptive-p, or min_keep; run the MLX serving path"
                 .to_string(),
         );
+    }
+    // Greedy sampling skips the three row filters, but XTC can still
+    // change which token wins the argmax.
+    for (active, name) in [
+        (sampling.effective_top_n_sigma() > 0.0, "top_n_sigma"),
+        (sampling.effective_typical_p() < 1.0, "typical_p"),
+        (sampling.effective_p_less(), "p_less"),
+        (
+            sampling.xtc_probability > 0.0 && sampling.xtc_threshold <= 0.5,
+            "xtc_probability",
+        ),
+    ] {
+        if active {
+            return Err(format!(
+                "the OpenXLA backend does not support {name}; run the MLX serving path"
+            ));
+        }
     }
     // The bias pairs and breaker strings are still on the options at
     // admission time (the MLX scheduler merges/derives them at its own
