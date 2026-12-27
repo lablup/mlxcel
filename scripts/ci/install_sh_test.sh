@@ -3,7 +3,7 @@
 #
 # Every case runs the real installer against fixture archives served from a
 # temp directory. PATH holds only shims and links to the tools the installer
-# may use, and the /proc, /sys, /opt and /usr/local probes look under a fixture
+# may use, and all system paths used for detection are under a fixture
 # root, so the GPU stack of the host running the test does not matter. The
 # fixture zips have the layout release.yml packages: `<asset>/bin/<binary>`,
 # and for CUDA also `<asset>/include/{cccl,cute,cutlass}`.
@@ -126,7 +126,7 @@ mkdir -p "$hosts/cuda/proc/driver/nvidia" "$hosts/cuda/usr/local/cuda/include" \
 : > "$hosts/cuda/proc/driver/nvidia/version"
 : > "$hosts/cuda/usr/local/cuda/include/cuda_fp16.h"
 : > "$hosts/rocm/opt/rocm/lib/libamdhip64.so.7"
-: > "$hosts/rocm/opt/rocm/include/hip/hiprtc.h"
+: > "$hosts/rocm/opt/rocm/include/hip/hip_runtime.h"
 
 # run <prefix> <host> [VAR=value...]; sets `out`, `status` and `prefix`.
 run() {
@@ -194,6 +194,47 @@ check "the CUDA JIT headers are found through a linked bin" finds_jit_headers
 run rocm rocm
 check "rocm is detected from the versioned runtime library" is_version "linux-x86_64-rocm v1"
 
+run rocm-path amdgpu ROCM_PATH="$hosts/rocm/opt/rocm"
+check "ROCM_PATH locates a non-default runtime" is_version "linux-x86_64-rocm v1"
+check "hipRTC finds the headers under ROCM_PATH" eval '! says "hipRTC headers"'
+
+run rocm-bundle amdgpu LD_LIBRARY_PATH="$work/empty:$hosts/rocm/opt/rocm/lib"
+check "a runtime bundle on LD_LIBRARY_PATH is detected" is_version "linux-x86_64-rocm v1"
+check "hipRTC finds the bundle's own headers" eval '! says "hipRTC headers"'
+
+run rocm-explicit amdgpu ROCM_PATH="$work/empty" LD_LIBRARY_PATH="$hosts/rocm/opt/rocm/lib"
+check "the bundle still supplies HIP with explicit headers" is_version "linux-x86_64-rocm v1"
+check "ROCM_PATH takes precedence over the bundle headers" says "$work/empty/include"
+
+run rocm-override amdgpu ROCM_HOME="$work/empty" ROCM_PATH="$hosts/rocm/opt/rocm"
+check "an explicit ROCM_HOME takes precedence over ROCM_PATH" says "$work/empty/include"
+
+# Distribution packages can put HIP in the system library path without /opt/rocm.
+mkdir -p "$hosts/fedora/usr/lib64" "$hosts/fedora/usr/include/hip"
+: > "$hosts/fedora/usr/lib64/libamdhip64.so.7"
+: > "$hosts/fedora/usr/include/hip/hip_runtime.h"
+run rocm-system fedora
+check "a system HIP runtime is detected" is_version "linux-x86_64-rocm v1"
+check "hipRTC finds the system runtime's headers" eval '! says "hipRTC headers"'
+
+mkdir -p "$hosts/local/usr/local/lib" "$hosts/local/usr/local/include/hip"
+: > "$hosts/local/usr/local/lib/libamdhip64.so.7"
+: > "$hosts/local/usr/local/include/hip/hip_runtime.h"
+run rocm-local local
+check "a local HIP runtime is detected" is_version "linux-x86_64-rocm v1"
+check "hipRTC finds the local runtime's headers" eval '! says "hipRTC headers"'
+
+mkdir -p "$hosts/multiarch/usr/local/lib/x86_64-linux-gnu"
+: > "$hosts/multiarch/usr/local/lib/x86_64-linux-gnu/libamdhip64.so.7"
+run rocm-multiarch multiarch ROCM_PATH="$hosts/multiarch/usr/local"
+check "a local multiarch HIP runtime is detected" is_version "linux-x86_64-rocm v1"
+
+mkdir -p "$hosts/runtime/opt/rocm/lib"
+: > "$hosts/runtime/opt/rocm/lib/libamdhip64.so.7"
+run rocm-runtime runtime
+check "automatic detection accepts a runtime without headers" is_version "linux-x86_64-rocm v1"
+check "a runtime alone is not enough to compile kernels" says "hipRTC headers"
+
 run rocm-arm rocm FAKE_UNAME_M=aarch64
 check "rocm aarch64 has no archive" refused "no ROCm release archive"
 
@@ -210,6 +251,15 @@ check "a host without a GPU stack is refused" refused "neither an NVIDIA driver 
 
 run amdgpu amdgpu
 check "amdgpu without ROCm is refused and names ROCm" refused "ROCm 10 runtime (libamdhip64) is missing"
+
+# rocminfo can enumerate GPU agents with just the HSA runtime, without HIP.
+mkdir -p "$work/hsa"
+printf '#!/bin/sh\necho "  Name: gfx1151"\n' > "$work/hsa/rocminfo"
+chmod +x "$work/hsa/rocminfo"
+: > "$work/curl.log"
+run hsa-only amdgpu PATH="$work/hsa:$tools"
+check "rocminfo without HIP is refused" refused "ROCm 10 runtime (libamdhip64) is missing"
+check "no download starts without HIP" test ! -s "$work/curl.log"
 
 run amdgpu-forced amdgpu MLXCEL_GPU_STACK=rocm
 check "MLXCEL_GPU_STACK overrides the detection" is_version "linux-x86_64-rocm v1"

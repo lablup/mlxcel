@@ -30,7 +30,7 @@ set -eu
 REPO="lablup/mlxcel"
 VERSION="${MLXCEL_VERSION:-latest}"
 PREFIX="${MLXCEL_INSTALL_DIR:-${HOME:-}/.local}"
-# Prefix of /proc, /sys, /opt and /usr/local in the probes. For the tests.
+# Prefix of system paths in the probes. For the tests.
 PROBE_ROOT="${MLXCEL_INSTALL_PROBE_ROOT:-}"
 MARKER=".installed-by-mlxcel-install-sh"
 
@@ -73,15 +73,33 @@ detect_arch() {
     esac
 }
 
-rocm_dir() {
-    printf '%s' "${ROCM_PATH:-$PROBE_ROOT/opt/rocm}"
+# rocminfo needs HSA, not HIP. Look for the library the archives need;
+# runtime packages may ship only the versioned name.
+probe_hip_dir() {
+    for lib in "$1"/libamdhip64.so "$1"/libamdhip64.so.[0-9]*; do
+        if [ -f "$lib" ]; then
+            printf '%s' "${1%/}"
+            return 0
+        fi
+    done
+    return 1
 }
 
-has_rocm_runtime() {
-    have rocminfo && return 0
-    # Runtime packages ship only the versioned name.
-    for lib in "$(rocm_dir)"/lib/libamdhip64.so*; do
-        [ -e "$lib" ] && return 0
+find_hip_dir() {
+    # LD_LIBRARY_PATH takes precedence over the archive's /opt/rocm RUNPATH.
+    paths="${LD_LIBRARY_PATH:-}:"
+    while [ -n "$paths" ]; do
+        dir="${paths%%:*}"
+        paths="${paths#*:}"
+        [ -n "$dir" ] && probe_hip_dir "$dir" && return 0
+    done
+    if [ -n "${ROCM_PATH:-}" ]; then
+        probe_hip_dir "$ROCM_PATH/lib" && return 0
+    fi
+    # Distribution packages can install HIP into the system library path.
+    for dir in /opt/rocm/lib /usr/local/lib/x86_64-linux-gnu /usr/local/lib /usr/local/lib64 \
+        /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib /lib; do
+        probe_hip_dir "$PROBE_ROOT$dir" && return 0
     done
     return 1
 }
@@ -95,11 +113,11 @@ detect_gpu_stack() {
     if [ -e "$PROBE_ROOT/proc/driver/nvidia/version" ] \
         || { have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; }; then
         printf 'cuda'
-    elif has_rocm_runtime; then
+    elif find_hip_dir >/dev/null; then
         printf 'rocm'
     elif [ -d "$PROBE_ROOT/sys/module/amdgpu" ]; then
         # Every AMD desktop loads this module, with or without ROCm.
-        die "no supported GPU stack detected: the amdgpu driver is loaded, but the ROCm 10 runtime (libamdhip64) is missing from $(rocm_dir). Install ROCm, or set MLXCEL_GPU_STACK=rocm to install anyway"
+        die "no supported GPU stack detected: the amdgpu driver is loaded, but the ROCm 10 runtime (libamdhip64) is missing. Install ROCm, or set MLXCEL_GPU_STACK=rocm to install anyway"
     else
         die "no supported GPU stack detected: found neither an NVIDIA driver nor a ROCm 10 runtime. There is no CPU-only archive to install"
     fi
@@ -172,8 +190,18 @@ missing_prerequisites() {
         [ -e "$cuda/include/cuda_fp16.h" ] \
             || printf 'CUDA 13 toolkit headers (%s/include; set CUDA_HOME if they are elsewhere)\n' "$cuda"
     else
-        [ -e "$(rocm_dir)/include/hip/hiprtc.h" ] \
-            || printf 'ROCm 10 hipRTC headers (%s/include)\n' "$(rocm_dir)"
+        # Match the Linux JIT: explicit roots, then include/ beside the
+        # loaded HIP library when it has hip_runtime.h, then /opt/rocm.
+        rocm="${ROCM_HOME:-${ROCM_PATH:-}}"
+        if [ -z "$rocm" ]; then
+            hip_dir="$(find_hip_dir || true)"
+            case "$hip_dir" in
+                /*) [ -f "${hip_dir%/*}/include/hip/hip_runtime.h" ] && return 0 ;;
+            esac
+            rocm="$PROBE_ROOT/opt/rocm"
+        fi
+        [ -f "$rocm/include/hip/hip_runtime.h" ] \
+            || printf 'ROCm 10 hipRTC headers (%s/include)\n' "$rocm"
     fi
 }
 
