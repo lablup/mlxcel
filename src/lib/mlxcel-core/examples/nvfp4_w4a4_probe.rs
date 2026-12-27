@@ -58,7 +58,7 @@ fn main() {
         let rows_list: Vec<i32> = std::env::var("PROBE_ROWS")
             .ok()
             .map(|v| v.split(',').map(|r| r.parse().unwrap()).collect())
-            .unwrap_or(vec![1, 4, 64, 256]);
+            .unwrap_or(vec![1, 2, 8, 16, 32, 33, 512, 513]);
         for &rows in &rows_list {
             let x = unsafe {
                 mlxcel_core::random_normal(&[1, rows, k], dtype::BFLOAT16, std::ptr::null())
