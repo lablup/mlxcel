@@ -765,20 +765,6 @@ pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool
     !off && matches!(cc, Some((10, _)))
 }
 
-/// Whether the native NVFP4 repack keeps `{prefix}.input_scale`: for every
-/// linear when the W4A4 MLP is on ([`nvfp4_w4a4_mlp_enabled`], compute
-/// capability 10.x, unchanged), and for a routed expert's projection when the
-/// fused NVFP4 MoE primitive runs (`MLXCEL_FUSED_MOE_NVFP4=w4a4` on 12.x),
-/// which quantizes the experts' activations with the layer's largest
-/// `input_scale`. Otherwise the key is dropped as before, so with the flag
-/// off the weight map is the one the repack always produced.
-fn keep_static_input_scale(prefix: &str) -> bool {
-    nvfp4_w4a4_mlp_enabled()
-        || (is_numbered_expert_projection(prefix)
-            && crate::models::switch_layers::fused_moe_nvfp4_backend()
-                == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x)
-}
-
 /// Whether `prefix` names one numbered expert's projection,
 /// `….experts.{e}.{gate_proj|up_proj|down_proj}`.
 pub(crate) fn is_numbered_expert_projection(prefix: &str) -> bool {
@@ -812,7 +798,7 @@ pub(crate) fn layer_input_scale_max(values: &[f32]) -> Option<f32> {
 /// Move the per-expert `{experts_root}.{e}.{src_proj}.input_scale` scalars
 /// out of `weights` and store their maximum ([`layer_input_scale_max`]) as a
 /// `[1]` f32 under `{stacked_prefix}.input_scale`. Nothing is stored when an
-/// expert lacks the scalar, and the fused primitive then declines the layer.
+/// expert lacks a finite nonnegative scalar. The primitive then declines the layer.
 /// Runs before [`crate::models::switch_layers::drain_expert_bank`],
 /// whose loop ends at the first expert without a `weight`.
 ///
@@ -824,17 +810,19 @@ pub(crate) fn stack_expert_input_scale_max(
     src_proj: &str,
     stacked_prefix: &str,
 ) {
+    // A preexisting aggregate must never mask a missing expert calibration.
+    weights.remove(&format!("{stacked_prefix}.input_scale"));
     let mut values = Vec::new();
     let mut every_expert = true;
     let mut expert = 0;
     while weights.contains_key(&format!("{experts_root}.{expert}.{src_proj}.weight")) {
         match weights.remove(&format!("{experts_root}.{expert}.{src_proj}.input_scale")) {
-            Some(scale) => {
-                let scale = mlxcel_core::astype(&scale, mlxcel_core::dtype::FLOAT32);
-                mlxcel_core::eval(&scale);
-                values.extend(mlxcel_core::utils::array_to_vec_f32(&scale));
+            Some(scale) if mlxcel_core::array_size(&scale) == 1 => {
+                let value = mlxcel_core::utils::array_to_vec_f32(&scale)[0];
+                every_expert &= value.is_finite() && value >= 0.0;
+                values.push(value);
             }
-            None => every_expert = false,
+            _ => every_expert = false,
         }
         expert += 1;
     }
@@ -918,6 +906,20 @@ fn repack_nvfp4_weights_with_route(
     let mut profile = Nvfp4RepackProfile::default();
     let repack_start = std::time::Instant::now();
     let layers = fp4_prefixes.len();
+    // Resolve the activation policy once per checkpoint. The dense MLP on
+    // sm_10x has its own switch and does not use the sm_12x expert policy.
+    let expert_policy = super::gemma4_nvfp4::expert_scale_policy(
+        config.filter(|c| is_gemma4_model_config(c)),
+        super::switch_layers::fused_moe_nvfp4_mode(),
+    );
+    let keep_static_input_scale = |prefix: &str| {
+        nvfp4_w4a4_mlp_enabled()
+            || expert_policy.as_ref().is_some_and(|excluded| {
+                super::switch_layers::fused_moe_nvfp4_backend()
+                    == super::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+                    && super::gemma4_nvfp4::keep_expert_input_scale(prefix, excluded)
+            })
+    };
 
     for prefix in fp4_prefixes {
         let weight_key = format!("{prefix}.weight");
@@ -1478,8 +1480,9 @@ fn stack_gemma4_per_expert_planes(
         .collect();
     expert_roots.sort();
 
-    let keep_input_scale = crate::models::switch_layers::fused_moe_nvfp4_backend()
-        == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
+    let keep_input_scale = !expert_roots.is_empty()
+        && crate::models::switch_layers::fused_moe_nvfp4_backend()
+            == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x;
     for root in expert_roots {
         for proj in ["gate_proj", "up_proj", "down_proj"] {
             if keep_input_scale {

@@ -245,6 +245,7 @@ pub mod gemma3_embedding;
 pub mod gemma3n;
 pub mod gemma4;
 pub mod gemma4_mtp_target;
+mod gemma4_nvfp4;
 pub mod glm;
 pub mod glm4;
 pub mod glm4_moe;

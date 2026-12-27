@@ -235,11 +235,13 @@ pub(crate) fn fused_moe_max_dff_from(env: Option<&str>, metal_available: bool) -
         })
 }
 
-/// The opt-in numeric mode of the fused NVFP4 MoE primitive,
+/// The requested numeric mode of the fused NVFP4 MoE primitive,
 /// `MLXCEL_FUSED_MOE_NVFP4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FusedMoeNvfp4Mode {
-    /// Unset, `0`, or an unknown value: the experts keep the W4A16
+    /// Unset or `auto`: follow the checkpoint's static FP4 activation declaration.
+    Auto,
+    /// Empty, `0`, or an unknown value: the experts keep the W4A16
     /// `gather_qmm` path.
     Off,
     /// `w4a4`: activations quantized to NVFP4 with the checkpoint's static
@@ -256,14 +258,21 @@ pub enum FusedMoeNvfp4Backend {
     CudaSm12x,
 }
 
-/// Pure parse behind [`fused_moe_nvfp4_mode`]: `None`, empty and `0` are off,
-/// `w4a4` (case-insensitive, trimmed) is on. Any other value is off, and the
-/// second element says so, so the caller can warn once.
+impl FusedMoeNvfp4Mode {
+    /// The environment is process-wide, but this decision belongs to each load.
+    pub(crate) fn allows(self, declared: bool) -> bool {
+        match self {
+            Self::Auto => declared,
+            Self::Off => false,
+            Self::W4a4 => true,
+        }
+    }
+}
+
+/// The second element asks the caller to warn about an unknown setting.
 pub(crate) fn fused_moe_nvfp4_mode_from(value: Option<&str>) -> (FusedMoeNvfp4Mode, bool) {
-    let Some(raw) = value else {
-        return (FusedMoeNvfp4Mode::Off, false);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match value.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "auto" => (FusedMoeNvfp4Mode::Auto, false),
         "" | "0" => (FusedMoeNvfp4Mode::Off, false),
         "w4a4" => (FusedMoeNvfp4Mode::W4a4, false),
         _ => (FusedMoeNvfp4Mode::Off, true),
@@ -274,11 +283,11 @@ pub(crate) fn fused_moe_nvfp4_mode_from(value: Option<&str>) -> (FusedMoeNvfp4Mo
 pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
     static MODE: std::sync::OnceLock<FusedMoeNvfp4Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let value = std::env::var("MLXCEL_FUSED_MOE_NVFP4").ok();
+        let value = std::env::var_os("MLXCEL_FUSED_MOE_NVFP4").map(|v| v.to_string_lossy().into_owned());
         let (mode, unknown) = fused_moe_nvfp4_mode_from(value.as_deref());
         if unknown {
             eprintln!(
-                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `0` or `w4a4`; the fused NVFP4 MoE \
+                "MLXCEL_FUSED_MOE_NVFP4={:?} is not one of `auto`, `0` or `w4a4`; the fused NVFP4 MoE \
                  primitive stays off",
                 value.unwrap_or_default()
             );
@@ -304,10 +313,8 @@ pub(crate) fn fused_moe_nvfp4_backend_from(
     FusedMoeNvfp4Backend::CudaSm12x
 }
 
-/// Whether Gemma 4's NVFP4 experts run through the fused primitive in this
-/// process. Decided once from `MLXCEL_FUSED_MOE_NVFP4`, the live device and
-/// `mlxcel_core::fused_moe_nvfp4_available()`, and logged in one line when
-/// the flag is set, since the flag changes the output numerics.
+/// Process-wide capability only. Gemma 4 checks the activation declaration
+/// and the individual expert planes again for each checkpoint.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
@@ -319,7 +326,7 @@ pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
         let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
         let backend =
             fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
-        if mode != FusedMoeNvfp4Mode::Off {
+        if mode == FusedMoeNvfp4Mode::W4a4 {
             eprintln!("{}", fused_moe_nvfp4_log_line(mode, cc, backend));
         }
         backend
@@ -338,6 +345,7 @@ pub(crate) fn fused_moe_nvfp4_log_line(
         |(major, minor)| format!("{major}.{minor}"),
     );
     let mode = match mode {
+        FusedMoeNvfp4Mode::Auto => "auto",
         FusedMoeNvfp4Mode::Off => "off",
         FusedMoeNvfp4Mode::W4a4 => "w4a4",
     };
