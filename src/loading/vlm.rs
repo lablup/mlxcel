@@ -567,6 +567,9 @@ fn finish_vlm_weights_common(
             .map_err(|e| anyhow::anyhow!("{}", e))?;
     }
 
+    crate::models::annotate_dense_fp4_execution(weights, vlm_config.as_ref(), Some(model_path))
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+
     Ok(())
 }
 

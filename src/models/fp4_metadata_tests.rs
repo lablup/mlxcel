@@ -72,10 +72,9 @@ fn whole_checkpoint_w4a16_overrides_stale_static_calibration() {
         "quant_method":"modelopt","quant_algo":"W4A16_NVFP4",
         "config_groups":{"group_0":{"weights":fp4,"input_activations":fp4,"targets":["Linear"]}}
     }});
-    assert_eq!(
-        projection(&config, "model.layers.0.mlp.gate_proj").activation,
-        WeightOnly
-    );
+    let projection = projection(&config, "model.layers.0.mlp.gate_proj");
+    assert_eq!(projection.activation, WeightOnly);
+    assert!(projection.compatible);
 }
 
 #[test]
@@ -175,10 +174,8 @@ fn conflicting_activation_metadata_fails_closed_but_weight_conflicts_are_errors(
         "quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","config_groups":{"a":{"weights":static_nv,"input_activations":static_nv,"targets":["Linear"]}}},
         "text_config":{"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","config_groups":{"b":{"weights":dynamic_nv,"input_activations":dynamic_nv,"targets":["Linear"]}}}}
     });
-    assert_eq!(
-        projection(&config, "model.layers.0.mlp.gate_proj").activation,
-        WeightOnly
-    );
+    let activation_conflict = projection(&config, "model.layers.0.mlp.gate_proj");
+    assert!(!activation_conflict.compatible);
 
     let conflict = json!({"quantization_config":{"quant_method":"compressed-tensors","config_groups":{
         "nv":{"format":"nvfp4-pack-quantized","weights":{"num_bits":4,"type":"float","group_size":16},"targets":["Linear"]},
@@ -192,7 +189,7 @@ fn conflicting_activation_metadata_fails_closed_but_weight_conflicts_are_errors(
 }
 
 #[test]
-fn malformed_weight_metadata_is_rejected_while_bad_activation_is_weight_only() {
+fn malformed_weight_metadata_is_rejected_while_bad_activation_is_incompatible() {
     let bad_weight = json!({"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4","config_groups":{"g":{"weights":{"num_bits":4,"type":"float","group_size":32},"targets":["Linear"]}}}});
     let error = Fp4CheckpointMetadata::from_config(Some(&bad_weight)).unwrap_err();
     assert!(error.contains("conflicts with group_size"), "{error}");
@@ -202,10 +199,9 @@ fn malformed_weight_metadata_is_rejected_while_bad_activation_is_weight_only() {
         "input_activations":{"dynamic":false,"num_bits":4,"type":"float","group_size":32},
         "targets":["Linear"]
     }}}});
-    assert_eq!(
-        projection(&bad_activation, "model.layers.0.mlp.gate_proj").activation,
-        WeightOnly
-    );
+    let bad_activation = projection(&bad_activation, "model.layers.0.mlp.gate_proj");
+    assert_eq!(bad_activation.activation, Static(MxFp4));
+    assert!(!bad_activation.compatible);
 }
 
 #[test]

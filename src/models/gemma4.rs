@@ -1255,51 +1255,61 @@ impl MLP {
                 return out;
             }
 
-            if dense_mlp_scaled_fused_path_eligible(
-                any_sidecar,
-                !fused_global_scale_disabled(),
-                single_token,
-                gate_qw.group_size,
-                gate_qw.bits,
-                &gate_qw.mode,
-            ) {
-                return unsafe {
-                    mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale(
-                        x,
-                        &gate_qw.weight,
-                        &gate_qw.scales,
-                        &up_qw.weight,
-                        &up_qw.scales,
-                        &down_qw.weight,
-                        &down_qw.scales,
-                        gate_qw.global_scale_ptr(),
-                        up_qw.global_scale_ptr(),
-                        down_qw.global_scale_ptr(),
-                        gate_qw.group_size,
-                        gate_qw.bits,
-                        &gate_qw.mode,
-                    )
-                };
-            }
+            // The dedicated static primitive above has its own activation
+            // contract. Every generic fused helper below calls 2-D QMM and
+            // cannot express the singleton-batch W4A16 guard, so require the
+            // guarded fused accessor for all three projections before using
+            // one. Otherwise fall through to the composable projection path.
+            if self.gate_proj.as_quantized_weight().is_some()
+                && self.up_proj.as_quantized_weight().is_some()
+                && self.down_proj.as_quantized_weight().is_some()
+            {
+                if dense_mlp_scaled_fused_path_eligible(
+                    any_sidecar,
+                    !fused_global_scale_disabled(),
+                    single_token,
+                    gate_qw.group_size,
+                    gate_qw.bits,
+                    &gate_qw.mode,
+                ) {
+                    return unsafe {
+                        mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale(
+                            x,
+                            &gate_qw.weight,
+                            &gate_qw.scales,
+                            &up_qw.weight,
+                            &up_qw.scales,
+                            &down_qw.weight,
+                            &down_qw.scales,
+                            gate_qw.global_scale_ptr(),
+                            up_qw.global_scale_ptr(),
+                            down_qw.global_scale_ptr(),
+                            gate_qw.group_size,
+                            gate_qw.bits,
+                            &gate_qw.mode,
+                        )
+                    };
+                }
 
-            if !any_sidecar {
-                return unsafe {
-                    mlxcel_core::compiled_gelu_approx_mlp_forward(
-                        x,
-                        &gate_qw.weight,
-                        &gate_qw.scales,
-                        gate_qw.biases_ptr(),
-                        &up_qw.weight,
-                        &up_qw.scales,
-                        up_qw.biases_ptr(),
-                        &down_qw.weight,
-                        &down_qw.scales,
-                        down_qw.biases_ptr(),
-                        gate_qw.group_size,
-                        gate_qw.bits,
-                        &gate_qw.mode,
-                    )
-                };
+                if !any_sidecar {
+                    return unsafe {
+                        mlxcel_core::compiled_gelu_approx_mlp_forward(
+                            x,
+                            &gate_qw.weight,
+                            &gate_qw.scales,
+                            gate_qw.biases_ptr(),
+                            &up_qw.weight,
+                            &up_qw.scales,
+                            up_qw.biases_ptr(),
+                            &down_qw.weight,
+                            &down_qw.scales,
+                            down_qw.biases_ptr(),
+                            gate_qw.group_size,
+                            gate_qw.bits,
+                            &gate_qw.mode,
+                        )
+                    };
+                }
             }
             // any_sidecar && (kill switch set OR multi-token prefill): fall
             // through to op-at-a-time, where each `UnifiedLinear::forward`
@@ -3860,7 +3870,7 @@ impl DecoderLayer {
             // multi-token inputs bypass the fused path regardless of the kill
             // switch (issue #698 follow-up).
             let combined = if let (Some(gate_qw), Some(proj_qw)) =
-                (gate_proj.quantized_weight(), proj.quantized_weight())
+                (gate_proj.as_quantized_weight(), proj.as_quantized_weight())
                 && per_layer_input_gate_fused_path_eligible(
                     gate_qw,
                     proj_qw,
@@ -9268,6 +9278,7 @@ mod quant_scheme_tests {
             mode: "nvfp4".to_string(),
             global_scale,
             runtime_loras: Vec::new(),
+            dense_fp4: mlxcel_core::layers::DenseFp4Disposition::Legacy,
         }
     }
 

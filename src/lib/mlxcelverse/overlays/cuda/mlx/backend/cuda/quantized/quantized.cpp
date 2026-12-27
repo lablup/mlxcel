@@ -364,27 +364,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }
 
-  auto supports = [&](auto&& f) {
-    return f(
-        x,
-        w,
-        scales,
-        biases,
-        out,
-        transpose_,
-        bits_,
-        group_size_,
-        mode_,
-        encoder.device());
-  };
-  bool can_use_qmm_sm90 =
-      !global_scale.has_value() && supports(supports_qmm_sm90);
-  bool can_use_qmm_sm80 =
-      !global_scale.has_value() && supports(supports_qmm_sm80);
-  bool can_use_qmm_naive = supports(supports_qmm_naive);
-  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
-  bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
-
   int M = out.ndim() > 1 ? out.shape(-2) : 1;
   int N = out.shape(-1);
   int K = x.shape(-1);
@@ -634,6 +613,38 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
 
+  // A dense FP4 projection whose activation policy forbids dynamic W4A4 is
+  // presented by mlxcel as a singleton-batched weight. Every W4A4 admission
+  // above therefore sees ndim == 3 and declines before packing activations.
+  // For an unbatched matrix input the singleton carries no mathematical batch
+  // semantics, so recover zero-copy 2-D views here, after all dynamic
+  // admission, and let the ordinary W4A16 selectors retain qmv, qmm and
+  // dequant-GEMM performance. A genuinely batched input remains on the
+  // supported batched composition. This is CUDA-only and performs no host
+  // copy or synchronization.
+  const bool guarded_singleton_fp4 =
+      (mode_ == QuantizationMode::Nvfp4 ||
+       mode_ == QuantizationMode::Mxfp4) &&
+      inputs.size() == 3 && transpose_ && x.ndim() == 2 && w.ndim() == 3 &&
+      w.shape(0) == 1 && scales.ndim() == 3 && scales.shape(0) == 1;
+  if (guarded_singleton_fp4) {
+    w = row_view(w, 0, w.shape(1), w.shape(2));
+    scales = row_view(scales, 0, scales.shape(1), scales.shape(2));
+  }
+
+  // The normal NVFP4 path already tried this before prefill W4A4 admission.
+  // Try it once more only for the sentinel that was deliberately kept 3-D at
+  // that earlier point and has now been restored to its ordinary 2-D layout.
+  if (guarded_singleton_fp4 && mode_ == QuantizationMode::Nvfp4 &&
+      fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    trace_fp4(
+        fp4_trace::kDenseFpQmv,
+        "nvfp4_fp_qmv_tc",
+        "w4a16",
+        true);
+    return;
+  }
+
   // [mlxcel] NVFP4 and MXFP8 prefill on compute capability 10.x: dequantize the weight
   // to the activation dtype once and run a cuBLASLt GEMM. qmm_sm80 is an
   // Ampere-style mma.sync kernel that dequantizes inside its mainloop; on a
@@ -687,6 +698,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       return;
     }
   }
+
+  auto supports = [&](auto&& f) {
+    return f(
+        x,
+        w,
+        scales,
+        biases,
+        out,
+        transpose_,
+        bits_,
+        group_size_,
+        mode_,
+        encoder.device());
+  };
+  bool can_use_qmm_sm90 =
+      !global_scale.has_value() && supports(supports_qmm_sm90);
+  bool can_use_qmm_sm80 =
+      !global_scale.has_value() && supports(supports_qmm_sm80);
+  bool can_use_qmm_naive = supports(supports_qmm_naive);
+  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
+  bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
 
   // [mlxcel #2690] Fold a batch that shares one 2D weight into rows.
   // Batched decode hands every projection x = [B, 1, K]; taken as B
