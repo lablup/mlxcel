@@ -1452,16 +1452,21 @@ struct FusedNvfp4Experts {
 /// tanh-approximated GELU.
 const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
 
+/// Gemma 4's calibrated down-projection scale needs extra range for the
+/// BOS-side prompt rows measured in lablup/mlxcel#4390. This is deliberately
+/// model-local: other routed NVFP4 expert families keep their own calibration.
+const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
+
 /// The layer's activation scales from the per-projection maxima the loader
 /// stored (`stack_expert_input_scale_max`): `in13` is the larger of gate and
 /// up, `in2` is down's times
-/// [`mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`], so the prompt rows
+/// [`FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`], so the prompt rows
 /// whose down input runs past the calibrated range do not saturate. `None`, so the layer keeps the existing path, unless
 /// both are finite and positive: the quantize kernels divide by them, and a
 /// checkpoint can carry 0, a negative value, NaN or Inf.
 fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
     let usable = |v: f32| v.is_finite() && v > 0.0;
-    let down = down * mlxcel_core::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
+    let down = down * FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
     if !usable(gate) || !usable(up) || !usable(down) {
         return None;
     }
@@ -1475,7 +1480,7 @@ impl FusedNvfp4Experts {
     /// stored a usable `input_scale` for each ([`fused_activation_scales`]).
     fn from_weights(weights: &WeightMap, prefix: &str, switch_geglu: &SwitchGeGLU) -> Option<Self> {
         if crate::models::switch_layers::fused_moe_nvfp4_backend()
-            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+            == crate::models::switch_layers::FusedMoeNvfp4Backend::None
         {
             return None;
         }

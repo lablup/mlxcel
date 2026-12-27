@@ -15,7 +15,7 @@
 //! The fused NVFP4 MoE experts op (`fused_moe_nvfp4`, CUDA overlay
 //! `quantized/fused_moe.cpp`). Contracts checked here:
 //!
-//! - It is reported available only on a compute capability 12.x device, and
+//! - It is reported available only on exact SM100/103/110/120/121 targets, and
 //!   everywhere else it returns an error instead of running, so a caller can
 //!   always fall back to the unfused path.
 //! - On any CUDA build it checks shapes, dtypes and sizes before anything
@@ -89,12 +89,12 @@ fn moe_call_rows(
 }
 
 #[test]
-fn fused_moe_nvfp4_is_available_only_on_compute_capability_12() {
-    let major = crate::cuda_arch::cuda_compute_capability().map(|c| c.0);
-    if major != Some(12) {
+fn fused_moe_nvfp4_is_available_only_on_registered_exact_targets() {
+    let cc = crate::cuda_arch::cuda_compute_capability();
+    if !matches!(cc, Some((10, 0 | 3) | (11, 0) | (12, 0 | 1))) {
         assert!(
             !fused_moe_nvfp4_available(),
-            "reported available on compute capability {major:?}"
+            "reported available on compute capability {cc:?}"
         );
     }
 }
@@ -456,7 +456,7 @@ fn quant_row(v: &[f32], input_scale: f32) -> Vec<f32> {
 /// G1 reference: the same quantization of the activations as the kernels
 /// (static scale, E4M3 block scale, E2M1 round to nearest even), the same
 /// bf16 rounding of gate, up, act(gate) * up and the output, FP32 sums.
-fn strict_reference(f: &Fixture) -> Vec<f32> {
+fn strict_reference(f: &Fixture, activation: i32) -> Vec<f32> {
     let (e, k, h, i) = (f.e as usize, f.k as usize, f.h as usize, f.i as usize);
     let wg = decode_nvfp4_planes(&f.args.w_gate, &f.args.s_gate, e * i, h);
     let wu = decode_nvfp4_planes(&f.args.w_up, &f.args.s_up, e * i, h);
@@ -464,6 +464,9 @@ fn strict_reference(f: &Fixture) -> Vec<f32> {
     let x = host(&f.args.x);
     let in13 = host(&f.args.in13)[0];
     let in2 = host(&f.args.in2)[0];
+    let gs_gate = host(&f.args.gs_gate);
+    let gs_up = host(&f.args.gs_up);
+    let gs_down = host(&f.args.gs_down);
     let dot = |a: &[f32], w: &[f32]| a.iter().zip(w).fold(0.0f32, |sum, (p, q)| sum + p * q);
     let mut out = vec![0.0f32; f.t as usize * h];
     for r in 0..f.t as usize {
@@ -479,16 +482,21 @@ fn strict_reference(f: &Fixture) -> Vec<f32> {
             let hid: Vec<f32> = (0..i)
                 .map(|j| {
                     let row = (id * i + j) * h;
-                    let g = round_bf16(dot(&qx, &wg[row..row + h]) * in13);
-                    let u = round_bf16(dot(&qx, &wu[row..row + h]) * in13);
-                    let inner = 0.797_884_6_f32 * (g + 0.044715 * g * g * g);
-                    round_bf16(0.5 * g * (1.0 + inner.tanh()) * u)
+                    let g = round_bf16(dot(&qx, &wg[row..row + h]) * in13 * gs_gate[id]);
+                    let u = round_bf16(dot(&qx, &wu[row..row + h]) * in13 * gs_up[id]);
+                    let activated = if activation == 1 {
+                        g / (1.0 + (-g).exp())
+                    } else {
+                        let inner = 0.797_884_6_f32 * (g + 0.044715 * g * g * g);
+                        0.5 * g * (1.0 + inner.tanh())
+                    };
+                    round_bf16(activated * u)
                 })
                 .collect();
             let qh = quant_row(&hid, in2);
             for (j, slot) in acc.iter_mut().enumerate() {
                 let row = (id * h + j) * i;
-                let y = dot(&qh, &wd[row..row + i]) * in2;
+                let y = dot(&qh, &wd[row..row + i]) * in2 * gs_down[id];
                 *slot += f.wts[r * k + c] * y;
             }
         }
@@ -516,7 +524,7 @@ fn fused_moe_nvfp4_matches_a_reference_that_quantizes_like_the_kernels() {
         for (name, route) in routes {
             let f = fixture(t, route);
             let got = moe_run(&f.args);
-            let want = strict_reference(&f);
+            let want = strict_reference(&f, 0);
             let (num, den) = got
                 .iter()
                 .zip(&want)
@@ -530,9 +538,52 @@ fn fused_moe_nvfp4_matches_a_reference_that_quantizes_like_the_kernels() {
 }
 
 fn moe_run(a: &MoeArgs) -> Vec<f32> {
-    let out = moe_call(a, 0).expect("the fused MoE op takes this shape where it is available");
+    moe_run_activation(a, 0)
+}
+
+fn moe_run_activation(a: &MoeArgs, activation: i32) -> Vec<f32> {
+    let out =
+        moe_call(a, activation).expect("the fused MoE op takes this shape where it is available");
     eval(&out);
     crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+}
+
+#[test]
+fn fused_moe_nvfp4_covers_route_boundaries_topk_and_both_activations() {
+    if !fused_moe_nvfp4_available() {
+        eprintln!(
+            "skipping fused_moe_nvfp4_covers_route_boundaries_topk_and_both_activations: op not available"
+        );
+        return;
+    }
+    let cases: [(i32, i32, RouteFn); 4] = [
+        (63, 1, |r, _| r % 3),
+        (64, 1, |r, _| r % 3),
+        (65, 1, |r, _| r % 3),
+        // Duplicate ids within a token, uneven loads, and three empty experts.
+        (8, 8, |r, c| (r + c * c) % 5),
+    ];
+    for (tokens, top_k, route) in cases {
+        let mut f = fixture_with(tokens, 8, top_k, 256, 128, route);
+        f.args.gs_gate = from_slice_f32(&[0.8, 0.9, 1.0, 1.1, 1.2, 0.7, 1.3, 0.6], &[8]);
+        f.args.gs_up = from_slice_f32(&[1.3, 1.1, 0.9, 0.7, 0.5, 1.2, 0.8, 1.0], &[8]);
+        f.args.gs_down = from_slice_f32(&[0.6, 0.8, 1.0, 1.2, 1.4, 0.7, 0.9, 1.1], &[8]);
+        for activation in [0, 1] {
+            let got = moe_run_activation(&f.args, activation);
+            let want = strict_reference(&f, activation);
+            let (num, den) = got
+                .iter()
+                .zip(&want)
+                .fold((0.0f64, 0.0f64), |(a, b), (g, w)| {
+                    (a + f64::from(g - w).powi(2), b + f64::from(*w).powi(2))
+                });
+            let nrms = (num / den.max(1e-30)).sqrt();
+            assert!(
+                nrms <= 2e-3,
+                "tokens={tokens} top_k={top_k} activation={activation}: normalized RMS {nrms}"
+            );
+        }
+    }
 }
 
 fn row_rel_err(got: &[f32], want: &[f32], row: usize, h: usize) -> f64 {
@@ -696,7 +747,7 @@ type ArgMutation<'a> = Box<dyn Fn(&mut MoeArgs) + 'a>;
 /// #4390: a row whose down-projection input is about 10x past the range the
 /// static `in2` was calibrated on (Gemma 4's BOS-side prompt rows) stays
 /// within the usual FP4 error once the caller multiplies `in2` by
-/// [`FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`]; with the calibrated scale as is
+/// Gemma 4's model-local 32x down-scale headroom; with the calibrated scale as is
 /// its block scales clamp at 448 and the row saturates.
 #[test]
 fn fused_moe_nvfp4_keeps_an_out_of_range_row_with_the_down_scale_headroom() {
@@ -711,10 +762,7 @@ fn fused_moe_nvfp4_keeps_an_out_of_range_row_with_the_down_scale_headroom() {
         ("one expert", |_, c| if c == 0 { 3 } else { 5 }),
     ] {
         let mut f = fixture_with_row0_gain(8, 8, 2, 256, 128, route, 3.5);
-        f.args.in2 = multiply(
-            &f.args.in2,
-            &f32_scalar(FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM),
-        );
+        f.args.in2 = multiply(&f.args.in2, &f32_scalar(32.0));
         let got = moe_run(&f.args);
         let errs: Vec<f64> = (0..f.t as usize)
             .map(|row| row_rel_err(&got, &f.want, row, f.h as usize))

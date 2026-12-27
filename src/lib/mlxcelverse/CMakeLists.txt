@@ -481,6 +481,7 @@ if(MLX_BUILD_CUDA)
     if(_entry STREQUAL "100")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM100A_TARGET=1
            MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
     elseif(_entry MATCHES "^100f(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
@@ -488,14 +489,17 @@ if(MLX_BUILD_CUDA)
     elseif(_entry MATCHES "^100a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM100A_TARGET=1
            MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
     elseif(_entry STREQUAL "103" OR _entry MATCHES "^103a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM103A_TARGET=1
            MLXCEL_FP4_MX_DENSE_SM103_TARGET=1)
     elseif(_entry STREQUAL "110" OR _entry MATCHES "^110a(-real|-virtual)?$")
       list(APPEND _mlxcel_fp4_target_definitions
            MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM110A_TARGET=1
            MLXCEL_FP4_MX_DENSE_SM110_TARGET=1)
     elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
       if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
@@ -596,7 +600,7 @@ if(MLX_BUILD_CUDA)
         "'${_mlxcel_mxfp4_arch_flags}'")
   endif()
 
-  # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
+  # ---------------- Routed NVFP4 MoE (lablup/mlxcel#4390, #4542) -----------
   # The overlay copy above puts new files into the MLX source tree, but MLX's
   # own CMake lists its CUDA sources by name, so a file with no upstream
   # counterpart is copied and never compiled. Register the MoE files here by
@@ -610,23 +614,30 @@ if(MLX_BUILD_CUDA)
     target_sources(mlx PRIVATE "${mlx_SOURCE_DIR}/${_src}")
   endforeach()
   message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
-  # The grouped GEMM in fused_moe_sm120.cu issues the block-scaled NVFP4 MMA,
-  # which CUTLASS compiles only under `CUTLASS_ARCH_MMA_SM120A_ENABLED` /
-  # `SM121A_ENABLED`, that is for the architecture-specific `120a`/`121a`
-  # targets. A plain `121` image would build the kernel with its MMA compiled
-  # out. CUTLASS's `CUTLASS_ARCH_MMA_SM12x_SUPPORTED` follows the nvcc version
-  # only, so it cannot tell the host pass whether any 12.x target is being
-  # built. Both are settled here, for this one translation unit, the same way
-  # as fp_quantize.cu below: plain 120/121 entries also get their `a` image,
-  # and `MLXCEL_MOE_SM12X_TARGET` marks that a 12.x target exists. Without
-  # it the file compiles only the host stubs, so an sm_80/90/100 build carries
-  # no MoE kernel. The file exports host entry points only (no `-rdc`).
+  # The shared grouped source issues architecture-specific block-scaled NVFP4
+  # MMA on exact SM100a, SM103a, SM110a, SM120a and SM121a images. Plain Blackwell
+  # entries get their exact `a` image for this translation unit only, while
+  # already-qualified entries are left alone. The source definitions say
+  # which CUTLASS families must be instantiated; without either family it
+  # compiles host stubs only. The file exports host entry points (no `-rdc`).
   set(_mlxcel_moe_kernels
       "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe_sm120.cu")
   set(_mlxcel_moe_arch_flags "")
+  set(_mlxcel_moe_has_sm100 OFF)
   set(_mlxcel_moe_has_sm12x OFF)
   foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
-    if(_entry MATCHES "^(12[01])a")
+    if(_entry MATCHES "^(100|103|110)a")
+      set(_mlxcel_moe_has_sm100 ON)
+    elseif(_entry MATCHES "^(100|103|110)$")
+      set(_mlxcel_moe_has_sm100 ON)
+      set(_sm "${CMAKE_MATCH_1}")
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a-real" _a_real_index)
+      if(_a_index EQUAL -1 AND _a_real_index EQUAL -1)
+        list(APPEND _mlxcel_moe_arch_flags
+             "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
+      endif()
+    elseif(_entry MATCHES "^(12[01])a")
       set(_mlxcel_moe_has_sm12x ON)
     elseif(_entry MATCHES "^(12[01])$")
       set(_mlxcel_moe_has_sm12x ON)
@@ -641,19 +652,27 @@ if(MLX_BUILD_CUDA)
       endif()
     endif()
   endforeach()
-  if(_mlxcel_moe_has_sm12x AND EXISTS "${_mlxcel_moe_kernels}")
+  set(_mlxcel_moe_definitions "")
+  if(_mlxcel_moe_has_sm100)
+    list(APPEND _mlxcel_moe_definitions MLXCEL_MOE_SM100_TARGET=1)
+  endif()
+  if(_mlxcel_moe_has_sm12x)
+    list(APPEND _mlxcel_moe_definitions MLXCEL_MOE_SM12X_TARGET=1)
+  endif()
+  if((_mlxcel_moe_has_sm100 OR _mlxcel_moe_has_sm12x)
+     AND EXISTS "${_mlxcel_moe_kernels}")
     set_source_files_properties(
       "${_mlxcel_moe_kernels}" TARGET_DIRECTORY mlx
       PROPERTIES COMPILE_OPTIONS "${_mlxcel_moe_arch_flags}"
-                 COMPILE_DEFINITIONS "MLXCEL_MOE_SM12X_TARGET=1")
+                 COMPILE_DEFINITIONS "${_mlxcel_moe_definitions}")
     message(
       STATUS
-        "Routed NVFP4 MoE kernels: fused_moe_sm120.cu built for 12.x, extra "
-        "flags '${_mlxcel_moe_arch_flags}'")
+        "Routed NVFP4 MoE kernels: fused_moe_sm120.cu definitions "
+        "'${_mlxcel_moe_definitions}', extra flags '${_mlxcel_moe_arch_flags}'")
   else()
     message(
       STATUS
-        "Routed NVFP4 MoE kernels: no 12.x target in MLX_CUDA_ARCHITECTURES, "
+        "Routed NVFP4 MoE kernels: no exact SM100/103/110/120/121 target, "
         "host stubs only")
   endif()
   # fused_moe_sm120.cu is modified from a CUTLASS example at one commit, and

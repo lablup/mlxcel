@@ -43,7 +43,7 @@ enum Site : uint64_t {
   kGatherQmmSm80 = uint64_t{1} << 11,
   kGatherQmmNaive = uint64_t{1} << 12,
   kGatherQmv = uint64_t{1} << 13,
-  kFusedMoeSm12x = uint64_t{1} << 14,
+  kFusedMoeNvfp4 = uint64_t{1} << 14,
   kStaticGatedMlp = uint64_t{1} << 15,
   kDenseFpQmvGeneric = uint64_t{1} << 16,
   kGatherFpQmv = uint64_t{1} << 17,

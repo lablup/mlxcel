@@ -97,6 +97,67 @@ fn dynamic_and_weight_only_declarations_never_invent_static_calibration() {
 }
 
 #[test]
+fn compressed_tensors_non_fp4_groups_are_ignored() {
+    for format in ["pack-quantized", "mixed-precision"] {
+        let config = json!({"quantization_config":{
+            "quant_method":"compressed-tensors","format":format,
+            "config_groups":{"group_0":{
+                "format":format,
+                "weights":{"num_bits":4,"type":"float","group_size":16},
+                "targets":["Linear"]
+            }}
+        }});
+        let projection = projection(&config, "model.layers.0.mlp.gate_proj");
+        assert_eq!(projection.weight_format, None, "{format}");
+        assert_eq!(projection.activation, WeightOnly, "{format}");
+        assert!(projection.compatible, "{format}");
+    }
+}
+
+#[test]
+fn compressed_tensors_malformed_fp4_weight_metadata_is_rejected() {
+    let config = json!({"quantization_config":{
+        "quant_method":"compressed-tensors","format":"nvfp4-pack-quantized",
+        "config_groups":{"group_0":{
+            "format":"nvfp4-pack-quantized",
+            "weights":{"num_bits":8,"type":"float","group_size":16},
+            "targets":["Linear"]
+        }}
+    }});
+    let error = Fp4CheckpointMetadata::from_config(Some(&config)).unwrap_err();
+    assert!(error.contains("declares FP4"), "{error}");
+    assert!(error.contains("bits Some(8)"), "{error}");
+}
+
+#[test]
+fn compressed_tensors_static_and_dynamic_format_mismatches_fail_closed() {
+    for dynamic in [json!(false), json!("local")] {
+        let config = json!({"quantization_config":{
+            "quant_method":"compressed-tensors","format":"nvfp4-pack-quantized",
+            "config_groups":{"group_0":{
+                "format":"nvfp4-pack-quantized",
+                "weights":{"num_bits":4,"type":"float","group_size":16},
+                "input_activations":{
+                    "dynamic":dynamic,"num_bits":4,"type":"float","group_size":32
+                },
+                "targets":["Linear"]
+            }}
+        }});
+        let projection = projection(&config, "model.layers.0.mlp.gate_proj");
+        assert_eq!(projection.weight_format, Some(NvFp4));
+        assert_eq!(
+            projection.activation,
+            if dynamic == json!(false) {
+                Static(MxFp4)
+            } else {
+                Dynamic(MxFp4)
+            }
+        );
+        assert!(!projection.compatible, "{dynamic}");
+    }
+}
+
+#[test]
 fn a_targeted_group_does_not_quantize_an_undeclared_layer() {
     let config = json!({"quantization_config":{
         "quant_method":"modelopt","quant_algo":"NVFP4",
