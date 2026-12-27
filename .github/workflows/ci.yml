@@ -859,6 +859,10 @@ jobs:
         run: bash scripts/ci/check_nvrtc_headers_test.sh
       - name: Check the container image header guard
         run: bash docker/copy-cuda-headers_test.sh
+      # The check itself runs on the release binaries, in the three Linux jobs
+      # of release.yml (issue #4556).
+      - name: Check the glibc baseline guard
+        run: bash scripts/ci/check_glibc_baseline_test.sh
 
   license-headers:
     name: license headers
