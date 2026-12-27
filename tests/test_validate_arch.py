@@ -30,9 +30,10 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "xla" / "validate_arch.sh"
 
-# Logs its arguments; the gate-1 example exits with $GATE1_EXIT.
+# Logs the prefill chunk override and its arguments; the gate-1 example exits
+# with $GATE1_EXIT.
 CARGO = """#!/usr/bin/env bash
-echo "$*" >> "$CARGO_LOG"
+echo "chunk=${MLXCEL_XLA_MOE_PREFILL_CHUNK-unset} $*" >> "$CARGO_LOG"
 case "$*" in *xla_oracle_check*) exit "${GATE1_EXIT:-0}" ;; esac
 """
 
@@ -109,6 +110,16 @@ class ValidateArchTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("RESULT: PASS (structural only)", result.stdout)
+
+    def test_a_prefill_chunk_override_reaches_only_the_execution_tiers(self) -> None:
+        result = self.run_gate(MLXCEL_XLA_MOE_PREFILL_CHUNK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        structural, *execution = self.cargo_calls().splitlines()
+        self.assertIn("validation::tests", structural)
+        self.assertTrue(structural.startswith("chunk=unset "), structural)
+        self.assertTrue(execution)
+        for call in execution:
+            self.assertTrue(call.startswith("chunk=1 "), call)
 
     def test_a_reused_self_dump_does_not_satisfy_the_requirement(self) -> None:
         for text, kind in (('{"oracle_kind": "xla"}', "xla"), ("{}", "unknown")):
