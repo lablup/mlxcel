@@ -2775,7 +2775,8 @@ fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
 /// turns it off.
 #[test]
 fn w4a4_mlp_is_on_by_default_on_sm100_only() {
-    use super::sanitize::w4a4_mlp_switch;
+    use super::sanitize::{w4a4_mlp_switch, w4a4_mlp_switch_with_global};
+    use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
     assert!(w4a4_mlp_switch(None, Some((10, 0))));
     assert!(w4a4_mlp_switch(None, Some((10, 3))));
     assert!(w4a4_mlp_switch(Some("1"), Some((10, 0))));
@@ -2787,6 +2788,30 @@ fn w4a4_mlp_is_on_by_default_on_sm100_only() {
     assert!(!w4a4_mlp_switch(None, Some((9, 0))));
     assert!(!w4a4_mlp_switch(Some("1"), Some((12, 1))));
     assert!(!w4a4_mlp_switch(None, None));
+
+    let setting = |mode, source| Fp4ModeSetting { mode, source };
+    assert!(
+        w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            false,
+            Some((10, 0)),
+        ),
+        "global W4A4 bypasses the legacy off switch on a compatible backend"
+    );
+    for global in [
+        setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
+        setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
+    ] {
+        assert!(!w4a4_mlp_switch_with_global(global, true, Some((10, 0))));
+    }
+    assert!(
+        !w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            true,
+            Some((12, 1)),
+        ),
+        "a global request cannot bypass an incompatible kernel target"
+    );
 }
 
 /// Issue #3239: both bf16-to-f16 funnels (`load_text_weights` and the VLM

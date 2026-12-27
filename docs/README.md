@@ -15,7 +15,7 @@ MkDocs pages are added later.
 Current GitHub-facing docs:
 
 1. `installation.md` - platform prerequisites and build flags for macOS, Linux with CUDA, Linux with AMD ROCm, Windows with AMD ROCm, and Windows with NVIDIA CUDA (experimental).
-2. `environment-variables.md` - `MLXCEL_*` runtime, build, downloader, cache, and diagnostic knobs.
+2. `environment-variables.md` - `MLXCEL_*` runtime, build, downloader, cache, and diagnostic knobs. See [FP4 execution](fp4-execution.md) for the activation policy and consumer inventory.
 3. `benchmarks.md` - benchmark methodology and the requirements for future raw result tables.
 4. `supported-models.md` - maintained architecture/checkpoint support matrix.
 5. `architecture.md` - runtime architecture and major components, including mlxcelverse (the per-backend MLX overlays and mlxcel kernels under `src/lib/mlxcelverse/`).

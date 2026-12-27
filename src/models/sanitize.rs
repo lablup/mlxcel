@@ -737,32 +737,60 @@ fn nvfp4_layer_not_repacked(
 
 /// Whether the W4A4 NVFP4 MLP is on: by default on CUDA compute capability
 /// 10.x, the only one its CUTLASS block-scaled kernels are built for, and off
-/// with `MLXCEL_NVFP4_W4A4_MLP=0`. It keeps each ModelOpt projection's static
+/// with `MLXCEL_NVFP4_W4A4_MLP=0`. `MLXCEL_FP4_MODE` overrides the legacy
+/// switch. It keeps each ModelOpt projection's static
 /// `input_scale` through the repack and routes Gemma 4's decode MLP through
 /// `nvfp4_w4a4_gelu_mlp`, the way vLLM and SGLang serve these checkpoints
 /// (the static scale is the activation calibration ModelOpt ships for FP4
 /// activations). A checkpoint without `input_scale` (MXFP4, or NVFP4 not
-/// from ModelOpt) never takes it. Read once.
+/// from ModelOpt) never takes it. Only environment parsing is cached.
 pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        w4a4_mlp_switch(
-            std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref(),
-            mlxcel_core::cuda_arch::cuda_compute_capability(),
-        )
-    })
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let legacy = *LEGACY.get_or_init(|| {
+        w4a4_mlp_legacy_enabled(std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref())
+    });
+    w4a4_mlp_switch_with_global(
+        mlxcel_core::fp4_policy::fp4_mode(),
+        legacy,
+        mlxcel_core::cuda_arch::cuda_compute_capability(),
+    )
 }
 
 /// [`nvfp4_w4a4_mlp_enabled`]'s rule: on for compute capability 10.x unless
 /// the switch says `0`, `false`, `off` or `no` (case-insensitive).
+#[cfg(test)]
 pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool {
-    let off = env.is_some_and(|v| {
+    w4a4_mlp_switch_with_global(
+        mlxcel_core::fp4_policy::Fp4ModeSetting {
+            mode: mlxcel_core::fp4_policy::Fp4Mode::Auto,
+            source: mlxcel_core::fp4_policy::Fp4ModeSource::Default,
+        },
+        w4a4_mlp_legacy_enabled(env),
+        cc,
+    )
+}
+
+fn w4a4_mlp_legacy_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
         )
-    });
-    !off && matches!(cc, Some((10, _)))
+    })
+}
+
+/// Apply the unified policy to the legacy NVFP4 MLP default.
+/// The supplied compute capability is explicit for tests; the runtime caller
+/// currently receives GPU 0 from `cuda_compute_capability`. Per-device
+/// capability routing belongs to #4537.
+///
+/// Used by: [`nvfp4_w4a4_mlp_enabled`] and precedence table tests.
+pub(crate) fn w4a4_mlp_switch_with_global(
+    global: mlxcel_core::fp4_policy::Fp4ModeSetting,
+    legacy_w4a4: bool,
+    cc: Option<(u32, u32)>,
+) -> bool {
+    matches!(cc, Some((10, _))) && global.apply_to_legacy(legacy_w4a4)
 }
 
 /// Whether the native NVFP4 repack keeps `{prefix}.input_scale`: for every
@@ -772,11 +800,8 @@ pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool
 /// which quantizes the experts' activations with the layer's largest
 /// `input_scale`. Otherwise the key is dropped as before, so with the flag
 /// off the weight map is the one the repack always produced.
-fn keep_static_input_scale(prefix: &str) -> bool {
-    nvfp4_w4a4_mlp_enabled()
-        || (is_numbered_expert_projection(prefix)
-            && crate::models::switch_layers::fused_moe_nvfp4_backend()
-                == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x)
+fn keep_static_input_scale(prefix: &str, dense: bool, routed: impl FnOnce() -> bool) -> bool {
+    dense || (is_numbered_expert_projection(prefix) && routed())
 }
 
 /// Whether `prefix` names one numbered expert's projection,
@@ -900,6 +925,13 @@ fn repack_nvfp4_weights_with_route(
         return Ok(());
     }
 
+    // Scope the device probe to this repack. Dense-only loads never ask
+    // about the routed backend, even when an expert override is present.
+    let keep_dense = nvfp4_w4a4_mlp_enabled();
+    let keep_routed = std::cell::LazyCell::new(|| {
+        crate::models::switch_layers::fused_moe_nvfp4_backend()
+            == crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
+    });
     let strategy = route.strategy;
     let target = match strategy {
         Nvfp4RepackStrategy::DirectTranscode => "MLX native NVFP4 via direct triplet transcode",
@@ -971,7 +1003,7 @@ fn repack_nvfp4_weights_with_route(
             // The opt-in W4A4 MLP and the fused NVFP4 MoE primitive quantize
             // activations with the checkpoint's static input scale, so it
             // stays in the map for those paths.
-            if !keep_static_input_scale(&prefix) {
+            if !keep_static_input_scale(&prefix, keep_dense, || *keep_routed) {
                 weights.remove(&input_scale_key);
             }
             profile.device_transcoded += 1;
@@ -1250,7 +1282,7 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            if !keep_static_input_scale(&prefix) {
+            if !keep_static_input_scale(&prefix, keep_dense, || *keep_routed) {
                 weights.remove(&input_scale_key); // may not exist; remove is a no-op then
             }
             profile.host_transcoded += 1;
@@ -1334,7 +1366,7 @@ fn repack_nvfp4_weights_with_route(
         }
         weights.remove(&scale_key);
         weights.remove(&scale2_key);
-        if !nvfp4_w4a4_mlp_enabled() {
+        if !keep_dense {
             weights.remove(&input_scale_key); // may not exist; remove is a no-op then
         }
     }
@@ -3485,6 +3517,27 @@ pub use mlxcel_model_spec::config::{sanitize_config_json, sanitize_config_json_b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvfp4_scale_retention_probes_only_numbered_experts_when_needed() {
+        for dense in [false, true] {
+            for routed in [false, true] {
+                for (prefix, expert) in [
+                    ("layer.mlp.gate_proj", false),
+                    ("layer.experts.12.down_proj", true),
+                    ("layer.experts.shared.up_proj", false),
+                ] {
+                    let mut probed = false;
+                    let keep = keep_static_input_scale(prefix, dense, || {
+                        probed = true;
+                        routed
+                    });
+                    assert_eq!(keep, dense || (expert && routed));
+                    assert_eq!(probed, !dense && expert);
+                }
+            }
+        }
+    }
 
     #[test]
     fn sapiens2_configs_require_bf16_fidelity() {

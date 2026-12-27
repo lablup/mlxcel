@@ -5655,6 +5655,10 @@ pub mod dtype;
 pub mod cuda_arch;
 pub mod rocm_arch;
 
+// Unified NVFP4 and MXFP4 activation-precision policy (#4535). The environment
+// parser is process-wide; checkpoint, layer and backend facts stay per call.
+pub mod fp4_policy;
+
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;

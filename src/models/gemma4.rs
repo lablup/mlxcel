@@ -1603,11 +1603,9 @@ impl Experts {
         k: i32,
     ) -> Option<UniquePtr<MlxArray>> {
         let fused = self.fused.as_ref()?;
-        if crate::models::switch_layers::fused_moe_nvfp4_backend()
-            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
-        {
-            return None;
-        }
+        // Binding already checked the mode and build. The CUDA primitive
+        // checks the current device before launch and returns an error to
+        // the fallback below. Avoid a second device query on every layer.
         let x_dtype = mlxcel_core::array_dtype(x_flat);
         if x_dtype != mlxcel_core::dtype::BFLOAT16 && x_dtype != mlxcel_core::dtype::FLOAT16 {
             return None;
