@@ -280,6 +280,9 @@ class ManagedServer:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
+                # A byte the locale cannot decode must not raise: that ends log
+                # forwarding, and the child blocks once the unread pipe is full.
+                errors="replace",
                 bufsize=1,
                 env=env,
             )

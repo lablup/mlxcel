@@ -315,6 +315,27 @@ def test_early_exit_raises_with_stderr(fake_binary: str, tmp_path: Path) -> None
     server.close()
 
 
+def test_undecodable_stderr_does_not_stop_log_forwarding(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Popen decodes with the locale's encoding; some (Latin-1) accept every byte.
+    monkeypatch.setattr("locale.getencoding", lambda: "utf-8")
+    caplog.set_level(logging.INFO, logger="mlxcel.server")
+    server = ManagedServer("fake/model")
+    child = r"import os; os.write(2, b'bad byte: \xff\nnext line\n')"
+    monkeypatch.setattr(server, "_build_command", lambda: [sys.executable, "-c", child])
+
+    with pytest.raises(MlxcelServerError, match="exited with code 0"):
+        server.start()
+    # The failed start() waited only briefly for the forwarder; let it reach EOF.
+    assert server._log_thread is not None
+    server._log_thread.join(timeout=30.0)
+    assert not server._log_thread.is_alive()
+
+    assert "bad byte: \N{REPLACEMENT CHARACTER}" in caplog.messages
+    assert "next line" in caplog.messages
+
+
 def test_binary_not_found() -> None:
     server = ManagedServer("fake/model", binary="/nonexistent/mlxcel-binary-xyz")
     with pytest.raises(MlxcelServerError):
