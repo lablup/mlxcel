@@ -414,7 +414,7 @@ The rocBLAS and hipBLASLt GEMM paths, in `matmul.cpp`, `gemms/rocblas_gemm.cpp`,
 | `MLX_ROCM_GEMM_BF16_SOLUTION_INDEX` | same range | `0` | rocBLAS solution index for single bf16 GEMMs. |
 | `MLX_ROCM_GEMM_BF16_BATCHED_SOLUTION_INDEX` | same range | the value of the single bf16 index | Same, for batched bf16 GEMMs. |
 | `MLX_ROCM_GEMM_BF16` | first character `1`, `o` or `O` enables; `true` does not | off | Forces bf16 instead of fp8 e4m3 for half-precision hipBLASLt GEMMs on devices whose hipBLASLt has fp8 kernels (RDNA4). It has no effect elsewhere. |
-| `MLX_ROCM_HIPBLASLT_TUNE` | presence | off | Times every algorithm hipBLASLt returns for a shape and keeps the fastest; costs warm-up time. |
+| `MLX_ROCM_HIPBLASLT_TUNE` | presence | off | Times every algorithm hipBLASLt returns for a shape and keeps the fastest; costs warm-up time for every new shape, so it does not suit an unquantized MoE, whose routing keeps producing new ones. |
 | `MLX_ROCM_GEMM_DEBUG` | presence | off | Prints each hipBLASLt GEMM (`M`, `N`, `K`, transposes, epilogue, bias) and each newly chosen algorithm to stderr. |
 
 ### Unquantized MoE

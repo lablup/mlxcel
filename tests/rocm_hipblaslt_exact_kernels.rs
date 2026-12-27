@@ -24,13 +24,14 @@
 //! the process may abort, which is why these cases have a test binary of their
 //! own.
 //!
-//! Skips on any other backend. Run on a ROCm host with:
+//! Skips on any other backend, and is not built on Windows, where HIP does not
+//! offer the memory mapping calls yet. Run on a ROCm host with:
 //!
 //! ```sh
 //! cargo test --features rocm --test rocm_hipblaslt_exact_kernels -- --test-threads=1
 //! ```
 
-#![cfg(feature = "rocm")]
+#![cfg(all(feature = "rocm", not(windows)))]
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

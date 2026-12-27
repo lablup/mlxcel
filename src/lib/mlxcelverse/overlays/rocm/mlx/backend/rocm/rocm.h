@@ -150,8 +150,8 @@ struct HipblasltHandleStats {
 
 MLX_API HipblasltHandleStats hipblaslt_handle_stats();
 
-// The two caches of the hipBLASLt GEMM route (lablup/mlxcel#4481), both with a
-// fixed limit. The algorithm cache is shared by the process and counts
+// The two caches of the bf16 and f16 hipBLASLt GEMM route (lablup/mlxcel#4481),
+// both with a fixed limit. The algorithm cache is shared by the process and counts
 // `algo_selections`, the hipblasLtMatmulAlgoGetHeuristic calls for a size it
 // did not hold. The pipeline cache is per thread: `pipe_entries` is the calling
 // thread's, `pipe_evictions` the total. All zero without ROCm.
@@ -175,7 +175,8 @@ constexpr uint16_t kGemmOutputGuard = 0x7a7a;
 // Each buffer starts (`at_start`) or ends where mapped memory does, so an
 // access beyond that side is a GPU memory fault, and has `guard` fill
 // values on the other side. Returns C with its fill values, which hold
-// kGemmOutputGuard unless the kernel wrote there. Throws without ROCm.
+// kGemmOutputGuard unless the kernel wrote there. Throws without ROCm
+// and on Windows.
 MLX_API std::vector<uint16_t> hipblaslt_guarded_gemm_for_test(
     int M,
     int N,

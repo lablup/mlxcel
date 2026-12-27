@@ -909,9 +909,9 @@ void hipblaslt_gemm_impl(
   // M, N and K are exact (lablup/mlxcel#4481). An algorithm is only valid for
   // the size it was chosen for: this key used to round NN sizes up, and a
   // kernel picked for 16x16x16 then ran 5x8x8 and read memory in front of the
-  // first operand while hipblasLtMatmul returned success. Leading dimensions and batch
-  // strides are not part of the key, because they do not change the choice.
-  // Choosing costs 0.02 to 0.04 ms per new size on gfx1151.
+  // first operand while hipblasLtMatmul returned success. Leading dimensions and
+  // batch strides are not part of the key, because they do not change the
+  // choice. Choosing costs 0.02 to 0.04 ms per new size on average on gfx1151.
   struct AlgoKey {
     int M, N, K, batch, dt, ta, tb, dev, epi;
     bool operator==(const AlgoKey& o) const {
@@ -1175,6 +1175,8 @@ void hipblaslt_gemm_impl(
     {
       std::lock_guard<std::mutex> lock(algo_mutex);
       algo_cache.erase(key);
+      g_cache_counters.algo_entries.store(
+          algo_cache.size(), std::memory_order_relaxed);
     }
     status = hipblasLtMatmulAlgoGetHeuristic(
         handle,
@@ -1339,6 +1341,11 @@ std::vector<uint16_t> hipblaslt_guarded_gemm_for_test(
     const std::vector<uint16_t>& b,
     size_t guard,
     bool at_start) {
+#ifdef _WIN32
+  // The HIP headers list the hipMem* mapping calls below as under development
+  // on Windows, so the Windows library must not depend on them.
+  throw std::runtime_error("guarded GEMM: not available on Windows");
+#else
   if (M <= 0 || N <= 0 || K <= 0 || a.size() != size_t(M) * K ||
       b.size() != size_t(K) * N) {
     throw std::invalid_argument("guarded GEMM: sizes do not match the inputs");
@@ -1448,6 +1455,7 @@ std::vector<uint16_t> hipblaslt_guarded_gemm_for_test(
           hipMemcpyDeviceToHost),
       "download");
   return out;
+#endif
 }
 
 void hipblaslt_gemm_ptrs(
