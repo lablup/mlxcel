@@ -1,6 +1,10 @@
 // Copyright © 2023-2026 Apple Inc.
 // Patched by mlxcel: `use_qmv_wide` gains an off-switch, `MLXCEL_QMV_WIDE=0`,
 // and a diagnostic `MLXCEL_QMV_WIDE=force` that admits affine below gen 15.
+// Patched by mlxcel: `use_qmm_int_nax` is on by default for 4-bit weights, where
+// upstream turned it off for every width (ml-explore/mlx#5178). The activation
+// error it adds is small next to the 4-bit weight error, but not next to the 6-
+// and 8-bit ones. `MLX_ENABLE_INT8_QMM` set to 0 or 1 applies to every width.
 // Modified from upstream MLX de54280a69d82dbdb0e7394b696773e7961317cc mlx/backend/metal/quantized.cpp
 // Synced to upstream de54280a. Retains the QMV-wide runtime control and
 // the #1599 gathered-row correction from PR #2138: gather_qmm_rhs receives
@@ -1285,7 +1289,12 @@ bool use_qmm_int_nax(
     int K,
     int group_size,
     int bits) {
-  if (!config::get("MLX_ENABLE_INT8_QMM", 0) || !metal::is_nax_available() ||
+  // mlxcel: when the variable is unset, only 4-bit weights take this path.
+  // config::get stores the default it is given, so the default has to be the
+  // same for every call and the bit width is checked here.
+  const int int8_qmm = config::get("MLX_ENABLE_INT8_QMM", -1);
+  const bool enabled = int8_qmm < 0 ? bits == 4 : int8_qmm != 0;
+  if (!enabled || !metal::is_nax_available() ||
       (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
       (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
       (x.offset() % 16 != 0)) {
