@@ -2255,7 +2255,7 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
     let input: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.03).collect();
     let x = mlxcel_core::from_slice_f32(&input, &[1, 1, 64]);
 
-    let forward = |dir: &Path| {
+    let forward = |dir: &Path, expected: mlxcel_core::layers::DenseFp4Disposition| {
         let weights = load_text_weights(dir, None).unwrap();
         for gone in [
             "weight_packed",
@@ -2268,10 +2268,16 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
             assert!(!weights.contains_key(&format!("{base}.{gone}")), "{gone}");
         }
         assert!(weights.contains_key(&format!("{base}.global_scale")));
-        assert!(weights.contains_key(&format!(
-            "{base}{}",
-            mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
-        )));
+        let expected_marker = match expected {
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly => {
+                mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+            }
+            mlxcel_core::layers::DenseFp4Disposition::Dynamic => {
+                mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
+            }
+            other => panic!("unexpected twin disposition {other:?}"),
+        };
+        assert!(weights.contains_key(&format!("{base}{expected_marker}")));
         let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 16, 4)
             .expect("the repacked plane loads");
         let plane = linear.as_quantized_weight().expect("a packed plane");
@@ -2279,10 +2285,7 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
             (plane.mode.as_str(), plane.group_size, plane.bits),
             ("nvfp4", 16, 4)
         );
-        assert_eq!(
-            plane.dense_fp4,
-            mlxcel_core::layers::DenseFp4Disposition::Dynamic
-        );
+        assert_eq!(plane.dense_fp4, expected);
         let y = linear.forward(&x);
         mlxcel_core::eval(&y);
         mlxcel_core::array_to_raw_bytes(&y)
@@ -2293,15 +2296,27 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
     let compressed = temp_model_dir("ct_nvfp4_twin_compressed");
     write_compressed_tensors_linear_fixture(&compressed, "nvfp4-pack-quantized", 4, 2.0);
     assert_eq!(
-        forward(&compressed),
-        forward(&modelopt),
+        forward(
+            &compressed,
+            mlxcel_core::layers::DenseFp4Disposition::Dynamic
+        ),
+        forward(
+            &modelopt,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
+        ),
         "the two producers write one weight format"
     );
 
     // Another tensor scale is another output: the reciprocal is applied.
     let rescaled = temp_model_dir("ct_nvfp4_twin_rescaled");
     write_compressed_tensors_linear_fixture(&rescaled, "nvfp4-pack-quantized", 4, 4.0);
-    assert_ne!(forward(&rescaled), forward(&modelopt));
+    assert_ne!(
+        forward(&rescaled, mlxcel_core::layers::DenseFp4Disposition::Dynamic),
+        forward(
+            &modelopt,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
+        )
+    );
 
     for dir in [modelopt, compressed, rescaled] {
         std::fs::remove_dir_all(dir).unwrap();
@@ -2515,11 +2530,7 @@ fn production_loader_excludes_olmoe_router_and_leaves_expert_bank_routed() {
 fn other_compressed_tensors_declarations_are_not_read_as_nvfp4() {
     let _env_guard = env_lock();
     let base = "model.layers.0.mlp.gate_proj";
-    for (format, bits) in [
-        ("pack-quantized", 4),
-        ("mixed-precision", 4),
-        ("nvfp4-pack-quantized", 8),
-    ] {
+    for (format, bits) in [("pack-quantized", 4), ("mixed-precision", 4)] {
         let dir = temp_model_dir(&format!("ct_other_{format}_{bits}"));
         write_compressed_tensors_linear_fixture(&dir, format, bits, 2.0);
         let weights = load_text_weights(&dir, None).unwrap();
@@ -2536,6 +2547,19 @@ fn other_compressed_tensors_declarations_are_not_read_as_nvfp4() {
         drop(weights);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    let dir = temp_model_dir("ct_malformed_nvfp4_8");
+    write_compressed_tensors_linear_fixture(&dir, "nvfp4-pack-quantized", 8, 2.0);
+    let error = match load_text_weights(&dir, None) {
+        Ok(weights) => {
+            drop(weights);
+            panic!("malformed compressed-tensors NVFP4 metadata loaded")
+        }
+        Err(error) => error,
+    };
+    assert!(error.contains("declares FP4"), "{error}");
+    assert!(error.contains("bits Some(8)"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Laguna reads compressed-tensors NVFP4 planes in its own sanitizer, which
