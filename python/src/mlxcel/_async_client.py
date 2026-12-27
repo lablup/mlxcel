@@ -219,7 +219,9 @@ class AsyncLLM:
                 transport=uds_transport, base_url=UDS_BASE, timeout=timeout
             )
         else:
-            self._http_client = httpx.AsyncClient(base_url=resolved_base, timeout=timeout)
+            self._http_client = httpx.AsyncClient(
+                base_url=resolved_base, timeout=timeout, trust_env=False
+            )
         return resolved_base
 
     async def _resolve_model(self) -> str:

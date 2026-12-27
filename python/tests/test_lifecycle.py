@@ -8,6 +8,7 @@ without the real Rust binary or a model.
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import logging
 import os
 import socket
@@ -97,7 +98,7 @@ def test_managed_tcp_lifecycle(fake_binary: str) -> None:
     server.start()
     try:
         assert server.port is not None and server.port > 0
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
             resp = client.get(f"http://127.0.0.1:{server.port}/health")
             assert resp.status_code == 200
     finally:
@@ -167,6 +168,82 @@ def test_async_managed_ipv6_client(
             proc = client._server._proc
             assert proc is not None and proc.poll() is None
         assert proc.poll() is not None
+
+    asyncio.run(go())
+
+
+@pytest.fixture(params=["HTTP_PROXY", "ALL_PROXY"])
+def proxy_requests(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> collections.abc.Iterator[list[str]]:
+    """Record proxy traffic without forwarding anything, even to the fake server."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests: list[str] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            # A proxy can falsely signal readiness or advertise a different model.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"object":"list","data":[{"id":"proxy-model","object":"model",'
+                b'"created":0,"owned_by":"proxy"}]}'
+            )
+
+        def do_POST(self) -> None:
+            requests.append(self.path)
+            self.send_error(403)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        # urllib also recognizes mixed-case proxy variables.
+        for name in list(os.environ):
+            if name.lower().endswith("_proxy"):
+                monkeypatch.delenv(name, raising=False)
+        for name in (request.param, request.param.lower()):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+        thread = threading.Thread(target=proxy.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield requests
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+def test_tcp_proxy_only_in_connect_mode(fake_binary: str, proxy_requests: list[str]) -> None:
+    with mlxcel.LLM("fake/model", binary=fake_binary, host="127.0.0.1", startup_timeout=10) as llm:
+        assert proxy_requests == []  # /health and model discovery
+        assert llm.model == "fake-model"
+        assert llm.tokenize("hi") == [104, 105]
+        assert llm.generate("hi") == "hello world"
+        assert proxy_requests == []
+
+        # The same URL supplied explicitly must still honor the proxy setting.
+        assert llm._server is not None
+        with mlxcel.LLM(base_url=llm._server.base_url) as connected:
+            assert connected.model == "proxy-model"
+        assert proxy_requests == [f"{llm._server.base_url}/models"]
+
+
+def test_async_tcp_proxy_only_in_connect_mode(fake_binary: str, proxy_requests: list[str]) -> None:
+    async def go() -> None:
+        async with mlxcel.AsyncLLM(
+            "fake/model", binary=fake_binary, host="127.0.0.1", startup_timeout=10
+        ) as llm:
+            assert proxy_requests == []  # /health
+            assert await llm.tokenize("hi") == [104, 105]
+            assert await llm.generate("hi") == "hello world"
+            assert llm.model == "fake-model"
+            assert proxy_requests == []
+
+            assert llm._server is not None
+            async with mlxcel.AsyncLLM(base_url=llm._server.base_url) as connected:
+                assert await connected.models() == ["proxy-model"]
+            assert proxy_requests == [f"{llm._server.base_url}/models"]
 
     asyncio.run(go())
 

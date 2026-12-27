@@ -322,7 +322,8 @@ class ManagedServer:
         if self.uds_path is not None:
             transport = httpx.HTTPTransport(uds=self.uds_path)
             return httpx.Client(transport=transport, timeout=5.0)
-        return httpx.Client(timeout=5.0)
+        # Readiness must come from the spawned server, not an environment proxy.
+        return httpx.Client(timeout=5.0, trust_env=False)
 
     def _wait_until_ready(self) -> None:
         proc = self._proc
