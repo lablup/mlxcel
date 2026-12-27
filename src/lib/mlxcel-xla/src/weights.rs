@@ -781,7 +781,7 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             continue;
         }
         let has_ffn = cfg.layer_has_ffn(i);
-        let has_attn = cfg.attn_layer_index(i).is_some();
+        let has_attn = cfg.layer_mixer(i).has_attention();
         let has_post = cfg.layer_has_post_mixer_norm(i);
         let owns_kv = cfg.kv_source(i).is_none();
         let nemotron = cfg.weight_scheme == crate::emitter::WeightScheme::NemotronH;

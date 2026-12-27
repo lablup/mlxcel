@@ -373,13 +373,18 @@ fn chunked(c: &Config, prompt: &Prompt) -> Prefilled {
 
 fn assert_close(what: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len(), "{what}");
-    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let mut scale = 0f32;
+    let mut worst = 0f32;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        // f32::max would silently discard a NaN difference.
+        assert!(
+            g.is_finite() && w.is_finite(),
+            "{what}[{i}]: non-finite value, got {g}, expected {w}"
+        );
+        scale = scale.max(w.abs());
+        worst = worst.max((g - w).abs());
+    }
     assert!(scale > 1e-3 && scale.is_finite(), "{what}: scale {scale}");
-    let worst = got
-        .iter()
-        .zip(want)
-        .fold(0f32, |m, (g, w)| m.max((g - w).abs()));
-    // `<=` is false for a NaN difference as well.
     assert!(
         worst <= TOLERANCE * scale,
         "{what}: difference {worst} of {scale}"
@@ -417,6 +422,22 @@ fn chunks_match_the_one_pass_prefill() {
             assert_same(&format!("{name}, {len} tokens"), &c, &Prompt::new(&c, len));
         }
     }
+}
+
+#[test]
+fn layer_loop_chunks_read_the_previous_chunk_of_the_same_visit() {
+    let c = Config {
+        layer_loop: Some(super::LayerLoop {
+            start: 1,
+            end: 2,
+            passes: 2,
+            norm_between_passes: true,
+        }),
+        ..dense()
+    };
+    let prompt = Prompt::new(&c, 2 * CHUNK + 1);
+    assert_same("looped tokens", &c, &prompt);
+    assert_same("looped embeddings", &c, &prompt.with_embeddings(&c));
 }
 
 #[test]

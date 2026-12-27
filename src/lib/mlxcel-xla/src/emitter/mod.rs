@@ -74,6 +74,7 @@ pub(crate) mod hyper_connection;
 mod jamba_config;
 mod kimi_linear_config;
 mod layer_attn;
+mod layer_loop;
 mod lfm2_config;
 mod llama4_config;
 mod mamba1_config;
@@ -230,6 +231,8 @@ pub use gemma3n_qmv::{
 pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
 #[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
+#[allow(unused_imports)]
+pub(crate) use layer_loop::{LayerLoop, LayerVisit};
 #[allow(unused_imports)]
 pub(crate) use mla_config::mla_absorb_requested;
 #[allow(unused_imports)]

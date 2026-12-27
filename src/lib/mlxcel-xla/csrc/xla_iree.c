@@ -127,6 +127,8 @@ typedef struct xla_ctx {
   int32_t prefill_embeddings_kind;
   int32_t dense_ple_layers;
   int32_t dense_ple_hidden;
+  // Decoder layers one forward runs: a looped layer counts once per pass
+  // (issue #4280).
   int32_t model_layers;
   int32_t deepstack_layers;
   int32_t deepstack_visual_positions;
