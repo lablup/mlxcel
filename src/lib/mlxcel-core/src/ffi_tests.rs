@@ -5506,12 +5506,31 @@ fn nvfp4_dense_w4a4_available() -> bool {
         )
 }
 
-fn nvfp4_gated_w4a4_available() -> bool {
+fn nvfp4_gated_w4a4_experimental_available() -> bool {
     use crate::fp4_capability::Fp4KernelVariant;
-    crate::fp4_capability::current_variant_available(Fp4KernelVariant::NvGatedMlpSm100Cutlass)
-        || crate::fp4_capability::current_variant_available(
-            Fp4KernelVariant::NvGatedMlpBlackwellCublasLt,
-        )
+    if crate::fp4_capability::current_variant_available(Fp4KernelVariant::NvGatedMlpSm100Cutlass) {
+        return true;
+    }
+    let Some(device) = crate::fp4_capability::current_cuda_device() else {
+        return false;
+    };
+    let target = match device.compute_capability {
+        (11, 0) => crate::fp4_capability::NV_GATED_SM110_CUBLAS,
+        (12, 0) => crate::fp4_capability::NV_GATED_SM120_CUBLAS,
+        (12, 1) => crate::fp4_capability::NV_GATED_SM121_CUBLAS,
+        _ => return false,
+    };
+    fp4_compiled_target_mask() & target != 0
+}
+
+const TRACE_DENSE_W4A4_CUTLASS: u64 = 1 << 0;
+const TRACE_DENSE_W4A4_CUBLASLT: u64 = 1 << 1;
+const TRACE_DENSE_W4A4_PREFILL: u64 = 1 << 3;
+const TRACE_DENSE_W4A4: u64 =
+    TRACE_DENSE_W4A4_CUTLASS | TRACE_DENSE_W4A4_CUBLASLT | TRACE_DENSE_W4A4_PREFILL;
+
+fn fp4_trace_test_enabled() -> bool {
+    std::env::var("MLXCEL_FP4_TRACE").as_deref() == Ok("1")
 }
 
 /// Dynamic NVFP4 activation packing and the block-scaled dense GEMM cover
@@ -5534,6 +5553,11 @@ fn nvfp4_dynamic_dense_w4a4_rows_track_the_dequantized_reference() {
         );
         return;
     }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this acceptance test proves the W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
     random_seed(4539);
     let (n, k) = (256, 256);
     let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
@@ -5575,6 +5599,65 @@ fn nvfp4_dynamic_dense_w4a4_rows_track_the_dequantized_reference() {
         eval(&energy);
         assert_eq!(item_f32(&energy), 0.0, "all-zero dtype={dt}");
     }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & (TRACE_DENSE_W4A4_CUTLASS | TRACE_DENSE_W4A4_CUBLASLT),
+        0,
+        "decode fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
+    assert_ne!(
+        trace & TRACE_DENSE_W4A4_PREFILL,
+        0,
+        "prefill fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
+}
+
+/// Negative control for the trace assertion above: the same eligible dense
+/// fixture under explicit W4A16 must execute without recording a W4A4 site.
+#[test]
+fn nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a16 {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace: set MLXCEL_FP4_MODE=w4a16"
+        );
+        return;
+    }
+    if !nvfp4_dense_w4a4_available() {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this negative control observes dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4539);
+    let (rows, n, k) = (33, 256, 256);
+    let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
+    let x = astype(&x, dtype::BFLOAT16);
+    let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+    let quant = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+    let out = unsafe {
+        quantized_matmul(
+            &x,
+            &quantized_weights_w(&quant),
+            &quantized_weights_scales(&quant),
+            std::ptr::null(),
+            true,
+            16,
+            4,
+            "nvfp4",
+        )
+    };
+    eval(&out);
+    let trace = fp4_trace_execution_mask();
+    assert_eq!(
+        trace & TRACE_DENSE_W4A4,
+        0,
+        "explicit W4A16 reached a W4A4 site (trace mask {trace:#x})"
+    );
 }
 
 /// An NVFP4 reduction width that cuBLASLt cannot take must stay on the
@@ -5627,6 +5710,11 @@ fn nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers() {
         );
         return;
     }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this cache test proves the W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
     random_seed(4541);
     let (rows, n, k) = (33, 256, 256);
     let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
@@ -5652,6 +5740,12 @@ fn nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers() {
             "magnitude={magnitude}: relative L2 error {relative}"
         );
     }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & TRACE_DENSE_W4A4_PREFILL,
+        0,
+        "cache fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
 }
 
 /// The NVFP4 vector path (`fp_qmv_tc_single`, one token) and the multi-row
@@ -5676,7 +5770,7 @@ fn nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers() {
 /// landing in the wrong output slot, misses by the size of the output.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
-    if !nvfp4_gated_w4a4_available() {
+    if !nvfp4_gated_w4a4_experimental_available() {
         eprintln!(
             "skipping nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference: no compatible compiled CUDA kernel"
         );
@@ -5740,6 +5834,9 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     );
 }
 
+/// Experimental direct-kernel coverage for #4541. The SM11/12 static gated
+/// path is deliberately not registered for production selection because a
+/// lazy cuBLASLt no-algorithm result cannot yet return to Gemma's W4A16 path.
 /// Up to 8 rows run the W4A4 GEMMs on an 8-wide activation tile, up to 16 on
 /// a 16-wide one, up to 32 on a 32-wide one, 33 to 64 rows the down GEMM on
 /// 32-wide tiles over scales padded to a 128-row block per tile, and more on
@@ -5756,7 +5853,7 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
 /// group), so the 513-row call also holds it to the bytes of the narrow one.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
-    if !nvfp4_gated_w4a4_available() {
+    if !nvfp4_gated_w4a4_experimental_available() {
         eprintln!(
             "skipping nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width: no compatible compiled CUDA kernel"
         );
@@ -5780,6 +5877,14 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     let in_gu = scale_scalar(4.0 / (448.0 * 6.0));
     let in_d = scale_scalar(1.0 / (448.0 * 6.0));
     let run_from = |start: i32, rows: i32| {
+        // Poison and release the two exact tiled-scale allocation sizes used
+        // below. The CUDA async allocator normally recycles them into `sx`
+        // and `sh`; every padded byte must be cleared before static packing.
+        for shape in [[128, 64], [128, 128]] {
+            let poison = ones(&shape, dtype::UINT8);
+            eval(&poison);
+            drop(poison);
+        }
         let xr = contiguous(&slice(&x, &[0, start, 0], &[1, start + rows, k]), false);
         let out = nvfp4_w4a4_gelu_mlp(&xr, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
             .expect("the W4A4 MLP takes this shape on a compatible Blackwell device");

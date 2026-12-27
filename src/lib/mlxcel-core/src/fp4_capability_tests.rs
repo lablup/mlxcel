@@ -129,10 +129,9 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
             expected_dense
         );
         assert_eq!(
-            resolve(gated(), build(), device(0, cc))
-                .expect("cuBLASLt gated Blackwell target")
-                .variant,
-            Fp4KernelVariant::NvGatedMlpBlackwellCublasLt
+            resolve(gated(), build(), device(0, cc)),
+            Err(Fp4UnavailableReason::UnsupportedDevice),
+            "the experimental static cuBLASLt path is not production-registered"
         );
     }
     for cc in [(12, 0), (12, 1)] {

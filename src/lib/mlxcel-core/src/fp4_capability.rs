@@ -73,7 +73,6 @@ pub enum Fp4KernelVariant {
     NvDenseSm100Cutlass,
     NvDenseBlackwellCublasLt,
     NvGatedMlpSm100Cutlass,
-    NvGatedMlpBlackwellCublasLt,
     NvGroupedMoeSm12x,
 }
 
@@ -83,7 +82,6 @@ impl fmt::Display for Fp4KernelVariant {
             Self::NvDenseSm100Cutlass => f.write_str("nvfp4-dense-sm100-cutlass"),
             Self::NvDenseBlackwellCublasLt => f.write_str("nvfp4-dense-blackwell-cublaslt"),
             Self::NvGatedMlpSm100Cutlass => f.write_str("nvfp4-gated-mlp-sm100-cutlass"),
-            Self::NvGatedMlpBlackwellCublasLt => f.write_str("nvfp4-gated-mlp-blackwell-cublaslt"),
             Self::NvGroupedMoeSm12x => f.write_str("nvfp4-grouped-moe-sm12x"),
         }
     }
@@ -264,9 +262,6 @@ const fn device_variant(
         (Fp4KernelVariant::NvDenseSm100Cutlass, (11 | 12, _)) => {
             Fp4KernelVariant::NvDenseBlackwellCublasLt
         }
-        (Fp4KernelVariant::NvGatedMlpSm100Cutlass, (11 | 12, _)) => {
-            Fp4KernelVariant::NvGatedMlpBlackwellCublasLt
-        }
         _ => variant,
     }
 }
@@ -286,9 +281,6 @@ const fn compatible_target_mask(variant: Fp4KernelVariant, cc: (u32, u32)) -> Op
             Some(NV_GATED_SM100F | NV_GATED_SM103A)
         }
         (Fp4KernelVariant::NvGatedMlpSm100Cutlass, (10, _)) => Some(NV_GATED_SM100F),
-        (Fp4KernelVariant::NvGatedMlpBlackwellCublasLt, (11, 0)) => Some(NV_GATED_SM110_CUBLAS),
-        (Fp4KernelVariant::NvGatedMlpBlackwellCublasLt, (12, 0)) => Some(NV_GATED_SM120_CUBLAS),
-        (Fp4KernelVariant::NvGatedMlpBlackwellCublasLt, (12, 1)) => Some(NV_GATED_SM121_CUBLAS),
         (Fp4KernelVariant::NvGroupedMoeSm12x, (12, 0)) => Some(NV_GROUPED_SM120),
         (Fp4KernelVariant::NvGroupedMoeSm12x, (12, 1)) => Some(NV_GROUPED_SM121),
         _ => None,
@@ -300,7 +292,6 @@ const fn symbol_bit(variant: Fp4KernelVariant) -> u64 {
         Fp4KernelVariant::NvDenseSm100Cutlass => NV_DENSE_SYMBOL,
         Fp4KernelVariant::NvDenseBlackwellCublasLt => NV_DENSE_SYMBOL,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass => NV_GATED_SYMBOL,
-        Fp4KernelVariant::NvGatedMlpBlackwellCublasLt => NV_GATED_SYMBOL,
         Fp4KernelVariant::NvGroupedMoeSm12x => NV_GROUPED_SYMBOL,
     }
 }
@@ -314,8 +305,7 @@ const fn alignment(variant: Fp4KernelVariant) -> Fp4Alignment {
                 reduction_features: 64,
             }
         }
-        Fp4KernelVariant::NvGatedMlpSm100Cutlass
-        | Fp4KernelVariant::NvGatedMlpBlackwellCublasLt => Fp4Alignment {
+        Fp4KernelVariant::NvGatedMlpSm100Cutlass => Fp4Alignment {
             rows: 1,
             output_features: 128,
             reduction_features: 256,
@@ -333,8 +323,7 @@ const fn layout(variant: Fp4KernelVariant) -> Fp4Layout {
         Fp4KernelVariant::NvDenseSm100Cutlass | Fp4KernelVariant::NvDenseBlackwellCublasLt => {
             Fp4Layout::RowMajorTransposedWeight
         }
-        Fp4KernelVariant::NvGatedMlpSm100Cutlass
-        | Fp4KernelVariant::NvGatedMlpBlackwellCublasLt => Fp4Layout::StackedGateUp,
+        Fp4KernelVariant::NvGatedMlpSm100Cutlass => Fp4Layout::StackedGateUp,
         Fp4KernelVariant::NvGroupedMoeSm12x => Fp4Layout::ExpertMajor,
     }
 }
@@ -344,9 +333,9 @@ const fn activation(variant: Fp4KernelVariant) -> Fp4ActivationScheme {
         Fp4KernelVariant::NvDenseSm100Cutlass | Fp4KernelVariant::NvDenseBlackwellCublasLt => {
             Fp4ActivationScheme::Dynamic(Fp4Format::NvFp4)
         }
-        Fp4KernelVariant::NvGatedMlpSm100Cutlass
-        | Fp4KernelVariant::NvGatedMlpBlackwellCublasLt
-        | Fp4KernelVariant::NvGroupedMoeSm12x => Fp4ActivationScheme::Static(Fp4Format::NvFp4),
+        Fp4KernelVariant::NvGatedMlpSm100Cutlass | Fp4KernelVariant::NvGroupedMoeSm12x => {
+            Fp4ActivationScheme::Static(Fp4Format::NvFp4)
+        }
     }
 }
 
@@ -444,7 +433,6 @@ pub fn current_summary() -> String {
         Fp4KernelVariant::NvDenseSm100Cutlass,
         Fp4KernelVariant::NvDenseBlackwellCublasLt,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass,
-        Fp4KernelVariant::NvGatedMlpBlackwellCublasLt,
         Fp4KernelVariant::NvGroupedMoeSm12x,
     ]
     .map(|variant| format!("{variant}={}", current_variant_available(variant)))

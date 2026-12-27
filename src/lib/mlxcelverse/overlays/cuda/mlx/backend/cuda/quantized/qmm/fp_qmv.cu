@@ -2233,8 +2233,9 @@ Nvfp4W4a4Backend mlxcel_nvfp4_w4a4_gemm(
 // value quantized is gelu_tanh(gate) * up rounded to T, which fuses the GeGLU
 // activation into the down projection's quantization. Block scales go
 // straight into the 128 x 4 tiled layout the block-scaled GEMM reads; the
-// padding rows of that layout are left unwritten, since a GEMM column only
-// reads its own row's scales and the problem's N stops at `rows`.
+// Padding cells of that layout are cleared before packing. cuBLASLt requires
+// out-of-bounds block scales to be zero, and the async allocator may recycle a
+// scale plane whose padding still contains a previous projection's values.
 namespace cu {
 
 constexpr int quant_static_threads = 128;
@@ -2385,6 +2386,13 @@ void mlxcel_nvfp4_quant_static(
     array& scales_tiled,
     cu::CommandEncoder& encoder,
     bool pad32) {
+  encoder.set_output_array(scales_tiled);
+  encoder.add_kernel_node(
+      cu::mlxcel_zero_u8,
+      dim3{static_cast<uint32_t>((scales_tiled.size() + 255) / 256)},
+      dim3{256},
+      gpu_ptr<uint8_t>(scales_tiled),
+      scales_tiled.size());
   encoder.set_input_array(a);
   encoder.set_input_array(input_scale);
   encoder.set_output_array(xq);

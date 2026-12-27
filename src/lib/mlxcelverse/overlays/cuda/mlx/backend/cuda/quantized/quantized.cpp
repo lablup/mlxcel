@@ -82,6 +82,14 @@ MLX_API uint64_t mlxcel_fp4_kernel_symbol_mask() {
   return cu::fp4_kernel_symbol_mask();
 }
 
+MLX_API uint64_t mlxcel_fp4_trace_execution_mask() {
+  return fp4_trace::execution_mask();
+}
+
+MLX_API void mlxcel_fp4_trace_reset_execution_mask() {
+  fp4_trace::reset_execution_mask();
+}
+
 // Defined in the mlxcel overlay of qmm/qmv.cu.
 bool affine_qmv_tc(
     const array& x,
