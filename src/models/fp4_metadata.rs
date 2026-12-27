@@ -226,11 +226,22 @@ impl Fp4CheckpointMetadata {
             }
         }
         let root_hint = format_hint(declaration);
+        let compressed_tensors = text(declaration, "quant_method")
+            .is_some_and(|method| method.eq_ignore_ascii_case("compressed-tensors"));
         let root_weight_only = text(declaration, "quant_algo")
             .is_some_and(|algorithm| algorithm.trim().to_ascii_uppercase().starts_with("W4A16"));
         if let Some(groups) = declaration.get("config_groups").and_then(Value::as_object) {
             for (name, group) in groups {
-                let hint = format_hint(group).or(root_hint);
+                // compressed-tensors uses the same `config_groups` shape for
+                // integer, FP8 and FP4 exports. Do not infer FP4 from a group
+                // size when its container format names another encoding.
+                // Once the container names FP4, malformed required weight
+                // fields still return the contextual error below.
+                let group_hint = format_hint(group);
+                let hint = group_hint.or(root_hint);
+                if compressed_tensors && hint.is_none() {
+                    continue;
+                }
                 let weight = vendor_weight_format(group.get("weights").unwrap_or(group), hint)
                     .map_err(|error| format!("FP4 config group {name}: {error}"))?;
                 let Some(weight_format) = weight else {
@@ -242,7 +253,7 @@ impl Fp4CheckpointMetadata {
                     }) {
                     (Fp4ActivationScheme::WeightOnly, true)
                 } else {
-                    activation_scheme(group.get("input_activations"))
+                    activation_scheme(group.get("input_activations"), weight_format)
                 };
                 // Keep a mismatching activation format intact. `projection`
                 // records it as incompatible instead of collapsing it to the
@@ -384,23 +395,31 @@ fn merge_activations(
     )
 }
 
-fn activation_scheme(value: Option<&Value>) -> (Fp4ActivationScheme, bool) {
+fn activation_scheme(
+    value: Option<&Value>,
+    weight_format: Fp4Format,
+) -> (Fp4ActivationScheme, bool) {
     let Some(value) = value else {
         return (Fp4ActivationScheme::WeightOnly, true);
     };
-    let (format, compatible) = match vendor_weight_format(value, format_hint(value)) {
-        Ok(Some(format)) => (format, true),
-        Ok(None) => return (Fp4ActivationScheme::WeightOnly, true),
-        Err(_) => {
-            // Recover the declaration without its conflicting outer hint so
-            // the normalized projection retains the actual mismatch instead
-            // of becoming an explicitly overridable weight-only plane.
-            let Some(format) = vendor_weight_format(value, None).ok().flatten() else {
-                return (Fp4ActivationScheme::WeightOnly, false);
-            };
-            (format, false)
-        }
-    };
+    // Activation entries commonly omit `format` and inherit their group's
+    // weight encoding. Supplying that hint also makes an explicitly dynamic
+    // or static non-FP4 activation fail closed instead of looking like an
+    // overridable weight-only declaration.
+    let (format, compatible) =
+        match vendor_weight_format(value, format_hint(value).or(Some(weight_format))) {
+            Ok(Some(format)) => (format, true),
+            Ok(None) => return (Fp4ActivationScheme::WeightOnly, true),
+            Err(_) => {
+                // Recover the declaration without its conflicting outer hint so
+                // the normalized projection retains the actual mismatch instead
+                // of becoming an explicitly overridable weight-only plane.
+                let Some(format) = vendor_weight_format(value, None).ok().flatten() else {
+                    return (Fp4ActivationScheme::WeightOnly, false);
+                };
+                (format, false)
+            }
+        };
     let activation = match value.get("dynamic") {
         Some(Value::Bool(false)) => Fp4ActivationScheme::Static(format),
         Some(Value::Bool(true) | Value::String(_)) => Fp4ActivationScheme::Dynamic(format),
