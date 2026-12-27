@@ -1875,6 +1875,9 @@ impl DenseFp4ExecutionSummary {
 /// the suffix alone names the disposition and the core loader ignores the
 /// payload. Packed weights are never copied or rewritten. Routed expert
 /// planes are deliberately left to the routed integrations (#4542 and #4543).
+/// Router/score projections are marked excluded: their logits choose discrete
+/// experts, so a dense activation-quantization request must not change routing
+/// as an accidental side effect.
 ///
 /// Used by: [`sanitize_modelopt_nvfp4_weights`], [`load_text_weights`], and
 /// `loading::vlm::finish_vlm_weights_common`, plus the Gemma 4 and Qwen 3.5
@@ -1917,6 +1920,7 @@ pub(crate) fn annotate_dense_fp4_execution(
         if is_numbered_expert_projection(prefix)
             || prefix.contains(".experts.")
             || prefix.contains(".switch_glu.")
+            || prefix.contains(".switch_mlp.")
         {
             continue;
         }
@@ -1937,17 +1941,21 @@ pub(crate) fn annotate_dense_fp4_execution(
             "mxfp4" => Fp4Format::MxFp4,
             _ => continue,
         };
-        planes.push((prefix.to_string(), format));
+        planes.push((
+            prefix.to_string(),
+            format,
+            is_moe_routing_score_projection(prefix),
+        ));
     }
 
     let unit = mlxcel_core::from_slice_f32(&[1.0], &[1]);
     let mut summary = DenseFp4ExecutionSummary::default();
-    for (prefix, actual_format) in planes {
+    for (prefix, actual_format, routing_score) in planes {
         for suffix in MARKERS {
             weights.remove(&format!("{prefix}{suffix}"));
         }
         let projection = metadata.projection(&prefix, Fp4Operation::Dense)?;
-        let (suffix, count) = if projection.exclusion == Fp4Exclusion::Excluded {
+        let (suffix, count) = if routing_score || projection.exclusion == Fp4Exclusion::Excluded {
             (DENSE_FP4_EXCLUDED_MARKER, &mut summary.excluded)
         } else if !projection.compatible || projection.weight_format != Some(actual_format) {
             (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible)
@@ -1983,6 +1991,25 @@ pub(crate) fn annotate_dense_fp4_execution(
         );
     }
     Ok(summary)
+}
+
+/// Whether a packed projection produces MoE routing scores rather than model
+/// activations.
+///
+/// Published families use a terminal `gate`/`gate_1`, a terminal `router`, or
+/// `router.proj`; score/scorer spellings cover the same semantic role. Dense
+/// MLP activation gates use `gate_proj` and are deliberately not matched.
+/// Exact terminal `gate` is conservative for the few non-MoE gating modules:
+/// leaving those on W4A16 is safe, while quantizing an unrecognized router can
+/// change expert selection before any routed-kernel policy is consulted.
+///
+/// Used by: [`annotate_dense_fp4_execution`].
+fn is_moe_routing_score_projection(prefix: &str) -> bool {
+    let leaf = prefix.rsplit('.').next().unwrap_or(prefix);
+    matches!(
+        leaf,
+        "gate" | "gate_1" | "router" | "score" | "scores" | "scorer"
+    ) || prefix.ends_with(".router.proj")
 }
 
 /// Block-float mode `MLXCEL_DENSE_ATTN_QUANT` asks the dense attention

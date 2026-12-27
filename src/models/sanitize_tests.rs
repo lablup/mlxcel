@@ -2429,6 +2429,85 @@ fn production_loader_marks_mxfp4_dynamic_and_excluded_dense_projections() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// OLMoE's MLX checkpoint declares NVFP4 weight layout without activation
+/// metadata. Its dense attention remains eligible for an explicit dynamic
+/// request, but `.mlp.gate` produces routing scores and must stay W4A16. The
+/// stacked `.switch_mlp` bank belongs to routed execution and must not receive
+/// any dense marker at all.
+#[test]
+fn production_loader_excludes_olmoe_router_and_leaves_expert_bank_routed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = temp_model_dir("olmoe_nvfp4_dense_execution_metadata");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "olmoe",
+            "tie_word_embeddings": false,
+            "quantization_config": {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plane = |shape: Vec<usize>, seed: u32| OwnedTensor {
+        dtype: SafeTensorDtype::U32,
+        data: (0..shape.iter().product::<usize>() as u32)
+            .flat_map(|i| i.wrapping_mul(37).wrapping_add(seed).to_le_bytes())
+            .collect(),
+        shape,
+    };
+    let scales = |shape: Vec<usize>| OwnedTensor {
+        dtype: SafeTensorDtype::U8,
+        data: vec![127; shape.iter().product()],
+        shape,
+    };
+    let dense = "model.layers.0.self_attn.q_proj";
+    let router = "model.layers.0.mlp.gate";
+    let expert = "model.layers.0.mlp.switch_mlp.gate_proj";
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        &[
+            (&format!("{dense}.weight"), plane(vec![8, 8], 3)),
+            (&format!("{dense}.scales"), scales(vec![8, 4])),
+            (&format!("{router}.weight"), plane(vec![4, 8], 5)),
+            (&format!("{router}.scales"), scales(vec![4, 4])),
+            (&format!("{expert}.weight"), plane(vec![2, 8, 8], 7)),
+            (&format!("{expert}.scales"), scales(vec![2, 8, 4])),
+        ],
+    );
+
+    let weights = load_text_weights(&dir, None).unwrap();
+    assert!(weights.contains_key(&format!(
+        "{dense}{}",
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+    )));
+    assert!(weights.contains_key(&format!(
+        "{router}{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
+    for marker in [
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER,
+        mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER,
+        mlxcel_core::layers::DENSE_FP4_STATIC_MARKER,
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER,
+        mlxcel_core::layers::DENSE_FP4_INCOMPATIBLE_MARKER,
+    ] {
+        assert!(
+            !weights.contains_key(&format!("{expert}{marker}")),
+            "routed expert bank received dense marker {marker}"
+        );
+    }
+    let router = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, router, 16, 4)
+        .expect("OLMoE router loads");
+    assert_eq!(
+        router.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Excluded
+    );
+
+    drop((router, weights));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Only a declared `nvfp4-pack-quantized` checkpoint with 4-bit group-16
 /// weights is read that way. Other compressed-tensors formats, and an NVFP4
 /// declaration whose weights are not 4-bit, keep their tensors as they are.
