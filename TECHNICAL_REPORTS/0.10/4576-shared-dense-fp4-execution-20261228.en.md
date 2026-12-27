@@ -1,13 +1,15 @@
 # PR #4576 — Shared dense FP4 execution integration
 
 **Date**: 2026-12-28
-**Status**: Partial (implementation and focused GB10 validation complete; real-checkpoint acceptance delegated to the parent epic)
+**Status**: Complete (implementation, focused GB10 validation, and parent-epic real-checkpoint acceptance complete)
 **Languages**: Rust, CUDA C++, Markdown, Python
 **Risk Level**: High (quantization policy and fused-path routing can change logits or select an incompatible kernel)
 
 ## Executive Summary
 
 Shared `UnifiedLinear`, tied quantized heads, fused QKV, and Gemma 4 gated-MLP paths now consume the normalized FP4 activation contract produced by checkpoint loading. Dynamic and weight-only projections may use W4A4 only when the existing policy explicitly requests it. Static, excluded, incompatible, conflicting, or active-adapter projections remain W4A16. Automatic mode remains W4A16 on GB10; this PR adds no default promotion.
+
+MoE routing-score projections are also excluded from dense activation quantization because small router-logit changes can alter discrete expert selection. The loader leaves stacked expert banks, including OLMoE `.switch_mlp`, to the routed FP4 integrations.
 
 The W4A16 guard uses a singleton batch axis so both NVFP4 and MXFP4 dynamic selectors decline before activation packing. CUDA vector and matrix inputs recover zero-copy two-dimensional views only after every W4A4 admission point has declined, preserving ordinary W4A16 qmv, qmm, and dequant-GEMM selection. Genuinely batched inputs retain the supported batched composition. No host copy, device synchronization, f32 sentinel multiply, or retained dequantized weight was introduced.
 
@@ -22,7 +24,7 @@ The direct SM11/SM12 static gated cuBLASLt primitive could not be used as the pr
 ### Correctness and security
 
 - Activation-format mismatches and conflicting static/dynamic declarations are represented as incompatible. They cannot collapse to an overridable weight-only state.
-- Reserved scalar markers are attached after final sanitization and namespace remapping, before tensor-parallel sharding. Routed expert prefixes are excluded from the dense policy.
+- Reserved scalar markers are attached after final sanitization and namespace remapping, before tensor-parallel sharding. Routed expert prefixes are left to routed execution, while router and score projections receive the explicit excluded disposition.
 - Fused helpers decline packed access when the projection needs the W4A16 guard or has active runtime LoRA. The composable path applies scale and bias in their original order.
 - ModelOpt NVFP4 `global_scale` remains external to QMM and is cast back to the output dtype. MXFP4 does not accept or synthesize a fourth global-scale input.
 
@@ -45,7 +47,7 @@ The direct SM11/SM12 static gated cuBLASLt primitive could not be used as the pr
 
 ## 4. Implementation Details
 
-The loader emits exactly one of `weight_only`, `dynamic`, `static`, `excluded`, or `incompatible` for each dense FP4 projection. `Fp4Projection.compatible` preserves declaration conflicts through metadata merging. Text, VLM, tied embedding, and tensor-parallel paths copy or shard the marker with the packed plane.
+The loader emits exactly one of `weight_only`, `dynamic`, `static`, `excluded`, or `incompatible` for each dense FP4 projection. `Fp4Projection.compatible` preserves declaration conflicts through metadata merging. Text, VLM, tied embedding, and tensor-parallel paths copy or shard the marker with the packed plane. Terminal MoE router/score projections such as OLMoE `.mlp.gate` are marked excluded, while stacked `.experts`, `.switch_glu`, and `.switch_mlp` planes receive no dense marker.
 
 At forward time, the row-aware policy combines the global FP4 request, legacy NV rollout switches, projection disposition, and active adapter state. A blocked call reshapes the packed two-dimensional weight and scales to `[1, N, K]`. CUDA dynamic W4A4 admission sees that rank and declines. For a vector or matrix activation, the evaluator then creates two-dimensional shared-buffer views and continues through W4A16 dispatch; higher-rank activations remain batched. The existing NV tensor scale and linear bias are applied after the guarded QMM in the same order as before.
 
@@ -69,27 +71,28 @@ Gemma 4 first attempts its supported dedicated static primitive where available.
 | FP4 policy tests | 7 passed. |
 | FP4 metadata tests | 10 passed. |
 | Production loader marker tests | Dynamic/excluded MXFP4, static compressed-tensors NVFP4, and W4A16 NVFP4 cases passed. |
+| OLMoE router/expert loader regression | Passed under `gpu-lock`: dense `q_proj` remained weight-only eligible, `.mlp.gate` loaded as excluded/W4A16, and `.switch_mlp` received no dense marker. |
 | Environment verifier | `make verify-env-var-docs` and the direct Python verifier passed; 15 Python tests passed. |
 | Formatting and whitespace | `cargo fmt --all` and `git diff --check` passed. |
 
-Earlier measurements remain the reason automatic promotion is excluded. PR #4569 reported forced NVFP4 W4A4 changing 88 of 743 high-margin Gemma 4 positions while auto matched W4A16. PR #4570 reported forced MXFP4 W4A4 changing 17 of 477 high-margin MiniCPM-V text positions while auto matched W4A16.
+Parent-epic acceptance used the benchmark procedure at README commit `abc520dab`, two 512-token teacher-forced traces, top-8 capture, and TF32 disabled. Gemma 4 31B and Qwen3 8B static NVFP4 checkpoints both selected W4A16 `qmm_sm80` in auto and forced-W4A4 modes and recorded 0/1,024 top-1 differences against baseline. MiniCPM-V 4.6 MXFP4 auto also recorded 0/1,024 differences. Its forced native MXFP4 CUTLASS path recorded 216/1,024 total differences, including 17/477 positions whose baseline gap was at least 2, with a maximum decided-position flip gap of 7.75. All traces had zero non-finite values.
 
-No broad workspace suite, release build, CPU/Metal runtime test, or current-branch real-checkpoint logit trace is claimed. The parent epic owns multi-model traces and broader acceptance.
+These measurements confirm the policy boundary: static declarations and automatic GB10 mode remain W4A16, while explicit eligible MXFP4 activation quantization reaches the native production kernel and moves the numbers. No broad workspace suite, release build, or CPU/Metal runtime test is claimed.
 
 ## 7. Change Summary
 
 | Item | Value |
 |---|---|
 | Production/test files changed before this report | 15 |
-| Lines changed before this report | +1,132 / -195 |
+| Lines changed before this report | +1,238 / -195 |
 | Main implementation commit | `2525e81e1` — `feat: integrate dense FP4 execution policy` |
 | Review/performance commit | `14530bd94` — `perf: restore W4A16 dispatch after FP4 guard` |
+| Router safety commit | `8fd1f536b` — `fix: keep FP4 routers on W4A16` |
 
 The change adds loader annotations, fail-closed metadata, dense execution policy, fused-path and tensor-parallel propagation, CUDA W4A16 preflight recovery, tests, environment documentation, and this execution guide. It adds no dependency and no production environment variable.
 
 ## 8. Follow-up Actions
 
-- Complete the parent epic's real-checkpoint traces across the selected model families before considering acceptance complete.
 - Keep SM11/SM12 direct static gated cuBLASLt production-disabled until availability can be preflighted without a lazy error boundary.
 - Evaluate default admission only in #4549 against the recorded divergence thresholds.
 - Routed NVFP4 and grouped MXFP4 experts remain owned by #4542 and #4543.

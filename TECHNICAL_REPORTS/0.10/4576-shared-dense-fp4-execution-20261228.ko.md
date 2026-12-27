@@ -1,13 +1,15 @@
 # PR #4576 — 공유 dense FP4 실행 통합
 
 **작성일**: 2026-12-28
-**상태**: 부분 완료 (구현과 GB10 집중 검증 완료, 실제 체크포인트 승인은 상위 epic에서 수행)
+**상태**: 완료 (구현, GB10 집중 검증, 상위 epic의 실제 체크포인트 승인 완료)
 **언어**: Rust, CUDA C++, Markdown, Python
 **위험도**: 높음 (양자화 정책과 fused 경로 라우팅이 logits를 바꾸거나 호환되지 않는 커널을 선택할 수 있음)
 
 ## 요약
 
 공유 `UnifiedLinear`, tied quantized head, fused QKV, Gemma 4 gated MLP 경로가 체크포인트 로더가 정규화한 FP4 activation 계약을 사용한다. Dynamic과 weight-only projection은 기존 정책이 명시적으로 요청한 경우에만 W4A4를 사용할 수 있다. Static, excluded, incompatible, 선언 충돌, active-adapter projection은 W4A16을 유지한다. GB10의 automatic mode도 W4A16을 유지하며 이 PR은 기본값을 승격하지 않는다.
+
+MoE routing-score projection도 작은 router logit 변화가 discrete expert selection을 바꿀 수 있으므로 dense activation quantization에서 제외한다. 로더는 OLMoE `.switch_mlp`를 포함한 stacked expert bank를 routed FP4 통합 경로에 그대로 맡긴다.
 
 W4A16 guard는 singleton batch 축을 추가해 NVFP4와 MXFP4 dynamic selector가 activation packing 전에 거절하도록 한다. CUDA vector와 matrix 입력은 모든 W4A4 admission이 거절된 뒤에만 zero-copy 2차원 view를 복구해 일반 W4A16 qmv, qmm, dequant-GEMM 선택을 유지한다. 실제 batched 입력은 지원되는 batched composition을 그대로 사용한다. Host copy, device synchronization, f32 sentinel multiply, 보관된 dequantized weight를 추가하지 않았다.
 
@@ -22,7 +24,7 @@ W4A16 guard는 singleton batch 축을 추가해 NVFP4와 MXFP4 dynamic selector�
 ### 정확성과 보안
 
 - Activation format mismatch와 static/dynamic 선언 충돌은 incompatible 상태로 보존한다. 이를 override 가능한 weight-only 상태로 축소하지 않는다.
-- Reserved scalar marker는 최종 sanitization과 namespace remapping 후, tensor-parallel sharding 전에 부착한다. Routed expert prefix는 dense 정책에서 제외한다.
+- Reserved scalar marker는 최종 sanitization과 namespace remapping 후, tensor-parallel sharding 전에 부착한다. Routed expert prefix는 routed 실행에 맡기고 router와 score projection에는 명시적인 excluded disposition을 부여한다.
 - Projection에 W4A16 guard가 필요하거나 runtime LoRA가 활성화되면 fused helper는 packed access를 거절한다. Composable 경로는 기존 scale과 bias 순서를 유지한다.
 - ModelOpt NVFP4 `global_scale`은 QMM 외부에 유지하고 출력 dtype으로 다시 cast한다. MXFP4에는 네 번째 global-scale 입력을 전달하거나 합성하지 않는다.
 
@@ -45,7 +47,7 @@ W4A16 guard는 singleton batch 축을 추가해 NVFP4와 MXFP4 dynamic selector�
 
 ## 4. 구현 상세
 
-로더는 각 dense FP4 projection에 `weight_only`, `dynamic`, `static`, `excluded`, `incompatible` 중 하나만 기록한다. `Fp4Projection.compatible`은 metadata merge 중 선언 충돌을 보존한다. Text, VLM, tied embedding, tensor-parallel 경로는 packed plane과 함께 marker를 복사하거나 shard한다.
+로더는 각 dense FP4 projection에 `weight_only`, `dynamic`, `static`, `excluded`, `incompatible` 중 하나만 기록한다. `Fp4Projection.compatible`은 metadata merge 중 선언 충돌을 보존한다. Text, VLM, tied embedding, tensor-parallel 경로는 packed plane과 함께 marker를 복사하거나 shard한다. OLMoE `.mlp.gate` 같은 terminal MoE router/score projection은 excluded로 표시하고, stacked `.experts`, `.switch_glu`, `.switch_mlp` plane에는 dense marker를 붙이지 않는다.
 
 Forward 시 row-aware 정책은 global FP4 요청, legacy NV rollout switch, projection disposition, active adapter 상태를 결합한다. Blocked call은 2차원 packed weight와 scale을 `[1, N, K]`로 reshape한다. CUDA dynamic W4A4 admission은 이 rank를 보고 거절한다. Vector 또는 matrix activation이면 evaluator가 2차원 shared-buffer view를 만든 뒤 W4A16 dispatch를 계속하고, 고차원 activation은 batched 상태를 유지한다. 기존 NV tensor scale과 linear bias는 이전과 같은 순서로 guarded QMM 뒤에 적용된다.
 
@@ -69,27 +71,28 @@ Gemma 4는 지원되는 경우 전용 static primitive를 먼저 시도한다. G
 | FP4 policy test | 7개 통과. |
 | FP4 metadata test | 10개 통과. |
 | Production loader marker test | Dynamic/excluded MXFP4, static compressed-tensors NVFP4, W4A16 NVFP4 case 통과. |
+| OLMoE router/expert loader regression | `gpu-lock`에서 통과. Dense `q_proj`는 weight-only eligible 상태를 유지하고 `.mlp.gate`는 excluded/W4A16으로 로드되며 `.switch_mlp`에는 dense marker가 없음을 확인. |
 | Environment verifier | `make verify-env-var-docs`와 직접 Python verifier 통과. Python test 15개 통과. |
 | Formatting과 whitespace | `cargo fmt --all`, `git diff --check` 통과. |
 
-이전 측정 결과는 automatic 승격을 제외하는 근거로 유지한다. PR #4569에서 forced NVFP4 W4A4는 Gemma 4 high-margin 위치 743개 중 88개를 바꿨고 auto는 W4A16과 일치했다. PR #4570에서 forced MXFP4 W4A4는 MiniCPM-V text high-margin 위치 477개 중 17개를 바꿨고 auto는 W4A16과 일치했다.
+상위 epic 승인은 README commit `abc520dab`의 방법으로 512-token teacher-forced trace 두 개, top-8 capture, TF32 비활성화 조건에서 수행했다. Gemma 4 31B와 Qwen3 8B static NVFP4 체크포인트는 auto와 forced-W4A4 mode에서 모두 W4A16 `qmm_sm80`을 선택했고 baseline 대비 top-1 차이는 각각 0/1,024였다. MiniCPM-V 4.6 MXFP4 auto도 0/1,024였다. Forced native MXFP4 CUTLASS 경로는 전체 216/1,024가 달랐고 baseline gap이 2 이상인 477개 위치 중 17개가 달랐으며 최대 decided-position flip gap은 7.75였다. 모든 trace의 non-finite 값은 0이었다.
 
-Broad workspace suite, release build, CPU/Metal runtime test, 현재 branch의 실제 체크포인트 logit trace는 수행했다고 주장하지 않는다. Multi-model trace와 broader acceptance는 상위 epic이 담당한다.
+이 측정은 정책 경계를 확인한다. Static 선언과 GB10 automatic mode는 W4A16을 유지하고, 명시적으로 허용된 MXFP4 activation quantization은 native production kernel에 도달해 수치를 바꾼다. Broad workspace suite, release build, CPU/Metal runtime test는 수행했다고 주장하지 않는다.
 
 ## 7. 변경 요약
 
 | 항목 | 값 |
 |---|---|
 | 이 보고서 전 production/test 변경 파일 | 15 |
-| 이 보고서 전 변경 라인 | +1,132 / -195 |
+| 이 보고서 전 변경 라인 | +1,238 / -195 |
 | 주요 구현 commit | `2525e81e1` — `feat: integrate dense FP4 execution policy` |
 | Review/performance commit | `14530bd94` — `perf: restore W4A16 dispatch after FP4 guard` |
+| Router 안전성 commit | `8fd1f536b` — `fix: keep FP4 routers on W4A16` |
 
 변경 사항은 loader annotation, fail-closed metadata, dense 실행 정책, fused/tensor-parallel propagation, CUDA W4A16 preflight 복구, test, environment documentation, 실행 가이드를 포함한다. Dependency와 production environment variable을 추가하지 않는다.
 
 ## 8. 후속 조치
 
-- 승인을 완료하기 전에 상위 epic에서 선택한 model family의 실제 체크포인트 trace를 완료한다.
 - Availability를 lazy error boundary 없이 preflight할 수 있을 때까지 SM11/SM12 direct static gated cuBLASLt를 production-disabled 상태로 유지한다.
 - 기록된 divergence threshold를 기준으로 #4549에서만 기본 admission을 평가한다.
 - Routed NVFP4와 grouped MXFP4 expert는 각각 #4542와 #4543이 담당한다.
