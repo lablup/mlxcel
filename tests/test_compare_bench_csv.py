@@ -27,19 +27,53 @@ def run_comparison(
     *options: str,
     before_date: str = "2026-09-09",
     after_date: str = "2026-09-09",
+    before_prompt: int = 512,
+    after_prompt: int = 512,
+    other_csvs: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as temp_dir:
-        for name, date in ((before, before_date), (after, after_date)):
-            (Path(temp_dir) / name).write_text(
-                f"model,decode_tok_s,prompt_tokens,date\nqwen3-0.6b,100,512,{date}\n",
-                encoding="utf-8",
-            )
+        header = "model,decode_tok_s,prompt_tokens,date\n"
+        for name, prompt, date in ((before, before_prompt, before_date), (after, after_prompt, after_date)):
+            (Path(temp_dir) / name).write_text(header + f"qwen3-0.6b,100,{prompt},{date}\n", encoding="utf-8")
+        for index, rows in enumerate(other_csvs):
+            path = Path(temp_dir) / "benchmarks" / f"cuda_gb10_other_{index}.csv"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(header + rows, encoding="utf-8")
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--before", before, "--after", after, *options],
             cwd=temp_dir,
             capture_output=True,
             text=True,
         )
+
+
+class SupersededPromptTests(unittest.TestCase):
+    def compare(self, *csvs: str, options: tuple[str, ...] = ()) -> str:
+        result = run_comparison(
+            "cuda_gb10_before.csv", "cuda_gb10_after.csv", *options,
+            before_date="2026-09-01", after_date="2026-09-09",
+            before_prompt=100, after_prompt=105, other_csvs=csvs,
+        )
+        result.check_returncode()
+        self.assertIn("pairs 1 ", result.stdout)
+        return result.stdout
+
+    def test_uses_baseline_prompt_and_honors_tolerance_boundary(self) -> None:
+        for options, limit in (((), 110), (("--prompt-tolerance", "0.20"), 120)):
+            with self.subTest(options=options):
+                output = self.compare(f"qwen3-0.6b,150,{limit},2026-09-03\n", options=options)
+                self.assertIn("WARNING: 1 of the 1 baselines", output)
+                output = self.compare(f"qwen3-0.6b,150,{limit + 1},2026-09-03\n", options=options)
+                self.assertNotIn("WARNING:", output)
+
+    def test_longer_prompt_cannot_mask_a_comparable_reading(self) -> None:
+        comparable = "qwen3-0.6b,150,100,2026-09-03\n"
+        longer = "qwen3-0.6b,200,32768,2026-09-05\n"
+        for csvs in ((comparable, longer), (comparable + longer,)):
+            with self.subTest(csvs=csvs):
+                output = self.compare(*csvs)
+                self.assertIn("150.00  (2026-09-03, cuda_gb10_other_0.csv)", output)
+                self.assertNotIn("200.00", output)
 
 
 class ReferenceHostTests(unittest.TestCase):
