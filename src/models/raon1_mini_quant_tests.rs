@@ -90,6 +90,28 @@ fn rda_and_mla_planes_with_short_scale_rows_are_refused() {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn rejected_raon_export_without_expert_stacks_preserves_cache() {
+    let _guard = guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let config = mlx_config(&[]);
+    let mut weights = WeightMap::new();
+    nvfp4_plane(&mut weights, RDA_Q, 64, 32, 32);
+    let marker = mlxcel_core::full_f32(&[1024, 1024], 1.0, dtype::BFLOAT16);
+    mlxcel_core::eval(&marker);
+    drop(marker);
+    mlxcel_core::synchronize_default();
+    let before = mlxcel_core::memory::cache_memory();
+    assert!(before > 0);
+    assert!(sanitize_err(weights, &config).contains(RDA_Q));
+    mlxcel_core::synchronize_default();
+    assert!(mlxcel_core::memory::cache_memory() >= before);
+}
+
 /// A per-tensor `global_scale` on a listed linear must be one float element.
 #[test]
 fn malformed_per_tensor_global_scales_are_refused() {
@@ -117,7 +139,7 @@ fn malformed_per_tensor_global_scales_are_refused() {
     ] {
         let mut weights = with_scale(scale);
         assert!(
-            super::sanitize_export(&mut weights, &config).is_ok(),
+            super::sanitize_export(&mut weights, &config, &mut false).is_ok(),
             "a scalar float global_scale loads"
         );
     }

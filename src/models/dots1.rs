@@ -449,9 +449,9 @@ impl Dots1MoE {
         let e_score_correction_bias =
             get_weight_copy(weights, &format!("{}.gate.e_score_correction_bias", prefix))?;
 
-        let bank = stacked_bank_stem("dots1");
-        let experts =
-            SwitchGLU::from_weights(weights, &format!("{prefix}.{bank}"), group_size, bits)?;
+        let bank = format!("{prefix}.{}", stacked_bank_stem("dots1"));
+        let experts = SwitchGLU::from_weights(weights, &bank, group_size, bits)?;
+        experts.check_expert_count(&bank, args.n_routed_experts)?;
 
         let shared_experts =
             MLP::from_weights(weights, args, &format!("{}.shared_experts", prefix))?;

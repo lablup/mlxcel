@@ -71,7 +71,7 @@ pub struct KvBProjGeometry {
 /// `label` names the tensor's owner in error messages (`layer 3`, `MTP
 /// block`).
 ///
-/// Used by: `glm4_moe_lite::sanitize_weights`, `mlxcel_surgery::ops::split_mtp`,
+/// Used by: DeepSeek-V3, `glm4_moe_lite::sanitize_weights`, `mlxcel_surgery::ops::split_mtp`,
 /// the `glm4_moe_lite_mtp` drafter sanitizer.
 pub fn decompose_kv_b_proj(
     weights: &mut WeightMap,

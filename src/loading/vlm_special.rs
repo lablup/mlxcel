@@ -534,16 +534,19 @@ fn remap_minicpmv4_6_weights(raw_weights: &WeightMap) -> WeightMap {
 
 /// Extract text-model weights from the full remapped map.
 /// Qwen35Model::from_weights expects keys WITHOUT a "language_model." prefix.
-fn minicpmv4_6_text_weights(weights: &WeightMap) -> WeightMap {
-    let mut text_weights = WeightMap::new();
-    for (key, value) in weights {
-        if let Some(rest) = key.strip_prefix("language_model.") {
-            text_weights.insert(rest.to_string(), mlxcel_core::copy(value));
-        } else if key.starts_with("lm_head.") {
-            text_weights.insert(key.clone(), mlxcel_core::copy(value));
-        }
-    }
-    text_weights
+fn minicpmv4_6_text_weights(weights: &mut WeightMap) -> WeightMap {
+    // Move text tensors so the vision map cannot pin expert sources.
+    weights
+        .extract_if(|key, _| key.starts_with("language_model.") || key.starts_with("lm_head."))
+        .map(|(key, value)| {
+            (
+                key.strip_prefix("language_model.")
+                    .unwrap_or(&key)
+                    .to_owned(),
+                value,
+            )
+        })
+        .collect()
 }
 
 /// mlx-vlm overlays processor_config.image_processor on preprocessor_config.
@@ -574,6 +577,13 @@ fn minicpmv47_processor_config(model_path: &Path) -> Result<Value> {
 }
 
 pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_minicpmv4_6_vlm_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_minicpmv4_6_vlm_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     use vision::encoders::minicpmv4_6::{
         MiniCPMV46Config, MiniCPMV46VisionConfig, MiniCPMV46VisionModel,
     };
@@ -698,11 +708,12 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     let (group_size, bits) = parse_quantization_params(&full_config);
 
     // Remap all keys to flat namespaces.
-    let weights = remap_minicpmv4_6_weights(&raw_weights);
+    let mut weights = remap_minicpmv4_6_weights(&raw_weights);
+    drop(raw_weights);
 
     // Build text-only weight map (de-prefixed for Qwen35Model).
     let mut text_weights =
-        models::qwen3_5::restore_text_model_prefix(minicpmv4_6_text_weights(&weights));
+        models::qwen3_5::restore_text_model_prefix(minicpmv4_6_text_weights(&mut weights));
 
     // HF adds one in float32. Promote before either the text dtype policy or
     // Qwen3.5's raw-layout sanitization (converted norms are already shifted).
@@ -735,13 +746,20 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     // special Qwen3.5 text loader (`special.rs`). `sanitize_weights` covers
     // both dense and MoE layouts (steps 6-8), and the text weights are
     // already de-prefixed to the `model.*` / `lm_head.*` namespace it expects.
-    let mut text_weights = models::qwen3_5::sanitize_weights(text_weights, &text_config)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut text_model = models::qwen3_5::with_text_weights_tracked(
+        text_weights,
+        &text_config,
+        materialized,
+        |text_weights| {
+            models::sanitize_tied_embeddings(text_weights, &full_config);
 
-    models::sanitize_tied_embeddings(&mut text_weights, &full_config);
+            let text_model = models::Qwen35Model::from_weights(text_weights, &text_config)
+                .map_err(|e| format!("Failed to load {family} text model: {e}"))?;
 
-    let mut text_model = models::Qwen35Model::from_weights(&text_weights, &text_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load {family} text model: {e}"))?;
+            Ok(text_model)
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
 
     if is_ocr {
         text_model.preserve_norm_input_dtype();

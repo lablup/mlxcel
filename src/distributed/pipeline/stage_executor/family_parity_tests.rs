@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Two-stage versus single-process parity for the Qwen3 MoE, Qwen2 and
-//! DeepSeek-V3.2 stage executors (#2404).
+//! DeepSeek-V3.2 stage executors (#2404), and for DeepSeek-V3 with unstacked
+//! experts (#4211).
 //!
 //! Each test writes a tiny random-weight checkpoint (`config.json` plus one
 //! f32 `model.safetensors`) and loads it twice: once through the family's
@@ -681,6 +682,243 @@ fn deepseek_v32_every_split_point_matches_the_single_process_forward() {
             model.forward(x, &mut caches, None)
         });
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- DeepSeek-V3 -------------------------------------------------------------
+
+const DSV3_LAYERS: usize = 4;
+const DSV3_VOCAB: usize = 32;
+const DSV3_HIDDEN: usize = 8;
+const DSV3_EXPERTS: usize = 4;
+
+/// Four MoE layers with the routed experts one tensor each, the Hugging Face
+/// layout the family's sanitizer stacks. `moe_i` is the expert width.
+fn write_dsv3(dir: &Path, moe_i: usize) {
+    write_dsv3_checkpoint(dir, moe_i, true);
+}
+
+fn write_dsv3_checkpoint(dir: &Path, moe_i: usize, embedding: bool) {
+    let h = DSV3_HIDDEN;
+    let (heads, q_lora, kv_lora, nope, rope, v) = (2, 8, 4, 2, 2, 2);
+    let mut ckpt = Checkpoint::new(0x4211_0001);
+    if embedding {
+        ckpt.random("model.embed_tokens.weight", &[DSV3_VOCAB, h]);
+    }
+    ckpt.random("lm_head.weight", &[DSV3_VOCAB, h]);
+    ckpt.norm("model.norm.weight", h);
+    for l in 0..DSV3_LAYERS {
+        let p = format!("model.layers.{l}");
+        let a = format!("{p}.self_attn");
+        ckpt.random(&format!("{a}.q_a_proj.weight"), &[q_lora, h]);
+        ckpt.norm(&format!("{a}.q_a_layernorm.weight"), q_lora);
+        ckpt.random(
+            &format!("{a}.q_b_proj.weight"),
+            &[heads * (nope + rope), q_lora],
+        );
+        ckpt.random(
+            &format!("{a}.kv_a_proj_with_mqa.weight"),
+            &[kv_lora + rope, h],
+        );
+        ckpt.norm(&format!("{a}.kv_a_layernorm.weight"), kv_lora);
+        ckpt.random(
+            &format!("{a}.kv_b_proj.weight"),
+            &[heads * (nope + v), kv_lora],
+        );
+        ckpt.random(&format!("{a}.o_proj.weight"), &[h, heads * v]);
+        ckpt.norm(&format!("{p}.input_layernorm.weight"), h);
+        ckpt.norm(&format!("{p}.post_attention_layernorm.weight"), h);
+        ckpt.random(&format!("{p}.mlp.gate.weight"), &[DSV3_EXPERTS, h]);
+        ckpt.random(
+            &format!("{p}.mlp.gate.e_score_correction_bias"),
+            &[DSV3_EXPERTS],
+        );
+        for e in 0..DSV3_EXPERTS {
+            let q = format!("{p}.mlp.experts.{e}");
+            ckpt.random(&format!("{q}.gate_proj.weight"), &[moe_i, h]);
+            ckpt.random(&format!("{q}.up_proj.weight"), &[moe_i, h]);
+            ckpt.random(&format!("{q}.down_proj.weight"), &[h, moe_i]);
+        }
+    }
+    ckpt.write(
+        dir,
+        serde_json::json!({
+            "model_type": "deepseek_v3",
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "vocab_size": DSV3_VOCAB,
+            "hidden_size": h,
+            "intermediate_size": 16,
+            "moe_intermediate_size": moe_i,
+            "num_hidden_layers": DSV3_LAYERS,
+            "num_attention_heads": heads,
+            "num_key_value_heads": heads,
+            "q_lora_rank": q_lora,
+            "kv_lora_rank": kv_lora,
+            "qk_nope_head_dim": nope,
+            "qk_rope_head_dim": rope,
+            "v_head_dim": v,
+            "n_routed_experts": DSV3_EXPERTS,
+            "num_experts_per_tok": 2,
+            "n_group": 1,
+            "topk_group": 1,
+            "first_k_dense_replace": 0,
+            "moe_layer_freq": 1,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+        }),
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek_v3_adapter_prepares_raw_mla_and_experts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let dir = temp_dir("deepseek_v3_adapter_raw");
+    write_dsv3(&dir, 8);
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let mut weights = crate::models::load_text_weights(&dir, None).unwrap();
+    assert!(weights.contains_key("model.layers.0.self_attn.kv_b_proj.weight"));
+    let model = crate::loading::config_backed::try_load_config_backed_model_from_weights(
+        crate::models::ModelType::DeepSeekV3,
+        &config,
+        &mut weights,
+    )
+    .expect("raw MLA projection must be decomposed");
+    assert!(model.is_some());
+    for i in 0..DSV3_LAYERS {
+        for leaf in [
+            "self_attn.embed_q",
+            "self_attn.unembed_out",
+            "mlp.switch_mlp.gate_proj",
+        ] {
+            assert!(weights.contains_key(&format!("model.layers.{i}.{leaf}.weight")));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek_v3_adapter_rejects_invalid_kv_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let dir = temp_dir("deepseek_v3_adapter_shape");
+    write_dsv3(&dir, 8);
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let mut weights = crate::models::load_text_weights(&dir, None).unwrap();
+    weights.insert(
+        "model.layers.0.self_attn.kv_b_proj.weight".into(),
+        mlxcel_core::from_slice_f32(&[0.0; 28], &[7, 4]),
+    );
+    let error = crate::loading::config_backed::try_load_config_backed_model_from_weights(
+        crate::models::ModelType::DeepSeekV3,
+        &config,
+        &mut weights,
+    )
+    .err()
+    .expect("bad KV shape must fail before reshape");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("kv_b_proj shape mismatch")
+            && message.contains("[7, 4]")
+            && message.contains("[8, 4]"),
+        "{message}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stage drops the other stages' per-expert tensors before the whole-map
+/// sanitizer stacks (#4211) and still builds its own layers from the right
+/// ones.
+#[test]
+fn deepseek_v3_two_stage_logits_match_with_unstacked_experts() {
+    use mlxcel_core::generate::LanguageModel;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = temp_dir("deepseek_v3_unstacked");
+    write_dsv3(&dir, 8);
+    assert_eq!(resolve_stage_family(&dir).unwrap(), StageFamily::DeepSeekV3);
+
+    let (model, _) = crate::models::DeepSeekV3Model::load(&dir).expect("single-process load");
+    for split in [1, 2, 3] {
+        let mut caches = LanguageModel::make_caches(&model);
+        assert_two_stage_matches_single(&dir, DSV3_LAYERS, split, DSV3_VOCAB as i32, |x| {
+            LanguageModel::forward(&model, x, &mut caches, None)
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On CUDA the DeepSeek-V3 sanitizer evaluates the planes it stacks (#4211). It
+/// runs on the whole map, so without the drop ahead of it a one-layer stage
+/// would read every layer's experts to throw three quarters of them away.
+/// Passes on a tree that stacks lazily, which reads none at load.
+///
+/// CUDA only, like every test that reads the process-wide peak.
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek_v3_stage_load_reads_only_its_own_experts() {
+    use mlxcel_core::memory::{active_memory, peak_memory, reset_peak_memory};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: MLX's default device is not a CUDA GPU");
+        return;
+    }
+    let moe_i = 16384;
+    let plane = (DSV3_EXPERTS * moe_i * DSV3_HIDDEN * 4) as u64;
+    let dir = temp_dir("deepseek_v3_stage_peak");
+    write_dsv3(&dir, moe_i);
+
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let base = active_memory();
+    reset_peak_memory();
+    let first = LoadedStageExecutor::load(&dir, &stage(0, 0..1, DSV3_LAYERS))
+        .expect("the first stage loads");
+    let peak = peak_memory().saturating_sub(base);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+    // Three planes of its own and the sources of the one being stacked. The
+    // other three layers hold nine more.
+    assert!(
+        peak < 6 * plane,
+        "a one-layer stage load peaked at {peak} bytes with {plane}-byte expert planes"
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek_v3_stage_releases_stacks_on_missing_embedding() {
+    use mlxcel_core::memory::{active_memory, cache_memory, peak_memory, reset_peak_memory};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let dir = temp_dir("deepseek_v3_stage_no_embed");
+    let width = 16384;
+    let plane = (DSV3_EXPERTS * width * DSV3_HIDDEN * 4) as u64;
+    write_dsv3_checkpoint(&dir, width, false);
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let base = active_memory();
+    reset_peak_memory();
+    let err = LoadedStageExecutor::load(&dir, &stage(0, 0..1, DSV3_LAYERS))
+        .err()
+        .expect("first stage needs an embedding");
+    assert!(
+        format!("{err:#}").contains("model.embed_tokens.weight"),
+        "{err:#}"
+    );
+    mlxcel_core::synchronize_default();
+    assert!(peak_memory().saturating_sub(base) >= 3 * plane);
+    assert!(cache_memory() < plane, "cached {}", cache_memory());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

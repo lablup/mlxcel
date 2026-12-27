@@ -68,14 +68,18 @@ pub(super) fn route(
     (mlxcel_core::astype(&idx, mlxcel_core::dtype::INT32), topk)
 }
 
-/// Pick the expert projection leaf names for `{moe_prefix}.experts.{i}.*`.
+/// Pick the expert projection leaf names for `{moe_prefix}.experts.{i}.*`, or
+/// for the `{moe_prefix}.switch_mlp.*` planes the load stacked them into, which
+/// keep the per-expert names.
 ///
 /// The real MiniMax-M3 checkpoint uses the Mixtral convention
 /// (`w1`=gate_proj, `w3`=up_proj, `w2`=down_proj); community conversions may use
 /// the plain `gate_proj/up_proj/down_proj` names (individual or pre-stacked).
 /// The returned triple is `[gate, up, down]`.
 fn expert_proj_names(weights: &WeightMap, moe_prefix: &str) -> [&'static str; 3] {
-    if weights.contains_key(&format!("{}.experts.0.w1.weight", moe_prefix)) {
+    if weights.contains_key(&format!("{}.experts.0.w1.weight", moe_prefix))
+        || weights.contains_key(&format!("{}.switch_mlp.w1.weight", moe_prefix))
+    {
         ["w1", "w3", "w2"]
     } else {
         ["gate_proj", "up_proj", "down_proj"]

@@ -168,6 +168,13 @@ pub(crate) fn check_processor_matches_vision(
 }
 
 pub(crate) fn load_glm5_next_vlm(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_glm5_next_vlm_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_glm5_next_vlm_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
     let text_config = parse_text_config(&full_config)?;
     let mut vision_config: Glm5NextVisionConfig =
@@ -206,7 +213,7 @@ pub(crate) fn load_glm5_next_vlm(model_path: &Path) -> Result<LoadedModel> {
         weights
     };
 
-    let weights = sanitize_weights(weights, &text_config, vision_config.in_channels as i32)
+    let mut weights = sanitize_weights(weights, &text_config, vision_config.in_channels as i32)
         .map_err(|e| anyhow!("{e}"))?;
     if !weights.keys().any(|k| k.starts_with("visual.")) {
         return Err(anyhow!(
@@ -216,8 +223,16 @@ pub(crate) fn load_glm5_next_vlm(model_path: &Path) -> Result<LoadedModel> {
     }
 
     tracing::info!("[GLM5-Next] Building text stack...");
-    let mut text = Glm5NextModel::from_weights(&weights, &text_config)
-        .map_err(|e| anyhow!("Failed to load the GLM-5 Next text stack: {e}"))?;
+    let mut text = crate::models::switch_layers::stack_experts_in_range(
+        &mut weights,
+        0..text_config.num_hidden_layers,
+        Some(text_config.n_routed_experts),
+    )
+    .and_then(|stacked| {
+        *materialized = stacked;
+        Glm5NextModel::from_weights(&weights, &text_config)
+    })
+    .map_err(|e| anyhow!("Failed to load the GLM-5 Next text stack: {e}"))?;
     let eos = crate::loading::read_eos_token_ids(model_path);
     if !eos.is_empty() {
         text.set_eos_token_ids(eos);

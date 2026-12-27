@@ -915,10 +915,7 @@ impl Mistral4Model {
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
 
-        // Run weight sanitization for MoE expert weight splitting
-        sanitize_weights(&mut weights, &config, "")?;
-
-        let model = Self::from_weights(&weights, &config)?;
+        let model = Self::build_from_checkpoint(&mut weights, &config, "")?;
         Ok((model, config))
     }
 
@@ -940,11 +937,19 @@ impl Mistral4Model {
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
 
-        // Sanitize with language_model. prefix for VLM weights
-        sanitize_weights(&mut weights, &args, "language_model.")?;
-
-        let model = Self::from_weights_with_prefix(&weights, &args, "language_model.")?;
+        let model = Self::build_from_checkpoint(&mut weights, &args, "language_model.")?;
         Ok((model, args))
+    }
+
+    pub(crate) fn build_from_checkpoint(
+        weights: &mut WeightMap,
+        config: &Mistral4Config,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            prepare_checkpoint(weights, config, prefix, materialized)?;
+            Self::from_weights_with_prefix(weights, config, prefix)
+        })
     }
 
     /// Create model from loaded weights
@@ -1014,6 +1019,17 @@ pub fn sanitize_weights(
     config: &Mistral4Config,
     prefix: &str,
 ) -> Result<(), String> {
+    crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+        prepare_checkpoint(weights, config, prefix, materialized)
+    })
+}
+
+fn prepare_checkpoint(
+    weights: &mut WeightMap,
+    config: &Mistral4Config,
+    prefix: &str,
+    materialized: &mut bool,
+) -> Result<(), String> {
     let n_routed = match config.n_routed_experts {
         Some(n) if n > 0 => n,
         _ => return Ok(()),
@@ -1071,12 +1087,14 @@ pub fn sanitize_weights(
                     if weights.contains_key(&check_key) {
                         let expert_key = |e: usize| format!("{layer_prefix}.experts.{e}.{m}.{k}");
                         let parts: Vec<(usize, &MlxArray)> = (0..n_routed)
-                            .filter_map(|e| {
-                                weights.get(&expert_key(e)).map(|w| {
-                                    (e, w.as_ref().expect("weight map holds no null handles"))
-                                })
+                            .map(|e| {
+                                let key = expert_key(e);
+                                let w = weights
+                                    .get(&key)
+                                    .ok_or_else(|| format!("Missing weight: {key}"))?;
+                                Ok((e, w.as_ref().expect("weight map holds no null handles")))
                             })
-                            .collect();
+                            .collect::<Result<_, String>>()?;
                         if !parts.is_empty() {
                             // `stack` aborts on a shape mismatch, so refuse
                             // one before it runs (issue #3320). The sidecar
@@ -1093,6 +1111,11 @@ pub fn sanitize_weights(
                             let (leaf, stacked) =
                                 crate::models::switch_layers::stack_expert_leaf(k, &expert_ptrs);
                             let new_key = format!("{layer_prefix}.switch_mlp.{m}.{leaf}");
+                            crate::models::switch_layers::materialize_stacked_plane(
+                                &new_key,
+                                &stacked,
+                                materialized,
+                            )?;
                             weights.insert(new_key, stacked);
                             for e in 0..n_routed {
                                 let key = format!("{layer_prefix}.experts.{e}.{m}.{k}");

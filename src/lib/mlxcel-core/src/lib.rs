@@ -3353,6 +3353,9 @@ mod raw_ffi {
         /// Clear memory cache
         fn clear_memory_cache();
 
+        /// Report allocator exceptions when cleaning up after a failed load.
+        fn try_clear_memory_cache() -> Result<()>;
+
         /// Async eval single array
         fn async_eval(arr: &MlxArray);
 

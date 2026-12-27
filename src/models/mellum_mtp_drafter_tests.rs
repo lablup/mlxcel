@@ -328,6 +328,62 @@ fn load_with_tensor(name: &str, shape: &[i32]) -> Result<MellumMtpDraftModel, Dr
     MellumMtpDraftModel::from_weights(&weights, config)
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn malformed_fc_releases_stacked_experts_in_both_head_loaders() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    use mlxcel_core::memory::{active_memory, cache_memory, peak_memory, reset_peak_memory};
+    use mlxcel_core::{clear_memory_cache, synchronize_default};
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: requires a CUDA default device");
+        return;
+    }
+    const WIDTH: usize = 16384;
+    const PLANE: u64 = (EXPERTS * WIDTH * HIDDEN * 4) as u64;
+    for split in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut tensors = head_tensors();
+        for (key, shape, values) in &mut tensors {
+            if key == "mtp.fc.weight" {
+                shape[1] = HIDDEN as i32;
+            } else if key.contains(".experts.") {
+                shape[usize::from(key.ends_with("down_proj.weight"))] = WIDTH as i32;
+            }
+            values.resize(shape.iter().product::<i32>() as usize, 0.0);
+            if split {
+                *key = key.trim_start_matches("mtp.").to_owned();
+            }
+        }
+        if split {
+            let config = json!({"model_type": "mellum_mtp", "block_size": 3, "text_config": target_config(1)});
+            std::fs::write(path.join("config.json"), config.to_string()).unwrap();
+            write_f32_safetensors(&path.join("model.safetensors"), &tensors);
+        } else {
+            write_target_checkpoint(path, 1);
+            write_f32_safetensors(&path.join("model-mtp.safetensors"), &tensors);
+        }
+        synchronize_default();
+        clear_memory_cache();
+        let base = active_memory();
+        reset_peak_memory();
+        let err = if split {
+            MellumMtpDraftModel::from_path(path)
+        } else {
+            MellumMtpDraftModel::from_target_checkpoint(path)
+        }
+        .expect_err("narrow fc");
+        synchronize_default();
+        assert!(err.to_string().contains("fc.weight"), "{err}");
+        let peak = peak_memory().saturating_sub(base);
+        assert!(peak >= 3 * PLANE, "split={split}: peak {peak}");
+        let cached = cache_memory();
+        assert!(cached < PLANE, "split={split}: cached {cached}");
+    }
+}
+
 #[test]
 fn refuses_a_fc_weight_of_the_wrong_shape() {
     let h = HIDDEN as i32;

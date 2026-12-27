@@ -100,7 +100,9 @@ use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::kimi_linear::{KimiDeltaCache, ShortConv1d, decompose_kv_b_proj};
 use crate::models::mla_rope::MlaRope;
 use crate::models::model_owned::KvCacheLayerModes;
-use crate::models::switch_layers::{GroupMaskFill, SwitchGLU, fused_moe_enabled};
+use crate::models::switch_layers::{
+    GroupMaskFill, SwitchGLU, build_with_stacked_experts, fused_moe_enabled,
+};
 
 /// The KDA tensor slots of a recurrent layer, in snapshot order. The same four
 /// slots, in the same order, as Kimi Linear's.
@@ -613,8 +615,8 @@ impl ModelArgs {
 ///   num_hidden_layers` (the MTP trailer) and every top-level `mtp.*` key is
 ///   dropped.
 /// - A pre-stacked `mlp.experts.{proj}` becomes `mlp.switch_mlp.{proj}`; the
-///   HF per-expert `mlp.experts.{e}.{proj}` is left for the shared
-///   [`SwitchGLU`] loader, which stacks it.
+///   HF per-expert `mlp.experts.{e}.{proj}` is left for `stack_experts` on
+///   CUDA and the shared [`SwitchGLU`] loader elsewhere, which stack it.
 /// - An unquantized router `mlp.gate.weight` is cast to float32, upstream's
 ///   `x.astype(float32) @ weight.astype(float32).T`.
 /// - On KDA layers `attention.dense` (transformers 5) becomes `o_proj`, and
@@ -1381,6 +1383,23 @@ pub(crate) const BAILING_MOE_V3_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
         encoding: LayerStateEncoding::Hybrid,
     };
 
+/// Stack a sanitized map's per-expert planes before the model borrows it
+/// ([`build_with_stacked_experts`]). The layout is validated first, as
+/// [`BailingMoeV3Model::build`] does again, so a missing or misshapen expert is
+/// still reported under its own key.
+fn build_checkpoint(
+    weights: &mut WeightMap,
+    args: &ModelArgs,
+) -> Result<BailingMoeV3Model, String> {
+    if crate::models::switch_layers::will_stack_experts(weights, args.num_hidden_layers) {
+        args.validate()?;
+        validate_weights(weights, args)?;
+    }
+    build_with_stacked_experts(weights, args.num_hidden_layers, None, |map| {
+        BailingMoeV3Model::build(map, args)
+    })
+}
+
 impl BailingMoeV3Model {
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
         let model_dir = model_dir.as_ref();
@@ -1391,8 +1410,8 @@ impl BailingMoeV3Model {
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         args.validate()?;
         let weights = crate::models::load_text_weights(model_dir, None)?;
-        let weights = sanitize_weights(weights, &args)?;
-        let mut model = Self::build(&weights, &args)?;
+        let mut weights = sanitize_weights(weights, &args)?;
+        let mut model = build_checkpoint(&mut weights, &args)?;
         let eos = crate::loading::read_eos_token_ids(model_dir);
         if !eos.is_empty() {
             model.eos_token_ids = eos;
@@ -1405,7 +1424,7 @@ impl BailingMoeV3Model {
     pub fn from_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<Self, String> {
         let sanitized = sanitize_weights(std::mem::take(weights), args)?;
         *weights = sanitized;
-        Self::build(weights, args)
+        build_checkpoint(weights, args)
     }
 
     fn build(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {

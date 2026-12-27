@@ -47,7 +47,9 @@ use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, copy};
 
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 use crate::models;
 
 use super::common::{TransformerStageLayer, TransformerStageModel};
@@ -80,21 +82,33 @@ impl DeepSeekV3StageExecutor {
         // run before we trim the weight map, otherwise `kv_b_proj.weight`
         // for layers outside the current stage would be missing and the
         // split for layers inside the stage would still look for a
-        // not-yet-decomposed key.
-        let weights = models::load_text_weights(model_dir, None).map_err(anyhow::Error::msg)?;
-        let mut weights = models::DeepSeekV3Model::sanitize_weights_with_args(weights, &config)
-            .map_err(anyhow::Error::msg)?;
+        // not-yet-decomposed key. The other stages' experts go first: the
+        // stacking would evaluate them.
+        let mut weights = models::load_text_weights(model_dir, None).map_err(anyhow::Error::msg)?;
+        drop_experts_outside_stage(&mut weights, filter);
+        models::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+            models::DeepSeekV3Model::prepare_checkpoint(weights, &config, materialized)?;
+            Self::build(weights, &config, filter, stage_index).map_err(|err| format!("{err:#}"))
+        })
+        .map_err(anyhow::Error::msg)
+    }
 
+    fn build(
+        weights: &mut WeightMap,
+        config: &models::deepseek_v3::DeepSeekV3Config,
+        filter: &LayerFilter,
+        stage_index: usize,
+    ) -> Result<Self> {
         // DeepSeek V3 does not tie word embeddings, so no tied-head adjustment
         // like the one in `LlamaStageExecutor::load` is needed here.
-        filter_weight_map(&mut weights, filter);
+        filter_weight_map(weights, filter);
 
         let group_size = config.group_size();
         let bits = config.bits();
 
         let embed_tokens = if filter.has_embedding {
             Some(
-                UnifiedEmbedding::from_weights(&weights, "model.embed_tokens", group_size, bits)
+                UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)
                     .map_err(anyhow::Error::msg)?,
             )
         } else {
@@ -102,20 +116,20 @@ impl DeepSeekV3StageExecutor {
         };
 
         // One YaRN table for the stage, duplicated into each layer (#3295).
-        let rope = models::deepseek_v3::DeepSeekV3Attention::resolve_rope(&config);
+        let rope = models::deepseek_v3::DeepSeekV3Attention::resolve_rope(config);
         let mut layers = Vec::with_capacity(filter.num_layers());
         for layer_idx in filter.layer_range.clone() {
             let layer = models::deepseek_v3::DecoderLayer::from_weights_with_rope(
-                &weights, &config, layer_idx, &rope,
+                weights, config, layer_idx, &rope,
             )
             .map_err(anyhow::Error::msg)?;
             layers.push(DeepSeekV3StageLayer(layer));
         }
 
         let (norm, lm_head) = if filter.has_lm_head {
-            let norm_weight = get_weight_copy(&weights, "model.norm.weight")?;
+            let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
             let norm = RMSNorm::new(norm_weight, config.rms_norm_eps);
-            let lm_head = UnifiedLinear::from_weights(&weights, "lm_head", group_size, bits)
+            let lm_head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)
                 .map_err(anyhow::Error::msg)?;
             (Some(norm), Some(lm_head))
         } else {

@@ -295,7 +295,7 @@ fn mxfp8_experts_are_viewed_without_changing_a_byte() {
             }
         }
     }
-    stack_mxfp8_experts(&mut weights, "moe", experts).unwrap();
+    stack_mxfp8_experts(&mut weights, "moe", experts, &mut false).unwrap();
     let packed = &weights["moe.switch_mlp.up_proj.weight"];
     assert_eq!(mlxcel_core::array_dtype(packed), dtype::UINT32);
     assert_eq!(
@@ -319,7 +319,7 @@ fn mxfp8_experts_are_viewed_without_changing_a_byte() {
             mlxcel_core::zeros(&[4, 2], dtype::UINT8),
         );
     }
-    let err = stack_mxfp8_experts(&mut widened, "moe", 1).unwrap_err();
+    let err = stack_mxfp8_experts(&mut widened, "moe", 1, &mut false).unwrap_err();
     assert!(err.contains("uint8"), "{err}");
 
     // Experts of different widths are refused by name: MLX `stack` would
@@ -338,7 +338,7 @@ fn mxfp8_experts_are_viewed_without_changing_a_byte() {
             );
         }
     }
-    let err = stack_mxfp8_experts(&mut ragged, "moe", 2).unwrap_err();
+    let err = stack_mxfp8_experts(&mut ragged, "moe", 2, &mut false).unwrap_err();
     assert!(err.contains("does not match expert 0"), "{err}");
 
     // The native mxfp8 matmul equals dequantize-then-matmul on these rows.
@@ -387,7 +387,7 @@ fn router_selects_on_biased_scores_and_weighs_with_unbiased_ones() {
     let mut f = Fixture::new(41);
     f.moe("moe", false);
     let mut weights = f.into_weights();
-    stack_mxfp8_experts(&mut weights, "moe", EXPERTS).unwrap();
+    stack_mxfp8_experts(&mut weights, "moe", EXPERTS, &mut false).unwrap();
     // x = e_0, so the logits are column 0 of the router. Unbiased, experts 0
     // and 1 lead; the bias lifts expert 2 above expert 1.
     let logits = [2.0f32, 1.0, 0.5, -1.0];

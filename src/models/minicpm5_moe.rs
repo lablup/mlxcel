@@ -47,7 +47,7 @@
 //! `ActivationDtypeLinear` that casts the output back to the activation dtype;
 //! [`forward_cast`] does the same here for every linear in the family.
 
-use crate::models::switch_layers::{SwitchGLU, group_mask_scores};
+use crate::models::switch_layers::{SwitchGLU, build_with_stacked_experts, group_mask_scores};
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::slice_axis;
@@ -445,12 +445,9 @@ impl Moe {
         prefix: &str,
     ) -> Result<Self, String> {
         let gate = Router::from_weights(weights, args, prefix)?;
-        let switch_mlp = SwitchGLU::from_weights(
-            weights,
-            &format!("{prefix}.switch_mlp"),
-            args.group_size(),
-            args.bits(),
-        )?;
+        let bank = format!("{prefix}.switch_mlp");
+        let switch_mlp = SwitchGLU::from_weights(weights, &bank, args.group_size(), args.bits())?;
+        switch_mlp.check_expert_count(&bank, args.n_routed_experts)?;
         let shared_experts = if args.n_shared_experts > 0 {
             Some(Mlp::from_weights(
                 weights,
@@ -713,8 +710,14 @@ impl MiniCPM5MoeModel {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.n_routed_experts),
+            |map| Self::from_weights(map, &args),
+        )?;
         Ok((model, args))
     }
 

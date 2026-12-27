@@ -297,6 +297,58 @@ fn sanitizer_rewrites_prefixes_and_drops_vision_and_mtp() {
 }
 
 #[test]
+fn moe_loads_the_planes_stacked_under_their_mixtral_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // The load stacks `experts.{e}.w1` into `switch_mlp.w1` before the block
+    // borrows the map (#4211). The block has to find the planes under those
+    // names and compute what it does from the per-expert tensors.
+    let args = tiny_args();
+    let (hidden, inter, n_experts) = (8i32, 8i32, 4i32);
+    let prefix = "block_sparse_moe";
+    let build = |stacked: bool| {
+        let mut weights = WeightMap::new();
+        weights.insert(
+            format!("{prefix}.gate.weight"),
+            filled(&[n_experts, hidden], 0.05),
+        );
+        weights.insert(
+            format!("{prefix}.e_score_correction_bias"),
+            filled(&[n_experts], 0.0),
+        );
+        for (leaf, shape, value) in [
+            ("w1", [inter, hidden], 0.02),
+            ("w3", [inter, hidden], 0.03),
+            ("w2", [hidden, inter], 0.04),
+        ] {
+            let experts: Vec<_> = (0..n_experts).map(|_| filled(&shape, value)).collect();
+            if stacked {
+                weights.insert(
+                    format!("{prefix}.switch_mlp.{leaf}.weight"),
+                    mlxcel_core::stack_owned(&experts, 0),
+                );
+            } else {
+                for (e, expert) in experts.into_iter().enumerate() {
+                    weights.insert(format!("{prefix}.experts.{e}.{leaf}.weight"), expert);
+                }
+            }
+        }
+        for (proj, shape) in [
+            ("gate_proj", [inter, hidden]),
+            ("up_proj", [inter, hidden]),
+            ("down_proj", [hidden, inter]),
+        ] {
+            weights.insert(
+                format!("{prefix}.shared_experts.{proj}.weight"),
+                filled(&shape, 0.02),
+            );
+        }
+        let block = MoeBlock::from_weights(&weights, &args, prefix).expect("either layout loads");
+        to_vec_f32(&block.forward(&filled(&[1, 2, hidden], 0.1)))
+    };
+    assert_eq!(build(true), build(false));
+}
+
+#[test]
 fn moe_loads_block_sparse_moe_mixtral_layout_with_separate_shared_expert() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Build a reduced block_sparse_moe with the real Mixtral naming (w1=gate,

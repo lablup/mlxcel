@@ -27,7 +27,9 @@
 
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 use crate::models::gated_delta::{
     GATED_DELTA_SLOTS, GatedDeltaCache, GatedDeltaOptions, HybridLayerCache, QK_L2NORM_EPS,
     RMSNormGated, fresh_gated_delta_layer_state, gated_delta_into_layer_state,
@@ -2956,12 +2958,10 @@ impl Qwen35Model {
         // `<name>.weight` with a packed plane plus `<name>.scales`.
         let weights = crate::models::requantize_fp8_weights(weights, fp8)?;
 
-        // Strip language_model. prefix and sanitize
-        let weights = sanitize_moe_weights(weights, &config)?;
-
-        tracing::info!("[Qwen3.5] Building model...");
-        let model =
-            Self::from_weights_impl(&weights, &config, backbone.is_some(), hadamard.as_ref())?;
+        let model = with_moe_weights(weights, &config, |weights| {
+            tracing::info!("[Qwen3.5] Building model...");
+            Self::from_weights_impl(weights, &config, backbone.is_some(), hadamard.as_ref())
+        })?;
 
         tracing::info!("[Qwen3.5] Model loaded successfully");
         Ok((model, config))
@@ -4359,13 +4359,17 @@ impl Qwen35StageModel {
         config.validate_supported().map_err(|e| e.to_string())?;
 
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
-        weights = sanitize_moe_weights(weights, &config)?;
-        let mut effective_filter = filter.clone();
-        if config.tie_word_embeddings && filter.has_lm_head {
-            effective_filter.has_embedding = true;
-        }
-        filter_weight_map(&mut weights, &effective_filter);
-        Self::from_filtered_weights(&weights, &config, filter, stage_index)
+        // The sanitizer reads the conv1d layout off the whole map, so the stage
+        // filter runs after it; the experts it would stack go first.
+        drop_experts_outside_stage(&mut weights, filter);
+        with_moe_weights(weights, &config, |weights| {
+            let mut effective_filter = filter.clone();
+            if config.tie_word_embeddings && filter.has_lm_head {
+                effective_filter.has_embedding = true;
+            }
+            filter_weight_map(weights, &effective_filter);
+            Self::from_filtered_weights(weights, &config, filter, stage_index)
+        })
     }
 
     pub(crate) fn from_filtered_weights(
@@ -4636,11 +4640,22 @@ pub(crate) fn is_shifted_norm(key: &str) -> bool {
 
 ///
 /// Returns `Err` when the per-expert MoE planes disagree in shape or dtype
-/// ([`crate::models::switch_layers::drain_numbered_expert_planes`]).
+/// ([`crate::models::switch_layers::drain_numbered_expert_planes_tracked`]).
 pub fn sanitize_weights(
     mut weights: WeightMap,
     config: &Qwen35Config,
 ) -> Result<WeightMap, String> {
+    super::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+        prepare_checkpoint(weights, config, materialized)
+    })?;
+    Ok(weights)
+}
+
+fn prepare_checkpoint(
+    weights: &mut WeightMap,
+    config: &Qwen35Config,
+    materialized: &mut bool,
+) -> Result<(), String> {
     // 1. Detect sanitization needs.
     //
     // The conv1d weight layout is the only reliable raw-vs-converted signal: a raw
@@ -4712,11 +4727,13 @@ pub fn sanitize_weights(
         // qwen3.5-MoE checkpoint failing with "Missing weight: ...gate_proj").
         let experts = format!("model.layers.{l}.mlp.experts");
         for (src_proj, dst_proj) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-            crate::models::switch_layers::drain_numbered_expert_planes(
-                &mut weights,
+            crate::models::switch_layers::drain_expert_bank(
+                weights,
                 &experts,
                 src_proj,
                 &format!("{base}.{dst_proj}"),
+                materialized,
+                Some(config.num_experts),
             )?;
         }
 
@@ -4729,11 +4746,13 @@ pub fn sanitize_weights(
             if weights.contains_key(format!("{}.{}.weight", base, proj).as_str()) {
                 continue;
             }
-            crate::models::switch_layers::drain_numbered_expert_planes(
-                &mut weights,
+            crate::models::switch_layers::drain_expert_bank(
+                weights,
                 &experts,
                 proj,
                 &format!("{base}.{proj}"),
+                materialized,
+                Some(config.num_experts),
             )?;
         }
     }
@@ -4799,7 +4818,7 @@ pub fn sanitize_weights(
         }
     }
 
-    Ok(weights)
+    Ok(())
 }
 
 /// Sanitize weights for MoE wrapper variant (qwen3_5_moe)
@@ -4808,6 +4827,33 @@ pub fn sanitize_moe_weights(
     weights: WeightMap,
     config: &Qwen35Config,
 ) -> Result<WeightMap, String> {
+    sanitize_weights(unwrap_moe_weights(weights), config)
+}
+
+/// Keep the cache scope open until construction drops any partial model.
+pub(crate) fn with_moe_weights<T>(
+    weights: WeightMap,
+    config: &Qwen35Config,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
+    super::switch_layers::with_owned_stack_cache(
+        |m| with_text_weights_tracked(unwrap_moe_weights(weights), config, m, build),
+        std::convert::identity,
+    )
+}
+
+/// VLM loaders have already split and canonicalized the text namespace.
+pub(crate) fn with_text_weights_tracked<T>(
+    mut weights: WeightMap,
+    config: &Qwen35Config,
+    materialized: &mut bool,
+    build: impl FnOnce(&mut WeightMap) -> Result<T, String>,
+) -> Result<T, String> {
+    prepare_checkpoint(&mut weights, config, materialized)?;
+    build(&mut weights)
+}
+
+fn unwrap_moe_weights(weights: WeightMap) -> WeightMap {
     let mut sanitized = WeightMap::new();
 
     for (key, value) in weights {
@@ -4854,8 +4900,7 @@ pub fn sanitize_moe_weights(
         }
     }
 
-    // Apply standard sanitization
-    sanitize_weights(sanitized, config)
+    sanitized
 }
 
 // LanguageModel trait implementation.

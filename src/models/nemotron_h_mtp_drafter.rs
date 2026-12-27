@@ -161,9 +161,15 @@ impl NemotronHMtpDraftModel {
         weights: WeightMap,
         config: NemotronHMtpConfig,
     ) -> Result<Self, DrafterError> {
-        let weights = Self::sanitize_weights(weights, &config)
-            .map_err(|reason| DrafterError::WeightLoad { reason })?;
-        Self::from_weights(weights, config)
+        // Keep the trim pending until a rejected head drops its stacked weights.
+        crate::models::switch_layers::with_model_stack_cache(
+            || {
+                let weights = Self::sanitize_weights(weights, &config)
+                    .map_err(|reason| DrafterError::WeightLoad { reason })?;
+                Self::from_weights(weights, config)
+            },
+            |reason| DrafterError::WeightLoad { reason },
+        )
     }
 
     /// Upstream `NemotronHMTPDraftModel.sanitize` over the splitter's

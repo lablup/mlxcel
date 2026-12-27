@@ -223,9 +223,10 @@ pub(crate) fn load_deepseekocr_vlm(model_path: &Path) -> Result<LoadedModel> {
 
     // The text backbone consumes the `model.*` / `lm_head` keys (layout A ships
     // them under `language_model.`); the vision keys are already loaded by ref.
-    let text_weights = strip_language_model_prefix(weights);
-    let text_model = models::deepseek::DeepSeekModel::from_weights(&text_weights, &args)
-        .map_err(|e| anyhow::anyhow!("Failed to load DeepSeek-OCR text model: {}", e))?;
+    let mut text_weights = strip_language_model_prefix(weights);
+    let text_model =
+        models::deepseek::DeepSeekModel::build_from_checkpoint(&mut text_weights, &args)
+            .map_err(|e| anyhow::anyhow!("Failed to load DeepSeek-OCR text model: {}", e))?;
 
     let vlm = vision::deepseekocr::DeepSeekOcrVlModel {
         text_model,
@@ -347,8 +348,9 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     if dash.is_some() {
         text_weights.retain(|key, _| !key.contains(".self_attn.indexer."));
     }
-    let text_model = models::deepseek::DeepSeekModel::from_weights(&text_weights, &args)
-        .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR text model: {}", e))?;
+    let text_model =
+        models::deepseek::DeepSeekModel::build_from_checkpoint(&mut text_weights, &args)
+            .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR text model: {}", e))?;
 
     let inner = vision::deepseekocr::DeepSeekOcrVlModel {
         text_model,
@@ -461,9 +463,10 @@ pub(crate) fn load_deepseekocr_2_vlm(model_path: &Path) -> Result<LoadedModel> {
         "Missing view_separator",
     )?;
 
-    let text_weights = strip_language_model_prefix(weights);
-    let text_model = models::deepseek::DeepSeekModel::from_weights(&text_weights, &args)
-        .map_err(|e| anyhow::anyhow!("Failed to load DeepSeek-OCR 2 text model: {}", e))?;
+    let mut text_weights = strip_language_model_prefix(weights);
+    let text_model =
+        models::deepseek::DeepSeekModel::build_from_checkpoint(&mut text_weights, &args)
+            .map_err(|e| anyhow::anyhow!("Failed to load DeepSeek-OCR 2 text model: {}", e))?;
 
     let vlm = vision::deepseekocr_2::DeepSeekOcr2VlModel {
         text_model,
