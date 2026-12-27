@@ -43,7 +43,7 @@ GPT-OSS는 라우팅 전문가 가중치를 MXFP4로 저장하지만 weight-only
 
 ### 활성값을 fuse하지 않고 모델 의미 보존
 
-GPT-OSS는 모든 projection에 checkpoint expert bias가 있고 clamp를 포함한 SwiGLU를 사용한다. Grouped primitive는 projection 하나만 구현한다. 기존 모델 graph가 up과 gate projection을 따로 계산하고 각각 bias를 적용한 뒤 원래 clamp 이후 `linear * gate * sigmoid(alpha * gate)`를 평가하며, 이어서 down projection과 routing reduction을 실행한다. 따라서 epilogue가 checkpoint 연산을 조용히 변경하는 문제를 피한다.
+GPT-OSS는 모든 projection에 checkpoint expert bias가 있고 clamp를 포함한 SwiGLU를 사용한다. Grouped primitive는 projection 하나만 구현한다. 기존 모델 graph가 up과 gate projection을 따로 계산하고 각각 bias를 적용한 뒤 원래 clamp 이후 `(linear + 1) * gate * sigmoid(alpha * gate)`를 평가하며, 이어서 down projection과 routing reduction을 실행한다. 따라서 epilogue가 checkpoint 연산을 조용히 변경하는 문제를 피한다.
 
 ### Group에 맞는 residue shape를 허용하고 launch 전에 fallback
 
@@ -63,6 +63,7 @@ Grouped 구성은 dense 커널의 128 x 128 제한을 그대로 물려받지 않
 - 실행 trace는 fallback 없이 `format=mxfp4`, `op=routed_moe`, `effective_mode=w4a4`, `device=sm_121`, `kernel=mxfp4_cutlass_grouped_gemm`을 보고했다.
 - 정책 테스트는 `auto`와 강제 W4A16이 W4A16을 유지하고 강제 W4A4만 네이티브 routed capability를 선택함을 증명했다.
 - 잘못된 너비 테스트는 8로 나누어지지 않는 출력 너비를 네이티브 launch 전에 거부했다.
+- Route hardening 테스트는 먼저 유효하게 정렬된 ID가 0이 아닌 결과를 만드는지 확인한 뒤, 범위를 벗어난 vector와 내림차순 vector가 모두 bit-identical zero buffer를 반환함을 증명했다. 검증과 fail-closed 초기화는 device에 남아 host synchronization을 추가하지 않는다.
 - Bias 테스트는 독립적으로 다른 전문가 plane과 반복되는 비자명 ID permutation을 사용한다. SwiGLU 테스트는 음수, 내부, 상한 clamp 입력을 포함하며 BF16/F16 dtype 보존과 선언된 alpha 수식을 확인한다. 이 모델 package 테스트는 커밋했지만 의도적으로 좁은 core-only 로컬 빌드에서는 실행하지 않았다.
 - `cargo fmt --all -- --check`, `make verify-kernel-dtype-keys`, `git diff --check`, `python3 scripts/ci/check_cross_repo_refs.py`가 통과했다.
 
@@ -80,6 +81,7 @@ Synthetic fixture만으로 end-to-end 성능을 주장하지 않는다. 새 연�
 - 두 grouped stage와 최종 routed reduction을 증명하는 실제 GPT-OSS 20B trace를 로컬에서 실행하지 않았다. Epic 인수 검증 배치는 W4A16 대비 W4A4 teacher-forced logit, 실제 실행 경로, 변경을 되돌린 negative control을 기록해야 한다.
 - Grouped table은 빈 group을 포함하여 전문가마다 entry 하나를 예약한다. Oracle은 SM121 CUTLASS가 빈 전문가 shape를 허용함을 증명하지만 다른 target family는 하드웨어 검증이 필요하다.
 - Weight-scale tiling은 첫 평가에서 전체 scale plane을 한 번 변환하고 캐시한다. Packed weight와 라우팅 metadata는 host나 선택된 expert bank로 복사하지 않는다.
+- Public primitive dimension은 64-bit padding 연산으로 검사한다. Tiled scale plane, activation buffer, CUTLASS workspace가 지원하는 int32 경계를 넘으면 narrowing allocation 전에 거부한다.
 - PR은 의도적으로 draft와 explicit-only 상태를 유지한다. W4A4를 자동 기본값으로 만들지 않는다.
 
 관련 작업: 이슈 #4543, epic #4534, dense MXFP4 PR #4570, routed NVFP4 이슈 #4542, 전체 체크포인트 인수 검증 이슈 #4548.

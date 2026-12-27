@@ -1616,7 +1616,7 @@ mod tests {
                 .map(|(linear, gate)| {
                     let linear = linear.clamp(-6.0, 6.0);
                     let gate = gate.min(6.0);
-                    linear * gate * (1.0 / (1.0 + (-alpha * gate).exp()))
+                    (linear + 1.0) * gate * (1.0 / (1.0 + (-alpha * gate).exp()))
                 })
                 .collect();
             for (index, (actual, reference)) in got.iter().zip(expected).enumerate() {

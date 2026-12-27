@@ -50,6 +50,8 @@ struct ShapeInfo {
   int experts;
   int output;
   int reduction;
+  int output_padded;
+  int groups4;
   int64_t padded_rows;
 };
 
@@ -96,14 +98,26 @@ ShapeInfo check_inputs(
   if (pairs * output > INT32_MAX) {
     reject("output element count overflows int32");
   }
+  const int64_t output_padded = ((output + int64_t{127}) / 128) * 128;
+  const int64_t groups = reduction / 32;
+  const int64_t groups4 = ((groups + 3) / 4) * 4;
+  if (output_padded > INT32_MAX || groups4 > INT32_MAX) {
+    reject("padded CUTLASS dimensions overflow int32");
+  }
+  if (experts > INT32_MAX / output_padded ||
+      experts * output_padded > INT32_MAX / groups4) {
+    reject("tiled expert scale plane exceeds int32 elements");
+  }
   const int64_t padded = mlxcel_mxfp4_grouped_padded_rows(pairs, experts);
   if (padded < pairs || padded > INT32_MAX ||
-      padded * (reduction / 2) > INT32_MAX) {
+      padded > INT32_MAX / (reduction / 2) ||
+      padded > INT32_MAX / groups4) {
     reject("padded activation layout overflows int32");
   }
   return {
       static_cast<int>(pairs), static_cast<int>(experts),
-      static_cast<int>(output), static_cast<int>(reduction), padded};
+      static_cast<int>(output), static_cast<int>(reduction),
+      static_cast<int>(output_padded), static_cast<int>(groups4), padded};
 }
 
 array cached_tiled_scales(
@@ -184,9 +198,8 @@ class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {
 
     array packed = allocate(
         {static_cast<int>(shape.padded_rows), shape.reduction / 8}, uint32);
-    const int groups4 = ((shape.reduction / 32 + 3) / 4) * 4;
     array activation_scales = allocate(
-        {static_cast<int>(shape.padded_rows), groups4}, uint8);
+        {static_cast<int>(shape.padded_rows), shape.groups4}, uint8);
     if (!mlxcel_mxfp4_grouped_quantize(
             x, ids, padded_offsets, compact_offsets, packed,
             activation_scales, shape.pairs, shape.padded_rows,
@@ -197,6 +210,9 @@ class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {
     array weight_scales = cached_tiled_scales(scales, encoder, stream);
     const int64_t workspace_bytes = mlxcel_mxfp4_grouped_workspace_bytes(
         shape.experts, encoder.device().cuda_device());
+    if (workspace_bytes < 0 || workspace_bytes > INT32_MAX) {
+      throw std::runtime_error(std::string(kOp) + "CUTLASS workspace exceeds int32 bytes");
+    }
     array workspace = allocate(
         {static_cast<int>(std::max<int64_t>(workspace_bytes, 1))}, uint8);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
@@ -243,8 +259,9 @@ MLX_API bool mlxcel_grouped_mxfp4_qmm_available() {
 
 // Inputs are sorted pair rows x [P, K], sorted expert ids [P], packed MXFP4
 // weights [E, N, K/8] and E8M0 scales [E, N, K/32]. Output [P, N] preserves
-// sorted order. The caller adds per-expert linear biases and retains any
-// activation between grouped stages.
+// sorted order. A malformed or descending id vector fails closed to zeros on
+// the device without a host synchronization. The caller adds per-expert linear
+// biases and retains any activation between grouped stages.
 MLX_API array mlxcel_grouped_mxfp4_qmm(
     const array& x,
     const array& sorted_ids,

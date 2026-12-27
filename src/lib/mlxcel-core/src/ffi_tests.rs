@@ -5649,6 +5649,47 @@ fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
     );
 }
 
+/// The public primitive must not expose uninitialized cudaMallocAsync memory
+/// when an internal caller violates its sorted-id contract. Validation remains
+/// entirely device-side: malformed routes zero every group, setup clears the
+/// compact output, and CUTLASS therefore cannot read a missing packed row.
+#[test]
+fn grouped_mxfp4_invalid_or_descending_routes_fail_closed_to_zero() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_invalid_or_descending_routes_fail_closed_to_zero: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    let (experts, n, k) = (2, 160, 288);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let scale = quantized_weights_scales(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let scales = stack_owned(&[copy(&scale), scale], 0);
+    assert_eq!(array_shape(&packed), vec![experts, n, k / 8]);
+
+    let x = astype(&ones(&[2, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let valid = grouped_mxfp4_qmm(&x, &from_slice_u32(&[0, 1], &[2]), &packed, &scales)
+        .expect("valid sorted ids must construct");
+    eval(&valid);
+    assert!(
+        item_f32(&sum_all(&abs(&astype(&valid, dtype::FLOAT32)))) > 0.0,
+        "positive control must produce a nonzero projection"
+    );
+
+    let expected = zeros(&[2, n], dtype::BFLOAT16);
+    for ids in [[0u32, 2], [1, 0]] {
+        let got = grouped_mxfp4_qmm(&x, &from_slice_u32(&ids, &[2]), &packed, &scales)
+            .expect("device validation must remain a lazy, synchronization-free op");
+        assert!(
+            bit_identical(&got, &expected),
+            "malformed route {ids:?} must fail closed to a zero result"
+        );
+    }
+}
+
 /// Dynamic NVFP4 activation packing and the block-scaled dense GEMM cover
 /// decode, verification, the first prefill row beyond the small-row path and a
 /// full prefill tile. The outlier channel makes a wrong tensor-scale factor

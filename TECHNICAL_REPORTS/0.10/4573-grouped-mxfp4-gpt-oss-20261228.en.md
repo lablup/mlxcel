@@ -43,7 +43,7 @@ The sorted ID vector is consumed directly by CUDA kernels. The first kernel cons
 
 ### Preserve the model activation instead of fusing it
 
-GPT-OSS uses a clamped SwiGLU with a checkpoint-defined expert bias on every projection. The grouped primitive implements one projection only. The existing model graph still computes the up and gate projections separately, applies each bias, evaluates `linear * gate * sigmoid(alpha * gate)` after the original clamps, then performs the down projection and routing reduction. This avoids an epilogue that would silently change the checkpoint's arithmetic.
+GPT-OSS uses a clamped SwiGLU with a checkpoint-defined expert bias on every projection. The grouped primitive implements one projection only. The existing model graph still computes the up and gate projections separately, applies each bias, evaluates `(linear + 1) * gate * sigmoid(alpha * gate)` after the original clamps, then performs the down projection and routing reduction. This avoids an epilogue that would silently change the checkpoint's arithmetic.
 
 ### Admit group-valid residue shapes and fall back before launch
 
@@ -63,6 +63,7 @@ All GPU commands ran under `gpu-lock` on NVIDIA GB10, compute capability 12.1.
 - The execution trace reported `format=mxfp4`, `op=routed_moe`, `effective_mode=w4a4`, `device=sm_121`, and `kernel=mxfp4_cutlass_grouped_gemm` with no fallback reason.
 - The policy test proved `auto` and forced W4A16 retain W4A16 while only forced W4A4 selects the native routed capability.
 - The invalid-width test rejected an output width not divisible by 8 before native launch.
+- The route-hardening test first produced a nonzero result for valid sorted IDs, then proved an out-of-range vector and a descending vector both return bit-identical zero buffers. Validation and fail-closed initialization remain device-side and add no host synchronization.
 - Bias tests use independently perturbed expert planes and a repeated, nontrivial ID permutation. SwiGLU tests include negative, interior, and upper-clamp inputs and check both BF16/F16 dtype preservation and the declared alpha-scaled formula. These model-package tests were committed but were not executed in the intentionally narrow core-only local build.
 - `cargo fmt --all -- --check`, `make verify-kernel-dtype-keys`, `git diff --check`, and `python3 scripts/ci/check_cross_repo_refs.py` passed.
 
@@ -80,6 +81,7 @@ No end-to-end performance claim is made from the synthetic fixture. The added op
 - A real GPT-OSS 20B trace proving both grouped stages and the final routed reduction was not run locally. The epic acceptance batch must record W4A16 versus W4A4 teacher-forced logits, the actual execution path, and a reverting negative control.
 - The grouped table reserves one entry per expert, including empty groups. The oracle proves CUTLASS accepts empty expert shapes on SM121; other target families still require hardware validation.
 - Weight-scale tiling is a cached full scale-plane conversion during first evaluation. Packed weights and route metadata are not copied to the host or into a selected-expert bank.
+- Public primitive dimensions are checked with 64-bit padding arithmetic; tiled scale planes, activation buffers, and CUTLASS workspace are rejected before any narrowing allocation when they exceed the supported int32 boundary.
 - The PR intentionally remains draft and explicit-only. It does not make W4A4 an automatic default.
 
 Related work: issue #4543, epic #4534, dense MXFP4 PR #4570, routed NVFP4 issue #4542, and full-checkpoint acceptance issue #4548.

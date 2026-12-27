@@ -55,10 +55,15 @@ __global__ void sorted_layout(
     int32_t* padded_offsets,
     int32_t* compact_offsets) {
   auto block = cg::this_thread_block();
-  extern __shared__ int32_t ends[];
+  extern __shared__ int32_t shared[];
+  int32_t* ends = shared;
+  int32_t* valid = shared + experts;
   const int lane = block.thread_rank();
   if (lane < experts) {
     ends[lane] = 0;
+  }
+  if (lane == 0) {
+    *valid = 1;
   }
   block.sync();
 
@@ -68,6 +73,7 @@ __global__ void sorted_layout(
     int current = static_cast<int>(ids[p]);
     int next = p + 1 < pairs ? static_cast<int>(ids[p + 1]) : experts;
     if (current < 0 || current >= experts || next < current) {
+      atomicExch(valid, 0);
       continue;
     }
     next = min(next, experts);
@@ -78,6 +84,14 @@ __global__ void sorted_layout(
   block.sync();
 
   if (lane == 0) {
+    if (!*valid) {
+      for (int e = 0; e < experts; ++e) {
+        rows[e] = 0;
+        compact_offsets[e] = 0;
+        padded_offsets[e] = 0;
+      }
+      return;
+    }
     int32_t compact = 0;
     int32_t padded = 0;
     for (int e = 0; e < experts; ++e) {
@@ -306,6 +320,7 @@ struct GroupInputs {
   int output_padded;
   int groups4;
   int output_itemsize;
+  int64_t output_bytes;
   uint4* gemm_workspace;
   int64_t gemm_workspace_words;
 };
@@ -356,6 +371,15 @@ __global__ void setup_groups(GroupTable<G> table, GroupInputs in) {
        word < in.gemm_workspace_words;
        word += int64_t(gridDim.x) * blockDim.x) {
     in.gemm_workspace[word] = make_uint4(0, 0, 0, 0);
+  }
+  // Invalid or descending route vectors fail closed to an all-zero result.
+  // The layout kernel writes zero rows for every group, so CUTLASS cannot
+  // dereference a missing activation slot; clearing output here also prevents
+  // unwritten rows from exposing stale cudaMallocAsync contents.
+  for (int64_t byte = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       byte < in.output_bytes;
+       byte += int64_t(gridDim.x) * blockDim.x) {
+    static_cast<uint8_t*>(in.out)[byte] = 0;
   }
   const int expert = blockIdx.x * blockDim.x + threadIdx.x;
   if (expert >= in.experts) {
@@ -441,7 +465,10 @@ bool launch_grouped(
   in.gemm_workspace_words = (kernel_workspace + 15) / 16;
   const int setup_blocks = int(std::max<int64_t>(
       (in.experts + kThreads - 1) / kThreads,
-      std::min<int64_t>((in.gemm_workspace_words + kThreads - 1) / kThreads, 1024)));
+      std::min<int64_t>(
+          (std::max(in.gemm_workspace_words, in.output_bytes) + kThreads - 1) /
+              kThreads,
+          1024)));
   // CommandEncoder consumes the declared buffers when each node is added.
   // Both declarations are required: the GEMM reads the device table written
   // by setup_groups, so workspace is the graph edge that orders the nodes.
@@ -505,14 +532,14 @@ void mlxcel_mxfp4_grouped_layout(
   if (sorted_ids.dtype() == uint32) {
     encoder.add_kernel_node_ex(
         cu::mxfp4_grouped::sorted_layout<uint32_t>,
-        dim3(1), block, {}, experts * sizeof(int32_t),
+        dim3(1), block, {}, (experts + 1) * sizeof(int32_t),
         gpu_ptr<uint32_t>(sorted_ids), pairs, experts,
         gpu_ptr<int32_t>(rows), gpu_ptr<int32_t>(padded_row_offsets),
         gpu_ptr<int32_t>(compact_output_offsets));
   } else {
     encoder.add_kernel_node_ex(
         cu::mxfp4_grouped::sorted_layout<int32_t>,
-        dim3(1), block, {}, experts * sizeof(int32_t),
+        dim3(1), block, {}, (experts + 1) * sizeof(int32_t),
         gpu_ptr<int32_t>(sorted_ids), pairs, experts,
         gpu_ptr<int32_t>(rows), gpu_ptr<int32_t>(padded_row_offsets),
         gpu_ptr<int32_t>(compact_output_offsets));
@@ -666,7 +693,8 @@ bool mlxcel_mxfp4_grouped_gemm(
       gpu_ptr<int32_t>(compact_output_offsets), gpu_ptr<void>(out), experts,
       output_features, reduction_features,
       ((output_features + 127) / 128) * 128,
-      ((groups + 3) / 4) * 4, static_cast<int>(out.itemsize()), nullptr, 0};
+      ((groups + 3) / 4) * 4, static_cast<int>(out.itemsize()),
+      int64_t(out.size()) * out.itemsize(), nullptr, 0};
   const int major = encoder.device().compute_capability_major();
   const int minor = encoder.device().compute_capability_minor();
 #if (defined(MLXCEL_FP4_MX_DENSE_SM120_TARGET) || defined(MLXCEL_FP4_MX_DENSE_SM121_TARGET)) && \
