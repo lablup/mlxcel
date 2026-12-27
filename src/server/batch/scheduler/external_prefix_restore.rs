@@ -305,6 +305,12 @@ impl BatchScheduler {
                 Some(FallbackReason::LocalBoundaryMoved)
             } else if target <= parked.local_len {
                 Some(FallbackReason::Miss)
+            } else if parked.seq.cancelled.load(Ordering::Relaxed) {
+                // The client may have gone away, or the deadline passed, while
+                // the finished read waited for this poll.
+                Some(FallbackReason::Cancelled)
+            } else if Instant::now() >= parked.deadline {
+                Some(FallbackReason::Timeout)
             } else {
                 None
             }
