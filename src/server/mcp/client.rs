@@ -167,6 +167,7 @@ impl StdioMcpClient {
             }
         }
         command.envs(&spec.env);
+        crate::server::stop_signals::unblock_in_child(command.as_std_mut());
         // The error reaches API callers in the `mcp_list_tools` item, so it
         // carries the OS reason only; the command stays in the server log.
         let mut child = command.spawn().map_err(|err| {

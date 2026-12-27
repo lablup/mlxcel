@@ -2454,6 +2454,14 @@ struct ServerArgs {
     surgery: Option<PathBuf>,
 }
 
+/// Runs before any library constructor, so the threads OpenBLAS starts in one
+/// block the stop signals too (#4551). `settle` in `main` undoes it for
+/// commands that do not serve.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static BLOCK_STOP_SIGNALS: extern "C" fn() = mlxcel::server::stop_signals::block_before_main;
+
 fn main() -> anyhow::Result<()> {
     // reqwest is built without a bundled rustls provider; install ring before
     // any client exists (the client builders also do this, so it is belt only).
@@ -2510,6 +2518,9 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+
+    // Before anything below can start a thread, which would inherit the mask.
+    mlxcel::server::stop_signals::settle(cli.command.is_none());
 
     // Default the CUDA kernel JIT cache to a persistent, MLX-pin-scoped dir so
     // the first-run kernel compilation is paid once per machine, not every boot.

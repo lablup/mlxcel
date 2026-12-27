@@ -120,6 +120,7 @@ pub mod speculative_dispatch;
 mod startup;
 pub mod startup_notice;
 mod state;
+pub mod stop_signals;
 mod store_budget;
 pub(crate) mod stream_session;
 mod streaming;

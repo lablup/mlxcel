@@ -37,7 +37,7 @@ use std::process::Command;
 /// `Command::status` do. Other platforms get a plain `Command`.
 pub(crate) fn tool_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(not(target_os = "linux"))]
-    let command = Command::new(program);
+    let mut command = Command::new(program);
     #[cfg(target_os = "linux")]
     let mut command = {
         let program = program.as_ref();
@@ -58,7 +58,34 @@ pub(crate) fn tool_command(program: impl AsRef<OsStr>) -> Command {
             command.pre_exec(linux::isolate_child(std::process::id()));
         }
     }
+    unblock_stop_signals(&mut command);
     command
+}
+
+/// Let the child receive SIGTERM and SIGINT. The server blocks both in its own
+/// threads (#4551), and a child would inherit that.
+pub(crate) fn unblock_stop_signals(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the hook runs between fork and exec, only calls
+        // async-signal-safe functions on an initialized set, and its error
+        // value does not allocate.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                match libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) {
+                    0 => Ok(()),
+                    code => Err(std::io::Error::from_raw_os_error(code)),
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 #[cfg(target_os = "linux")]
