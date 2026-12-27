@@ -114,13 +114,27 @@ class BuildPlanTests(unittest.TestCase):
         self.assertIn("licenses/rocblas/LICENSE.md", got)
         self.assertNotIn("licenses/rocblas/README.md", got)
 
-    def test_rccl_is_opt_in_and_arch_filtered(self):
+    def add_rccl(self):
         for pattern in pkg.RCCL_LIBRARIES:
             shared_object(self.sdk / "lib", pattern)
         for component in ("rccl", "amd-smi-lib"):
             touch(self.sdk / "share/doc" / component / "LICENSE.txt")
         for arch in ("gfx1151", "gfx1201"):
             touch(self.sdk / ".kpack" / f"rccl_lib_{arch}.kpack")
+
+    def test_iree_requires_unversioned_hip_library(self):
+        self.add_rccl()
+        hip = self.sdk / "lib/libamdhip64.so"
+        hip.unlink()
+        default = pkg.build_plan(self.sdk, ["gfx1151"], []).dests()
+        self.assertIn("lib/libamdhip64.so.1", default)
+        self.assertNotIn("lib/libamdhip64.so", default)
+        with self.assertRaises(pkg.PackagingError) as caught:
+            pkg.build_plan(self.sdk, ["gfx1151"], [], with_rccl=True)
+        self.assertIn(str(hip), str(caught.exception))
+
+    def test_rccl_is_opt_in_and_arch_filtered(self):
+        self.add_rccl()
         self.assertNotIn("lib/librccl.so", pkg.build_plan(self.sdk, ["gfx1151"], []).dests())
 
         dest = self.tmp / "stage"
