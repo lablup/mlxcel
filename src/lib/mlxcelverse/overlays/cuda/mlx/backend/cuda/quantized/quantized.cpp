@@ -73,9 +73,10 @@ namespace mlx::core {
 MLX_API uint64_t mlxcel_fp4_compiled_target_mask() {
   uint64_t mask = mlxcel_nvfp4_dense_compiled_target_mask() |
       mlxcel_mxfp4_dense_compiled_target_mask();
-  if (mlxcel_moe_sm12x_compiled()) {
+  if (mlxcel_moe_sm1xx_compiled()) {
     mask |= cu::fp4_compiled_target_mask() &
-        (cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
+        (cu::kFp4NvGroupedSm100a | cu::kFp4NvGroupedSm103a |
+         cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
   }
   return mask;
 }

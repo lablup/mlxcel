@@ -21,8 +21,8 @@ use super::fp4_capability::{
     NV_DENSE_SM100A, NV_DENSE_SM100F, NV_DENSE_SM103A, NV_DENSE_SM110_CUBLAS,
     NV_DENSE_SM120_CUBLAS, NV_DENSE_SM121_CUBLAS, NV_DENSE_SYMBOL, NV_GATED_SM100A,
     NV_GATED_SM100F, NV_GATED_SM103A, NV_GATED_SM110_CUBLAS, NV_GATED_SM120_CUBLAS,
-    NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL, NV_GROUPED_SM120, NV_GROUPED_SM121, NV_GROUPED_SYMBOL,
-    current_summary, current_variant_available, resolve,
+    NV_GATED_SM121_CUBLAS, NV_GATED_SYMBOL, NV_GROUPED_SM100A, NV_GROUPED_SM103A, NV_GROUPED_SM120,
+    NV_GROUPED_SM121, NV_GROUPED_SYMBOL, current_summary, current_variant_available, resolve,
 };
 
 const ALL_TARGETS: u64 = NV_DENSE_SM100A
@@ -39,6 +39,8 @@ const ALL_TARGETS: u64 = NV_DENSE_SM100A
     | NV_GATED_SM121_CUBLAS
     | NV_GROUPED_SM120
     | NV_GROUPED_SM121
+    | NV_GROUPED_SM100A
+    | NV_GROUPED_SM103A
     | MX_DENSE_SM100
     | MX_DENSE_SM103
     | MX_DENSE_SM110
@@ -134,10 +136,14 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
             .variant,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass
     );
-    assert_eq!(
-        resolve(grouped(), build(), device(0, (10, 0))),
-        Err(Fp4UnavailableReason::UnsupportedDevice)
-    );
+    for cc in [(10, 0), (10, 3)] {
+        assert_eq!(
+            resolve(grouped(), build(), device(0, cc))
+                .expect("grouped Blackwell datacenter target")
+                .variant,
+            Fp4KernelVariant::NvGroupedMoeBlackwell
+        );
+    }
     for (cc, expected_dense) in [
         ((11, 0), Fp4KernelVariant::NvDenseBlackwellCublasLt),
         ((12, 0), Fp4KernelVariant::NvDenseBlackwellCublasLt),
@@ -160,7 +166,7 @@ fn exact_registered_targets_choose_only_their_kernel_family() {
             resolve(grouped(), build(), device(0, cc))
                 .expect("grouped Blackwell target")
                 .variant,
-            Fp4KernelVariant::NvGroupedMoeSm12x
+            Fp4KernelVariant::NvGroupedMoeBlackwell
         );
     }
 
@@ -287,6 +293,37 @@ fn sm100a_is_exact_but_sm100f_and_sm103a_cover_b300() {
 }
 
 #[test]
+fn grouped_sm100a_and_sm103a_are_separate_exact_images() {
+    let sm100a_only = Fp4BuildCapabilities {
+        compiled_targets: NV_GROUPED_SM100A,
+        kernel_symbols: NV_GROUPED_SYMBOL,
+    };
+    assert!(resolve(grouped(), sm100a_only, device(0, (10, 0))).is_ok());
+    assert_eq!(
+        resolve(grouped(), sm100a_only, device(0, (10, 3))),
+        Err(Fp4UnavailableReason::KernelNotCompiled)
+    );
+
+    let sm103a_only = Fp4BuildCapabilities {
+        compiled_targets: NV_GROUPED_SM103A,
+        kernel_symbols: NV_GROUPED_SYMBOL,
+    };
+    assert!(resolve(grouped(), sm103a_only, device(0, (10, 3))).is_ok());
+    assert_eq!(
+        resolve(grouped(), sm103a_only, device(0, (10, 0))),
+        Err(Fp4UnavailableReason::KernelNotCompiled)
+    );
+
+    for cc in [(10, 1), (10, 2), (10, 4), (11, 0)] {
+        assert_eq!(
+            resolve(grouped(), build(), device(0, cc)),
+            Err(Fp4UnavailableReason::UnsupportedDevice),
+            "{cc:?} must not inherit an exact grouped image"
+        );
+    }
+}
+
+#[test]
 fn non_cuda_missing_images_and_missing_symbols_have_distinct_reasons() {
     assert_eq!(
         resolve(dense(), build(), None),
@@ -334,11 +371,8 @@ fn mixed_devices_are_resolved_by_index_and_exact_target() {
     let sm121 = device(1, (12, 1));
     assert!(resolve(dense(), build(), sm100).is_ok());
     assert!(resolve(dense(), build(), sm121).is_ok());
+    assert!(resolve(grouped(), build(), sm100).is_ok());
     assert!(resolve(grouped(), build(), sm121).is_ok());
-    assert_eq!(
-        resolve(grouped(), build(), sm100),
-        Err(Fp4UnavailableReason::UnsupportedDevice)
-    );
 }
 
 #[test]
@@ -428,7 +462,7 @@ fn runtime_probe_reports_the_real_build_without_launching() {
     assert!(summary.contains("compiled=0x"), "{summary}");
     assert!(summary.contains("symbols=0x"), "{summary}");
     assert_eq!(
-        current_variant_available(Fp4KernelVariant::NvGroupedMoeSm12x),
+        current_variant_available(Fp4KernelVariant::NvGroupedMoeBlackwell),
         crate::fused_moe_nvfp4_available(),
         "the shared registry and the grouped-kernel bridge disagree: {summary}"
     );
