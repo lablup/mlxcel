@@ -1262,6 +1262,42 @@ fn offline_mode_still_answers_from_the_mlxcel_store() {
 }
 
 #[test]
+fn offline_mode_rejects_malformed_index_in_store_and_cwd_until_repaired() {
+    let repo = "owner/malformed-index";
+    for legacy in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let models_root = tmp.path().join("store-root");
+        let cwd_models = tmp.path().join("cwd-models");
+        let snapshot = if legacy {
+            cwd_models.join("malformed-index")
+        } else {
+            models_root.join(repo)
+        };
+        make_complete_snapshot(&snapshot);
+        let index = snapshot.join("model.safetensors.index.json");
+        let resolve = || {
+            resolve_model_source_with_options(
+                Path::new(repo),
+                ModelSourceOptions {
+                    models_dir: Some(&models_root),
+                    cwd_models_dir: Some(&cwd_models),
+                    offline: true,
+                    ..ModelSourceOptions::default()
+                },
+            )
+        };
+
+        fs::write(&index, br#"{"weight_map":{"#).unwrap();
+        let err = with_empty_caches(tmp.path(), resolve).unwrap_err();
+        assert!(err.to_string().contains("offline mode is on"), "got: {err}");
+
+        // Repair only the index: the same cache location must now be a hit.
+        fs::write(&index, br#"{"weight_map":{"t":"model.safetensors"}}"#).unwrap();
+        assert_eq!(with_empty_caches(tmp.path(), resolve).unwrap(), snapshot);
+    }
+}
+
+#[test]
 fn draft_model_source_resolves_a_repo_id_and_ignores_the_target_revision() {
     // `--draft-model owner/name` must go through the same store lookup as `-m`,
     // and the target's `--revision` must not be applied to the drafter.
