@@ -17,14 +17,16 @@
 //! In a container the server runs as PID 1, where the kernel applies no
 //! default action to SIGTERM or SIGINT: without a handler both are ignored and
 //! `docker stop` or a pod deletion waits out the grace period before a
-//! SIGKILL. This module owns the process-wide handler and the connection drain
+//! SIGKILL. This module owns the process-wide latch and the connection drain
 //! the accept loop in [`crate::server::listen`] runs when it fires.
 //!
-//! The handler is installed once, early in startup ([`install`]), and latches
-//! the first signal in a [`CancellationToken`]. A signal that arrives while the
+//! In the server binaries a dedicated thread takes the signals
+//! ([`super::stop_signals`]); elsewhere [`install`] registers handlers. Either
+//! way [`install`] runs once, early in startup, and the first signal is latched
+//! in a [`CancellationToken`]. A signal that arrives while the
 //! model is still loading is therefore not lost: the listener sees the token
 //! already cancelled and returns before serving, and the process exits through
-//! the usual worker join. The same task keeps listening, and a second signal
+//! the usual worker join. The receiver keeps listening, and a second signal
 //! during the drain ends the process at once with exit code 1.
 
 use std::sync::OnceLock;
@@ -77,10 +79,11 @@ fn latch() -> &'static Latch {
     })
 }
 
-/// Install the SIGTERM / SIGINT handler and return the shutdown token.
+/// Latch SIGTERM and SIGINT from now on and return the shutdown token.
 ///
-/// Idempotent: the first call spawns the listener task on the current tokio
-/// runtime and later calls return the same token. Call it as early in startup
+/// Idempotent: without a running signal thread the first call spawns a
+/// listener task on the current tokio runtime, and later calls return the same
+/// token. Call it as early in startup
 /// as possible, so a signal during model load is latched instead of killing
 /// the process (or, as PID 1, being ignored).
 ///
@@ -89,24 +92,34 @@ pub(crate) fn install() -> CancellationToken {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     let latch = latch();
     INSTALLED.get_or_init(|| {
+        if super::stop_signals::latch_from_now_on() {
+            return;
+        }
         // The listener is created here, synchronously, so the handlers are
         // registered before `install` returns rather than whenever the spawned
         // task is first polled.
         let mut listener = SignalListener::new();
         tokio::spawn(async move {
-            let first = listener.recv().await;
-            let _ = latch.received.set(first);
-            tracing::info!("shutdown signal received: {}", first.name());
-            latch.token.cancel();
-            let second = listener.recv().await;
-            tracing::error!(
-                "second shutdown signal ({}); exiting without drain",
-                second.name()
-            );
-            exit_immediately(SECOND_SIGNAL_EXIT_CODE);
+            loop {
+                on_signal(listener.recv().await);
+            }
         });
     });
     latch.token.clone()
+}
+
+/// Latch the first signal; end the process at once on the second.
+pub(super) fn on_signal(signal: ShutdownSignal) {
+    let latch = latch();
+    if latch.received.set(signal).is_err() {
+        tracing::error!(
+            "second shutdown signal ({}); exiting without drain",
+            signal.name()
+        );
+        exit_immediately(SECOND_SIGNAL_EXIT_CODE);
+    }
+    tracing::info!("shutdown signal received: {}", signal.name());
+    latch.token.cancel();
 }
 
 /// A token cancelled by the first signal, for work outside the HTTP server.
