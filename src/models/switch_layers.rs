@@ -2053,7 +2053,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Flint, GraniteMoe, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -2074,7 +2074,7 @@ impl SwitchGLU {
     /// count. `leaves` are the projection names under `prefix`, in gate, up,
     /// down order; the error names the tensor and both shapes.
     ///
-    /// Used by: Mixtral
+    /// Used by: Mixtral, GraniteMoe
     pub(crate) fn check_shapes(
         &self,
         prefix: &str,
@@ -2111,7 +2111,7 @@ impl SwitchGLU {
 
     /// The number of experts in the gate projection's stack.
     ///
-    /// Used by: [`Self::check_shapes`], Mixtral
+    /// Used by: [`Self::check_shapes`], Mixtral, GraniteMoe
     pub(crate) fn num_experts(&self) -> i32 {
         self.gate_proj.logical_shape()[0]
     }

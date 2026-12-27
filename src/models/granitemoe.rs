@@ -152,17 +152,30 @@ pub(crate) struct GraniteMoeMoE {
 
 impl GraniteMoeMoE {
     fn from_weights(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result<Self, String> {
-        let router = args
-            .base
-            .load_linear(weights, &format!("{prefix}.router.layer"))?;
+        let router = args.base.load_linear_with_shape(
+            weights,
+            &format!("{prefix}.router.layer"),
+            args.base.hidden_size,
+            args.num_local_experts,
+        )?;
         let switch_prefix = format!("{prefix}.switch_mlp");
         let switch_mlp = SwitchGLU::from_projections(|leaf| {
             let key = format!("{switch_prefix}.{leaf}");
             let (group, bits) = args.base.quant_for(&key)?;
             SwitchLinear::from_weights(weights, &key, group, bits)
         })?;
-        switch_mlp.check_input_widths(
+        // check_shapes uses the gate's expert count to check the other stacks.
+        if usize::try_from(switch_mlp.num_experts()) != Ok(args.num_local_experts) {
+            return Err(format!(
+                "{switch_prefix}.gate_proj.weight: the checkpoint stacks {} experts, but \
+                 config.json declares num_local_experts {}",
+                switch_mlp.num_experts(),
+                args.num_local_experts
+            ));
+        }
+        switch_mlp.check_shapes(
             &switch_prefix,
+            ["gate_proj", "up_proj", "down_proj"],
             args.base.hidden_size,
             args.base.intermediate_size,
         )?;
@@ -325,7 +338,14 @@ impl GraniteMoeModel {
         sanitize_weights(weights, args)?;
 
         let (gs, bits) = args.base.quant_for("model.embed_tokens")?;
-        let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", gs, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            gs,
+            bits,
+            args.base.vocab_size,
+            args.base.hidden_size,
+        )?;
         let layers = (0..args.base.num_hidden_layers)
             .map(|i| DecoderLayer::from_weights(weights, args, i))
             .collect::<Result<Vec<_>, _>>()?;
@@ -336,7 +356,14 @@ impl GraniteMoeModel {
         let lm_head = if args.base.tie_word_embeddings {
             None
         } else {
-            Some(args.base.load_linear(weights, "lm_head")?)
+            let (gs, bits) = args.base.quant_for("lm_head")?;
+            Some(UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                gs,
+                bits,
+                args.base.hidden_size,
+            )?)
         };
 
         Ok(Self {

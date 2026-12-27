@@ -121,9 +121,9 @@ impl UnifiedLinear {
     /// Compares logical widths, so a packed plane passes at any layout that
     /// dequantizes to the expected shape. A bias must fit the output width.
     ///
-    /// Used by: Llama3 (and Mistral, Qwen2, which share it), Qwen3, Gemma3 and
-    ///          Mixtral projections, and the families that build those
-    ///          attention or MLP blocks
+    /// Used by: Llama3 (and Mistral, Qwen2, which share it), Qwen3, Gemma3,
+    ///          Mixtral and Granite projections, the GraniteMoe router, and the
+    ///          families that build those attention or MLP blocks
     pub fn check_shape(
         &self,
         label: &str,
@@ -192,8 +192,8 @@ impl UnifiedLinear {
     /// fits the layer's own rows.
     ///
     /// Used by: the LM heads (tied and untied) of Llama3, Qwen3, Gemma3,
-    ///          Mixtral, Arcee, Nanbeige, Mllama and the pipeline stage
-    ///          executors, and the Mixtral router
+    ///          Mixtral, Arcee, Nanbeige, Mllama, Granite, GraniteMoe and the
+    ///          pipeline stage executors, and the Mixtral router
     pub fn from_weights_with_input_width(
         weights: &WeightMap,
         prefix: &str,
@@ -221,8 +221,8 @@ impl UnifiedEmbedding {
     /// the first axis of a dense and of a packed table alike.
     ///
     /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral and their
-    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, the headless
-    ///          Llama and the Gemma 3 embedding model
+    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, Granite,
+    ///          GraniteMoe, the headless Llama and the Gemma 3 embedding model
     pub fn check_shape(&self, label: &str, vocab_size: usize, width: usize) -> Result<(), String> {
         let (weight, packed) = match self {
             Self::Quantized(table) | Self::HadamardQuantized { table, .. } => {
@@ -281,8 +281,8 @@ impl UnifiedEmbedding {
     /// [`Self::from_weights`], then [`Self::check_shape`].
     ///
     /// Used by: Llama3 (and Mistral, Qwen2), Qwen3, Gemma3, Mixtral and their
-    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, the headless
-    ///          Llama and the Gemma 3 embedding model
+    ///          pipeline stage executors, Arcee, Nanbeige, Mllama, Granite,
+    ///          GraniteMoe, the headless Llama and the Gemma 3 embedding model
     pub fn from_weights_with_shape(
         weights: &WeightMap,
         prefix: &str,
@@ -382,7 +382,8 @@ impl FusedQKVLinear {
 /// Refuse head counts and a head width that no attention can run with. Tensors
 /// of the same degenerate shape would pass every width check.
 ///
-/// Used by: [`FusedQKVLinear::from_weights_separate_with_width`], Mixtral
+/// Used by: [`FusedQKVLinear::from_weights_separate_with_width`], Mixtral,
+///          Granite
 pub fn check_head_geometry(
     prefix: &str,
     n_heads: i32,

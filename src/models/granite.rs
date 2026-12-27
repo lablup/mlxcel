@@ -26,11 +26,13 @@
 //! the implementation reuses the shared `UnifiedLinear` / `RMSNorm` helpers.
 
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear, check_head_geometry};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use std::path::Path;
+
+use crate::models::projection_shapes::check_swiglu_shapes;
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -95,9 +97,13 @@ fn default_tie_word_embeddings() -> bool {
 }
 
 impl ModelArgs {
+    /// Leave zero heads to `check_head_geometry` rather than dividing by zero.
+    ///
+    /// Used by: Granite, GraniteMoe, Granite Vision, Granite Docling
     pub fn head_dim(&self) -> usize {
         self.head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads)
+            .or_else(|| self.hidden_size.checked_div(self.num_attention_heads))
+            .unwrap_or(0)
     }
 
     pub fn group_size(&self) -> i32 {
@@ -144,6 +150,22 @@ impl ModelArgs {
         let (group, bits) = self.quant_for(module)?;
         UnifiedLinear::from_weights(weights, module, group, bits)
     }
+
+    /// [`Self::load_linear`], refusing a module of another shape than the
+    /// config implies (issue #4451).
+    ///
+    /// Used by: Granite, GraniteMoe, Granite Vision, Granite Docling
+    pub(super) fn load_linear_with_shape(
+        &self,
+        weights: &WeightMap,
+        module: &str,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<UnifiedLinear, String> {
+        let layer = self.load_linear(weights, module)?;
+        layer.check_shape(module, in_features, out_features)?;
+        Ok(layer)
+    }
 }
 
 // Attention.
@@ -161,15 +183,30 @@ pub struct Attention {
 }
 
 impl Attention {
+    /// Used by: Granite, GraniteMoe, Granite Vision, Granite Docling
     pub fn from_weights(
         weights: &WeightMap,
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
-        let q_proj = args.load_linear(weights, &format!("{prefix}.q_proj"))?;
-        let k_proj = args.load_linear(weights, &format!("{prefix}.k_proj"))?;
-        let v_proj = args.load_linear(weights, &format!("{prefix}.v_proj"))?;
-        let o_proj = args.load_linear(weights, &format!("{prefix}.o_proj"))?;
+        let hidden_size = args.hidden_size;
+        let q_width = args.num_attention_heads.saturating_mul(args.head_dim());
+        let kv_width = args.num_key_value_heads.saturating_mul(args.head_dim());
+        let as_i32 = |n: usize| i32::try_from(n).unwrap_or(0);
+        check_head_geometry(
+            prefix,
+            as_i32(args.num_attention_heads),
+            as_i32(args.num_key_value_heads),
+            as_i32(args.head_dim()),
+        )?;
+        let load = |leaf: &str, in_features: usize, out_features: usize| {
+            let module = format!("{prefix}.{leaf}");
+            args.load_linear_with_shape(weights, &module, in_features, out_features)
+        };
+        let q_proj = load("q_proj", hidden_size, q_width)?;
+        let k_proj = load("k_proj", hidden_size, kv_width)?;
+        let v_proj = load("v_proj", hidden_size, kv_width)?;
+        let o_proj = load("o_proj", q_width, hidden_size)?;
 
         let head_dim = args.head_dim() as i32;
 
@@ -274,6 +311,16 @@ impl MLP {
         let gate_proj = args.load_linear(weights, &format!("{prefix}.gate_proj"))?;
         let up_proj = args.load_linear(weights, &format!("{prefix}.up_proj"))?;
         let down_proj = args.load_linear(weights, &format!("{prefix}.down_proj"))?;
+
+        check_swiglu_shapes(
+            prefix,
+            &gate_proj,
+            &up_proj,
+            &down_proj,
+            args.hidden_size,
+            args.intermediate_size,
+            args.hidden_size,
+        )?;
 
         Ok(Self {
             gate_proj,
@@ -518,8 +565,14 @@ impl GraniteModel {
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
         let (group_size, bits) = args.quant_for("model.embed_tokens")?;
 
-        let embed_tokens =
-            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        let embed_tokens = UnifiedEmbedding::from_weights_with_shape(
+            weights,
+            "model.embed_tokens",
+            group_size,
+            bits,
+            args.vocab_size,
+            args.hidden_size,
+        )?;
 
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
         for i in 0..args.num_hidden_layers {
@@ -530,7 +583,14 @@ impl GraniteModel {
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
         let lm_head = if !args.tie_word_embeddings {
-            Some(args.load_linear(weights, "lm_head")?)
+            let (group_size, bits) = args.quant_for("lm_head")?;
+            Some(UnifiedLinear::from_weights_with_input_width(
+                weights,
+                "lm_head",
+                group_size,
+                bits,
+                args.hidden_size,
+            )?)
         } else {
             None
         };
