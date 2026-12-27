@@ -52,6 +52,6 @@ FP4 체크포인트 정보는 루트와 `text_config`, 그룹 규칙, 모듈별 
 
 NVIDIA GB10 CUDA 환경에서 `cargo check --lib --tests --features cuda -j 4`가 통과했다. Format, diff whitespace, cross-repository reference, technical-report layout 검사도 통과했다.
 
-이 worktree에서는 집중 CUDA 런타임 filter를 완료하지 못했다. Debug test link는 MLX/CUTLASS object에서 AArch64 `R_AARCH64_CALL26` relocation overflow가 발생했고, test-fast 재시도는 sandbox가 warm native target을 multi-architecture build로 재설정하는 것을 확인한 즉시 중단했다. Epic acceptance run에서 warm target으로 metadata, scale validation, expert order, compressed-tensors, W4A16 regression 집중 테스트를 실행해야 한다. 실제 Gemma 4 ModelOpt 및 GPT-OSS 체크포인트 로드, load-order 비교, logit trace도 대기 중이다.
+GB10에서 main `73559e5c9`를 반영한 test-fast 빌드로 모델 테스트 122개와 코어 테스트 32개가 통과했다. grouped threshold 테스트 4개도 포함했다. 디버그 빌드에서 AArch64 분기 거리 제한을 초과했지만 최적화된 테스트 빌드에서는 링크에 성공했다. W4A16을 강제한 Gemma 4 26B-A4B NVFP4(512개 위치씩 두 번)와 Qwen3 8B NVFP4(64개 위치)의 상위 8개 로짓 기록은 입력 파일 경로를 제외하고 기존 대조군과 바이트 단위로 일치했다. GPT-OSS 20B MXFP4는 64개 위치에서 auto와 강제 W4A16의 기록이 동일했다. 두 체크포인트의 로드 순서 테스트는 이번에 반복하지 않았다.
 
 관련 작업: 이슈 #4536, epic #4534, 정책 PR #4559, device/capability 이슈 #4537.

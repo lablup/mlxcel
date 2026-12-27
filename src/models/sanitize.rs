@@ -885,7 +885,7 @@ fn prepare_nvfp4_input_scales(
         let Some(scale) = weights.get(&key) else {
             continue;
         };
-        if !keep_static_input_scale(metadata, prefix, dense, || routed())?
+        if !keep_static_input_scale(metadata, prefix, dense, &mut routed)?
             || mlxcel_core::array_size(scale) != 1
             || !matches!(
                 mlxcel_core::array_dtype(scale),

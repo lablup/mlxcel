@@ -52,6 +52,6 @@ Weight-scale reductions are evaluated in batches of 32 checks so a large MoE doe
 
 Passed on NVIDIA GB10 with CUDA: `cargo check --lib --tests --features cuda -j 4`. Formatting, diff whitespace, cross-repository reference, and technical-report layout checks also passed.
 
-Focused CUDA runtime filters were not completed in this worktree. A debug test link hit AArch64 `R_AARCH64_CALL26` relocation overflows in MLX/CUTLASS objects; a test-fast retry was stopped when the sandbox reconfigured the warmed native target for a multi-architecture rebuild. The epic acceptance run must execute the focused metadata, scale-validation, expert-order, compressed-tensors, and W4A16 regression tests from a warmed target. Real Gemma 4 ModelOpt and GPT-OSS checkpoint loads, paired load-order checks, and logit traces also remain pending.
+On GB10, the test-fast build with main at `73559e5c9` passed 122 model tests and 32 core tests, including all four grouped threshold cases. The debug linker had exceeded the AArch64 branch range. The optimized test profile linked successfully. Forced W4A16 top-8 logit traces matched the saved controls byte for byte after excluding the corpus path for Gemma 4 26B-A4B NVFP4 (2 × 512 positions) and Qwen3 8B NVFP4 (64). GPT-OSS 20B MXFP4 auto and forced W4A16 traces matched byte for byte over 64 positions. This run did not repeat the two-checkpoint load-order test.
 
 Related work: issue #4536, epic #4534, policy PR #4559, and device/capability issue #4537.
