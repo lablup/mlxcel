@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, cast
 
 import httpx
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
 from ._common import (
     DEFAULT_TIMEOUT,
@@ -127,7 +127,7 @@ class LLM:
         # routes that bypass the OpenAI SDK's own Authorization injection. The
         # empty-or-None case stays unauthenticated to preserve the no-auth path.
         self._api_key = api_key
-        timeout = timeout or DEFAULT_TIMEOUT
+        timeout = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
 
         try:
             if not managed:
@@ -151,6 +151,8 @@ class LLM:
                 base_url=resolved_base,
                 api_key=api_key or "-",
                 http_client=self._http_client,
+                # The SDK treats httpx's 5s default as unset and may use httpx2.
+                timeout=Timeout(**timeout.as_dict()),
             )
             self._base_url = resolved_base
             self._model = self._discover_model() if model_id is None else model_id

@@ -13,7 +13,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, Iterable, List, Optional, cast
 
 import httpx
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, Timeout
 
 from ._common import (
     DEFAULT_TIMEOUT,
@@ -118,7 +118,7 @@ class AsyncLLM:
         # routes that bypass the OpenAI SDK's own Authorization injection. The
         # empty-or-None case stays unauthenticated to preserve the no-auth path.
         self._api_key = api_key
-        timeout = timeout or DEFAULT_TIMEOUT
+        timeout = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
 
         managed = is_managed(model, base_url, socket, transport)
 
@@ -144,6 +144,8 @@ class AsyncLLM:
                 base_url=resolved_base,
                 api_key=api_key or "-",
                 http_client=self._http_client,
+                # The SDK treats httpx's 5s default as unset and may use httpx2.
+                timeout=Timeout(**timeout.as_dict()),
             )
             self._base_url = resolved_base
         except BaseException:
