@@ -53,6 +53,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::profile_file::{printable, read_profile_text};
+
 /// Environment variable naming an explicit profile file, or `off`.
 pub const TUNING_PROFILE_ENV: &str = "MLXCEL_TUNING_PROFILE";
 /// Environment variable listing extra catalog directories (`:`-separated).
@@ -425,9 +427,51 @@ pub struct TuningProfile {
     /// Opt-in eligibility for workload.parallel on a matching ROCm server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rocm_slots: Option<RocmSlots>,
+    /// Measured FP4 precision selections, kept as raw JSON so that a corrupt
+    /// or newer section leaves the rest of the profile usable. Only
+    /// [`super::precision::decode_precision_section`] interprets it, and no
+    /// start applies it yet (#4593).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<serde_json::Value>,
+    /// Sections this build does not know, kept so that a tuner rewriting the
+    /// file does not delete what another version put there.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl TuningProfile {
+    /// A profile naming this device and checkpoint, with nothing in it yet.
+    #[must_use]
+    pub fn empty_for(device: &DeviceSignature, model: &ModelSignature) -> Self {
+        Self {
+            schema: PROFILE_SCHEMA,
+            name: format!(
+                "{} {} ({})",
+                device.name, model.model_type, model.quantization
+            ),
+            device: DeviceMatch {
+                name: Some(device.name.clone()),
+                arch: device.arch.clone(),
+            },
+            model: ModelMatch {
+                model_type: Some(model.model_type.clone()),
+                quantization: Some(model.quantization.clone()),
+                hidden_size: Some(model.hidden_size),
+                num_hidden_layers: Some(model.num_hidden_layers),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Whether the profile may be about `model`, on whatever device.
+    pub(crate) fn matches_model(&self, model: &ModelSignature) -> bool {
+        let own = DeviceSignature {
+            name: self.device.name.clone().unwrap_or_default(),
+            arch: self.device.arch.clone(),
+        };
+        self.match_score(&own, model).is_some()
+    }
+
     /// How many fields match, or `None` when one contradicts.
     #[must_use]
     pub fn match_score(&self, device: &DeviceSignature, model: &ModelSignature) -> Option<u32> {
@@ -520,7 +564,7 @@ impl std::fmt::Display for ProfileSource {
     }
 }
 
-fn source_rank(source: &ProfileSource) -> u8 {
+pub(crate) fn source_rank(source: &ProfileSource) -> u8 {
     match source {
         ProfileSource::Explicit(_) => 0,
         ProfileSource::UserCache(_) => 1,
@@ -554,6 +598,66 @@ fn json_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// One profile file as found, before anything is selected from it.
+#[derive(Debug, Clone)]
+pub(crate) struct ProfileFileRead {
+    pub(crate) source: ProfileSource,
+    pub(crate) profiles: Result<Vec<TuningProfile>, String>,
+    /// Set when another user could have written the file. Ordinary knobs are
+    /// limited to registered values and ignore it; precision entries do not.
+    pub(crate) writable_by: Option<&'static str>,
+}
+
+/// Every profile file visible to this process, in priority order, or `None`
+/// when the operator turned profiles off.
+pub(crate) fn collect_profile_files(model_dir: Option<&Path>) -> Option<Vec<ProfileFileRead>> {
+    let read = |path: PathBuf, make: fn(PathBuf) -> ProfileSource| {
+        let source = make(path.clone());
+        // Only a path the operator typed may be a pipe.
+        let any_file = matches!(source, ProfileSource::Explicit(_));
+        let (profiles, writable_by) = match read_profile_text(&path, any_file) {
+            Ok(read) => (parse_profiles(&read.text), read.writable_by),
+            Err(e) => (Err(e.to_string()), None),
+        };
+        ProfileFileRead {
+            source,
+            profiles: profiles.map_err(|e| format!("{}: {e}", path.display())),
+            writable_by,
+        }
+    };
+    if let Some(value) = std::env::var_os(TUNING_PROFILE_ENV).filter(|v| !v.is_empty()) {
+        if value == "off" {
+            return None;
+        }
+        return Some(vec![read(PathBuf::from(value), ProfileSource::Explicit)]);
+    }
+    let mut files = Vec::new();
+    if let Some(dir) = user_profile_dir() {
+        for file in json_files(&dir) {
+            files.push(read(file, ProfileSource::UserCache));
+        }
+    }
+    if let Some(dirs) = std::env::var_os(TUNING_CATALOG_ENV) {
+        for dir in std::env::split_paths(&dirs) {
+            for file in json_files(&dir) {
+                files.push(read(file, ProfileSource::SharedCatalog));
+            }
+        }
+    }
+    if let Some(dir) = model_dir {
+        let file = dir.join(MODEL_DIR_PROFILE_FILE);
+        if file.is_file() {
+            files.push(read(file, ProfileSource::ModelDir));
+        }
+    }
+    files.extend(BUILTIN_PROFILES.iter().map(|(name, text)| ProfileFileRead {
+        source: ProfileSource::BuiltIn(name),
+        profiles: parse_profiles(text).map_err(|e| format!("built-in {name}: {e}")),
+        writable_by: None,
+    }));
+    Some(files)
+}
+
 /// Every profile visible to this process, with its source, plus the files
 /// that failed to parse.
 #[must_use]
@@ -562,45 +666,10 @@ pub fn collect_profiles(
 ) -> (Vec<(ProfileSource, TuningProfile)>, Vec<String>) {
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    let mut read =
-        |path: PathBuf, make: &dyn Fn(PathBuf) -> ProfileSource| match std::fs::read_to_string(
-            &path,
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|t| parse_profiles(&t))
-        {
-            Ok(list) => found.extend(list.into_iter().map(|p| (make(path.clone()), p))),
-            Err(e) => errors.push(format!("{}: {e}", path.display())),
-        };
-    if let Some(value) = std::env::var_os(TUNING_PROFILE_ENV).filter(|v| !v.is_empty()) {
-        if value == "off" {
-            return (Vec::new(), Vec::new());
-        }
-        read(PathBuf::from(value), &ProfileSource::Explicit);
-        return (found, errors);
-    }
-    if let Some(dir) = user_profile_dir() {
-        for file in json_files(&dir) {
-            read(file, &ProfileSource::UserCache);
-        }
-    }
-    if let Some(dirs) = std::env::var_os(TUNING_CATALOG_ENV) {
-        for dir in std::env::split_paths(&dirs) {
-            for file in json_files(&dir) {
-                read(file, &ProfileSource::SharedCatalog);
-            }
-        }
-    }
-    if let Some(dir) = model_dir {
-        let file = dir.join(MODEL_DIR_PROFILE_FILE);
-        if file.is_file() {
-            read(file, &ProfileSource::ModelDir);
-        }
-    }
-    for (name, text) in BUILTIN_PROFILES {
-        match parse_profiles(text) {
-            Ok(list) => found.extend(list.into_iter().map(|p| (ProfileSource::BuiltIn(name), p))),
-            Err(e) => errors.push(format!("built-in {name}: {e}")),
+    for file in collect_profile_files(model_dir).unwrap_or_default() {
+        match file.profiles {
+            Ok(list) => found.extend(list.into_iter().map(|p| (file.source.clone(), p))),
+            Err(e) => errors.push(e),
         }
     }
     (found, errors)
@@ -695,6 +764,14 @@ pub fn plan_env(
 /// `main`, before any MLX work or worker thread exists (the knobs are read
 /// once, and the environment must not change under other threads).
 pub fn apply_tuning_profile(model_dir: Option<&Path>) -> Vec<String> {
+    // Names and values come from files others may have written.
+    apply_selected_profile(model_dir)
+        .iter()
+        .map(|line| printable(line))
+        .collect()
+}
+
+fn apply_selected_profile(model_dir: Option<&Path>) -> Vec<String> {
     // An embedding may initialize a new checkpoint in the same process.
     // Missing, disabled and rejected profiles must also retire prior QMM cells.
     super::rocm_qmm::clear();

@@ -691,6 +691,7 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     use mlxcel_core::autotune::catalog::{
         DeviceSignature, ModelSignature, collect_profiles, plan_env, select_profile,
     };
+    use mlxcel_core::autotune::profile_file::printable;
     let device = DeviceSignature::current();
     let sig = model
         .and_then(ModelSignature::from_model_dir)
@@ -702,21 +703,28 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     );
     println!(
         "model:  {} {} {} layers x {}",
-        sig.model_type, sig.quantization, sig.num_hidden_layers, sig.hidden_size
+        printable(&sig.model_type),
+        printable(&sig.quantization),
+        sig.num_hidden_layers,
+        sig.hidden_size
     );
     let (profiles, errors) = collect_profiles(model);
     for e in errors {
-        println!("unreadable: {e}");
+        println!("unreadable: {}", printable(&e));
     }
     for (source, p) in &profiles {
         if let Some(score) = p.match_score(&device, &sig) {
-            println!("match ({score} fields): '{}' from {source}", p.name);
+            let line = format!("match ({score} fields): '{}' from {source}", p.name);
+            println!("{}", printable(&line));
         }
     }
     match select_profile(profiles, &device, &sig) {
         Some((source, p)) => {
             let plan = plan_env(&p, &device, &sig, |n| std::env::var_os(n).is_some());
-            println!("applies: '{}' from {source}", p.name);
+            println!(
+                "{}",
+                printable(&format!("applies: '{}' from {source}", p.name))
+            );
             for (k, v) in plan.set {
                 println!("  {k}={v}");
             }
@@ -726,7 +734,58 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
         }
         None => println!("applies: none (built-in defaults)"),
     }
+    if let Some(model) = model {
+        for line in precision_lines(model) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+/// The precision entry for a start of `model` with an fp16 KV cache, no
+/// adapter and this environment, or why there is none. Reads the weights
+/// when an entry fits the checkpoint and their digests are not cached, also
+/// when it is for another KV cache, so that a start finds the digests.
+fn precision_lines(model: &Path) -> Vec<String> {
+    use mlxcel_core::autotune::precision::{
+        DigestCache, ExecutionIdentity, KvStorage, PrecisionLookup, ProcessSetup, WeightHashing,
+        lookup_precision,
+    };
+    use mlxcel_core::autotune::profile_file::printable;
+    use mlxcel_core::cache::{BatchKvQuantConfig, KVCacheMode};
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    let setup = ProcessSetup {
+        kv: KvStorage::resolve(KVCacheMode::Fp16, &BatchKvQuantConfig::default()),
+        changes_model_at_load: false,
+    };
+    let execution = match ExecutionIdentity::current(&setup) {
+        Ok(execution) => execution,
+        // Without a CUDA device there is no FP4 precision to choose.
+        Err(_) if gpu_backend_kind() != GpuBackendKind::Cuda => return Vec::new(),
+        Err(e) => return vec![format!("precision: none ({e})")],
+    };
+    const FOR: &str = "precision for fp16 KV without adapters";
+    let (mut lines, findings) = match lookup_precision(&PrecisionLookup {
+        model_dir: model,
+        adapters: &[],
+        execution: &execution,
+        digests: &DigestCache::from_cache_root(),
+        hashing: WeightHashing::HashMissing,
+    }) {
+        Ok(found) => {
+            let candidate = serde_json::to_string(&found.candidate).unwrap_or_default();
+            (
+                vec![
+                    printable(&format!("{FOR}: {candidate} from {}", found.source)),
+                    "  measured and valid here, but no start applies precision entries yet".into(),
+                ],
+                found.findings,
+            )
+        }
+        Err(refusal) => (vec![format!("{FOR}: none ({refusal})")], refusal.findings),
+    };
+    lines.extend(findings.iter().map(|f| format!("  not used: {f}")));
+    lines
 }
 
 #[cfg(test)]

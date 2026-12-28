@@ -309,7 +309,9 @@ pub fn read_index_weight_map(
 
 /// Extract unique shard filenames and the optional `metadata.total_size` from
 /// a HuggingFace safetensors index JSON string.
-fn extract_shards_and_total_size(json: &str) -> Result<(Vec<String>, Option<u64>), String> {
+pub(crate) fn extract_shards_and_total_size(
+    json: &str,
+) -> Result<(Vec<String>, Option<u64>), String> {
     let parsed: ShardIndexFile =
         serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {e}"))?;
 

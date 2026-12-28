@@ -65,6 +65,10 @@ int mlxcel_mb_per_buffer_override();
 #endif
 
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+// From cublasLt.h, declared here because the bridge is compiled without the
+// CUDA headers. The final link already names cublasLt.
+extern "C" size_t cublasLtGetVersion();
+
 namespace mlx::core {
 // Defined in the mlxcel overlay of backend/cuda/quantized/quantized.cpp.
 uint64_t mlxcel_fp4_compiled_target_mask();
@@ -3307,6 +3311,14 @@ uint64_t fp4_compiled_target_mask() {
 uint64_t fp4_kernel_symbol_mask() {
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     return ::mlx::core::mlxcel_fp4_kernel_symbol_mask();
+#else
+    return 0;
+#endif
+}
+
+uint64_t cublaslt_version() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::cublasLtGetVersion();
 #else
     return 0;
 #endif

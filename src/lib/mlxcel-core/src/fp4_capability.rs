@@ -482,6 +482,26 @@ pub fn current_variant_available(variant: Fp4KernelVariant) -> bool {
     build.compiled_targets & targets != 0 && build.kernel_symbols & symbol_bit(variant) != 0
 }
 
+const ALL_VARIANTS: [Fp4KernelVariant; 6] = [
+    Fp4KernelVariant::NvDenseSm100Cutlass,
+    Fp4KernelVariant::NvDenseBlackwellCublasLt,
+    Fp4KernelVariant::NvGatedMlpSm100Cutlass,
+    Fp4KernelVariant::NvGroupedMoeBlackwell,
+    Fp4KernelVariant::MxDenseBlackwellCutlass,
+    Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+];
+
+/// The variants [`current_variant_available`] accepts, in a fixed order.
+///
+/// Used by: the identity of a precision profile entry.
+#[must_use]
+pub fn current_available_variants() -> Vec<Fp4KernelVariant> {
+    ALL_VARIANTS
+        .into_iter()
+        .filter(|&variant| current_variant_available(variant))
+        .collect()
+}
+
 /// One-line build and live-device report for test evidence and diagnostics.
 #[must_use]
 pub fn current_summary() -> String {
@@ -496,16 +516,9 @@ pub fn current_summary() -> String {
             )
         },
     );
-    let available = [
-        Fp4KernelVariant::NvDenseSm100Cutlass,
-        Fp4KernelVariant::NvDenseBlackwellCublasLt,
-        Fp4KernelVariant::NvGatedMlpSm100Cutlass,
-        Fp4KernelVariant::NvGroupedMoeBlackwell,
-        Fp4KernelVariant::MxDenseBlackwellCutlass,
-        Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
-    ]
-    .map(|variant| format!("{variant}={}", current_variant_available(variant)))
-    .join(",");
+    let available = ALL_VARIANTS
+        .map(|variant| format!("{variant}={}", current_variant_available(variant)))
+        .join(",");
     format!(
         "device={device} compiled=0x{:x} symbols=0x{:x} {available}",
         build.compiled_targets, build.kernel_symbols

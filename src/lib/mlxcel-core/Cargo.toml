@@ -50,6 +50,8 @@ tempfile = "3"
 [build-dependencies]
 cxx-build = "1.0"
 cmake = "0.1"
+# Digest of the kernel sources, exported to the crate (#4588).
+sha2 = "0.11"
 
 [[example]]
 name = "benchmark"
