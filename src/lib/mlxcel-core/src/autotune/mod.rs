@@ -84,6 +84,7 @@ pub mod bucket;
 pub mod catalog;
 pub mod kernel_tactics;
 pub mod ops;
+pub mod precision;
 pub mod profile;
 pub mod rocm_qmm;
 pub mod store;
