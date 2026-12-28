@@ -331,6 +331,7 @@ fn stack_unstacked_experts(
                 biases,
                 inv_global_scale,
                 native_global_scale: _,
+                input_scale,
             } = parts;
             for (source_leaf, stacked_leaf, plane) in [
                 ("weight", "weight", Some(weight)),
@@ -350,6 +351,18 @@ fn stack_unstacked_experts(
                 let key = format!("{prefix}.{stacked_leaf}");
                 eval_cuda_plane(&key, &plane)?;
                 weights.insert(key, plane);
+            }
+            // Static activation calibration is optional. Remove every source
+            // alias even when the bank was partial or invalid and therefore
+            // deliberately not stacked: leaving one behind makes a later
+            // loader appear to have calibration for a different expert bank.
+            for expert in 0..found {
+                weights.remove(&per_expert_name(root, expert, proj, "input_scale"));
+            }
+            if let Some(input_scale) = input_scale {
+                let key = format!("{prefix}.input_scale");
+                eval_cuda_plane(&key, &input_scale)?;
+                weights.insert(key, input_scale);
             }
         }
         Ok(())
@@ -493,6 +506,7 @@ mod tests {
             insert_leaf(&mut weights, root, e, "scales", 10.0 + e as f32);
             insert_leaf(&mut weights, root, e, "biases", 20.0 + e as f32);
             insert_leaf(&mut weights, root, e, "global_scale", 0.5 * (e + 1) as f32);
+            insert_leaf(&mut weights, root, e, "input_scale", 0.25 * (e + 1) as f32);
         }
         weights.insert(
             format!("{root}.gate.weight"),
@@ -507,6 +521,7 @@ mod tests {
             [
                 format!("{root}.gate.weight"),
                 format!("{bank}.biases"),
+                format!("{bank}.input_scale"),
                 format!("{bank}.{INV_GLOBAL_SCALE_LEAF}"),
                 format!("{bank}.scales"),
                 format!("{bank}.weight"),
@@ -529,6 +544,94 @@ mod tests {
         let multiplier = &weights[&format!("{bank}.{INV_GLOBAL_SCALE_LEAF}")];
         assert_eq!(mlxcel_core::array_shape(multiplier), [3]);
         assert_eq!(to_vec(multiplier), [0.5, 1.0, 1.5]);
+        assert_eq!(
+            to_vec(&weights[&format!("{bank}.input_scale")]),
+            [0.25, 0.5, 0.75]
+        );
+    }
+
+    #[test]
+    fn partial_input_scale_bank_is_removed_without_enabling_static_routing() {
+        let _guard = mlx_test_guard();
+        let root = "model.layers.0.mlp";
+        let mut weights = WeightMap::new();
+        insert_experts(&mut weights, root, "w1", 3);
+        insert_leaf(&mut weights, root, 0, "input_scale", 0.25);
+        insert_leaf(&mut weights, root, 2, "input_scale", 0.75);
+
+        assert!(stack_unstacked_experts(&mut weights, 0..1, Some(3)).unwrap());
+        assert!(!weights.contains_key(&format!("{root}.switch_mlp.w1.input_scale")));
+        assert!(
+            !weights.keys().any(|key| key.ends_with(".input_scale")),
+            "partial calibration aliases must not survive materialization"
+        );
+        assert!(weights.contains_key(&format!("{root}.switch_mlp.w1.weight")));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn production_numbered_nvfp4_loader_binds_materialized_calibration() {
+        use crate::models::switch_layers::{
+            RoutedNvfp4Activation, RoutedNvfp4Adapter, SwitchGLU, insert_modelopt_expert_plane,
+        };
+
+        let _guard = mlx_test_guard();
+        if !evaluates_stacks_at_load() {
+            eprintln!("skipping: production numbered expert materialization needs a CUDA GPU");
+            return;
+        }
+        let root = "model.layers.0.mlp";
+        let mut weights = WeightMap::new();
+        for (projection, seed) in [("gate_proj", 1_u32), ("up_proj", 11), ("down_proj", 21)] {
+            for expert in 0..2 {
+                let source = format!("{root}.experts.{expert}.{projection}");
+                insert_modelopt_expert_plane(
+                    &mut weights,
+                    &source,
+                    16,
+                    16,
+                    1.0,
+                    seed + expert as u32,
+                );
+                weights.insert(
+                    format!("{source}.input_scale"),
+                    mlxcel_core::from_slice_f32(&[0.25 * (expert + 1) as f32], &[1]),
+                );
+            }
+        }
+
+        build_with_stacked_experts(&mut weights, 1, Some(2), |stacked| {
+            let prefix = format!("{root}.switch_mlp");
+            let layer = SwitchGLU::from_weights_with_mode(stacked, &prefix, 16, 4, "nvfp4")?;
+            let prefixes = [
+                format!("{prefix}.gate_proj"),
+                format!("{prefix}.up_proj"),
+                format!("{prefix}.down_proj"),
+            ];
+            for projection in &prefixes {
+                assert_eq!(
+                    to_vec(&stacked[&format!("{projection}.input_scale")]),
+                    [0.25, 0.5]
+                );
+            }
+            assert!(
+                RoutedNvfp4Adapter::from_weights_when_available(
+                    stacked,
+                    [
+                        prefixes[0].as_str(),
+                        prefixes[1].as_str(),
+                        prefixes[2].as_str(),
+                    ],
+                    [&layer.gate_proj, &layer.up_proj, &layer.down_proj],
+                    RoutedNvfp4Activation::SwiGlu,
+                    1.0,
+                )
+                .is_some(),
+                "the production numbered loader must leave a bindable routed adapter"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A plane the checkpoint ships stacked, a layer past the decoder and a

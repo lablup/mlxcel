@@ -84,6 +84,7 @@ pub enum Fp4KernelVariant {
     NvGatedMlpSm100Cutlass,
     NvGroupedMoeBlackwell,
     MxDenseBlackwellCutlass,
+    MxGroupedMoeBlackwellCutlass,
 }
 
 impl fmt::Display for Fp4KernelVariant {
@@ -94,6 +95,9 @@ impl fmt::Display for Fp4KernelVariant {
             Self::NvGatedMlpSm100Cutlass => f.write_str("nvfp4-gated-mlp-sm100-cutlass"),
             Self::NvGroupedMoeBlackwell => f.write_str("nvfp4-grouped-moe-blackwell"),
             Self::MxDenseBlackwellCutlass => f.write_str("mxfp4-dense-blackwell-cutlass"),
+            Self::MxGroupedMoeBlackwellCutlass => {
+                f.write_str("mxfp4-grouped-moe-blackwell-cutlass")
+            }
         }
     }
 }
@@ -264,6 +268,9 @@ const fn registered_variant(
             Some(Fp4KernelVariant::NvGroupedMoeBlackwell)
         }
         (Fp4Format::MxFp4, Fp4Operation::Dense) => Some(Fp4KernelVariant::MxDenseBlackwellCutlass),
+        (Fp4Format::MxFp4, Fp4Operation::RoutedMoe) => {
+            Some(Fp4KernelVariant::MxGroupedMoeBlackwellCutlass)
+        }
         (Fp4Format::MxFp4, _) => None,
     }
 }
@@ -300,11 +307,31 @@ const fn compatible_target_mask(variant: Fp4KernelVariant, cc: (u32, u32)) -> Op
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (11, 0)) => Some(NV_GROUPED_SM110A),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (12, 0)) => Some(NV_GROUPED_SM120),
         (Fp4KernelVariant::NvGroupedMoeBlackwell, (12, 1)) => Some(NV_GROUPED_SM121),
-        (Fp4KernelVariant::MxDenseBlackwellCutlass, (10, 0)) => Some(MX_DENSE_SM100),
-        (Fp4KernelVariant::MxDenseBlackwellCutlass, (10, 3)) => Some(MX_DENSE_SM103),
-        (Fp4KernelVariant::MxDenseBlackwellCutlass, (11, 0)) => Some(MX_DENSE_SM110),
-        (Fp4KernelVariant::MxDenseBlackwellCutlass, (12, 0)) => Some(MX_DENSE_SM120),
-        (Fp4KernelVariant::MxDenseBlackwellCutlass, (12, 1)) => Some(MX_DENSE_SM121),
+        (
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+            | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            (10, 0),
+        ) => Some(MX_DENSE_SM100),
+        (
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+            | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            (10, 3),
+        ) => Some(MX_DENSE_SM103),
+        (
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+            | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            (11, 0),
+        ) => Some(MX_DENSE_SM110),
+        (
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+            | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            (12, 0),
+        ) => Some(MX_DENSE_SM120),
+        (
+            Fp4KernelVariant::MxDenseBlackwellCutlass
+            | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            (12, 1),
+        ) => Some(MX_DENSE_SM121),
         _ => None,
     }
 }
@@ -315,7 +342,8 @@ const fn symbol_bit(variant: Fp4KernelVariant) -> u64 {
         Fp4KernelVariant::NvDenseBlackwellCublasLt => NV_DENSE_SYMBOL,
         Fp4KernelVariant::NvGatedMlpSm100Cutlass => NV_GATED_SYMBOL,
         Fp4KernelVariant::NvGroupedMoeBlackwell => NV_GROUPED_SYMBOL,
-        Fp4KernelVariant::MxDenseBlackwellCutlass => MX_DENSE_SYMBOL,
+        Fp4KernelVariant::MxDenseBlackwellCutlass
+        | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass => MX_DENSE_SYMBOL,
     }
 }
 
@@ -343,6 +371,11 @@ const fn alignment(variant: Fp4KernelVariant) -> Fp4Alignment {
             output_features: 128,
             reduction_features: 128,
         },
+        Fp4KernelVariant::MxGroupedMoeBlackwellCutlass => Fp4Alignment {
+            rows: 1,
+            output_features: 8,
+            reduction_features: 32,
+        },
     }
 }
 
@@ -354,6 +387,7 @@ const fn layout(variant: Fp4KernelVariant) -> Fp4Layout {
         Fp4KernelVariant::NvGatedMlpSm100Cutlass => Fp4Layout::StackedGateUp,
         Fp4KernelVariant::NvGroupedMoeBlackwell => Fp4Layout::ExpertMajor,
         Fp4KernelVariant::MxDenseBlackwellCutlass => Fp4Layout::RowMajorTransposedWeight,
+        Fp4KernelVariant::MxGroupedMoeBlackwellCutlass => Fp4Layout::ExpertMajor,
     }
 }
 
@@ -365,7 +399,10 @@ const fn activation(variant: Fp4KernelVariant) -> Fp4ActivationScheme {
         Fp4KernelVariant::NvGatedMlpSm100Cutlass | Fp4KernelVariant::NvGroupedMoeBlackwell => {
             Fp4ActivationScheme::Static(Fp4Format::NvFp4)
         }
-        Fp4KernelVariant::MxDenseBlackwellCutlass => Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4),
+        Fp4KernelVariant::MxDenseBlackwellCutlass
+        | Fp4KernelVariant::MxGroupedMoeBlackwellCutlass => {
+            Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4)
+        }
     }
 }
 
@@ -465,6 +502,7 @@ pub fn current_summary() -> String {
         Fp4KernelVariant::NvGatedMlpSm100Cutlass,
         Fp4KernelVariant::NvGroupedMoeBlackwell,
         Fp4KernelVariant::MxDenseBlackwellCutlass,
+        Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
     ]
     .map(|variant| format!("{variant}={}", current_variant_available(variant)))
     .join(",");

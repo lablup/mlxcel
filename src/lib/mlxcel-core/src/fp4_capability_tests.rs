@@ -124,6 +124,21 @@ fn mx_dense() -> Fp4DispatchRequest {
     }
 }
 
+fn mx_grouped() -> Fp4DispatchRequest {
+    Fp4DispatchRequest {
+        format: Fp4Format::MxFp4,
+        activation: Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4),
+        operation: Fp4Operation::RoutedMoe,
+        dtype: Fp4DType::Bfloat16,
+        layout: Fp4Layout::ExpertMajor,
+        rows: 33,
+        output_features: 2880,
+        reduction_features: 2880,
+        workspace_available: true,
+        capture_required: true,
+    }
+}
+
 #[test]
 fn exact_registered_targets_choose_only_their_kernel_family() {
     assert_eq!(
@@ -247,6 +262,33 @@ fn mxfp4_dense_requires_group_compatible_shapes_and_its_own_symbol() {
             device(0, (12, 1)),
         ),
         Err(Fp4UnavailableReason::MissingSymbol)
+    );
+}
+
+#[test]
+fn mxfp4_grouped_uses_routed_alignment_on_exact_images() {
+    for cc in [(10, 0), (10, 3), (11, 0), (12, 0), (12, 1)] {
+        let capability =
+            resolve(mx_grouped(), build(), device(0, cc)).expect("MXFP4 routed target");
+        assert_eq!(
+            capability.variant,
+            Fp4KernelVariant::MxGroupedMoeBlackwellCutlass
+        );
+        assert_eq!(capability.layout, Fp4Layout::ExpertMajor);
+        assert_eq!(capability.alignment.output_features, 8);
+        assert_eq!(capability.alignment.reduction_features, 32);
+    }
+    let mut bad_output = mx_grouped();
+    bad_output.output_features = 2879;
+    assert_eq!(
+        resolve(bad_output, build(), device(0, (12, 1))),
+        Err(Fp4UnavailableReason::Misaligned)
+    );
+    let mut bad_reduction = mx_grouped();
+    bad_reduction.reduction_features = 2879;
+    assert_eq!(
+        resolve(bad_reduction, build(), device(0, (12, 1))),
+        Err(Fp4UnavailableReason::Misaligned)
     );
 }
 
@@ -410,13 +452,11 @@ fn format_layout_alignment_workspace_and_capture_are_declared() {
     );
     assert_eq!(policy.operation, Fp4Operation::RoutedMoe);
 
-    let mut mx = grouped();
-    mx.format = Fp4Format::MxFp4;
-    mx.activation = Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4);
-    assert_eq!(
-        resolve(mx, build(), device(0, (12, 1))),
-        Err(Fp4UnavailableReason::UnsupportedOperation)
-    );
+    let mx = resolve(mx_grouped(), build(), device(0, (12, 1))).expect("supported");
+    assert_eq!(mx.operation, Fp4Operation::RoutedMoe);
+    assert_eq!(mx.layout, Fp4Layout::ExpertMajor);
+    assert_eq!(mx.alignment.output_features, 8);
+    assert_eq!(mx.alignment.reduction_features, 32);
     let mut misaligned = grouped();
     misaligned.output_features = 3585;
     assert_eq!(
@@ -477,6 +517,11 @@ fn runtime_probe_reports_the_real_build_without_launching() {
         current_variant_available(Fp4KernelVariant::NvGroupedMoeBlackwell),
         crate::fused_moe_nvfp4_available(),
         "the shared registry and the grouped-kernel bridge disagree: {summary}"
+    );
+    assert_eq!(
+        current_variant_available(Fp4KernelVariant::MxGroupedMoeBlackwellCutlass),
+        crate::grouped_mxfp4_qmm_available(),
+        "the shared registry and grouped MXFP4 bridge disagree: {summary}"
     );
     eprintln!("FP4 capability: {summary}");
 }
