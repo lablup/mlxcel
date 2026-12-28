@@ -39,7 +39,7 @@
 //! `None` and the text path stays byte-identical to phase 1. Server serving
 //! is phase 3.
 
-mod generate;
+pub(crate) mod generate;
 
 pub use generate::{
     DiffusionFinishReason, DiffusionGenerateOptions, DiffusionGenerationStats,

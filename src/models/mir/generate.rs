@@ -1,0 +1,586 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! MIR's block-diffusion and self-speculative decode loops.
+//!
+//! Both score a block of `B` slots after the committed sequence with one
+//! non-causal pass, in which every slot sees the whole block, and then run
+//! one causal pass over the tokens they keep.
+//!
+//! * **Block diffusion** starts from `B` per-slot mask ids. Each denoising
+//!   pass fills every slot whose best token reaches the threshold, and always
+//!   the most confident one, until the block is full. With editing on, a pass
+//!   may also replace a filled token it now disagrees with at the editing
+//!   threshold, and up to [`EDIT_PASSES`] further passes run once the block is
+//!   full. A causal pass then writes the block to the caches.
+//! * **Self-speculation** drafts the `B - 1` tokens after the last exact one
+//!   with a single denoising pass, and reads that block causally. The longest
+//!   prefix the causal pass reproduces is kept, plus its next token, so every
+//!   emitted token is the causal argmax of the tokens before it.
+//!
+//! Ported from `BlockDiffusionSampler` and `SelfSpecSampler` in the
+//! checkpoint repository's
+//! `inference/serving_ext/dsv4_ext/vllm_decode/models.py`
+//! (<https://huggingface.co/lablup/MIR-11B-preview>, by Lablup Inc.,
+//! Apache License 2.0). See the top-level NOTICE.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use mlxcel_core::generate::LanguageModel;
+use mlxcel_core::{MlxArray, UniquePtr};
+
+use super::{
+    BLOCK_LENGTHS, DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, EDIT_PASSES, MAX_BLOCK_LENGTH,
+};
+use crate::models::DeepSeekV4Model;
+use crate::models::deepseek_v4::canvas::{BannedIds, CanvasSequence};
+use crate::models::diffusion_gemma::generate::{SnapshotCallback, emit_step_snapshot};
+use crate::models::nemotron_labs_diffusion::linear_spec::accept_length;
+use crate::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
+
+/// Options of one block-diffusion or self-speculative generation. Decoding is
+/// greedy.
+#[derive(Debug, Clone)]
+pub struct MirGenerateOptions {
+    pub max_new_tokens: usize,
+    /// Slots per block; one of [`BLOCK_LENGTHS`].
+    pub block_length: usize,
+    /// Confidence in `[0, 1]` at which a denoising pass fills a slot.
+    pub threshold: f32,
+    /// Confidence in `(0, 1]` at which a denoising pass replaces a filled
+    /// token; `None` turns editing off. Block diffusion only.
+    pub edit_threshold: Option<f32>,
+    /// Cap on the denoising passes per block; the last one fills every slot.
+    pub max_steps: Option<usize>,
+    /// Stop ids on top of the checkpoint's.
+    pub extra_eos_token_ids: Vec<i32>,
+    /// Never predict a stop id, and run to `max_new_tokens`.
+    pub ignore_eos: bool,
+    /// Polled before every forward pass.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for MirGenerateOptions {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: 256,
+            block_length: DEFAULT_BLOCK_LENGTH,
+            threshold: DEFAULT_THRESHOLD,
+            edit_threshold: None,
+            max_steps: None,
+            extra_eos_token_ids: Vec::new(),
+            ignore_eos: false,
+            cancel: None,
+        }
+    }
+}
+
+/// Counters of one generation.
+#[derive(Debug, Clone)]
+pub struct MirGenerationStats {
+    pub prompt_tokens: usize,
+    pub prompt_time_s: f64,
+    /// Tokens emitted, a stop id excluded.
+    pub generated_tokens: usize,
+    pub generation_time_s: f64,
+    /// Blocks denoised, or speculative rounds run.
+    pub blocks: usize,
+    /// Non-causal passes: denoising steps, or drafts.
+    pub canvas_passes: usize,
+    /// Causal passes after the prompt: block commits, or verifications.
+    pub causal_passes: usize,
+    pub finish_reason: NldFinishReason,
+}
+
+impl MirGenerationStats {
+    fn new(prompt_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            prompt_time_s: 0.0,
+            generated_tokens: 0,
+            generation_time_s: 0.0,
+            blocks: 0,
+            canvas_passes: 0,
+            causal_passes: 0,
+            finish_reason: NldFinishReason::Length,
+        }
+    }
+
+    pub fn prompt_tps(&self) -> f64 {
+        self.prompt_tokens as f64 / self.prompt_time_s.max(1e-9)
+    }
+
+    pub fn generation_tps(&self) -> f64 {
+        self.generated_tokens as f64 / self.generation_time_s.max(1e-9)
+    }
+
+    /// Tokens emitted per forward pass after the prompt.
+    pub fn tokens_per_pass(&self) -> f64 {
+        self.generated_tokens as f64 / (self.canvas_passes + self.causal_passes).max(1) as f64
+    }
+}
+
+/// One forward pass of a decode loop, for tests and tracing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MirStepTrace {
+    /// The block after a denoising pass, masked slots included.
+    Denoise { block: usize, canvas: Vec<i32> },
+    /// A verified draft: the block, the causal argmax after each of its
+    /// slots, and how many of those were kept.
+    Verify {
+        draft: Vec<i32>,
+        verified: Vec<i32>,
+        accepted: usize,
+    },
+}
+
+/// The block one denoising run fills.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Canvas {
+    pub(crate) tokens: Vec<i32>,
+    pending: Vec<bool>,
+    passes: usize,
+    edit_passes: usize,
+}
+
+/// How [`Canvas::step`] fills and edits slots.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FillRule {
+    pub(crate) threshold: f32,
+    pub(crate) edit_threshold: Option<f32>,
+    /// Passes after which the block is taken as it is.
+    pub(crate) max_passes: usize,
+}
+
+impl FillRule {
+    fn new(options: &MirGenerateOptions) -> Self {
+        // Every pass fills at least one slot, so this never cuts a run short
+        // unless the caller asks for fewer.
+        let natural = options.block_length + options.edit_threshold.map_or(0, |_| EDIT_PASSES);
+        Self {
+            threshold: options.threshold,
+            edit_threshold: options.edit_threshold,
+            max_passes: options.max_steps.unwrap_or(natural).max(1),
+        }
+    }
+}
+
+impl Canvas {
+    pub(crate) fn masked(first_mask: i32, len: usize) -> Self {
+        Self {
+            tokens: (first_mask..).take(len).collect(),
+            pending: vec![true; len],
+            passes: 0,
+            edit_passes: 0,
+        }
+    }
+
+    /// Apply one denoising pass: `best` is each slot's most likely token and
+    /// `confidence` its probability. Returns whether the block is finished.
+    pub(crate) fn step(&mut self, best: &[i32], confidence: &[f32], rule: &FillRule) -> bool {
+        // Edits look at the slots filled before this pass.
+        let mut edits = 0;
+        if let Some(edit) = rule.edit_threshold {
+            for slot in 0..self.tokens.len() {
+                if !self.pending[slot]
+                    && best[slot] != self.tokens[slot]
+                    && confidence[slot] >= edit
+                {
+                    self.tokens[slot] = best[slot];
+                    edits += 1;
+                }
+            }
+        }
+
+        let surest = (0..self.tokens.len())
+            .filter(|&slot| self.pending[slot])
+            .reduce(|a, b| if confidence[b] > confidence[a] { b } else { a });
+        self.passes += 1;
+        let last = self.passes >= rule.max_passes;
+        for slot in 0..self.tokens.len() {
+            if self.pending[slot]
+                && (last || Some(slot) == surest || confidence[slot] >= rule.threshold)
+            {
+                self.tokens[slot] = best[slot];
+                self.pending[slot] = false;
+            }
+        }
+        if last {
+            return true;
+        }
+        if self.pending.contains(&true) {
+            return false;
+        }
+        // The block is full. Keep editing it while that is on, has passes
+        // left, and the previous editing pass still changed something.
+        let settled = self.edit_passes > 0 && edits == 0;
+        if rule.edit_threshold.is_none() || self.edit_passes >= EDIT_PASSES || settled {
+            return true;
+        }
+        self.edit_passes += 1;
+        false
+    }
+
+    /// The block as a reader should see it now: the filled tokens, and the
+    /// latest prediction where a slot is still masked.
+    pub(crate) fn preview(&self, best: &[i32]) -> Vec<i32> {
+        self.tokens
+            .iter()
+            .zip(&self.pending)
+            .zip(best)
+            .map(|((&token, &pending), &best)| if pending { best } else { token })
+            .collect()
+    }
+}
+
+/// Ends a generation early; the reason goes into the stats.
+struct Finished(NldFinishReason);
+
+/// The state both loops share: what was emitted, and who is told.
+struct Run<'a> {
+    options: &'a MirGenerateOptions,
+    eos: Vec<i32>,
+    /// Set to keep stop ids from being predicted (`ignore_eos`).
+    no_eos: Option<BannedIds>,
+    on_token: &'a mut dyn FnMut(i32) -> bool,
+    snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+    committed: Vec<i32>,
+    stats: MirGenerationStats,
+}
+
+impl Run<'_> {
+    fn remaining(&self) -> usize {
+        self.options.max_new_tokens - self.stats.generated_tokens
+    }
+
+    fn check_cancelled(&self) -> Result<(), Finished> {
+        match &self.options.cancel {
+            Some(cancel) if cancel.load(Ordering::Relaxed) => {
+                Err(Finished(NldFinishReason::Aborted))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Emit committed tokens, stopping at a stop id, at the token budget, or
+    /// when the receiver declines more.
+    fn emit(&mut self, tokens: &[i32]) -> Result<(), Finished> {
+        for &token in tokens {
+            if self.eos.contains(&token) {
+                return Err(Finished(NldFinishReason::Stop));
+            }
+            self.stats.generated_tokens += 1;
+            self.committed.push(token);
+            if !(self.on_token)(token) {
+                return Err(Finished(NldFinishReason::Aborted));
+            }
+            if self.remaining() == 0 {
+                return Err(Finished(NldFinishReason::Length));
+            }
+        }
+        Ok(())
+    }
+
+    /// Show the committed tokens followed by `block` when `step` is due.
+    fn preview(&mut self, step: usize, block: impl FnOnce() -> Vec<i32>) -> Result<(), Finished> {
+        let remaining = self.remaining();
+        if emit_step_snapshot(
+            &mut self.snapshots,
+            step,
+            &mut self.committed,
+            remaining,
+            &self.eos,
+            block,
+        ) {
+            Ok(())
+        } else {
+            Err(Finished(NldFinishReason::Aborted))
+        }
+    }
+
+    /// Each row's most likely token.
+    fn best(&self, logits: UniquePtr<MlxArray>) -> Vec<i32> {
+        let logits = self.allowed(logits);
+        host_i32(&mlxcel_core::argmax(&logits, -1, false))
+    }
+
+    /// Each row's most likely token and its probability.
+    fn best_with_confidence(&self, logits: UniquePtr<MlxArray>) -> (Vec<i32>, Vec<f32>) {
+        let probs = mlxcel_core::softmax_precise(&self.allowed(logits), -1);
+        let best = mlxcel_core::argmax(&probs, -1, false);
+        let confidence = mlxcel_core::max_axis(&probs, -1, false);
+        let confidence = mlxcel_core::utils::array_to_vec_f32(&confidence);
+        (host_i32(&best), confidence)
+    }
+
+    fn allowed(&self, logits: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
+        match &self.no_eos {
+            Some(no_eos) => no_eos.suppress(&logits),
+            None => logits,
+        }
+    }
+}
+
+fn host_i32(array: &MlxArray) -> Vec<i32> {
+    let array = mlxcel_core::astype(array, mlxcel_core::dtype::INT32);
+    mlxcel_core::eval(&array);
+    mlxcel_core::array_to_raw_bytes(&array)
+        .chunks_exact(4)
+        .map(|b| i32::from_ne_bytes(b.try_into().expect("4-byte i32")))
+        .collect()
+}
+
+impl DeepSeekV4Model {
+    /// Stream one generation in `mode`, which must not be `ar`. `on_token`
+    /// gets each committed token and returns `false` to stop; a stop id ends
+    /// the generation without being emitted.
+    ///
+    /// `snapshots` additionally receives, every given number of denoising
+    /// passes (or speculative rounds), the committed tokens followed by the
+    /// block as it stands. It never contains a mask or a stop id.
+    pub(crate) fn generate_mir<'a>(
+        &self,
+        prompt_tokens: &[i32],
+        mode: NldGenerationMode,
+        options: &'a MirGenerateOptions,
+        on_token: &'a mut dyn FnMut(i32) -> bool,
+        snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+    ) -> Result<MirGenerationStats, String> {
+        self.generate_mir_traced(
+            prompt_tokens,
+            mode,
+            options,
+            on_token,
+            snapshots,
+            &mut |_| {},
+        )
+    }
+
+    /// Stream one generation in `mode` without previews.
+    pub fn generate_mir_streaming(
+        &self,
+        prompt_tokens: &[i32],
+        mode: NldGenerationMode,
+        options: &MirGenerateOptions,
+        mut on_token: impl FnMut(i32) -> bool,
+    ) -> Result<MirGenerationStats, String> {
+        self.generate_mir(prompt_tokens, mode, options, &mut on_token, None)
+    }
+
+    /// [`Self::generate_mir`] that also reports every pass to `on_step`.
+    pub fn generate_mir_traced<'a>(
+        &self,
+        prompt_tokens: &[i32],
+        mode: NldGenerationMode,
+        options: &'a MirGenerateOptions,
+        on_token: &'a mut dyn FnMut(i32) -> bool,
+        snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+        on_step: &mut dyn FnMut(MirStepTrace),
+    ) -> Result<MirGenerationStats, String> {
+        let vocab = self.validate_mir_request(prompt_tokens, options)?;
+        let mut eos = self.eos_token_ids();
+        eos.extend(&options.extra_eos_token_ids);
+        let no_eos = options
+            .ignore_eos
+            .then(|| BannedIds::new(vocab, |id| eos.contains(&(id as i32))));
+        let mut run = Run {
+            options,
+            eos,
+            no_eos,
+            on_token,
+            snapshots,
+            committed: Vec::new(),
+            stats: MirGenerationStats::new(prompt_tokens.len()),
+        };
+        if options.max_new_tokens == 0 {
+            return Ok(run.stats);
+        }
+
+        let start = Instant::now();
+        let mut sequence = self.new_canvas_sequence();
+        let prefill = self.prefill_mir(prompt_tokens, &mut sequence, &run);
+        mlxcel_core::clear_memory_cache();
+        run.stats.prompt_time_s = start.elapsed().as_secs_f64();
+
+        let start = Instant::now();
+        let end = match prefill {
+            Err(end) => end,
+            Ok(first) => match mode {
+                NldGenerationMode::Diffusion => self.diffuse(&mut run, &mut sequence, on_step),
+                NldGenerationMode::LinearSpeculative => {
+                    self.speculate(&mut run, &mut sequence, first, on_step)
+                }
+                NldGenerationMode::Ar => {
+                    return Err("MIR: ar decoding runs through the ordinary engine".to_string());
+                }
+            },
+        };
+        run.stats.generation_time_s = start.elapsed().as_secs_f64();
+        run.stats.finish_reason = end.0;
+        Ok(run.stats)
+    }
+
+    fn validate_mir_request(
+        &self,
+        prompt_tokens: &[i32],
+        options: &MirGenerateOptions,
+    ) -> Result<usize, String> {
+        let (_, vocab) = self.mir_vocabulary().ok_or(
+            "block diffusion and self-speculation need a MIR checkpoint; this DeepSeek-V4 \
+             checkpoint decodes autoregressively only",
+        )?;
+        if prompt_tokens.is_empty() {
+            return Err("MIR: the prompt is empty".to_string());
+        }
+        if let Some(id) = prompt_tokens
+            .iter()
+            .find(|&&id| usize::try_from(id).map_or(true, |id| id >= vocab))
+        {
+            return Err(format!("MIR: prompt token {id} is outside the vocabulary"));
+        }
+        if !BLOCK_LENGTHS.contains(&options.block_length) {
+            return Err(format!(
+                "MIR: block length must be 8, 16 or 32, got {}",
+                options.block_length
+            ));
+        }
+        for (name, value) in [
+            ("diffusion threshold", Some(options.threshold)),
+            ("diffusion edit threshold", options.edit_threshold),
+        ] {
+            if let Some(value) = value
+                && !(0.0..=1.0).contains(&value)
+            {
+                return Err(format!("MIR: {name} {value} is outside [0, 1]"));
+            }
+        }
+        Ok(vocab)
+    }
+
+    /// Prefill the prompt and return the causal argmax after it.
+    fn prefill_mir(
+        &self,
+        prompt: &[i32],
+        sequence: &mut CanvasSequence,
+        run: &Run<'_>,
+    ) -> Result<i32, Finished> {
+        let chunk = match mlxcel_core::generate::prefill_chunk_len() {
+            0 => prompt.len(),
+            chunk => chunk,
+        };
+        let mut logits = None;
+        for part in prompt.chunks(chunk) {
+            run.check_cancelled()?;
+            logits = Some(self.append(part, sequence));
+        }
+        let logits = logits.expect("the prompt is not empty");
+        Ok(run.best(logits)[0])
+    }
+
+    /// The id that masks slot 0; slot `k` uses the id `k` above it.
+    fn first_slot_mask(&self) -> i32 {
+        self.mir_vocabulary().expect("checked at the start").0 + 1
+    }
+
+    fn diffuse(
+        &self,
+        run: &mut Run<'_>,
+        sequence: &mut CanvasSequence,
+        on_step: &mut dyn FnMut(MirStepTrace),
+    ) -> Finished {
+        let rule = FillRule::new(run.options);
+        let mut blocks = || -> Result<(), Finished> {
+            loop {
+                let mut canvas = Canvas::masked(self.first_slot_mask(), run.options.block_length);
+                let mut finished = false;
+                while !finished {
+                    run.check_cancelled()?;
+                    let logits = self.read_block(&canvas.tokens, sequence);
+                    let (best, confidence) = run.best_with_confidence(logits);
+                    finished = canvas.step(&best, &confidence, &rule);
+                    run.stats.canvas_passes += 1;
+                    on_step(MirStepTrace::Denoise {
+                        block: run.stats.blocks,
+                        canvas: canvas.tokens.clone(),
+                    });
+                    run.preview(run.stats.canvas_passes, || canvas.preview(&best))?;
+                }
+                run.stats.blocks += 1;
+                // A block that ends the generation needs no commit pass.
+                run.emit(&canvas.tokens)?;
+                run.check_cancelled()?;
+                self.append(&canvas.tokens, sequence);
+                run.stats.causal_passes += 1;
+                mlxcel_core::clear_memory_cache();
+            }
+        };
+        match blocks() {
+            Err(end) => end,
+            Ok(()) => unreachable!("the block loop only ends through `Finished`"),
+        }
+    }
+
+    fn speculate(
+        &self,
+        run: &mut Run<'_>,
+        sequence: &mut CanvasSequence,
+        mut next: i32,
+        on_step: &mut dyn FnMut(MirStepTrace),
+    ) -> Finished {
+        let mut rounds = || -> Result<(), Finished> {
+            run.emit(&[next])?;
+            loop {
+                // Slot 0 holds the last exact token, whose row is not written
+                // yet. The block keeps its trained length even when fewer
+                // tokens are wanted; `emit` cuts the surplus.
+                let round = run.stats.blocks + 1;
+                let mut block =
+                    Canvas::masked(self.first_slot_mask(), run.options.block_length).tokens;
+                block[0] = next;
+
+                run.check_cancelled()?;
+                let draft = run.best(self.read_block(&block, sequence));
+                block[1..].copy_from_slice(&draft[1..]);
+                run.stats.canvas_passes += 1;
+                run.preview(round, || block[1..].to_vec())?;
+
+                run.check_cancelled()?;
+                let (logits, rows) = self.read_causal(&block, sequence);
+                let verified = run.best(logits);
+                run.stats.causal_passes += 1;
+                run.stats.blocks = round;
+                let accepted = accept_length(&verified, &block, block.len());
+                on_step(MirStepTrace::Verify {
+                    draft: block.clone(),
+                    verified: verified.clone(),
+                    accepted,
+                });
+                run.emit(&verified[..accepted])?;
+                run.preview(round, Vec::new)?;
+                self.commit(rows, accepted, sequence);
+                next = verified[accepted - 1];
+                mlxcel_core::clear_memory_cache();
+            }
+        };
+        match rounds() {
+            Err(end) => end,
+            Ok(()) => unreachable!("the round loop only ends through `Finished`"),
+        }
+    }
+}
+
+const _: () = assert!(BLOCK_LENGTHS[BLOCK_LENGTHS.len() - 1] == MAX_BLOCK_LENGTH);

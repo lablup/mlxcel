@@ -1362,7 +1362,7 @@ fn load_model_from_weights(model_path: &Path, weights: &mut WeightMap) -> Result
         .weight_route
         .ok_or_else(|| anyhow::anyhow!("Missing adapter weight route for {:?}", model_type))?;
 
-    let model = match weight_route {
+    let mut model = match weight_route {
         WeightLoadRoute::LlamaFamily => load_llama_family_from_weights(
             model_type,
             model_path,
@@ -1383,6 +1383,14 @@ fn load_model_from_weights(model_path: &Path, weights: &mut WeightMap) -> Result
                 })?
         }
     };
+
+    // The weight route sees no directory, so MIR is recognized here as
+    // `DeepSeekV4Model::load` does on the directory route.
+    if let LoadedModel::DeepSeekV4(model) = &mut model
+        && models::mir::is_mir_checkpoint(model_path)
+    {
+        model.enable_mir().map_err(anyhow::Error::msg)?;
+    }
 
     Ok(model)
 }

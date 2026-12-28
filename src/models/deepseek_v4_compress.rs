@@ -109,7 +109,6 @@ pub(crate) struct PoolingCache {
 }
 
 impl PoolingCache {
-    #[cfg(test)]
     pub(crate) fn new(ratio: i32) -> Self {
         Self {
             ratio,
@@ -150,6 +149,24 @@ impl PoolingCache {
         self.pooled
             .as_deref()
             .filter(|p| mlxcel_core::array_shape(p)[1] > 0)
+    }
+
+    /// Every stored tensor and the remainder, for tests that compare states.
+    #[cfg(test)]
+    pub(crate) fn tensors(&self) -> (i32, Vec<Vec<f32>>) {
+        let overlap = self.overlap.as_ref();
+        let tensors = [
+            self.buf_kv.as_deref(),
+            self.buf_gate.as_deref(),
+            self.pooled.as_deref(),
+            overlap.map(|o| &*o.kv),
+            overlap.map(|o| &*o.gate),
+        ];
+        let tensors = tensors
+            .iter()
+            .map(|t| t.map_or_else(Vec::new, mlxcel_core::utils::array_to_vec_f32))
+            .collect();
+        (self.remainder, tensors)
     }
 
     /// The windows `kv` / `gate` would complete, with the position of the
@@ -547,6 +564,7 @@ impl Compressor {
     /// [`PoolingCache::update_and_fetch`] documents: the buffer is the cache's
     /// own, and copying it out per call is `Np * D` of memcpy that grows with
     /// context.
+    #[cfg(test)]
     pub(crate) fn forward<'a>(
         &self,
         x: &MlxArray,

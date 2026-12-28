@@ -335,6 +335,7 @@ pub mod minimax;
 pub mod minimax_m3;
 pub mod ministral3;
 pub mod ministral3_embedding;
+pub mod mir;
 pub mod mistral4;
 pub mod mistral_contrastive;
 pub mod mixtral;

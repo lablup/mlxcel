@@ -1156,7 +1156,10 @@ fn pooled_state_without_its_overlap_window_is_refused() {
         .forward_layer_state(&request, &mut [&mut state])
         .err()
         .expect("state without the overlap window must be refused");
-    assert!(err.contains("layer 2") && err.contains("older version"), "{err}");
+    assert!(
+        err.contains("layer 2") && err.contains("older version"),
+        "{err}"
+    );
     assert!(state.iter().all(|layer| layer.offset() == 6));
 }
 
@@ -2402,4 +2405,23 @@ fn deepseek_v4_bare_wrapper_refuses_sequence_id() {
 pub(crate) fn tiny_deepseek_v4_model() -> DeepSeekV4Model {
     let args = tiny_args();
     DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds")
+}
+
+/// `[MASK]` of [`tiny_mir_model`].
+pub(crate) const TINY_MASK: i32 = 40;
+
+/// A tiny MIR: vocabulary 80 with `[MASK]` at [`TINY_MASK`], a window of 48,
+/// and one layer per entry of `ratios`.
+pub(crate) fn tiny_mir_model(ratios: &[i64]) -> DeepSeekV4Model {
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
+    cfg["vocab_size"] = serde_json::json!(80);
+    cfg["sliding_window"] = serde_json::json!(48);
+    cfg["num_hidden_layers"] = serde_json::json!(ratios.len());
+    cfg["compress_ratios"] = serde_json::json!(ratios);
+    let args: ModelArgs = serde_json::from_value(cfg).expect("parse");
+    let args = args.normalized().expect("validate");
+    let mut model =
+        DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny MIR builds");
+    model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
+    model
 }

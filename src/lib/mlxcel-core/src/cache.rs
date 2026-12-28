@@ -5487,6 +5487,24 @@ impl RotatingKVCache {
         (window, kept_len)
     }
 
+    /// The newest `max_keep` live positions as `(keys, values)` in
+    /// chronological order, without changing the cache: what a forward that
+    /// must not write (a diffusion canvas, a speculative verify) attends in
+    /// front of its own rows. `None` when there is nothing to keep, or when
+    /// the ring does not store plain keys and values.
+    ///
+    /// Used by: DeepSeekV4 (MIR block diffusion and self-speculation).
+    pub fn peek_window(&self, max_keep: i32) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+        let (keys, values) = (self.keys.as_ref()?, self.values.as_ref()?);
+        let (mut window, kept) = self.visible_window(&[keys, values], max_keep);
+        if kept == 0 {
+            return None;
+        }
+        let values = window.pop()?;
+        let keys = window.pop()?;
+        Some((keys, values))
+    }
+
     fn update_in_place(
         &mut self,
         new_keys: UniquePtr<MlxArray>,

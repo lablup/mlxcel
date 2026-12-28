@@ -103,10 +103,7 @@ fn check_overlap(recurrent: &RecurrentState, ratio: i32) -> Result<(), String> {
 /// has consumed, which fixes how many of them are still waiting for a full
 /// window (a restored state carries the token count, not the remainder).
 fn take_pool(recurrent: &mut RecurrentState, ratio: i32, tokens: i32) -> PoolingCache {
-    let overlap = match (
-        recurrent.take(POOL_SLOTS[3]),
-        recurrent.take(POOL_SLOTS[4]),
-    ) {
+    let overlap = match (recurrent.take(POOL_SLOTS[3]), recurrent.take(POOL_SLOTS[4])) {
         (Some(kv), Some(gate)) => Some(OverlapRows { kv, gate }),
         _ => None,
     };

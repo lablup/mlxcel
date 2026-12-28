@@ -1068,3 +1068,16 @@ EAR_VAE2 (https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2), Copyright
 Version 2.0. The ACE-Music source repository ships no NOTICE file, so there is
 no notice text to carry forward under Section 4(d). The model weights have
 their own license and are not part of this repository.
+
+
+MIR-11B-preview
+---------------
+
+The block-diffusion and self-speculative decode loops in src/models/mir/ and
+the read-only block pass in src/models/deepseek_v4_canvas.rs are ported from
+inference/serving_ext in the MIR-11B-preview repository
+(https://huggingface.co/lablup/MIR-11B-preview, revision 3e77b723), published
+by Lablup Inc. and licensed under the Apache License, Version 2.0. The
+repository ships no NOTICE file and its sources carry no copyright line, so
+there is no notice text to carry forward under Section 4(d). No upstream
+source file and no model weights are part of this repository.
