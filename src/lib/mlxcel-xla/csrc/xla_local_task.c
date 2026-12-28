@@ -265,15 +265,41 @@ iree_status_t xla_open_model_device(iree_runtime_instance_t* instance,
   return xla_open_device(instance, device_uri, local_task_workers, out_device);
 }
 
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+// Test support (issue #4574): the registry fails as IREE's CUDA driver does
+// after it stored the device, leaving a pointer that must not be used.
+static _Thread_local bool xla_test_registry_fails_late = false;
+#endif
+
+static iree_status_t xla_open_registry_device(iree_runtime_instance_t* instance,
+                                              const char* device_uri,
+                                              iree_hal_device_t** out_device) {
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+  if (xla_test_registry_fails_late) {
+    *out_device = (iree_hal_device_t*)(uintptr_t)16;
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "test hook: the device failed late");
+  }
+#endif
+  return iree_runtime_instance_try_create_default_device(
+      instance, iree_make_cstring_view(device_uri), out_device);
+}
+
 iree_status_t xla_open_device(iree_runtime_instance_t* instance,
                               const char* device_uri,
                               int32_t local_task_workers,
                               iree_hal_device_t** out_device) {
   *out_device = NULL;
   if (!xla_device_uri_is_local_task(device_uri)) {
-    IREE_RETURN_IF_ERROR(iree_runtime_instance_try_create_default_device(
-        instance, iree_make_cstring_view(device_uri), out_device));
-    iree_status_t status = xla_check_single_rocm_runtime();
+    iree_status_t status =
+        xla_open_registry_device(instance, device_uri, out_device);
+    if (!iree_status_is_ok(status)) {
+      // A CUDA device that fails late is released but still stored here, and
+      // every caller releases what it finds (issue #4574).
+      *out_device = NULL;
+      return status;
+    }
+    status = xla_check_single_rocm_runtime();
     if (!iree_status_is_ok(status)) {
       iree_hal_device_release(*out_device);
       *out_device = NULL;
@@ -293,6 +319,22 @@ iree_status_t xla_open_device(iree_runtime_instance_t* instance,
   }
   return iree_ok_status();
 }
+
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+// Open a registry device that fails late. Returns the status code and whether
+// the caller is left with a pointer to release.
+int xla_test_open_device_failing_late(bool* out_left_pointer) {
+  iree_hal_device_t* device = NULL;
+  xla_test_registry_fails_late = true;
+  iree_status_t status = xla_open_device(/*instance=*/NULL, "cuda",
+                                         /*local_task_workers=*/0, &device);
+  xla_test_registry_fails_late = false;
+  *out_left_pointer = device != NULL;
+  int code = (int)iree_status_code(status);
+  iree_status_ignore(status);
+  return code;
+}
+#endif
 
 // Test support for issue #2790: build the local-task executor exactly as
 // `xla_open_device` does and report its worker count and the stack size it

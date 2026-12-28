@@ -138,6 +138,23 @@ pub fn local_task_executor_probe(workers: i32) -> Result<LocalTaskProbe, String>
     })
 }
 
+#[cfg(feature = "test-support")]
+unsafe extern "C" {
+    fn xla_test_open_device_failing_late(out_left_pointer: *mut bool) -> i32;
+}
+
+/// Test support (issue #4574): open a device whose driver fails after it
+/// stored the pointer. Returns the IREE status code and whether the caller is
+/// left with a pointer to release.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn open_device_failing_late() -> (i32, bool) {
+    let mut left_pointer = true;
+    // Safety: the out-pointer is valid for the whole call.
+    let code = unsafe { xla_test_open_device_failing_late(&mut left_pointer) };
+    (code, left_pointer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
