@@ -26,11 +26,22 @@ use std::ops::{Deref, DerefMut};
 use mlxcel_core::cache::{LayerState, LayerStateKind, RecurrentState};
 use mlxcel_core::layers::RotatingKVCache;
 
-use super::compress::PoolingCache;
+use super::compress::{OverlapRows, PoolParts, PoolingCache};
 use super::{OVERLAP_COMPRESS_RATIO, V4LayerCache};
 
-/// Slot names of one [`PoolingCache`] stored in a [`RecurrentState`].
-pub(crate) const POOL_SLOTS: [&str; 3] = ["buf_kv", "buf_gate", "pooled"];
+/// Slot names of one [`PoolingCache`] stored in a [`RecurrentState`]. The last
+/// two hold the carried [`OverlapRows`], which only ratio-4 pools have.
+pub(crate) const POOL_SLOTS: [&str; 5] =
+    ["buf_kv", "buf_gate", "pooled", "overlap_kv", "overlap_gate"];
+
+/// The slots a pool of `ratio` declares, in snapshot order.
+fn pool_slots(ratio: i32) -> &'static [&'static str] {
+    if ratio == OVERLAP_COMPRESS_RATIO {
+        &POOL_SLOTS
+    } else {
+        &POOL_SLOTS[..3]
+    }
+}
 
 /// The [`LayerStateKind`] for one DeepSeek-V4 layer.
 pub(crate) fn layer_kind(sliding_window: i32, ratio: i32) -> LayerStateKind {
@@ -53,13 +64,13 @@ pub(crate) fn make_layer_state(sliding_window: i32, compress_ratios: &[i32]) -> 
             if ratio == OVERLAP_COMPRESS_RATIO {
                 LayerState::Composite(vec![
                     local,
-                    LayerState::Recurrent(RecurrentState::with_slots(&POOL_SLOTS)),
-                    LayerState::Recurrent(RecurrentState::with_slots(&POOL_SLOTS)),
+                    LayerState::Recurrent(RecurrentState::with_slots(pool_slots(ratio))),
+                    LayerState::Recurrent(RecurrentState::with_slots(pool_slots(ratio))),
                 ])
             } else if ratio > 0 {
                 LayerState::Composite(vec![
                     local,
-                    LayerState::Recurrent(RecurrentState::with_slots(&POOL_SLOTS)),
+                    LayerState::Recurrent(RecurrentState::with_slots(pool_slots(ratio))),
                 ])
             } else {
                 local
@@ -68,22 +79,59 @@ pub(crate) fn make_layer_state(sliding_window: i32, compress_ratios: &[i32]) -> 
         .collect()
 }
 
-fn take_pool(recurrent: &mut RecurrentState, ratio: i32) -> PoolingCache {
+/// Refuse a ratio-4 pool that holds pooled rows but not the window the next
+/// row overlaps: state written before the cache carried it (#4601). Pooling
+/// on from it would give the next row an empty prefix.
+fn check_overlap(recurrent: &RecurrentState, ratio: i32) -> Result<(), String> {
+    let has_rows = recurrent
+        .get(POOL_SLOTS[2])
+        .is_some_and(|pooled| mlxcel_core::array_shape(pooled)[1] > 0);
+    let has_overlap = POOL_SLOTS[3..]
+        .iter()
+        .all(|slot| recurrent.get(slot).is_some());
+    if ratio == OVERLAP_COMPRESS_RATIO && has_rows && !has_overlap {
+        return Err(
+            "pooled rows without the previous window they overlap; the state was saved by an \
+             older version and cannot be continued"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Move one pool out of its slots. `tokens` is the number of tokens the layer
+/// has consumed, which fixes how many of them are still waiting for a full
+/// window (a restored state carries the token count, not the remainder).
+fn take_pool(recurrent: &mut RecurrentState, ratio: i32, tokens: i32) -> PoolingCache {
+    let overlap = match (
+        recurrent.take(POOL_SLOTS[3]),
+        recurrent.take(POOL_SLOTS[4]),
+    ) {
+        (Some(kv), Some(gate)) => Some(OverlapRows { kv, gate }),
+        _ => None,
+    };
     PoolingCache::from_parts(
         ratio,
-        recurrent.take(POOL_SLOTS[0]),
-        recurrent.take(POOL_SLOTS[1]),
-        recurrent.take(POOL_SLOTS[2]),
-        recurrent.offset,
+        PoolParts {
+            buf_kv: recurrent.take(POOL_SLOTS[0]),
+            buf_gate: recurrent.take(POOL_SLOTS[1]),
+            pooled: recurrent.take(POOL_SLOTS[2]),
+            overlap,
+            remainder: tokens.rem_euclid(ratio),
+        },
     )
 }
 
 fn return_pool(recurrent: &mut RecurrentState, pool: PoolingCache) {
-    let (buf_kv, buf_gate, pooled, remainder) = pool.into_parts();
-    recurrent.put(POOL_SLOTS[0], buf_kv);
-    recurrent.put(POOL_SLOTS[1], buf_gate);
-    recurrent.put(POOL_SLOTS[2], pooled);
-    recurrent.offset = remainder;
+    let parts = pool.into_parts();
+    recurrent.put(POOL_SLOTS[0], parts.buf_kv);
+    recurrent.put(POOL_SLOTS[1], parts.buf_gate);
+    recurrent.put(POOL_SLOTS[2], parts.pooled);
+    if let Some(OverlapRows { kv, gate }) = parts.overlap {
+        recurrent.put(POOL_SLOTS[3], Some(kv));
+        recurrent.put(POOL_SLOTS[4], Some(gate));
+    }
+    recurrent.offset = parts.remainder;
 }
 
 /// One sequence's layer state borrowed as [`V4LayerCache`]s for the duration
@@ -116,6 +164,12 @@ impl<'a> LentV4Caches<'a> {
                     layer.storage_name()
                 ));
             }
+            if let LayerState::Composite(parts) = layer {
+                for part in parts.iter().filter_map(LayerState::as_recurrent) {
+                    check_overlap(part, ratio)
+                        .map_err(|e| format!("DeepSeek V4 forward: layer {layer_idx}: {e}"))?;
+                }
+            }
         }
 
         let caches = state
@@ -139,14 +193,17 @@ impl<'a> LentV4Caches<'a> {
                     else {
                         unreachable!("checked above");
                     };
+                    let tokens = local.offset;
                     let pool = Some(take_pool(
                         parts[1].as_recurrent_mut().expect("checked above"),
                         ratio,
+                        tokens,
                     ));
                     let idx_pool = if ratio == OVERLAP_COMPRESS_RATIO {
                         Some(take_pool(
                             parts[2].as_recurrent_mut().expect("checked above"),
                             ratio,
+                            tokens,
                         ))
                     } else {
                         None

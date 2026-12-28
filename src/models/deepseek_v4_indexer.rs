@@ -285,7 +285,7 @@ impl Indexer {
         // ends at the `astype` below, before any selection path runs.
         let pooled = self
             .compressor
-            .forward_projected(x, compressed.0, compressed.1, pool, offset);
+            .forward_projected(compressed.0, compressed.1, pool, offset);
         let np = mlxcel_core::array_shape(pooled)[1];
         if np == 0 {
             return None;

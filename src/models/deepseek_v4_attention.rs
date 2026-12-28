@@ -398,7 +398,7 @@ impl V4Attention {
                 // borrow lives to the end of this arm and nothing else here
                 // touches the cache.
                 let pooled =
-                    compressor.forward_projected(x, compressed.0, compressed.1, pool, offset);
+                    compressor.forward_projected(compressed.0, compressed.1, pool, offset);
                 let np = mlxcel_core::array_shape(pooled)[1];
                 if np > 0 {
                     let pmask = pool_mask_additive(l, offset, ratio, np);
@@ -426,7 +426,7 @@ impl V4Attention {
                 // the whole struct and break this.
                 let pooled = {
                     let pool = cache.pool.as_mut().expect("sparse layer pool cache");
-                    compressor.forward_projected(x, compressed.0, compressed.1, pool, offset)
+                    compressor.forward_projected(compressed.0, compressed.1, pool, offset)
                 };
                 let np = mlxcel_core::array_shape(pooled)[1];
                 let pmask = pool_mask_additive(l, offset, ratio, np);
