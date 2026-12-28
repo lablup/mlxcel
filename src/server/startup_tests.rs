@@ -475,7 +475,16 @@ fn settings_endpoint_without_keys_allows_only_local_listeners() {
 #[test]
 fn settings_endpoint_without_keys_rejects_non_loopback_listeners() {
     let no_keys = crate::server::ApiKeys::default();
-    for host in ["0.0.0.0", "::", "[::]", "192.0.2.10", "example.com"] {
+    // One network address in a list is enough to expose the server.
+    for host in [
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "192.0.2.10",
+        "example.com",
+        "127.0.0.1,0.0.0.0",
+        "/tmp/a.sock,192.0.2.10",
+    ] {
         let error = validate_settings_endpoint_exposure(true, host, 8080, &no_keys)
             .expect_err("an unauthenticated non-loopback settings endpoint must be rejected");
         let message = format!("{error:#}");
@@ -2497,7 +2506,7 @@ fn webui_security_treats_bracketed_ipv6_loopback_as_loopback() {
     for host in ["::1", "[::1]", "127.0.0.1", "localhost"] {
         let resolution = crate::server::transport::resolve_listen_target(host, 8080).unwrap();
         assert_eq!(
-            super::webui_listen_kind(&resolution),
+            super::webui_listen_kind(std::slice::from_ref(&resolution)),
             WebUiListenKind::LoopbackTcp,
             "{host} should be WebUI loopback"
         );
@@ -2505,7 +2514,7 @@ fn webui_security_treats_bracketed_ipv6_loopback_as_loopback() {
     for host in ["::", "[::]", "0.0.0.0", "192.0.2.10"] {
         let resolution = crate::server::transport::resolve_listen_target(host, 8080).unwrap();
         assert_eq!(
-            super::webui_listen_kind(&resolution),
+            super::webui_listen_kind(std::slice::from_ref(&resolution)),
             WebUiListenKind::NonLoopbackTcp,
             "{host} should remain WebUI non-loopback"
         );

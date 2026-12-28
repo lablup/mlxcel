@@ -413,13 +413,12 @@
       "default": "enabled",
       "description": "preserve reasoning trace in the full history, not just the last assistant message (default: enabled) compatible with certain templates having 'supports_preserve_reasoning' capability example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking (env: LLAMA_ARG_REASONING_PRESERVE)",
       "discovery": "help-entry-head",
-      "state": "deferred",
-      "issue": 4563,
-      "test": "src/cli/chat_compat_args_tests.rs::both_reasoning_preserve_halves_write_the_kwarg",
-      "notes": "b10621 writes `preserve_reasoning=true` or `false` into the template kwargs and relies on templates that advertise a `supports_preserve_reasoning` capability to act on it. mlxcel writes the same key into the same map. b10621 implements this by writing into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills, and mlxcel writes the same key into the same place: the server-wide `ChatTemplateKwargs` that `chat_template_kwargs::merge_server_and_request` merges under a per-request override. Whether the loaded template acts on the key is the template's business on both sides. mlxcel additionally has its own `preserve_thinking` request kwarg for the same idea, which is unaffected. Its environment variable is bound at runtime so the pair's vocabulary matches b10621's. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`. v1.2.0 enables it by default (#4563).",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "src/server/chat_request_tests.rs::the_reasoning_preserve_default_reaches_the_template",
+      "notes": "Writes the `preserve_reasoning` chat-template kwarg, enabled by default since the v1.2.0 pin, and passes it to the template under the names templates read: `preserve_thinking`, and the opposite value as `clear_thinking`, `truncate_history_thinking` and `drop_thinking`. An explicit value for one of those names wins. LLAMA_ARG_REASONING_PRESERVE and its LLAMA_ARG_NO_ alias are read at runtime with parse_bool_value rules.",
       "divergence": [
-        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last.",
-        "Unset, mlxcel leaves the choice to the template; v1.2.0 preserves reasoning."
+        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
       ],
       "rationale": null,
       "mlxcel": {

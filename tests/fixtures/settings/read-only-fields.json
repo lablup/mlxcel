@@ -469,7 +469,6 @@
     ],
     "cors_policy.origin_policy": [
       "allow_list",
-      "literal",
       "localhost",
       "wildcard"
     ],

@@ -12,18 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unit tests for CORS origin parsing (#244) and the b10621 CORS policy
-//! (#1432).
+//! Unit tests for CORS origin parsing (#244) and the llama-server CORS policy
+//! (#1432, #4562).
 
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use tower::ServiceExt;
 
 use super::{CorsPolicy, OriginPolicy, parse_allowed_origins};
+use crate::server::listen::LocalAddr;
 use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig, create_app};
 use crate::tokenizer::MlxcelTokenizer;
 
@@ -179,53 +180,33 @@ fn star_without_credentials_emits_the_literal_star() {
 }
 
 #[test]
-fn localhost_reflects_only_localhost_origins() {
+fn localhost_sends_no_header_for_any_origin() {
+    // v1.2.0: same-origin only, and a same-origin page needs no header.
     let p = policy("localhost", true);
-    for allowed in [
-        "http://localhost:3000",
-        "https://localhost",
-        "http://127.0.0.1:8080",
-        "http://[::1]:5173",
-    ] {
-        assert_eq!(
-            p.allow_origin(Some(&origin(allowed))),
-            Some(origin(allowed)),
-            "{allowed} must be reflected"
-        );
+    for value in ["http://localhost:3000", "http://127.0.0.1:8080", "null"] {
+        assert_eq!(p.allow_origin(Some(&origin(value))), None, "{value}");
     }
+    assert_eq!(p.allow_origin(None), None);
 }
 
 #[test]
-fn localhost_does_not_reflect_a_lookalike_host() {
-    let p = policy("localhost", true);
-    for denied in [
-        "https://localhost.evil.com",
-        "https://evil.com",
-        "https://127.0.0.1.evil.com",
-        "https://user@localhost.evil.com",
-    ] {
+fn a_list_reflects_only_its_own_origins() {
+    let p = policy(" https://a.example.com, https://b.example.com ,", true);
+    for listed in ["https://a.example.com", "https://b.example.com"] {
         assert_eq!(
-            p.allow_origin(Some(&origin(denied))),
-            None,
-            "{denied} must not be reflected"
+            p.allow_origin(Some(&origin(listed))),
+            Some(origin(listed)),
+            "{listed}"
         );
     }
-    assert_eq!(p.allow_origin(None), None, "no Origin, no header");
-}
-
-#[test]
-fn an_explicit_origin_string_is_emitted_verbatim() {
-    // b10621 does no matching here: whatever the operator configured is what
-    // the header carries, request Origin included or not.
-    let p = policy("https://app.example.com", true);
-    assert_eq!(
-        p.allow_origin(Some(&origin("https://evil.example.com"))),
-        Some(origin("https://app.example.com"))
-    );
-    assert_eq!(
-        p.allow_origin(None),
-        Some(origin("https://app.example.com"))
-    );
+    for other in [
+        "https://c.example.com",
+        "https://a.example.com.evil",
+        "https://a.example.com, https://b.example.com",
+    ] {
+        assert_eq!(p.allow_origin(Some(&origin(other))), None, "{other}");
+    }
+    assert_eq!(p.allow_origin(None), None);
 }
 
 #[test]
@@ -250,79 +231,51 @@ fn the_mlxcel_allow_list_reflects_only_a_matching_origin() {
 
 #[test]
 fn websocket_origin_matrix() {
-    // #2042: every OriginPolicy variant against an absent Origin, an allowed
-    // value, a disallowed value and `null`. Credentials never matter.
-    let non_utf8 = HeaderValue::from_bytes(b"http://localhost\xff").expect("obs-text is valid");
-    for credentials in [true, false] {
-        let wildcard = policy("*", credentials);
-        assert_eq!(wildcard.origins, OriginPolicy::Wildcard);
-        assert!(wildcard.permits_websocket_origin(None));
-        for any in ["https://evil.example", "null", "http://localhost:3000"] {
-            assert!(
-                wildcard.permits_websocket_origin(Some(&origin(any))),
-                "{any}"
-            );
+    // #2042: every policy against an absent Origin, allowed and disallowed
+    // values, `null` and a non-UTF-8 value. Credentials never matter.
+    fn upgrade(origin: Option<&[u8]>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
+        if let Some(value) = origin {
+            let value = HeaderValue::from_bytes(value).expect("valid header");
+            headers.insert(header::ORIGIN, value);
         }
-        assert!(wildcard.permits_websocket_origin(Some(&non_utf8)));
-
-        let localhost = policy("localhost", credentials);
-        assert_eq!(localhost.origins, OriginPolicy::Localhost);
-        assert!(localhost.permits_websocket_origin(None));
-        for ok in [
-            "http://localhost:3000",
-            "http://127.0.0.1",
-            "http://[::1]:8080",
-        ] {
-            assert!(
-                localhost.permits_websocket_origin(Some(&origin(ok))),
-                "{ok}"
-            );
-        }
-        for bad in [
-            "https://localhost.evil.com",
-            "https://evil.example",
-            "null",
-            "localhost",
-        ] {
-            assert!(
-                !localhost.permits_websocket_origin(Some(&origin(bad))),
-                "{bad}"
-            );
-        }
-        assert!(!localhost.permits_websocket_origin(Some(&non_utf8)));
-
-        let literal = policy("https://app.example.com", credentials);
-        assert!(matches!(literal.origins, OriginPolicy::Literal(_)));
-        assert!(literal.permits_websocket_origin(None));
-        assert!(literal.permits_websocket_origin(Some(&origin("https://app.example.com"))));
-        for bad in ["https://evil.example", "https://APP.example.com", "null"] {
-            assert!(
-                !literal.permits_websocket_origin(Some(&origin(bad))),
-                "{bad}"
-            );
-        }
-        assert!(!literal.permits_websocket_origin(Some(&non_utf8)));
-        let null_literal = policy("null", credentials);
-        assert!(null_literal.permits_websocket_origin(Some(&origin("null"))));
-        assert!(!null_literal.permits_websocket_origin(Some(&origin("https://a.example"))));
-
-        let list = parse_allowed_origins(&origins(&[
-            "https://app.example.com",
-            "http://localhost:3000",
-        ]))
-        .unwrap();
-        let allow = CorsPolicy::resolve("*", "GET", "*", credentials, Some(list)).expect("valid");
-        assert!(matches!(allow.origins, OriginPolicy::AllowList(_)));
-        assert!(allow.permits_websocket_origin(None));
-        for ok in ["https://app.example.com", "http://localhost:3000"] {
-            assert!(allow.permits_websocket_origin(Some(&origin(ok))), "{ok}");
-        }
-        for bad in ["https://evil.example", "http://localhost:3001", "null"] {
-            assert!(!allow.permits_websocket_origin(Some(&origin(bad))), "{bad}");
-        }
-        assert!(!allow.permits_websocket_origin(Some(&non_utf8)));
+        headers
     }
-    assert!(CorsPolicy::default().permits_websocket_origin(Some(&origin("https://evil.example"))));
+    let same: &[u8] = b"http://localhost:8080";
+    let other_port: &[u8] = b"http://localhost:3000";
+    let app: &[u8] = b"https://app.example.com";
+    let evil: &[u8] = b"https://evil.example";
+    let null: &[u8] = b"null";
+    let non_utf8: &[u8] = b"http://localhost:8080\xff";
+    let list = || parse_allowed_origins(&origins(&["https://app.example.com"])).unwrap();
+    for credentials in [true, false] {
+        let allow = CorsPolicy::resolve("*", "GET", "*", credentials, Some(list()));
+        for (policy, allowed) in [
+            (
+                policy("*", credentials),
+                &[same, other_port, app, evil, null, non_utf8][..],
+            ),
+            (policy("localhost", credentials), &[same][..]),
+            (
+                policy("https://app.example.com", credentials),
+                &[same, app][..],
+            ),
+            // `--allowed-origins` lists every origin it accepts.
+            (allow.expect("valid"), &[app][..]),
+        ] {
+            assert!(policy.permits_websocket_origin(&upgrade(None)));
+            for value in [same, other_port, app, evil, null, non_utf8] {
+                assert_eq!(
+                    policy.permits_websocket_origin(&upgrade(Some(value))),
+                    allowed.contains(&value),
+                    "{:?} with {}",
+                    policy.origins,
+                    String::from_utf8_lossy(value)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -503,4 +456,185 @@ async fn a_disallowed_allow_list_origin_gets_no_header_on_a_real_route() {
         acao(&allowed),
         Some("https://allowed.example.com".to_string())
     );
+}
+
+// ---------------------------------------------------------------------------
+// The v1.2.0 cross-origin guard (#4562)
+// ---------------------------------------------------------------------------
+
+/// Send `method path` with `headers` over a connection to `local`.
+async fn guarded(
+    policy: CorsPolicy,
+    local: Option<&str>,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::empty()).expect("request");
+    if let Some(local) = local {
+        let address = local.parse().expect("socket address");
+        request.extensions_mut().insert(LocalAddr(address));
+    }
+    app_with_policy(policy)
+        .oneshot(request)
+        .await
+        .expect("router responds")
+}
+
+const LOOPBACK: Option<&str> = Some("127.0.0.1:8080");
+const LAN: Option<&str> = Some("192.168.0.5:8080");
+
+#[tokio::test]
+async fn the_guard_refuses_cross_origin_requests_unless_the_policy_is_star() {
+    const LIST: &str = "https://a.example.com, https://b.example.com";
+    let local = "localhost:8080";
+    let lan = "192.168.0.5:8080";
+    for (cors, connection, host, origin, allowed) in [
+        // Same origin, the case of the host aside.
+        ("localhost", LOOPBACK, local, "http://localhost:8080", true),
+        ("localhost", LOOPBACK, local, "http://LOCALHOST:8080", true),
+        ("localhost", LAN, lan, "http://192.168.0.5:8080", true),
+        (LIST, LAN, lan, "http://192.168.0.5:8080", true),
+        // Another port on localhost is another origin.
+        ("localhost", LOOPBACK, local, "http://localhost:3000", false),
+        ("localhost", LOOPBACK, local, "null", false),
+        ("localhost", LAN, lan, "https://a.example.com", false),
+        (LIST, LOOPBACK, local, "https://b.example.com", true),
+        (LIST, LOOPBACK, local, "https://c.example.com", false),
+        ("*", LOOPBACK, local, "https://c.example.com", true),
+        // DNS rebinding: same-origin by name, but over loopback.
+        (
+            "localhost",
+            LOOPBACK,
+            "evil.example",
+            "http://evil.example",
+            false,
+        ),
+        (LIST, LOOPBACK, "evil.example", "http://evil.example", false),
+        ("*", LOOPBACK, "evil.example", "http://evil.example", true),
+        // A TLS proxy in front, forwarding the name of a listed origin.
+        (
+            LIST,
+            LOOPBACK,
+            "a.example.com",
+            "https://a.example.com",
+            true,
+        ),
+    ] {
+        let headers = [("host", host), ("origin", origin)];
+        let response = guarded(
+            policy(cors, true),
+            connection,
+            Method::GET,
+            "/health",
+            &headers,
+        )
+        .await;
+        assert_eq!(
+            response.status() != StatusCode::FORBIDDEN,
+            allowed,
+            "{cors}: host {host}, origin {origin}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_guard_checks_the_host_of_loopback_connections_without_an_origin() {
+    for (connection, host, allowed) in [
+        (LOOPBACK, "127.0.0.1:8080", true),
+        (LOOPBACK, "[::1]:8080", true),
+        (LOOPBACK, "0.0.0.0:8080", true),
+        (LOOPBACK, "evil.example", false),
+        (Some("[::1]:8080"), "evil.example", false),
+        // An IPv4 client of a dual-stack `::` listener.
+        (Some("[::ffff:127.0.0.1]:8080"), "evil.example", false),
+        (LAN, "server.lan", true),
+        // A Unix domain socket has no address.
+        (None, "anything", true),
+    ] {
+        let p = policy("localhost", true);
+        let response = guarded(p, connection, Method::GET, "/health", &[("host", host)]).await;
+        assert_eq!(
+            response.status() != StatusCode::FORBIDDEN,
+            allowed,
+            "{connection:?}, host {host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cross_site_request_without_an_origin_may_only_open_the_ui() {
+    for (path, site, mode, allowed) in [
+        ("/", "cross-site", "navigate", true),
+        ("/", "cross-site", "no-cors", false),
+        ("/health", "cross-site", "navigate", false),
+        ("/health", "same-site", "no-cors", false),
+        ("/health", "same-origin", "cors", true),
+        ("/health", "none", "navigate", true),
+    ] {
+        let headers = [
+            ("host", "localhost:8080"),
+            ("sec-fetch-site", site),
+            ("sec-fetch-mode", mode),
+        ];
+        let p = policy("localhost", true);
+        let response = guarded(p, LOOPBACK, Method::GET, path, &headers).await;
+        assert_eq!(
+            response.status() != StatusCode::FORBIDDEN,
+            allowed,
+            "{path} {site} {mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_the_llama_server_envelope_and_a_match_varies_by_origin() {
+    let p = || policy("https://a.example.com", true);
+    let host = ("host", "localhost:8080");
+    let refused = [host, ("origin", "https://evil.example")];
+    let response = guarded(p(), LOOPBACK, Method::GET, "/health", &refused).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(acao(&response), None);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(
+        body,
+        serde_json::json!({"error": {
+            "message": "Cross-origin request not allowed (see --cors-origins)",
+            "type": "permission_error",
+            "code": 403,
+        }})
+    );
+
+    // A preflight is answered before the guard.
+    let response = guarded(p(), LOOPBACK, Method::OPTIONS, "/health", &refused).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(acao(&response), None);
+
+    let listed = [host, ("origin", "https://a.example.com")];
+    let response = guarded(p(), LOOPBACK, Method::GET, "/health", &listed).await;
+    assert_eq!(acao(&response).as_deref(), Some("https://a.example.com"));
+    assert!(
+        response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .any(|value| value == "Origin")
+    );
+}
+
+#[tokio::test]
+async fn the_mlxcel_allow_list_refuses_no_http_request() {
+    let list = parse_allowed_origins(&origins(&["https://a.example.com"])).unwrap();
+    let p = CorsPolicy::resolve("*", "GET", "*", true, Some(list)).expect("valid");
+    let headers = [("host", "evil.example"), ("origin", "https://evil.example")];
+    let response = guarded(p, LOOPBACK, Method::GET, "/health", &headers).await;
+    assert_ne!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(acao(&response), None);
 }

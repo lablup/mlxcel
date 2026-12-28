@@ -1947,7 +1947,7 @@ pub(crate) struct ServeArgs {
     #[arg(short = 'a', long, env = "LLAMA_ARG_ALIAS", value_name = "NAME")]
     alias: Option<String>,
 
-    /// Host address to bind to (a value ending in .sock is served as a Unix domain socket)
+    /// Addresses to listen on, comma-separated (one ending in .sock is served as a Unix domain socket)
     #[arg(long, env = "LLAMA_ARG_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -2707,12 +2707,11 @@ pub(crate) struct ServeArgs {
 
     /// Allowed origins for CORS (default: `*`)
     ///
-    /// Follows llama-server b10621: the value is emitted verbatim as
-    /// `Access-Control-Allow-Origin`, except for `*` (which echoes the request
-    /// `Origin` while `--cors-credentials` is on) and the special value
-    /// `localhost` (which echoes the `Origin` only when its host is
-    /// `localhost`, `127.0.0.1` or `::1`). For per-origin matching against a
-    /// list, use the mlxcel-native `--allowed-origins` instead; the two are
+    /// Follows llama-server v1.2.0: `*` allows every origin, `localhost`
+    /// allows same-origin requests only, and any other value is a
+    /// comma-separated list of allowed origins. Unless the value is `*`, other
+    /// cross-origin requests are refused with 403. The mlxcel-native
+    /// `--allowed-origins` only sets the response header; the two are
     /// mutually exclusive on the command line. Also reads
     /// `LLAMA_ARG_CORS_ORIGINS` after parsing (#2664): `--allowed-origins` on
     /// the command line makes it ignored, and setting it together with

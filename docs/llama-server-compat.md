@@ -363,12 +363,16 @@ What changes in mlxcel:
 - `/completion` and `/completions` accept `repetition_penalty` for `repeat_penalty`. Before, the field was ignored.
 - New options with no mlxcel counterpart, such as `--moe-cache-mib`, `--shard`, `--connect` and `--service-sock`, stop startup with a diagnostic unless the value asks for nothing.
 - The `/tools/tasks` routes answer the same 403 `feature_disabled` as `/tools`.
+- **`--cors-origins localhost` allows same-origin requests only.** It used to accept a page on any localhost port. For a development server, list its origin: `--cors-origins http://localhost:5173`.
+- **`--cors-origins` takes a comma-separated list, and any value but `*` refuses other cross-origin requests with 403.** Before, the value was sent back unchanged and the request was served. A request over loopback must also name `localhost`, a loopback address or a listed origin in `Host`, so a reverse proxy on the same machine that forwards its public `Host` needs that origin on the list. The default `*` and the mlxcel-native `--allowed-origins` behave as before.
+- **Earlier reasoning is kept in the prompt by default.** `--reasoning-preserve` is on unless `--no-reasoning-preserve` is given, and it now reaches the names templates read (`preserve_thinking`, `clear_thinking`, `truncate_history_thinking`, `drop_thinking`); it used to set only `preserve_reasoning`, which few templates read. Multi-turn prompts of reasoning models can get longer.
+- `--host` takes a comma-separated list and listens on every address in it. A socket path that contains a comma has to be quoted.
 
 What stays different from v1.2.0:
 
 - The default port is still 8080. Upstream moved to 9931; pass `--port 9931` or `LLAMA_ARG_PORT=9931` for clients that rely on it.
 - `--mmap`, `--mlock`, `--direct-io` and `--defrag-thold` are gone upstream. mlxcel still accepts and classifies them as before, so existing command lines keep their behavior.
-- `--host` takes one address, not a comma-separated list; `--cors-origins localhost` still reflects any localhost origin, not only same-origin requests; and `--reasoning-preserve` is still left to the template when unset, where upstream now enables it. These and the features mlxcel does not serve yet are `deferred` to #4563.
+- The v1.2.0 features mlxcel does not serve yet are `deferred` to #4563.
 
 The manifest tracks options, routes and native request fields. It does not track response bodies, so changes there, such as `/v1/responses` reporting a limit stop as `incomplete`, are listed in #4563 to be compared.
 
@@ -378,7 +382,7 @@ The manifest is sharded by area so that the concurrent implementation chains of 
 
 | Shard | Chain | Owning issues |
 |---|---|---|
-| `transport-tls-cors.json` | A | #1432, #4562, #4563 |
+| `transport-tls-cors.json` | A | #1432, #4562 |
 | `authentication.json` | A | #1437 |
 | `routes.json` | A | #1438, #1440, #1441, #1442, #1452, #1466, #1477, #4563 |
 | `embeddings-and-rerank.json` | A | #1452 |
@@ -490,7 +494,7 @@ The thoughts-preserving content form is rebuilt from the parser's own content pl
 
 ### The flags that are template kwargs
 
-`--reasoning`, `--reasoning-effort` and `--reasoning-preserve` are not response shaping upstream: b10621 implements all three by writing `enable_thinking`, `reasoning_effort` and `preserve_reasoning` into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills. mlxcel writes the same keys into the same place, so the merge rule, the per-request override, and the template's freedom to ignore a key are shared with upstream rather than reimplemented.
+`--reasoning`, `--reasoning-effort` and `--reasoning-preserve` are not response shaping upstream: b10621 implements all three by writing `enable_thinking`, `reasoning_effort` and `preserve_reasoning` into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills. mlxcel writes the same keys into the same place and, like v1.2.0, passes `preserve_reasoning` on under the names templates read, so the merge rule, the per-request override, and the template's freedom to ignore a key are shared with upstream rather than reimplemented.
 
 clap gives no command-line order, so when `--chat-template-kwargs` names one of those keys too, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last. Same shape for `--chat-template` and `--chat-template-file`, which write one field upstream: the inline template wins here.
 

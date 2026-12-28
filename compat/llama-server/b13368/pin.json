@@ -148,8 +148,7 @@
     "transport-tls-cors": {
       "owners": [
         1432,
-        4562,
-        4563
+        4562
       ]
     },
     "ui-tools-mcp-gcp": {

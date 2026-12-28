@@ -147,6 +147,30 @@ impl ChatTemplateKwargs {
             .unwrap_or(false)
     }
 
+    /// Give templates `preserve_reasoning` under the names they read.
+    ///
+    /// Few templates read `preserve_reasoning` itself, so llama-server also
+    /// sets `preserve_thinking` to its value and `clear_thinking`,
+    /// `truncate_history_thinking` and `drop_thinking` to the opposite
+    /// (upstream `caps_apply_preserve_reasoning`). A key that is already set
+    /// keeps its value, and a `preserve_reasoning` that is not a boolean is
+    /// left to the template.
+    pub(crate) fn expand_preserve_reasoning(&mut self) {
+        let Some(preserve) = self.get("preserve_reasoning").and_then(Value::as_bool) else {
+            return;
+        };
+        for (key, value) in [
+            ("preserve_thinking", preserve),
+            ("clear_thinking", !preserve),
+            ("truncate_history_thinking", !preserve),
+            ("drop_thinking", !preserve),
+        ] {
+            if self.get(key).is_none() {
+                self.set(key, Value::Bool(value));
+            }
+        }
+    }
+
     /// Explicitly set the canonical `preserve_thinking` key.
     ///
     /// Used by the prompt-cache defaulting logic in

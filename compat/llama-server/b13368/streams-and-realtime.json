@@ -37,9 +37,9 @@
       "state": "deferred",
       "issue": 4563,
       "test": null,
-      "notes": "A WebSocket transcription session.",
+      "notes": "A WebSocket transcription session. mlxcel mounts this path only for a Nemotron VoiceChat checkpoint, as a speech-to-speech session with its own events.",
       "divergence": [
-        "Not mounted."
+        "Not mounted for transcription models; the VoiceChat session uses other events."
       ],
       "rationale": null,
       "mlxcel": null

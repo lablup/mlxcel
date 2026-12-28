@@ -472,3 +472,30 @@ fn strip_think_block_multiline_block() {
     let out = strip_think_block(content);
     assert_eq!(out, "answer");
 }
+
+#[test]
+fn preserve_reasoning_expands_to_the_names_templates_read() {
+    let expanded = |raw: &str| {
+        let mut kwargs = ChatTemplateKwargs::from_json_str(raw).expect("valid");
+        kwargs.expand_preserve_reasoning();
+        serde_json::Value::Object(kwargs.as_map().clone())
+    };
+    for preserve in [true, false] {
+        assert_eq!(
+            expanded(&format!(r#"{{"preserve_reasoning": {preserve}}}"#)),
+            json!({
+                "preserve_reasoning": preserve,
+                "preserve_thinking": preserve,
+                "clear_thinking": !preserve,
+                "truncate_history_thinking": !preserve,
+                "drop_thinking": !preserve,
+            })
+        );
+    }
+    let explicit = expanded(r#"{"preserve_reasoning": true, "preserve_thinking": false}"#);
+    assert_eq!(explicit["preserve_thinking"], json!(false));
+    // Without a boolean there is nothing to translate.
+    for raw in ["{}", r#"{"preserve_reasoning": "yes"}"#] {
+        assert!(expanded(raw).get("preserve_thinking").is_none(), "{raw}");
+    }
+}

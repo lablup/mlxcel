@@ -1553,7 +1553,13 @@ async fn router_cors_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    super::cors::apply_cors_policy(&state.config.cors_policy, request, next).await
+    super::cors::apply_cors_policy(
+        &state.config.cors_policy,
+        &state.config.api_prefix,
+        request,
+        next,
+    )
+    .await
 }
 
 fn router_base_routes() -> axum::Router<RouterServerState> {

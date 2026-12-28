@@ -1038,6 +1038,12 @@ impl ServerStartupInput {
             &self.chat_compat.template_kwargs,
             &mut startup_notices,
         );
+        // llama-server v1.2.0 preserves earlier reasoning unless told not to.
+        let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_default();
+        if chat_template_kwargs.get("preserve_reasoning").is_none() {
+            chat_template_kwargs.set("preserve_reasoning", serde_json::Value::Bool(true));
+        }
+        let chat_template_kwargs = Some(chat_template_kwargs);
         // build PromptCacheConfig from raw CLI/env-resolved values.
         // Any field left at `None` picks up the compiled-in default.
         // layer APC config on top.

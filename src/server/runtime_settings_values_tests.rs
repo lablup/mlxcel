@@ -223,7 +223,8 @@ fn structured_read_only_values_are_plain_json_for_default_and_configured_servers
 
     let mut config = remote_coordinator();
     config.kv_cache_budget = Some(PagedBudgetDirective::Bytes(4_294_967_296));
-    config.cors_policy.origins = OriginPolicy::Literal(HeaderValue::from_static("https://a.test"));
+    config.cors_policy.origins =
+        OriginPolicy::List(vec![HeaderValue::from_static("https://a.test")]);
     assert_plain(&config, "remote coordinator");
     assert_eq!(
         read_only_value(&config, "pipeline_parallel_runtime"),
@@ -477,14 +478,14 @@ fn every_enum_variant_configs() -> Vec<ServerConfig> {
     let origins = [
         OriginPolicy::Wildcard,
         OriginPolicy::Localhost,
-        OriginPolicy::Literal(HeaderValue::from_static("https://a.test")),
+        OriginPolicy::List(vec![HeaderValue::from_static("https://a.test")]),
         OriginPolicy::AllowList(vec![HeaderValue::from_static("https://b.test")]),
     ];
     for origin in &origins {
         match origin {
             OriginPolicy::Wildcard
             | OriginPolicy::Localhost
-            | OriginPolicy::Literal(_)
+            | OriginPolicy::List(_)
             | OriginPolicy::AllowList(_) => {}
         }
     }

@@ -212,13 +212,11 @@
       "default": "*",
       "description": "comma-separated list of allowed origins for CORS (default: *) if set to special value 'localhost', only allow same-origin requests (e.g. the built-in UI) (env: LLAMA_ARG_CORS_ORIGINS)",
       "discovery": "help-entry-head",
-      "state": "deferred",
-      "issue": 4563,
-      "test": "src/server/cors_tests.rs",
-      "notes": "All three upstream value shapes behave identically: * echoes the request Origin while credentials are enabled (and emits the literal * when they are not), the special value localhost reflects an Origin only when its host is localhost / 127.0.0.1 / ::1, and any other value is emitted verbatim. The mlxcel-native --allowed-origins (#244) keeps its per-origin allow-list matching and is mutually exclusive with this flag at the CLI, so exactly one origin rule is ever in force. LLAMA_ARG_CORS_ORIGINS is read at runtime (env_fallback_cors_origins, src/server/cli_input.rs) rather than as a clap env attribute, because clap counts an env value as present for conflicts_with and would refuse LLAMA_ARG_CORS_ORIGINS together with --allowed-origins (#2664); --allowed-origins on the command line makes the variable ignored with a warning, and setting it together with MLXCEL_ALLOWED_ORIGINS without either flag stops startup. v1.2.0 changed the special value `localhost` from \"any localhost origin\" to \"same-origin requests only\" (#4563).",
-      "divergence": [
-        "`localhost` still reflects any localhost origin, as b10621 did."
-      ],
+      "state": "supported",
+      "issue": 4562,
+      "test": "src/server/cors_tests.rs::the_guard_refuses_cross_origin_requests_unless_the_policy_is_star",
+      "notes": "All three value shapes follow v1.2.0: `*` echoes the request Origin while credentials are enabled (the literal * when they are not), `localhost` allows same-origin requests only and sends no header, and any other value is a comma-separated list whose entries are echoed with `Vary: Origin`. Unless the value is `*`, other cross-origin requests get the 403 `permission_error`, and a loopback connection must name loopback or a listed origin in Host. The mlxcel-native --allowed-origins (#244) only sets the response header and is mutually exclusive with this flag at the CLI. LLAMA_ARG_CORS_ORIGINS is read at runtime (env_fallback_cors_origins, src/server/cli_input.rs, #2664).",
+      "divergence": [],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [
@@ -247,13 +245,11 @@
       "default": "127.0.0.1",
       "description": "IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1) (env: LLAMA_ARG_HOST)",
       "discovery": "help-entry-head",
-      "state": "deferred",
-      "issue": 4563,
-      "test": "src/server/transport_tests.rs",
-      "notes": "TCP binding matches (default 127.0.0.1, env LLAMA_ARG_HOST), and a value ending in .sock now binds a Unix domain socket as b10621 does. The legacy mlxcel spelling (--port 0 with a filesystem path) still selects a socket and logs a deprecation warning pointing at the .sock suffix. v1.2.0 takes a comma-separated list and listens on every address in it (#4563).",
-      "divergence": [
-        "Only one address or socket is accepted."
-      ],
+      "state": "supported",
+      "issue": 4562,
+      "test": "src/server/listen_tests.rs::every_address_in_a_host_list_is_served_until_shutdown",
+      "notes": "A comma-separated list listens on every address, as v1.2.0 does: `::` is bound IPv6-only next to another TCP address, `--port 0` is refused with several of them, and nothing is served when one address cannot be bound. An entry ending in .sock is a Unix domain socket. The legacy mlxcel spelling (--port 0 with a filesystem path) still selects a socket and logs a deprecation warning. The WebUI, `--mcp-tools` and `--settings` exposure checks treat the server as local only when every address is.",
+      "divergence": [],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [

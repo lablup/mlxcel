@@ -118,7 +118,7 @@ async fn server() -> String {
             shutdown: tokio_util::sync::CancellationToken::new(),
             drain: Duration::from_secs(1),
         };
-        let _ = serve(&target, app, options, |address| {
+        let _ = serve(std::slice::from_ref(&target), app, options, |address| {
             let _ = announce.send(address.to_string());
         })
         .await;
