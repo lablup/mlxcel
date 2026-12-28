@@ -39,6 +39,8 @@ This table tracks integration work for [the FP4 epic](https://github.com/lablup/
 
 Compare clean processes with the same checkpoint, token sequence, graph settings and row widths. Record the actual kernel as well as the requested mode. A fallback can produce identical logits while bypassing the path under test. Include an independently computed reference for quantized activation arithmetic and compare against W4A16 separately to quantify the user-visible change. See [benchmark guidance](benchmarks.md).
 
+The [Blackwell hardware qualification matrix](benchmark_results/fp4-blackwell-qualification-2026-12-28/README.md) records matching-hardware, compile-only, composed, fallback, and untested cells separately. Use `scripts/fp4_hardware_qualification.sh` with prebuilt test binaries to fill a missing target; never promote a compiled image or another compute capability's result to hardware acceptance.
+
 ## Independent arithmetic reference
 
 [`scripts/fp4_reference.py`](../scripts/fp4_reference.py) is a CPU-only oracle with no MLX, mlxcel, NumPy or production-decoder import. It manually decodes packed E2M1, E4M3 and E8M0, applies NVFP4 block-16 plus tensor scales or MXFP4 block-32 scales, quantizes static NV and dynamic MX activations, accumulates each product in FP32 and converts the final output to FP32, FP16 or BF16. Its committed vectors include zeros, signed values, round-to-even ties, clipping, exponent transitions, the smallest and largest scale codes, K widths 31/32/33 and 63/64/65, outliers, non-finite MX blocks and shuffled expert routes.
