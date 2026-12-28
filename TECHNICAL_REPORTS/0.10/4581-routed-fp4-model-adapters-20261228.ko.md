@@ -2,7 +2,7 @@
 
 **날짜**: 2026-12-28
 
-**상태**: 구현과 로컬 GB10 검증 완료, 실제 체크포인트 인수 검증 진행 중
+**상태** 구현 및 GB10 검증 완료
 
 **언어**: Rust, Markdown
 
@@ -62,7 +62,7 @@ Grouped MXFP4에서 weight-only expert plane은 계속 `auto`에서 W4A16으로 
 - 별도 `mlxcel-core`의 `fp4_capability` filter 12개 테스트가 통과했다. 정확한 grouped MXFP4 target, alignment, non-CUDA 거부, runtime bridge 일치를 포함한다.
 - 독립 NVFP4/MXFP4 산술 golden fixture가 통과했다. Scale plane을 바꾼 negative control은 두 format 모두 예상대로 실패했다.
 - `make verify-used-by`, `python3 scripts/ci/check_cross_repo_refs.py`, `cargo fmt --all`, `git diff --check`가 통과했다.
-- Gemma 4, GPT-OSS, Qwen3-MoE, Nemotron-H 실제 체크포인트 teacher-forced trace는 커밋 `3c1e3ac7b`에 대해 별도로 실행 중이며 최종 인수 전에 결과를 기록한다.
+- GB10에서 `3c1e3ac7b`로 TF32를 끄고 512토큰씩 두 번 측정했다. 자동 모드는 모델별 1,024개 위치 모두 W4A16 기준과 1순위가 같았다. W4A4를 강제했을 때 격차가 2 이상인 위치의 1순위 변경은 fused_moe_sm12x를 사용한 Gemma 4 26B-A4B에서 46/630, Qwen3 30B-A3B에서 0/568이었다. mxfp4_cutlass_grouped_gemm을 사용한 GPT-OSS 20B는 1/439, W4A16으로 복귀한 Nemotron Nano 30B-A3B는 0/543이었다. 비유한 값은 없었다. CUDA 로드 순서 1건과 QMM 결정성 5건도 통과했다.
 
 집중 regression은 완전/부분 calibration, 혼합 projection format, 미지원 activation fallback, 순서가 바뀐 policy 결정, production numbered materialization, Qwen text/VLM weighted dispatch, grouped MXFP4 capability 선택을 검증한다.
 
@@ -75,7 +75,7 @@ Eligible explicit-W4A4 routed layer가 이제 실제 모델 경로에서 네이�
 ## 6. 위험과 후속 작업
 
 - 이 PR의 runtime 테스트는 GB10/SM121에서만 실행했다. 다른 등록 Blackwell image는 pure capability 테스트로 선택을 검증했지만 로컬에서 실행하지 않았다.
-- 실제 체크포인트 출력 증거는 인수 실행에 위임되며 완료된 로컬 unit/fixture 증거와 구분해서 기록해야 한다.
+- 수치 차이가 있어 자동 모드 확대는 보류한다.
 - Grouped MXFP4 어댑터는 의도적으로 `auto` 결정을 바꾸지 않는다. 향후 기본값 변경 전에는 성능과 품질 데이터가 필요하다.
 - Custom expert reduction은 weighting 순서가 동등함을 입증한 뒤에만 opt-in해야 한다. 공유 메서드는 모든 `SwitchGLU` 호출 지점을 일괄 대체하지 않는다.
 - Nemotron-H NVFP4는 ReLU-squared 2-projection 계약에 맞는 별도 네이티브 capability가 필요하므로 W4A16을 유지한다.
@@ -92,5 +92,5 @@ Eligible explicit-W4A4 routed layer가 이제 실제 모델 경로에서 네이�
 - [x] Activation 변경 없이 호환되는 특수 MX 경로 연결
 - [x] 미지원/부분 구성에서 fallback 출력 보존
 - [x] GB10 빌드, 집중 테스트, 독립 산술 oracle, 저장소 검사 기록
-- [ ] 실제 체크포인트 teacher-forced trace 기록
+- [x] 실제 체크포인트 teacher-forced trace 기록
 - [ ] 더 넓은 처리량과 품질 인수 검증 완료

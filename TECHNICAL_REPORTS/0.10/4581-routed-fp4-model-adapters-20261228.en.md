@@ -2,7 +2,7 @@
 
 **Date**: 2026-12-28
 
-**Status**: Implementation and local GB10 verification complete; real-checkpoint acceptance in progress
+**Status** Implemented and verified on GB10
 
 **Languages**: Rust, Markdown
 
@@ -62,7 +62,7 @@ The local hardware was NVIDIA GB10, compute capability 12.1. Every GPU test bina
 - The separate `mlxcel-core` `fp4_capability` filter passed 12 tests, including exact grouped MXFP4 targets, alignment, non-CUDA refusal, and runtime bridge agreement.
 - Independent NVFP4 and MXFP4 arithmetic golden fixtures passed. Swapping scale planes made both negative controls fail as expected.
 - `make verify-used-by`, `python3 scripts/ci/check_cross_repo_refs.py`, `cargo fmt --all`, and `git diff --check` passed.
-- Real-checkpoint teacher-forced traces for Gemma 4, GPT-OSS, Qwen3-MoE, and Nemotron-H are being run separately against commit `3c1e3ac7b`; their results will be recorded before final acceptance.
+- On GB10 at `3c1e3ac7b`, auto matched the W4A16 baseline at all 1,024 positions per model (two 512-token chunks, TF32 disabled). Forced W4A4 changed top-1 at 46/630 decided positions (gap ≥ 2) for Gemma 4 26B-A4B and 0/568 for Qwen3 30B-A3B using fused_moe_sm12x. GPT-OSS 20B changed 1/439 with mxfp4_cutlass_grouped_gemm. Nemotron Nano 30B-A3B fell back to W4A16 with 0/543 changes. All traces were finite. CUDA load order passed 1/1 and QMM determinism passed 5/5.
 
 The focused regressions cover complete and partial calibration, mixed projection formats, unsupported activation fallback, alternating policy decisions, production numbered materialization, Qwen text/VLM weighted dispatch, and grouped MXFP4 capability selection.
 
@@ -75,7 +75,7 @@ Correctness is guarded by retaining the established graph as the fallback. The a
 ## 6. Risks and Follow-up
 
 - Runtime tests in this PR were executed only on GB10/SM121. Other registered Blackwell images were selected by pure capability tests but not executed locally.
-- Real-checkpoint output evidence is delegated to the acceptance run and must remain distinguished from the completed local unit and fixture evidence.
+- The observed numerical differences preclude broadening automatic selection.
 - The grouped MXFP4 adapter intentionally changes no `auto` decision. Performance and quality data are required before any future default change.
 - Custom expert reductions must opt in only after their weighting order is demonstrated equivalent; the shared method is not a blanket replacement for every `SwitchGLU` call site.
 - Nemotron-H NVFP4 remains W4A16 because its ReLU-squared two-projection contract needs a distinct native capability.
@@ -92,5 +92,5 @@ Related work: issue #4544, epic #4534, routed NVFP4 PR #4572, grouped MXFP4 PR #
 - [x] Specialized compatible MX paths connected without activation changes
 - [x] Unsupported and partial configurations preserve fallback output
 - [x] GB10 build, focused tests, independent arithmetic oracle, and repository checks recorded
-- [ ] Real-checkpoint teacher-forced traces recorded
+- [x] Real-checkpoint teacher-forced traces recorded
 - [ ] Broader throughput and quality acceptance completed
