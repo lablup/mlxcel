@@ -7,14 +7,14 @@ This record qualifies the merged FP4 implementation for issue #4546 without turn
 | Item | Value |
 |---|---|
 | Source tree | `256bdb5c3c4068b0a71df4d9c7a2e5a65d10b85f` (`main`, includes PR #4581) |
-| Runtime qualification revision | `a94c24de36bb63926cc1ad7a448afea384508008` (local acceptance merge based on the source tree) |
+| Runtime qualification revision | `8c2f99c9eef3e263877248e3c4b29f3d801bddf6` (local acceptance merge based on the source tree) |
 | Runtime host | NVIDIA GB10, compute capability 12.1 |
 | Driver / CUDA compiler | 580.196.07 / CUDA 13.0.88 |
 | Rust / CUTLASS | rustc 1.97.1 / pinned CUTLASS 4.4.2 |
 | Build | `--profile test-fast --features cuda`, `MLX_CUDA_ARCHITECTURES=121`, CMake Release CUDA flags `-O3 -DNDEBUG` |
 | Core test binary | `mlxcel_core-c3e1fb29017b6fb3`, SHA-256 `ef93684b06ed6ea04b6285a77f538ea0129838bd96b3203a4f95cc06fff07117` |
 
-The core library-test binary was built from local acceptance merge `a94c24de3`, whose base contains the implementation merged at `256bdb5c3`. It was reused rather than rebuilt. The cited focused GB10 GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
+The core library-test binary was built from local acceptance merge `8c2f99c9e`, whose base contains the implementation merged at `256bdb5c3`. It was reused rather than rebuilt. The cited focused GB10 GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
 
 ## Classification matrix
 
@@ -31,6 +31,8 @@ The labels have strict meanings. `native` means the named W4A4 kernel executed o
 [`matrix.csv`](matrix.csv) is the normative cell-by-cell record. Every row names the dtype, required row set, actual or expected kernel, numerical observation, fallback reason, and evidence source. An expected route in an untested cell is a command target, not a result.
 
 ## GB10 runtime results
+
+The corrected harness at 725677fd2 ran all nine probes serially on GB10 under `gpu-lock` against the core test binary from the local integration of #4582 and #4579. All nine passed with zero skips. The six operator probes validated execution traces, including the experimental direct NVFP4 gated kernel. The production gated fallback remains in place.
 
 - NVFP4 dense executed `nvfp4_cublaslt_block_scaled_gemm` for decode-sized rows and `nvfp4_cublaslt_block_scaled_prefill` for prefill at f16 and bf16 rows 1, 8, 32, 33, and 512. The focused oracle bound passed, trace masks proved both W4A4 sites, and Qwen3 8B and Gemma 4 31B checkpoint traces contained no non-finite values.
 - Production NVFP4 gated MLP stays on W4A16 on SM121 because the lazy static cuBLASLt entry cannot safely return a no-algorithm result to the Rust fallback. The direct-only kernel passed its row-width fixture, but that does not qualify production native dispatch; the matrix records `fallback` and `w4a4_path_unavailable`.
