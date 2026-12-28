@@ -669,12 +669,12 @@ fn malformed_expert_tensors_are_refused_by_name() {
         "{error}"
     );
 
-    // An expert whose block scales are missing: the repack skips it.
+    // An expert whose block scales are missing: the shared repack refuses it.
     let (mut weights, _) = moe_checkpoint();
     weights.remove(&format!("{LAYER}.experts.2.up_proj.weight_scale"));
     let error = sanitize_error(weights);
     assert!(
-        error.contains("model.layers.0.mlp.experts.2.up_proj") && error.contains("not repacked"),
+        error.contains("but is missing model.layers.0.mlp.experts.2.up_proj.weight_scale"),
         "{error}"
     );
 

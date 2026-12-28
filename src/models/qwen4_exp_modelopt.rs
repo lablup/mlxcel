@@ -334,9 +334,9 @@ fn require_native_route(targets_affine: bool, first_module: &str) -> Result<(), 
 /// shape (transposed, say) misses the device transcode, and the host
 /// transcode then reads it row-major into planes of the right shape. The
 /// stacked experts would load with wrong weights and pass every later check,
-/// so the layout is checked here first. A triplet missing its packed weight
-/// or its block scales is left to the repack, which skips it, and to the
-/// "not repacked" refusal after it.
+/// so the layout is checked here first. A triplet missing its block scales is
+/// refused by the repack itself. One missing its packed weight is skipped by
+/// the repack and refused as "not repacked" after it.
 fn check_triplet_layout(text: &WeightMap, module: &str) -> Result<(), String> {
     let (Some(weight), Some(scale), Some(scale2)) = (
         text.get(&format!("{module}.weight")),
