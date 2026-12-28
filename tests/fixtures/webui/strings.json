@@ -4916,15 +4916,9 @@
     },
     {
       "key": "settings.startup.cors_policy.origin_policy.values.localhost",
-      "en": "Localhost only",
-      "ko": "localhost만",
+      "en": "Same origin only",
+      "ko": "같은 출처만",
       "test_id": "settings-startup-cors-policy-origin-policy-values-localhost"
-    },
-    {
-      "key": "settings.startup.cors_policy.origin_policy.values.literal",
-      "en": "One origin",
-      "ko": "단일 출처",
-      "test_id": "settings-startup-cors-policy-origin-policy-values-literal"
     },
     {
       "key": "settings.startup.cors_policy.origin_policy.values.allow_list",
