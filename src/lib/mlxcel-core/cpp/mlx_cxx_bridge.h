@@ -936,6 +936,8 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
 // The bit ABI is documented by mlxcel-core::fp4_capability.
 uint64_t fp4_compiled_target_mask();
 uint64_t fp4_kernel_symbol_mask();
+// Version of the cuBLASLt library loaded at run time, 0 without CUDA.
+uint64_t cublaslt_version();
 uint64_t fp4_trace_execution_mask();
 void fp4_trace_reset_execution_mask();
 

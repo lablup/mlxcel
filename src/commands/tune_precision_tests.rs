@@ -463,3 +463,15 @@ fn a_run_asks_for_its_quality_inputs_before_anything_else() {
     assert!(!e.contains("needs --max-ppl-increase"), "{e}");
     assert!(e.contains("needs --eval-corpus"), "{e}");
 }
+
+/// Whatever moves the baseline of a search must also be part of the identity
+/// its result is stored under (issue #4588).
+#[test]
+fn every_fp4_switch_is_part_of_the_identity() {
+    for name in FP4_SWITCHES {
+        assert!(
+            mlxcel_core::autotune::precision::PRECISION_SETTINGS.contains(&name),
+            "{name}"
+        );
+    }
+}

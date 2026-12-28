@@ -34,11 +34,10 @@
 //! pool. A process whose pool holds the other type derives a different
 //! fingerprint and therefore different keys, so a mismatch is a miss.
 
-use super::codec::{Digest, Identity, Layout};
+use super::codec::{Identity, Layout};
 use anyhow::{Context, Result, bail, ensure};
+use mlxcel_core::content_digest;
 use sha2::{Digest as _, Sha256};
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 const WEIGHT_EXTENSIONS: [&str; 3] = ["safetensors", "npz", "gguf"];
@@ -74,53 +73,9 @@ pub struct ModelIdentity {
     pub position_regime: Vec<u8>,
 }
 
-fn hash_file(hash: &mut Sha256, dir: &Path, name: &str) -> Result<()> {
-    let path = dir.join(name);
-    let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    hash.update((name.len() as u64).to_le_bytes());
-    hash.update(name.as_bytes());
-    hash.update(len.to_le_bytes());
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    Ok(())
-}
-
-/// `sha256:<hex>` over `names` (sorted), or `None` when none exist.
-fn digest_files(dir: &Path, domain: &str, mut names: Vec<String>) -> Result<Option<Vec<u8>>> {
-    names.retain(|name| dir.join(name).is_file());
-    if names.is_empty() {
-        return Ok(None);
-    }
-    names.sort();
-    names.dedup();
-    let mut hash = Sha256::new();
-    hash.update(domain.as_bytes());
-    hash.update([0]);
-    for name in &names {
-        hash_file(&mut hash, dir, name)?;
-    }
-    let digest: Digest = hash.finalize().into();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some(format!("sha256:{hex}").into_bytes()))
-}
-
-fn files_with_extensions(dir: &Path, extensions: &[&str]) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        let extension = Path::new(&name).extension().and_then(|e| e.to_str());
-        if extension.is_some_and(|e| extensions.contains(&e)) {
-            names.push(name);
-        }
-    }
-    Ok(names)
+/// The shared digest as key bytes. Its layout is persisted in the cache keys.
+fn digest_files(dir: &Path, domain: &str, names: Vec<String>) -> Result<Option<Vec<u8>>> {
+    Ok(content_digest::digest_files(dir, domain, names)?.map(String::into_bytes))
 }
 
 impl ModelIdentity {
@@ -146,7 +101,8 @@ impl ModelIdentity {
                 format!("rev:{revision}").into_bytes()
             }
             None => {
-                let mut names = files_with_extensions(model_dir, &WEIGHT_EXTENSIONS)?;
+                let mut names =
+                    content_digest::files_with_extensions(model_dir, &WEIGHT_EXTENSIONS)?;
                 ensure!(
                     !names.is_empty(),
                     "no weight file in {}: the weights revision is unknown",
@@ -309,6 +265,44 @@ mod tests {
         let explicit =
             ModelIdentity::from_model_dir(a.path(), "ns", Some("abc123"), None, "static").unwrap();
         assert_eq!(explicit.weights_revision, b"rev:abc123");
+    }
+
+    /// These digests are persisted cache keys, so sharing the hashing code
+    /// with another feature must not change a byte of them (issue #4588).
+    #[test]
+    fn persisted_digests_do_not_change() {
+        let dir = model_dir();
+        std::fs::write(
+            dir.path().join("model-00002-of-00002.safetensors"),
+            "weights-b",
+        )
+        .unwrap();
+        let adapter = tempfile::tempdir().unwrap();
+        std::fs::write(adapter.path().join("adapter_config.json"), "{}").unwrap();
+        std::fs::write(adapter.path().join("adapters.safetensors"), "lora").unwrap();
+        let got =
+            ModelIdentity::from_model_dir(dir.path(), "ns", None, Some(adapter.path()), "static")
+                .unwrap();
+        for (digest, golden) in [
+            (
+                got.weights_revision,
+                "sha256:00beeb93524ee535b565a0f242dbb65957b84947b34eda5a7299dc6222b64690",
+            ),
+            (
+                got.tokenizer_revision,
+                "sha256:f3e101749268351c49ccfcc6cd9291877f2b2cff7dfe6c0902d48b55e8219b0d",
+            ),
+            (
+                got.template_revision,
+                "sha256:81e54d101bd6cc8d7cdd67d5d97e767cedc2c78ad0407d1b7cf15eb3ec022520",
+            ),
+            (
+                got.adapter_revision,
+                "sha256:836aa3d7898c453bacc7a99bc651987165972881e22c2c1bd88ca8edc0f87e0d",
+            ),
+        ] {
+            assert_eq!(String::from_utf8(digest).unwrap(), golden);
+        }
     }
 
     #[test]

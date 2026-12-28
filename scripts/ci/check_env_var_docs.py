@@ -132,6 +132,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     (_RUSTC_ENV, (
         "MLXCEL_CUDA_ARCHITECTURES",
+        "MLXCEL_KERNEL_SOURCES_SHA256",
         "MLXCEL_MLX_COMMIT",
         "MLXCEL_ROCM_ARCHITECTURES",
     )),
@@ -350,6 +351,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_GLM_MTP_PROMPT",
         "MLXCEL_TEST_GLM_MTP_STEPS",
         "MLXCEL_TEST_GLM_MTP_TARGET",
+    )),
+    ("test-only: checkpoint directory of the on-request identity timing in "
+     "mlxcel-core autotune/precision_profile_tests.rs", (
+        "MLXCEL_TEST_PRECISION_MODEL",
     )),
     ("test-only: base-checkpoint directory of the Qwen 3.5 bundled-MTP "
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (

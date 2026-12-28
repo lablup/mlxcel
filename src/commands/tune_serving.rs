@@ -35,9 +35,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use mlxcel_core::autotune::catalog::{
-    DeviceMatch, DeviceSignature, KNOBS, Knob, Measured, ModelMatch, ModelSignature,
-    PROFILE_SCHEMA, TUNING_PROFILE_ENV, TuningProfile, Workload, knob_applies, user_profile_dir,
+    DeviceSignature, KNOBS, Knob, Measured, ModelSignature, TUNING_PROFILE_ENV, TuningProfile,
+    Workload, knob_applies, user_profile_dir,
 };
+use mlxcel_core::autotune::profile_file::{check_profile_target, read_profile, update_profile};
 
 use super::tune::TuneArgs;
 
@@ -392,44 +393,6 @@ pub(crate) fn profile_output(
     })
 }
 
-/// A profile naming this device and checkpoint, with nothing in it yet.
-pub(crate) fn empty_profile(device: &DeviceSignature, model: &ModelSignature) -> TuningProfile {
-    TuningProfile {
-        schema: PROFILE_SCHEMA,
-        name: format!(
-            "{} {} ({})",
-            device.name, model.model_type, model.quantization
-        ),
-        device: DeviceMatch {
-            name: Some(device.name.clone()),
-            arch: device.arch.clone(),
-        },
-        model: ModelMatch {
-            model_type: Some(model.model_type.clone()),
-            quantization: Some(model.quantization.clone()),
-            hidden_size: Some(model.hidden_size),
-            num_hidden_layers: Some(model.num_hidden_layers),
-        },
-        ..Default::default()
-    }
-}
-
-/// The profile already at `path`, when it is a single profile for this device
-/// and checkpoint (so the other tuner's half of it can be kept).
-pub(crate) fn existing_profile(
-    path: &Path,
-    device: &DeviceSignature,
-    model: &ModelSignature,
-) -> Option<TuningProfile> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut all = mlxcel_core::autotune::catalog::parse_profiles(&text).ok()?;
-    if all.len() != 1 {
-        return None;
-    }
-    let p = all.pop()?;
-    p.match_score(device, model).map(|_| p)
-}
-
 fn file_stem(device: &DeviceSignature, model: &ModelSignature) -> String {
     let raw = format!(
         "{}-{}-{}-{}x{}",
@@ -448,6 +411,38 @@ fn file_stem(device: &DeviceSignature, model: &ModelSignature) -> String {
             }
         })
         .collect()
+}
+
+/// Write the parts of a profile that a serving tune measures. The slot
+/// eligibility evidence belongs to the workload being replaced, so it goes;
+/// the sections of the other tuners stay as they are on disk now.
+pub(crate) fn write_serving(
+    output: &Path,
+    device: &DeviceSignature,
+    model: &ModelSignature,
+    workload: Workload,
+    env: BTreeMap<String, String>,
+    measured: Measured,
+) -> Result<()> {
+    update_profile(output, device, model, |profile| {
+        let TuningProfile {
+            schema,
+            name,
+            device,
+            model,
+            ..
+        } = TuningProfile::empty_for(device, model);
+        profile.schema = schema;
+        profile.name = name;
+        profile.device = device;
+        profile.model = model;
+        profile.workload = Some(workload);
+        profile.env = env;
+        profile.measured = Some(measured);
+        profile.rocm_slots = None;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// `mlxcel tune --serving`.
@@ -483,13 +478,13 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
     // Kernel tactics measured earlier (`--kernels`) stay in the profile and
     // apply to every serving arm.
-    let (kernel_tactics, rocm_qmm) = existing_profile(&output, &device, &model_sig)
+    let (kernel_tactics, rocm_qmm) = read_profile(&output, &device, &model_sig)?
         .map(|p| (p.kernel_tactics, p.rocm_qmm))
         .unwrap_or_default();
     let child = if kernel_tactics.is_empty() && rocm_qmm.is_none() {
         None
     } else {
-        let mut p = empty_profile(&device, &model_sig);
+        let mut p = TuningProfile::empty_for(&device, &model_sig);
         p.kernel_tactics = kernel_tactics.clone();
         p.rocm_qmm = rocm_qmm.clone();
         let path = log_dir.join("kernel-tactics.json");
@@ -521,6 +516,8 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     if args.dry_run {
         return Ok(());
     }
+    // Hours of measuring follow, so find out now whether they can be saved.
+    check_profile_target(&output, &device, &model_sig)?;
     let rt = tokio::runtime::Runtime::new()?;
     let mut run = 0u64;
     let mut step = |env: &BTreeMap<String, String>| -> Result<ServingResult> {
@@ -574,34 +571,30 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
             final_tok_s = base_mean;
         }
     }
-    let profile = TuningProfile {
-        kernel_tactics,
-        rocm_qmm,
-        workload: Some(Workload {
+    println!(
+        "profile: {} -> {:.1} tok/s against {:.1} with the defaults",
+        describe(&confirmed_env),
+        final_tok_s,
+        final_base
+    );
+    write_serving(
+        &output,
+        &device,
+        &model_sig,
+        Workload {
             parallel: Some(args.parallel),
             concurrency: Some(args.concurrency()),
             input_len: Some(args.input_len),
             output_len: Some(args.output_len),
-        }),
-        env: confirmed_env,
-        measured: Some(Measured {
+        },
+        confirmed_env,
+        Measured {
             mlxcel_version: env!("CARGO_PKG_VERSION").to_string(),
             date: utc_date_today(),
             output_tok_s: (final_tok_s * 10.0).round() / 10.0,
             baseline_tok_s: (final_base * 10.0).round() / 10.0,
-        }),
-        ..empty_profile(&device, &model_sig)
-    };
-    if let Some(dir) = output.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&output, serde_json::to_string_pretty(&profile)? + "\n")?;
-    println!(
-        "profile: {} -> {:.1} tok/s against {:.1} with the defaults",
-        describe(&profile.env),
-        final_tok_s,
-        final_base
-    );
+        },
+    )?;
     println!("written to {}", output.display());
     println!(
         "later starts of this model on this device apply it; copy it to <model>/mlxcel-tuning.json or a MLXCEL_TUNING_CATALOG directory to share it."

@@ -1208,6 +1208,8 @@ mod raw_ffi {
         /// builds and missing optional entry points have different reasons.
         fn fp4_compiled_target_mask() -> u64;
         fn fp4_kernel_symbol_mask() -> u64;
+        /// Version of the cuBLASLt library loaded at run time, 0 without CUDA.
+        fn cublaslt_version() -> u64;
         fn fp4_trace_execution_mask() -> u64;
         fn fp4_trace_reset_execution_mask();
 
@@ -5822,6 +5824,12 @@ mod ptx_cache_dirs;
 // Owner-private cache directories and files for artifacts loaded as code
 // (the OpenXLA/IREE caches, #3248). Shares the PTX cache's group-write repair.
 pub mod private_dir;
+
+// SHA-256 of files and atomic replacement of small files, shared by the
+// tuning profiles, the tactic cache and the external prefix cache (#4588).
+mod atomic_file;
+pub mod content_digest;
+
 // Plain-text check that the user's own group is private (#3248).
 mod private_group;
 

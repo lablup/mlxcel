@@ -691,6 +691,7 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     use mlxcel_core::autotune::catalog::{
         DeviceSignature, ModelSignature, collect_profiles, plan_env, select_profile,
     };
+    use mlxcel_core::autotune::profile_file::printable;
     let device = DeviceSignature::current();
     let sig = model
         .and_then(ModelSignature::from_model_dir)
@@ -706,17 +707,21 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     );
     let (profiles, errors) = collect_profiles(model);
     for e in errors {
-        println!("unreadable: {e}");
+        println!("unreadable: {}", printable(&e));
     }
     for (source, p) in &profiles {
         if let Some(score) = p.match_score(&device, &sig) {
-            println!("match ({score} fields): '{}' from {source}", p.name);
+            let line = format!("match ({score} fields): '{}' from {source}", p.name);
+            println!("{}", printable(&line));
         }
     }
     match select_profile(profiles, &device, &sig) {
         Some((source, p)) => {
             let plan = plan_env(&p, &device, &sig, |n| std::env::var_os(n).is_some());
-            println!("applies: '{}' from {source}", p.name);
+            println!(
+                "{}",
+                printable(&format!("applies: '{}' from {source}", p.name))
+            );
             for (k, v) in plan.set {
                 println!("  {k}={v}");
             }
@@ -726,7 +731,51 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
         }
         None => println!("applies: none (built-in defaults)"),
     }
+    if let Some(model) = model {
+        for line in precision_lines(model) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+/// The precision entry for a start of `model` with an fp16 KV cache, no
+/// adapter and this environment, or why there is none. Reads the weights
+/// when an entry fits in everything else and their digests are not cached.
+fn precision_lines(model: &Path) -> Vec<String> {
+    use mlxcel_core::autotune::precision::{
+        DigestCache, ExecutionIdentity, PrecisionLookup, WeightHashing, lookup_precision,
+    };
+    use mlxcel_core::autotune::profile_file::printable;
+    use mlxcel_core::cache::KVCacheMode;
+    let execution = match ExecutionIdentity::current(KVCacheMode::Fp16) {
+        Ok(execution) => execution,
+        Err(e) => return vec![format!("precision: none ({e})")],
+    };
+    let (mut lines, findings) = match lookup_precision(&PrecisionLookup {
+        model_dir: model,
+        adapters: &[],
+        execution: &execution,
+        digests: &DigestCache::from_cache_root(),
+        hashing: WeightHashing::HashMissing,
+    }) {
+        Ok(found) => {
+            let candidate = serde_json::to_string(&found.candidate).unwrap_or_default();
+            (
+                vec![
+                    printable(&format!("precision: {candidate} from {}", found.source)),
+                    "  measured and valid here, but no start applies precision entries yet".into(),
+                ],
+                found.findings,
+            )
+        }
+        Err(refusal) => (
+            vec![format!("precision: none ({refusal})")],
+            refusal.findings,
+        ),
+    };
+    lines.extend(findings.iter().map(|f| format!("  not used: {f}")));
+    lines
 }
 
 #[cfg(test)]
