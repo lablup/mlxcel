@@ -26,6 +26,10 @@ if ! command -v nvidia-smi >/dev/null 2>&1; then
   echo "nvidia-smi is required to bind evidence to a physical device" >&2
   exit 2
 fi
+if ! command -v nvcc >/dev/null 2>&1; then
+  echo "nvcc is required to record the CUDA compiler version" >&2
+  exit 2
+fi
 
 actual_cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits | sed -n '1p' | tr -d '[:space:]')
 gpu_count=$(nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits | wc -l)
@@ -47,7 +51,7 @@ case "$actual_cc" in
 esac
 
 repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-result_dir=${MLXCEL_FP4_RESULT_DIR:-/tmp/mlxcel-fp4-hardware-qualification}
+result_dir=${MLXCEL_FP4_RESULT_DIR:-/tmp/mlxcel-fp4-hardware-qualification-$(date -u +%Y%m%dT%H%M%SZ)-$$}
 mkdir -p "$result_dir"
 
 {
@@ -96,6 +100,7 @@ if [[ -n "${MLXCEL_FP4_LOGIT_BIN:-}" ]]; then
     echo "not an executable logit trace binary: $MLXCEL_FP4_LOGIT_BIN" >&2
     exit 2
   fi
+  sha256sum "$MLXCEL_FP4_LOGIT_BIN" >> "$result_dir/provenance.txt"
 
   run_trace_pair() {
     local label=$1

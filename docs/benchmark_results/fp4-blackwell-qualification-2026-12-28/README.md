@@ -55,7 +55,7 @@ The exact-target compile evidence comes from the implementation reports:
 
 ## Reproduction on each missing target
 
-Build once on the target host, then run the maintained harness against the resulting binaries. The harness refuses a compute-capability mismatch, records hashes and toolchain identity, runs one test process at a time under `gpu-lock`, checks the negative fixtures, and rejects invalid-device-function text. Raw logs default to `/tmp/mlxcel-fp4-hardware-qualification`; do not copy them into this result tree.
+Build once on the target host, then run the maintained harness against the resulting binaries. The harness refuses a compute-capability mismatch, records hashes and toolchain identity, runs one test process at a time under `gpu-lock`, checks the negative fixtures, and rejects invalid-device-function text. Raw logs default to a unique `/tmp/mlxcel-fp4-hardware-qualification-<UTC>-<PID>` directory; do not copy them into this result tree.
 
 ```bash
 case "$TARGET" in
