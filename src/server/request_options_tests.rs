@@ -1016,3 +1016,20 @@ fn dry_penalty_last_n_wire_values_clamp_below_the_full_history_sentinel() {
         mlxcel_core::generate::DRY_FULL_HISTORY
     );
 }
+
+/// A greedy-only decode mode refuses a sampling request, so the options carry
+/// the request's own temperature and never the server default (#4601).
+#[test]
+fn diffusion_options_carry_only_the_requested_temperature() {
+    let config = ServerConfig::default();
+    for temperature in [None, Some(0.0), Some(0.7)] {
+        let options = build_server_generate_options(
+            &config,
+            RequestOptionOverrides {
+                temperature,
+                ..RequestOptionOverrides::default()
+            },
+        );
+        assert_eq!(options.diffusion.temperature, temperature);
+    }
+}

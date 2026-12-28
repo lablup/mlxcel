@@ -149,17 +149,27 @@ fn serve_within(
     mode: NldGenerationMode,
     requests: Vec<ServerGenerateOptions>,
 ) -> Vec<Answer> {
+    let requests = requests.into_iter().map(|options| (options, Vec::new()));
+    serve_with_images(context, mode, requests.collect())
+}
+
+/// [`serve_within`], with each request's images.
+fn serve_with_images(
+    context: Option<usize>,
+    mode: NldGenerationMode,
+    requests: Vec<(ServerGenerateOptions, Vec<Vec<u8>>)>,
+) -> Vec<Answer> {
     let (tx, rx) = mpsc::channel();
     let answers: Vec<_> = requests
         .into_iter()
-        .map(|options| {
+        .map(|(options, images)| {
             let (response_tx, response_rx) = mpsc::channel();
             let request = ModelRequest::Generate {
                 prompt: "w3 w10 w17 w24 w31".to_string(),
                 prompt_token_ids: None,
                 options,
                 runtime: None,
-                images: Vec::new(),
+                images,
                 audio: Vec::new(),
                 videos: Vec::new(),
                 media: Default::default(),
@@ -311,5 +321,40 @@ fn the_context_bounds_the_prompt_and_the_answer() {
         assert!(err.contains("exceeds the available context size"), "{err}");
         let response = crate::server::routes::generation_error_response(&anyhow::Error::msg(err));
         assert_eq!(response.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+}
+
+/// What the block modes cannot honor is refused by name, and the worker goes
+/// on to the next request.
+#[test]
+fn media_and_constrained_output_are_refused() {
+    let _guard = mlx_test_guard();
+    let constraint = crate::server::structured::build_json_schema_constraint(
+        &MlxcelTokenizer::stub_all_byte_fallback(),
+        json!({"type": "object"}),
+    )
+    .expect("the schema compiles");
+    for mode in MODES {
+        let request = || server_options(json!({"max_tokens": 4, "ignore_eos": true}));
+        let mut constrained = request();
+        constrained.structured = Some(constraint.clone());
+        let answers = serve_with_images(
+            None,
+            mode,
+            vec![
+                (request(), vec![vec![0]]),
+                (constrained, Vec::new()),
+                (request(), Vec::new()),
+            ],
+        );
+
+        let err = answers[0].end.as_ref().unwrap_err();
+        assert!(err.contains("text-only"), "{err}");
+        let err = answers[1].end.as_ref().unwrap_err();
+        assert!(err.contains("constrained output"), "{err}");
+        let response =
+            crate::server::routes::generation_error_response(&anyhow::Error::msg(err.clone()));
+        assert_eq!(response.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(answers[2].end.as_ref().unwrap().completion_tokens, 4);
     }
 }
