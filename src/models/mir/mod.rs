@@ -53,6 +53,8 @@ pub const DEFAULT_THRESHOLD: f32 = 0.9;
 /// Extra passes that may rewrite a filled block when editing is on.
 pub const EDIT_PASSES: usize = 2;
 
+const _: () = assert!(MASK_TOKEN_ID as usize + MAX_BLOCK_LENGTH < VOCAB_SIZE);
+
 /// Whether `model_dir` holds a MIR checkpoint: a DeepSeek-V4 config with
 /// MIR's vocabulary size whose tokenizer defines `[MASK]` at
 /// [`MASK_TOKEN_ID`]. Anything unreadable is not one; loading then reports

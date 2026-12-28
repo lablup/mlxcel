@@ -40,10 +40,14 @@ use crate::models::mir;
 pub(crate) struct BannedIds(UniquePtr<MlxArray>);
 
 impl BannedIds {
-    pub(crate) fn new(vocab: usize, banned: impl Fn(usize) -> bool) -> Self {
-        let bias: Vec<f32> = (0..vocab)
-            .map(|id| if banned(id) { f32::NEG_INFINITY } else { 0.0 })
-            .collect();
+    /// Ids outside the vocabulary are ignored.
+    pub(crate) fn new(vocab: usize, banned: impl IntoIterator<Item = usize>) -> Self {
+        let mut bias = vec![0.0; vocab];
+        for id in banned {
+            if let Some(slot) = bias.get_mut(id) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
         Self(mlxcel_core::from_slice_f32(&bias, &[vocab as i32]))
     }
 
@@ -66,7 +70,7 @@ impl MirHead {
         Self {
             mask_token_id,
             vocab,
-            banned: BannedIds::new(vocab, |id| id >= mask_token_id as usize),
+            banned: BannedIds::new(vocab, mask_token_id as usize..vocab),
         }
     }
 
@@ -129,6 +133,18 @@ impl DeepSeekV4Model {
                 "MIR: sliding window {} leaves no committed row beside a block of {}",
                 self.sliding_window,
                 mir::MAX_BLOCK_LENGTH
+            ));
+        }
+        // The mask ids are looked up in the embedding table, and gathers do
+        // not check their range; the ban has to line up with the logits. The
+        // probe is only shaped, not computed.
+        let embedded = mlxcel_core::array_shape(self.embed_tokens.weight())[0] as usize;
+        let probe = self.embed_widened(&mlxcel_core::from_slice_i32(&[0], &[1, 1]));
+        let scored = mlxcel_core::array_shape(&self.project_logits(&probe, None))[2] as usize;
+        if embedded < vocab || scored != vocab {
+            return Err(format!(
+                "MIR: config.json declares {vocab} tokens, but the checkpoint embeds {embedded} \
+                 and scores {scored}"
             ));
         }
         for layer in &mut self.layers {

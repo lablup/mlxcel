@@ -30,7 +30,7 @@ use super::{MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, is_mir_
 use crate::models::DeepSeekV4Model;
 use crate::models::deepseek_v4::canvas::CanvasSequence;
 use crate::models::deepseek_v4::deepseek_v4_tests::{
-    TINY_MASK, tiny_deepseek_v4_model, tiny_mir_model,
+    TINY_MASK, tiny_deepseek_v4_model, tiny_mir_base, tiny_mir_model,
 };
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
@@ -535,6 +535,66 @@ fn unusable_requests_are_refused() {
         ..options(4)
     };
     assert!(refuse(&model, &[1], &threshold).contains("edit threshold"));
+}
+
+/// A mask id past the embedding table would be an out-of-range gather, and a
+/// head of another width could not take the ban on the mask ids.
+#[test]
+fn a_vocabulary_the_weights_do_not_have_is_refused() {
+    let _guard = mlx_test_guard();
+    for declared in [64, 96] {
+        let mut model = tiny_mir_base(RATIOS, |_| {});
+        let err = model.enable_mir_with(TINY_MASK, declared).unwrap_err();
+        assert!(
+            err.contains(&format!("declares {declared} tokens")),
+            "{err}"
+        );
+    }
+    let mut model = tiny_mir_base(RATIOS, |weights| {
+        let short = mlxcel_core::zeros(&[60, 8], mlxcel_core::dtype::FLOAT32);
+        weights.insert("model.embed_tokens.weight".to_string(), short);
+    });
+    let err = model.enable_mir_with(TINY_MASK, 80).unwrap_err();
+    assert!(err.contains("embeds 60 and scores 80"), "{err}");
+}
+
+/// Scores that are not numbers end the request; the loops used to go on with
+/// token 0 up to the budget.
+#[test]
+fn scores_that_are_not_numbers_end_the_generation() {
+    let _guard = mlx_test_guard();
+    let mut model = tiny_mir_base(RATIOS, |weights| {
+        let nan = mlxcel_core::full_f32(&[8], f32::NAN, mlxcel_core::dtype::FLOAT32);
+        weights.insert("model.norm.weight".to_string(), nan);
+    });
+    model.enable_mir_with(TINY_MASK, 80).unwrap();
+    for mode in [
+        NldGenerationMode::Diffusion,
+        NldGenerationMode::LinearSpeculative,
+    ] {
+        let mut taken = 0;
+        let err = model
+            .generate_mir_streaming(&prompt(23), mode, &options(40), |_| {
+                taken += 1;
+                true
+            })
+            .unwrap_err();
+        assert!(err.contains("not finite"), "{err}");
+        assert_eq!(taken, 0);
+    }
+}
+
+/// The caches are written after the last read of a generation, so a failure
+/// there is found by whatever evaluates next on this thread.
+#[test]
+fn a_failure_left_by_an_earlier_generation_is_not_reported_again() {
+    let _guard = mlx_test_guard();
+    let model = tiny_mir_model(RATIOS);
+    let one = mlxcel_core::full_f32(&[2], 1.0, mlxcel_core::dtype::FLOAT32);
+    let huge = mlxcel_core::broadcast_to(&one, &[1 << 20, 1 << 21, 2]);
+    mlxcel_core::eval_all_or_defer(&[&mlxcel_core::contiguous(&huge, false)]);
+    let (out, _) = run(&model, NldGenerationMode::Diffusion, &options(4));
+    assert_eq!(out.len(), 4);
 }
 
 /// The scheduler's `ar` path on a MIR checkpoint scores in f32 and cannot

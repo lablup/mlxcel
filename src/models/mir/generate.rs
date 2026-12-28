@@ -35,6 +35,7 @@
 //! (<https://huggingface.co/lablup/MIR-11B-preview>, by Lablup Inc.,
 //! Apache License 2.0). See the top-level NOTICE.
 
+use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,8 +250,14 @@ impl Canvas {
     }
 }
 
-/// Ends a generation early; the reason goes into the stats.
-struct Finished(NldFinishReason);
+/// Ends a decode loop.
+#[derive(Debug)]
+enum End {
+    /// Normally; the reason goes into the stats.
+    Finished(NldFinishReason),
+    /// By a failed evaluation, or by scores that are not numbers.
+    Failed(String),
+}
 
 /// The state both loops share: what was emitted, and who is told.
 struct Run<'a, 's> {
@@ -269,10 +276,10 @@ impl Run<'_, '_> {
         self.options.max_new_tokens - self.stats.generated_tokens
     }
 
-    fn check_cancelled(&self) -> Result<(), Finished> {
+    fn check_cancelled(&self) -> Result<(), End> {
         match &self.options.cancel {
             Some(cancel) if cancel.load(Ordering::Relaxed) => {
-                Err(Finished(NldFinishReason::Aborted))
+                Err(End::Finished(NldFinishReason::Aborted))
             }
             _ => Ok(()),
         }
@@ -280,25 +287,25 @@ impl Run<'_, '_> {
 
     /// Emit committed tokens, stopping at a stop id, at the token budget, or
     /// when the receiver declines more.
-    fn emit(&mut self, tokens: &[i32]) -> Result<(), Finished> {
+    fn emit(&mut self, tokens: &[i32]) -> Result<(), End> {
         for &token in tokens {
             if self.eos.contains(&token) {
-                return Err(Finished(NldFinishReason::Stop));
+                return Err(End::Finished(NldFinishReason::Stop));
             }
             self.stats.generated_tokens += 1;
             self.committed.push(token);
             if !(self.on_token)(token) {
-                return Err(Finished(NldFinishReason::Aborted));
+                return Err(End::Finished(NldFinishReason::Aborted));
             }
             if self.remaining() == 0 {
-                return Err(Finished(NldFinishReason::Length));
+                return Err(End::Finished(NldFinishReason::Length));
             }
         }
         Ok(())
     }
 
     /// Show the committed tokens followed by `block` when `step` is due.
-    fn preview(&mut self, step: usize, block: impl FnOnce() -> Vec<i32>) -> Result<(), Finished> {
+    fn preview(&mut self, step: usize, block: impl FnOnce() -> Vec<i32>) -> Result<(), End> {
         let remaining = self.remaining();
         if emit_step_snapshot(
             &mut self.snapshots,
@@ -310,23 +317,21 @@ impl Run<'_, '_> {
         ) {
             Ok(())
         } else {
-            Err(Finished(NldFinishReason::Aborted))
+            Err(End::Finished(NldFinishReason::Aborted))
         }
     }
 
     /// Each row's most likely token.
-    fn best(&self, logits: UniquePtr<MlxArray>) -> Vec<i32> {
-        let logits = self.allowed(logits);
-        host_i32(&mlxcel_core::argmax(&logits, -1, false))
+    fn best(&self, logits: UniquePtr<MlxArray>) -> Result<Vec<i32>, End> {
+        Ok(read_best(&self.allowed(logits))?.0)
     }
 
     /// Each row's most likely token and its probability.
-    fn best_with_confidence(&self, logits: UniquePtr<MlxArray>) -> (Vec<i32>, Vec<f32>) {
-        let probs = mlxcel_core::softmax_precise(&self.allowed(logits), -1);
-        let best = mlxcel_core::argmax(&probs, -1, false);
-        let confidence = mlxcel_core::max_axis(&probs, -1, false);
-        let confidence = mlxcel_core::utils::array_to_vec_f32(&confidence);
-        (host_i32(&best), confidence)
+    fn best_with_confidence(
+        &self,
+        logits: UniquePtr<MlxArray>,
+    ) -> Result<(Vec<i32>, Vec<f32>), End> {
+        read_best(&mlxcel_core::softmax_precise(&self.allowed(logits), -1))
     }
 
     fn allowed(&self, logits: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
@@ -337,13 +342,34 @@ impl Run<'_, '_> {
     }
 }
 
-fn host_i32(array: &MlxArray) -> Vec<i32> {
-    let array = mlxcel_core::astype(array, mlxcel_core::dtype::INT32);
-    mlxcel_core::eval(&array);
-    mlxcel_core::array_to_raw_bytes(&array)
-        .chunks_exact(4)
-        .map(|b| i32::from_ne_bytes(b.try_into().expect("4-byte i32")))
-        .collect()
+/// The position and the value of each row's maximum, in one evaluation.
+///
+/// A failed evaluation, an allocation during a long prompt for example, ends
+/// this generation instead of the process. So does a maximum that is not a
+/// finite number: its position means nothing, and the loop would go on with
+/// token 0 up to the token budget.
+fn read_best(scores: &MlxArray) -> Result<(Vec<i32>, Vec<f32>), End> {
+    let failed = |e: String| End::Failed(format!("MIR: the forward pass failed: {e}"));
+    let best = mlxcel_core::astype(
+        &mlxcel_core::argmax(scores, -1, false),
+        mlxcel_core::dtype::INT32,
+    );
+    let value = mlxcel_core::max_axis(scores, -1, false);
+    mlxcel_core::try_eval_all(&[&best, &value]).map_err(|e| failed(e.to_string()))?;
+    let best = mlxcel_core::try_array_to_raw_bytes(&best).map_err(|e| failed(e.to_string()))?;
+    let value = mlxcel_core::utils::try_array_to_vec_f32(&value).map_err(failed)?;
+    if value.iter().any(|v| !v.is_finite()) {
+        return Err(End::Failed(
+            "MIR: the model produced scores that are not finite numbers".to_string(),
+        ));
+    }
+    let best = best
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| i32::from_ne_bytes(*b))
+        .collect();
+    Ok((best, value))
 }
 
 impl DeepSeekV4Model {
@@ -396,9 +422,12 @@ impl DeepSeekV4Model {
         let vocab = self.validate_mir_request(prompt_tokens, options)?;
         let mut eos = self.eos_token_ids();
         eos.extend(&options.extra_eos_token_ids);
+        // A cache write after the last read of an earlier generation may have
+        // left its failure on this thread; it is not this generation's.
+        let _ = mlxcel_core::take_deferred_eval_error();
         let no_eos = options
             .ignore_eos
-            .then(|| BannedIds::new(vocab, |id| eos.contains(&(id as i32))));
+            .then(|| BannedIds::new(vocab, eos.iter().filter_map(|&id| id.try_into().ok())));
         let mut run = Run {
             options,
             eos,
@@ -432,7 +461,10 @@ impl DeepSeekV4Model {
             },
         };
         run.stats.generation_time_s = start.elapsed().as_secs_f64();
-        run.stats.finish_reason = end.0;
+        match end {
+            End::Finished(reason) => run.stats.finish_reason = reason,
+            End::Failed(error) => return Err(error),
+        }
         Ok(run.stats)
     }
 
@@ -479,7 +511,7 @@ impl DeepSeekV4Model {
         prompt: &[i32],
         sequence: &mut CanvasSequence,
         run: &Run<'_, '_>,
-    ) -> Result<i32, Finished> {
+    ) -> Result<i32, End> {
         let chunk = match mlxcel_core::generate::prefill_chunk_len() {
             0 => prompt.len(),
             chunk => chunk,
@@ -490,7 +522,7 @@ impl DeepSeekV4Model {
             logits = Some(self.append(part, sequence));
         }
         let logits = logits.expect("the prompt is not empty");
-        Ok(run.best(logits)[0])
+        Ok(run.best(logits)?[0])
     }
 
     /// The id that masks slot 0; slot `k` uses the id `k` above it.
@@ -503,16 +535,16 @@ impl DeepSeekV4Model {
         run: &mut Run<'_, '_>,
         sequence: &mut CanvasSequence,
         on_step: &mut dyn FnMut(MirStepTrace),
-    ) -> Finished {
+    ) -> End {
         let rule = FillRule::new(run.options);
-        let mut blocks = || -> Result<(), Finished> {
+        let mut blocks = || -> Result<Infallible, End> {
             loop {
                 let mut canvas = Canvas::masked(self.first_slot_mask(), run.options.block_length);
                 let mut finished = false;
                 while !finished {
                     run.check_cancelled()?;
                     let logits = self.read_block(&canvas.tokens, sequence);
-                    let (best, confidence) = run.best_with_confidence(logits);
+                    let (best, confidence) = run.best_with_confidence(logits)?;
                     finished = canvas.step(&best, &confidence, &rule);
                     run.stats.canvas_passes += 1;
                     on_step(MirStepTrace::Denoise {
@@ -530,10 +562,8 @@ impl DeepSeekV4Model {
                 mlxcel_core::clear_memory_cache();
             }
         };
-        match blocks() {
-            Err(end) => end,
-            Ok(()) => unreachable!("the block loop only ends through `Finished`"),
-        }
+        let Err(end) = blocks();
+        end
     }
 
     fn speculate(
@@ -542,8 +572,8 @@ impl DeepSeekV4Model {
         sequence: &mut CanvasSequence,
         mut next: i32,
         on_step: &mut dyn FnMut(MirStepTrace),
-    ) -> Finished {
-        let mut rounds = || -> Result<(), Finished> {
+    ) -> End {
+        let mut rounds = || -> Result<Infallible, End> {
             run.emit(&[next])?;
             loop {
                 // Slot 0 holds the last exact token, whose row is not written
@@ -555,14 +585,14 @@ impl DeepSeekV4Model {
                 block[0] = next;
 
                 run.check_cancelled()?;
-                let draft = run.best(self.read_block(&block, sequence));
+                let draft = run.best(self.read_block(&block, sequence))?;
                 block[1..].copy_from_slice(&draft[1..]);
                 run.stats.canvas_passes += 1;
                 run.preview(round, || block[1..].to_vec())?;
 
                 run.check_cancelled()?;
                 let (logits, rows) = self.read_causal(&block, sequence);
-                let verified = run.best(logits);
+                let verified = run.best(logits)?;
                 run.stats.causal_passes += 1;
                 run.stats.blocks = round;
                 let accepted = accept_length(&verified, &block, block.len());
@@ -578,10 +608,8 @@ impl DeepSeekV4Model {
                 mlxcel_core::clear_memory_cache();
             }
         };
-        match rounds() {
-            Err(end) => end,
-            Ok(()) => unreachable!("the round loop only ends through `Finished`"),
-        }
+        let Err(end) = rounds();
+        end
     }
 }
 
