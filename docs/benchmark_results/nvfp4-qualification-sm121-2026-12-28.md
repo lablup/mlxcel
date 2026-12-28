@@ -7,7 +7,7 @@ Status: **partial; keep automatic selection on W4A16**. This record preserves th
 - Keep `MLXCEL_FP4_MODE=auto` on W4A16 for every tested NVFP4 projection. All five automatic arms matched the explicit W4A16 reference at every scored position.
 - Do not promote dynamic dense W4A4 for the static Gemma 4 31B checkpoint. The exploratory native-kernel arm flipped 88/743 decided positions, increased corpus perplexity by 82.376%, and flipped a position whose W4A16 margin was 14.188 logits. Current production policy correctly refuses this arm and uses W4A16.
 - Do not promote routed W4A4 for Gemma 4 26B-A4B. The production route flipped 46/630 decided positions, increased corpus perplexity by 1.540%, and reached a maximum flipped margin of 9.000 logits.
-- Qwen3 30B-A3B routed W4A4 is promising but remains explicit-only: it flipped 0/568 decided positions and changed corpus perplexity by +0.101%, but no decode/verify-width, downstream-task, repeated-throughput, memory, or non-SM121 evidence exists.
+- Qwen3 30B-A3B routed W4A4 is promising but remains explicit-only: it flipped 0/568 decided positions and changed corpus perplexity by +0.101%, but verification widths, downstream tasks, serving throughput, peak memory and non-SM121 devices remain unqualified.
 - Nemotron 3 Nano is a weight-only negative control for automatic selection, not full routed-W4A4 qualification. Automatic mode stayed W4A16. Explicit W4A4 selected the dense kernel while its incompatible two-projection ReLU-squared expert bank remained W4A16.
 
 ## Provenance and fixed inputs
@@ -18,7 +18,7 @@ Every quality comparison used TF32 disabled, bfloat16 checkpoint output dtype, t
 
 | Checkpoint | Role | `config.json` SHA-256 |
 |---|---|---|
-| `models/gemma-4-31b-it-nvfp4` | Static dense NVFP4 | `aa03a6a490fb743b8186f09c60ec39a30fdbaf7c3a18df8e52a62c2beb9ae4` |
+| `models/gemma-4-31b-it-nvfp4` | Static dense NVFP4 | `aa03a6a490fb743b8186f09c60ec39a30fdbaf7c3a18dfef8e52a62c2beb9ae4` |
 | `models/qwen3-8b-nvfp4` | Static dense non-Gemma control | `3442fb5c8fa88d838108bdb7b2ffdba7811d39741759644ac06b4787f5e8346a` |
 | `models/gemma-4-26b-a4b-it-nvfp4` | Static routed GeGLU | `4e379cc809c617a49179a49140f553a2d6a5ec538ed480832b0c54f6ace43d98` |
 | `models/qwen3-30b-a3b-nvfp4` | Static routed SwiGLU non-Gemma control | `f094c6e1e40663ef7e43fa74209540b5fc39ad4b5f5223f3939e312754d1444e` |
@@ -71,6 +71,21 @@ The trace logs contain one 512-row forward time per warm second chunk. They used
 | Nemotron 3 Nano mixed | 419.26 | 442.85 | 0.95x | Dense W4A4 cannot compensate for routed fallback in this observation |
 
 Do not cite these ratios as throughput results. They explain which candidates merit the repeated runs below.
+
+### Fixed-token timing on GB10
+
+A follow-up used CUDA test-fast at `c7441702e` with a temporary timing loop around `forward_last_logits` and `forward`. The NVFP4 dispatch code was unchanged. For each checkpoint, run forced W4A16 and then explicit W4A4 in separate processes with TF32 off and execution tracing on. Use the first 512 token IDs from the README corpus and 64 single-token forwards with fixed continuation IDs, synchronizing each forward. Reset state between repetitions. Skip one warm-up and report medians of three runs per arm. Each total is the median of the paired sums.
+
+| Checkpoint | Requested | Observed path | Prompt tok/s | Decode tok/s | Total s |
+|---|---|---|---:|---:|---:|
+| Gemma 4 26B-A4B | W4A16 | routed W4A16 | 2,041.2 | 29.2 | 2.446 |
+| Gemma 4 26B-A4B | W4A4 | routed W4A4 | 4,361.8 | 29.7 | 2.275 |
+| Qwen3 30B-A3B | W4A16 | routed W4A16 | 1,904.3 | 58.4 | 1.363 |
+| Qwen3 30B-A3B | W4A4 | routed W4A4 | 4,243.1 | 60.0 | 1.188 |
+| Gemma 4 31B | W4A16 | dense W4A16 | 914.0 | 6.9 | 9.901 |
+| Gemma 4 31B | W4A4 | dense W4A16 | 837.5 | 6.7 | 10.126 |
+
+The observed path describes only the indicated projection class. A W4A4 request with a W4A16 execution record measures fallback. Fixed process order, a single token stream and synchronous evaluation limit these results to screening. Startup, sampling, HTTP, concurrency and peak memory are outside this measurement. The broader acceptance matrix remains open.
 
 ## Missing acceptance matrix
 
