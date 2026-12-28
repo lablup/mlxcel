@@ -22,8 +22,8 @@ Issue #4546 requires one hardware-independent view that names the actual kernel,
 | Area | Change |
 |---|---|
 | Evidence matrix | Added 30 unique cells: five hardware families × two formats × three operator families. Each row records required rows 1/8/32/33/512, dtype, classification, actual or expected kernel, numerical observation, fallback reason, and source. |
-| GB10 record | Bound runtime evidence to driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, exact source revisions, build flags, the core test-binary name, and its SHA-256 hash. |
-| Reproduction harness | Added `scripts/fp4_hardware_qualification.sh`, which accepts a prebuilt core library-test binary, refuses device/expected-capability mismatches, serializes focused tests, applies the GB10 `gpu-lock` rule, records provenance outside the checkout, and fails on zero matched tests, invalid execution traces, explicit skips, or invalid-device-function evidence. |
+| GB10 record | Bound runtime evidence to driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, exact source revisions, build flags, the core test-binary name, and its SHA-256 hash. The current qualification binary records local acceptance revision `a94c24de3` and SHA-256 `ef93684b...f07117`. |
+| Reproduction harness | Added `scripts/fp4_hardware_qualification.sh`, which accepts a prebuilt core library-test binary, refuses device/expected-capability mismatches, serializes focused tests, applies the GB10 `gpu-lock` rule, records provenance outside the checkout, preserves raw libtest logs, normalizes marked trace JSON separately, and fails on zero matched tests, invalid execution traces, explicit skips, or invalid-device-function evidence. |
 | Real checkpoints | Added optional paired W4A16/W4A4 teacher-forced traces for NV/MX dense and grouped models, including trace validation and decided-position comparison. |
 | Documentation | Linked the matrix from the benchmark-result index and FP4 execution guide, and recorded missing exact routed-row fixtures as outstanding. |
 
@@ -37,7 +37,7 @@ The initial implementation changes five files with 241 added lines. This report 
 
 ### Reuse an immutable binary instead of rebuilding during qualification
 
-The GB10 evidence uses the `mlxcel_core` library-test binary from implementation commit `3c1e3ac7b`; merge commit `256bdb5c3` contains the same implementation. Its SHA-256 hash is recorded so a later run can distinguish source identity from binary identity. The harness consumes an explicit binary path and never builds, which keeps a hardware replay from changing the artifact under test.
+The current GB10 qualification uses the `mlxcel_core` library-test binary from local acceptance merge `a94c24de3`, based on source-tree merge `256bdb5c3`. Its SHA-256 hash is `ef93684b06ed6ea04b6285a77f538ea0129838bd96b3203a4f95cc06fff07117`, so a later run can distinguish source identity from binary identity. The harness consumes an explicit binary path and never builds, which keeps a hardware replay from changing the artifact under test.
 
 ### Bind execution to the physical target
 
@@ -49,7 +49,7 @@ Dense NVFP4 and MXFP4 have exact 1/8/32/33/512 fixtures on GB10. Routed NVFP4 la
 
 ## 4. Verification Results
 
-CPU-only verification on the PR branch passed: Bash syntax, ShellCheck, exact test-filter source inspection, 30-cell schema uniqueness, all five evidence classes, NVFP4 and MXFP4 arithmetic goldens, 12 `tests.test_fp4_reference` cases, cross-repository references, technical-report layout, benchmark raw-log policy, and `git diff --check`.
+CPU-only verification on the PR branch passed: Bash syntax, ShellCheck, exact test-filter source inspection, 30-cell schema uniqueness, all five evidence classes, NVFP4 and MXFP4 arithmetic goldens, 14 `tests.test_fp4_reference` cases, cross-repository references, technical-report layout, benchmark raw-log policy, and `git diff --check`. The parser regression uses the observed GB10 libtest form where valid gated-MLP and routed-MoE JSON immediately follows the inline `test ... ... ` prefix; normalization preserves the raw log and the resulting canonical trace validates.
 
 The consolidated GB10 evidence records native NVFP4 dense, native routed NVFP4, native MXFP4 dense, composed MXFP4 gated MLP, native grouped MXFP4, and production NVFP4 gated fallback. The real Qwen3, Gemma 4, MiniCPM-V, and GPT-OSS traces were finite. No GB10 evidence reported `invalid device function` or `no kernel image is available`.
 

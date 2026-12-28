@@ -181,6 +181,53 @@ class Fp4ReferenceTests(unittest.TestCase):
             ]
         )
 
+    def test_execution_trace_parser_accepts_libtest_prefixed_json(self):
+        trace = (
+            "running 1 test\n"
+            "test ffi_tests::nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width ... "
+            '{"mlxcel_fp4_trace":1,"stage":"execution","format":"nvfp4",'
+            '"op":"gated_mlp","shape":{"batch":1,"rows":513,"out":512,"in":1024},'
+            '"requested_mode":"w4a4","effective_mode":"w4a4","device":"sm_121",'
+            '"kernel":"nvfp4_static_cublaslt_gelu_mlp","fallback_reason":null}\n'
+            "ok\n"
+            "test fused_moe_nvfp4_tests::"
+            "fused_moe_nvfp4_matches_a_reference_that_quantizes_like_the_kernels ... "
+            '{"mlxcel_fp4_trace":1,"stage":"execution","format":"nvfp4",'
+            '"op":"routed_moe","shape":{"batch":8,"rows":1,"out":256,"in":128},'
+            '"requested_mode":"w4a4","effective_mode":"w4a4","device":"sm_121",'
+            '"kernel":"fused_moe_sm12x","fallback_reason":null}\n'
+            "ok\n"
+        )
+        records = fp4.parse_execution_records(trace)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["op"], "gated_mlp")
+        self.assertEqual(records[0]["kernel"], "nvfp4_static_cublaslt_gelu_mlp")
+        self.assertEqual(records[1]["op"], "routed_moe")
+        self.assertEqual(records[1]["kernel"], "fused_moe_sm12x")
+        self.assertTrue(
+            fp4.validate_execution_records(records, "nvfp4", "gated_mlp", "w4a4")[
+                "passed"
+            ]
+        )
+        self.assertTrue(
+            fp4.validate_execution_records(records, "nvfp4", "routed_moe", "w4a4")[
+                "passed"
+            ]
+        )
+
+    def test_execution_trace_parser_skips_malformed_marker_before_valid_json(self):
+        valid = (
+            '{"mlxcel_fp4_trace":1,"stage":"execution","format":"mxfp4",'
+            '"op":"dense","shape":{"batch":1,"rows":8,"out":64,"in":64},'
+            '"requested_mode":"w4a4","effective_mode":"w4a4","device":"sm_121",'
+            '"kernel":"mxfp4_cutlass_block_scaled_gemm","fallback_reason":null}'
+        )
+        records = fp4.parse_execution_records(
+            'test fake ... {"mlxcel_fp4_trace":not-json\n' + valid + " trailing text\n"
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["format"], "mxfp4")
+
     def test_execution_trace_rejects_inconsistent_or_incomplete_records(self):
         w4a4 = {
             "mlxcel_fp4_trace": 1,

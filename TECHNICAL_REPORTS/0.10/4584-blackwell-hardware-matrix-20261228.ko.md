@@ -22,8 +22,8 @@ FP4 구현 과정에서 PR #4565, #4569, #4570, #4572, #4573, #4581에 exact-tar
 | 영역 | 변경 내용 |
 |---|---|
 | 증거 매트릭스 | 다섯 하드웨어 계열 × 두 format × 세 operator 계열의 고유한 30개 셀을 추가했다. 각 행은 필수 row 1/8/32/33/512, dtype, 분류, 실제 또는 예상 kernel, 수치 관찰, fallback 이유, 출처를 기록한다. |
-| GB10 기록 | 런타임 증거를 driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, 정확한 source revision, build flag, core test-binary 이름과 SHA-256 hash에 결합했다. |
-| 재현 하네스 | 미리 빌드된 core 라이브러리 테스트 바이너리를 받고 device/expected-capability 불일치를 거부하며, 집중 테스트를 직렬 실행하고, GB10 `gpu-lock` 규칙을 적용하며, checkout 밖에 provenance를 기록하고, 일치한 테스트가 0개이거나 실행 trace가 잘못되었거나 명시적 skip 또는 invalid-device-function 증거가 있으면 실패하는 `scripts/fp4_hardware_qualification.sh`를 추가했다. |
+| GB10 기록 | 런타임 증거를 driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, 정확한 source revision, build flag, core test-binary 이름과 SHA-256 hash에 결합했다. 현재 검증 바이너리는 local acceptance revision `a94c24de3`, SHA-256 `ef93684b...f07117`을 기록한다. |
+| 재현 하네스 | 미리 빌드된 core 라이브러리 테스트 바이너리를 받고 device/expected-capability 불일치를 거부하며, 집중 테스트를 직렬 실행하고, GB10 `gpu-lock` 규칙을 적용하며, checkout 밖에 provenance를 기록하고, raw libtest log를 보존한 채 표시된 trace JSON을 별도로 normalize하며, 일치한 테스트가 0개이거나 실행 trace가 잘못되었거나 명시적 skip 또는 invalid-device-function 증거가 있으면 실패하는 `scripts/fp4_hardware_qualification.sh`를 추가했다. |
 | 실제 체크포인트 | NV/MX dense 및 grouped 모델에 선택적 W4A16/W4A4 teacher-forced trace 쌍, trace 검증, 결정 위치 비교를 추가했다. |
 | 문서 | benchmark 결과 index와 FP4 실행 가이드에서 매트릭스를 연결하고, 누락된 정확한 routed-row fixture를 미완료 항목으로 기록했다. |
 
@@ -37,7 +37,7 @@ FP4 구현 과정에서 PR #4565, #4569, #4570, #4572, #4573, #4581에 exact-tar
 
 ### 검증 중 재빌드하지 않고 불변 바이너리 하나 재사용
 
-GB10 증거는 구현 commit `3c1e3ac7b`에서 만든 `mlxcel_core` 라이브러리 테스트 바이너리를 사용하며 merge commit `256bdb5c3`은 같은 구현을 포함한다. 이후 실행에서 source identity와 binary identity를 구별할 수 있도록 SHA-256 hash를 기록한다. 하네스는 명시적인 binary path를 받아 빌드하지 않으므로 하드웨어 재실행 중 검증 대상 artifact가 바뀌지 않는다.
+현재 GB10 검증은 source-tree merge `256bdb5c3`을 기반으로 한 local acceptance merge `a94c24de3`의 `mlxcel_core` 라이브러리 테스트 바이너리를 사용한다. SHA-256 hash는 `ef93684b06ed6ea04b6285a77f538ea0129838bd96b3203a4f95cc06fff07117`이며, 이후 실행에서 source identity와 binary identity를 구별할 수 있다. 하네스는 명시적인 binary path를 받아 빌드하지 않으므로 하드웨어 재실행 중 검증 대상 artifact가 바뀌지 않는다.
 
 ### 실행을 물리 target에 결합
 
@@ -49,7 +49,7 @@ Dense NVFP4와 MXFP4는 GB10에서 정확한 1/8/32/33/512 fixture를 갖는다.
 
 ## 4. 검증 결과
 
-PR branch에서 CPU-only 검증이 통과했다. Bash 문법, ShellCheck, 정확한 test-filter source inspection, 30개 셀 schema 고유성, 다섯 증거 분류, NVFP4 및 MXFP4 arithmetic golden, `tests.test_fp4_reference` 12개, cross-repository reference, technical-report layout, benchmark raw-log 정책, `git diff --check`를 확인했다.
+PR branch에서 CPU-only 검증이 통과했다. Bash 문법, ShellCheck, 정확한 test-filter source inspection, 30개 셀 schema 고유성, 다섯 증거 분류, NVFP4 및 MXFP4 arithmetic golden, `tests.test_fp4_reference` 14개, cross-repository reference, technical-report layout, benchmark raw-log 정책, `git diff --check`를 확인했다. Parser regression은 유효한 gated-MLP 및 routed-MoE JSON이 inline `test ... ... ` prefix 바로 뒤에 오는 실제 GB10 libtest 형식을 사용한다. Normalize 과정은 raw log를 보존하며, 생성된 canonical trace는 검증을 통과한다.
 
 통합된 GB10 증거는 native NVFP4 dense, native routed NVFP4, native MXFP4 dense, composed MXFP4 gated MLP, native grouped MXFP4, production NVFP4 gated fallback을 기록한다. 실제 Qwen3, Gemma 4, MiniCPM-V, GPT-OSS trace는 모두 finite였다. GB10 증거에서 `invalid device function` 또는 `no kernel image is available`은 보고되지 않았다.
 

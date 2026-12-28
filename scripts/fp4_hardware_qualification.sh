@@ -137,9 +137,19 @@ run_test() {
     return
   fi
   if [[ -n "$format" ]]; then
+    local normalized_trace="$result_dir/$name.normalized.trace"
+    local normalize_status
     local trace_status
     set +e
-    python3 "$repo_root/scripts/fp4_reference.py" validate-trace "$log" \
+    python3 "$repo_root/scripts/fp4_reference.py" normalize-trace "$log" > "$normalized_trace"
+    normalize_status=$?
+    set -e
+    if [[ "$normalize_status" -ne 0 ]]; then
+      record_result "$name" FAIL "could not normalize $format/$operation execution trace"
+      return
+    fi
+    set +e
+    python3 "$repo_root/scripts/fp4_reference.py" validate-trace "$normalized_trace" \
       --format "$format" --op "$operation" --effective w4a4 \
       2>&1 | tee "$result_dir/$name.trace-validation.txt"
     trace_status=${PIPESTATUS[0]}

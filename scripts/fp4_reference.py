@@ -350,19 +350,27 @@ def run_golden(format_name: str, negative_control: str | None) -> dict[str, obje
     }
 
 
-def read_execution_records(path: Path) -> list[dict[str, object]]:
+def parse_execution_records(text: str) -> list[dict[str, object]]:
+    """Extract trace JSON, including records following libtest's inline prefix."""
+
     records: list[dict[str, object]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if record.get("mlxcel_fp4_trace") == 1:
-            records.append(record)
+    decoder = json.JSONDecoder()
+    for line in text.splitlines():
+        cursor = 0
+        while (start := line.find("{", cursor)) >= 0:
+            try:
+                record, consumed = decoder.raw_decode(line[start:])
+            except json.JSONDecodeError:
+                cursor = start + 1
+                continue
+            cursor = start + consumed
+            if isinstance(record, dict) and record.get("mlxcel_fp4_trace") == 1:
+                records.append(record)
     return records
+
+
+def read_execution_records(path: Path) -> list[dict[str, object]]:
+    return parse_execution_records(path.read_text(encoding="utf-8"))
 
 
 def validate_execution_records(
@@ -427,6 +435,10 @@ def _parser() -> argparse.ArgumentParser:
     trace.add_argument("--format", choices=("nvfp4", "mxfp4"), required=True)
     trace.add_argument("--op", choices=("dense", "routed_moe", "gated_mlp"), required=True)
     trace.add_argument("--effective", choices=("w4a4", "w4a16"), required=True)
+    normalize = subparsers.add_parser(
+        "normalize-trace", help="write canonical trace JSON without log prefixes"
+    )
+    normalize.add_argument("trace", type=Path)
     return parser
 
 
@@ -437,6 +449,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = run_golden(args.format, args.negative_control)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["passed"] else 1
+        if args.command == "normalize-trace":
+            for record in read_execution_records(args.trace):
+                print(json.dumps(record, sort_keys=True, separators=(",", ":")))
+            return 0
         result = validate_execution_records(
             read_execution_records(args.trace), args.format, args.op, args.effective
         )

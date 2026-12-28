@@ -7,14 +7,14 @@ This record qualifies the merged FP4 implementation for issue #4546 without turn
 | Item | Value |
 |---|---|
 | Source tree | `256bdb5c3c4068b0a71df4d9c7a2e5a65d10b85f` (`main`, includes PR #4581) |
-| Runtime implementation revision | `3c1e3ac7b215b69311d3aca6dfe3b0305cb703b3` (the implementation commit contained by the source tree) |
+| Runtime qualification revision | `a94c24de36bb63926cc1ad7a448afea384508008` (local acceptance merge based on the source tree) |
 | Runtime host | NVIDIA GB10, compute capability 12.1 |
 | Driver / CUDA compiler | 580.196.07 / CUDA 13.0.88 |
 | Rust / CUTLASS | rustc 1.97.1 / pinned CUTLASS 4.4.2 |
 | Build | `--profile test-fast --features cuda`, `MLX_CUDA_ARCHITECTURES=121`, CMake Release CUDA flags `-O3 -DNDEBUG` |
-| Core test binary | `mlxcel_core-c3e1fb29017b6fb3`, SHA-256 `eb8b68f9fe546d4848fe2ec3737dcb0953301edcf6c704376468c2907a1277e1` |
+| Core test binary | `mlxcel_core-c3e1fb29017b6fb3`, SHA-256 `ef93684b06ed6ea04b6285a77f538ea0129838bd96b3203a4f95cc06fff07117` |
 
-The core library-test binary was built from the implementation commit before it merged; the merge commit changes no implementation relative to it. It was reused rather than rebuilt. The cited focused GB10 GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
+The core library-test binary was built from local acceptance merge `a94c24de3`, whose base contains the implementation merged at `256bdb5c3`. It was reused rather than rebuilt. The cited focused GB10 GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
 
 ## Classification matrix
 
@@ -54,7 +54,7 @@ The exact-target compile evidence comes from the implementation reports:
 
 ## Reproduction on each missing target
 
-Build once on the target host, then run the maintained harness against the resulting `mlxcel_core` library-test binary. The harness refuses a compute-capability mismatch, records its hash and the toolchain identity, runs one test process at a time, checks every exact filter matched a nonzero test count, validates structured execution traces, reports explicit skips as `UNVERIFIED`, and rejects invalid-device-function text. It applies `gpu-lock` only on NVIDIA GB10, as required by that host's policy; other target machines do not need the utility installed. Raw logs and `summary.tsv` default to a unique `/tmp/mlxcel-fp4-hardware-qualification-<UTC>-<PID>` directory; do not copy them into this result tree.
+Build once on the target host, then run the maintained harness against the resulting `mlxcel_core` library-test binary. The harness refuses a compute-capability mismatch, records its hash and the toolchain identity, runs one test process at a time, checks every exact filter matched a nonzero test count, validates structured execution traces, reports explicit skips as `UNVERIFIED`, and rejects invalid-device-function text. Libtest may print trace JSON after its inline `test ... ... ` prefix, so the harness preserves each raw `.txt` log, extracts only valid JSON objects marked `mlxcel_fp4_trace=1` into a separate `.normalized.trace`, and validates that normalized artifact. It applies `gpu-lock` only on NVIDIA GB10, as required by that host's policy; other target machines do not need the utility installed. Raw logs and `summary.tsv` default to a unique `/tmp/mlxcel-fp4-hardware-qualification-<UTC>-<PID>` directory; do not copy them into this result tree.
 
 ```bash
 case "$TARGET" in
