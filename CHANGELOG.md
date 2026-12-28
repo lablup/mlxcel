@@ -64,9 +64,8 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4562).
 - The native completion routes accept `repetition_penalty` as an alias of `repeat_penalty` (#4562).
 - DeepSeek-V4 output changes: tokens decoded one at a time, and prompts prefilled in chunks, now see the same compressed context as one full forward. On DeepSeek-V4-Flash 4-bit, single-token decode raised perplexity by 41.7% over one full forward and now stays within 0.4% (#4601).
-- Slot files and cached prompt state saved from a DeepSeek-V4 model by an earlier version are refused once they hold compressed rows. The prompt has to be processed again (#4601).
 - MIR-11B chat requests now render through the checkpoint's own chat template instead of the DeepSeek-V4 prompt encoder, whose role tokens are plain text to its vocabulary (#4601).
-- Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before (#4601).
+- Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before. DiffusionGemma previews end before a stop string or an incomplete last character (#4601).
 
 ## [v0.10.0-rc.1] - 2026-12-25
 

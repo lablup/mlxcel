@@ -1134,8 +1134,8 @@ fn model_pooled_state_does_not_depend_on_batching() {
     }
 }
 
-/// State from a version without the carried window is refused, not continued
-/// with an empty prefix, and the refusal leaves it whole.
+/// State without the carried window is refused, not continued with an empty
+/// prefix, and the refusal leaves it whole.
 #[test]
 fn pooled_state_without_its_overlap_window_is_refused() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -1157,7 +1157,7 @@ fn pooled_state_without_its_overlap_window_is_refused() {
         .err()
         .expect("state without the overlap window must be refused");
     assert!(
-        err.contains("layer 2") && err.contains("older version"),
+        err.contains("layer 2") && err.contains("cannot be continued"),
         "{err}"
     );
     assert!(state.iter().all(|layer| layer.offset() == 6));

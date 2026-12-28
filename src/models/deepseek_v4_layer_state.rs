@@ -80,8 +80,9 @@ pub(crate) fn make_layer_state(sliding_window: i32, compress_ratios: &[i32]) -> 
 }
 
 /// Refuse a ratio-4 pool that holds pooled rows but not the window the next
-/// row overlaps: state written before the cache carried it (#4601). Pooling
-/// on from it would give the next row an empty prefix.
+/// row overlaps (#4601). Pooling on from it would give that row an empty
+/// prefix. The forward itself always returns both, and DeepSeek-V4 declares no
+/// snapshot encoding, so this guards state built by any other writer.
 fn check_overlap(recurrent: &RecurrentState, ratio: i32) -> Result<(), String> {
     let has_rows = recurrent
         .get(POOL_SLOTS[2])
@@ -91,8 +92,8 @@ fn check_overlap(recurrent: &RecurrentState, ratio: i32) -> Result<(), String> {
         .all(|slot| recurrent.get(slot).is_some());
     if ratio == OVERLAP_COMPRESS_RATIO && has_rows && !has_overlap {
         return Err(
-            "pooled rows without the previous window they overlap; the state was saved by an \
-             older version and cannot be continued"
+            "the state holds pooled rows but not the window the next row overlaps, so it cannot \
+             be continued"
                 .to_string(),
         );
     }
@@ -101,7 +102,7 @@ fn check_overlap(recurrent: &RecurrentState, ratio: i32) -> Result<(), String> {
 
 /// Move one pool out of its slots. `tokens` is the number of tokens the layer
 /// has consumed, which fixes how many of them are still waiting for a full
-/// window (a restored state carries the token count, not the remainder).
+/// window.
 fn take_pool(recurrent: &mut RecurrentState, ratio: i32, tokens: i32) -> PoolingCache {
     let overlap = match (recurrent.take(POOL_SLOTS[3]), recurrent.take(POOL_SLOTS[4])) {
         (Some(kv), Some(gate)) => Some(OverlapRows { kv, gate }),
