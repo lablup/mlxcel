@@ -238,8 +238,8 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
         // The raw completion path carries no media, so a raw prompt with
         // images keeps `generate`'s raw-prompt image handling.
         || (generation.no_chat_template && !generation.image.is_empty())
-        // Nemotron-Labs-Diffusion's block-diffusion and self-speculative modes
-        // run in `generate`'s driver, which reads the mode and the sampler
+        // The block-diffusion and self-speculative modes of
+        // Nemotron-Labs-Diffusion and MIR run in `generate`'s driver, which reads the mode and the sampler
         // flags per run; the in-process server fixes its mode at startup.
         // `generate` also refuses them for other families.
         || requests_nld_model_owned_decode(&generation.diffusion)
@@ -259,14 +259,15 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
     })
 }
 
-/// Whether the flags ask for one of Nemotron-Labs-Diffusion's model-owned
-/// decode loops: a non-`ar` `--generation-mode`, or a block-diffusion sampler
-/// flag (which `generate` refuses outside `diffusion` mode).
+/// Whether the flags ask for a model-owned decode loop of
+/// Nemotron-Labs-Diffusion or MIR: a non-`ar` `--generation-mode`, or one of
+/// the flags of those loops (which `generate` refuses outside their mode).
 fn requests_nld_model_owned_decode(diffusion: &crate::DiffusionCliOptions) -> bool {
     matches!(
         diffusion.generation_mode.as_deref(),
         Some("diffusion" | "linear_speculative")
     ) || diffusion.nld.first_set().is_some()
+        || diffusion.nld.first_mir_set().is_some()
 }
 
 /// Handle `mlxcel run`.
@@ -285,6 +286,7 @@ pub(crate) fn run_run(args: RunArgs) -> Result<()> {
                 _ => diffusion
                     .nld
                     .first_set()
+                    .or(diffusion.nld.first_mir_set())
                     .unwrap_or("--generation-mode diffusion")
                     .to_string(),
             };

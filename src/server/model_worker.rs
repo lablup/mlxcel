@@ -623,6 +623,34 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         );
                         return;
                     }
+                    // MIR (#4601): a DeepSeek-V4 checkpoint that also decodes by
+                    // block diffusion and self-speculation. Without
+                    // `--generation-mode` it falls through to the batched
+                    // scheduler like every other DeepSeek-V4.
+                    LoadedModel::DeepSeekV4(mir)
+                        if mir.is_mir()
+                            && mir_serve_mode(sched_config.nld_generation_mode.as_deref())
+                                != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
+                    {
+                        single_stream_queue_admission.store(true, Ordering::Release);
+                        let defaults =
+                            crate::server::diffusion_worker::DiffusionServeDefaults::from_flags(
+                                crate::models::diffusion_gemma::DiffusionSamplerKind::EntropyBound,
+                                sched_config.diffusion_threshold,
+                                sched_config.max_denoising_steps,
+                                sched_config.diffusing_interval,
+                            );
+                        crate::server::diffusion_worker::run_mir_worker_loop(
+                            &mir,
+                            &tokenizer,
+                            request_rx,
+                            mir_serve_mode(sched_config.nld_generation_mode.as_deref()),
+                            defaults,
+                            sched_config.nld_diffusion.mir,
+                            &config_eos,
+                        );
+                        return;
+                    }
                     // Florence-2 (issue #1073): encoder-decoder (seq2seq) VLM
                     // whose decode cross-attends to a per-request encoder pass;
                     // it cannot join the BatchScheduler (`supports_batching() ==
@@ -5475,4 +5503,15 @@ fn nld_serve_mode(
             crate::models::nemotron_labs_diffusion::NldGenerationMode::parse(mode).ok()
         })
         .unwrap_or_else(|| model.default_generation_mode())
+}
+
+/// The mode a server decodes a loaded MIR model in: the `--generation-mode`
+/// flag, which startup validated, else `ar`.
+fn mir_serve_mode(
+    generation_mode: Option<&str>,
+) -> crate::models::nemotron_labs_diffusion::NldGenerationMode {
+    use crate::models::nemotron_labs_diffusion::NldGenerationMode;
+    generation_mode
+        .and_then(|mode| NldGenerationMode::parse(mode).ok())
+        .unwrap_or(NldGenerationMode::Ar)
 }

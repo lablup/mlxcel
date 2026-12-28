@@ -1286,10 +1286,11 @@ pub struct ServerConfig {
     /// read it.
     pub diffusion_threshold: Option<f32>,
     /// `--generation-mode` (#3792). The decode mode a Nemotron-Labs-Diffusion
-    /// checkpoint is served in for every request: `None` takes the
-    /// checkpoint's `default_generation_mode`.
+    /// or MIR checkpoint is served in for every request: `None` takes the
+    /// checkpoint's `default_generation_mode`, and `ar` for MIR.
     pub nld_generation_mode: Option<String>,
-    /// The block-diffusion sampler flags of Nemotron-Labs-Diffusion (#3792).
+    /// The flags of the Nemotron-Labs-Diffusion (#3792) and MIR (#4601)
+    /// decode modes.
     pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
 
     /// Global N-gram loop-detection override (issue #432), resolved from the

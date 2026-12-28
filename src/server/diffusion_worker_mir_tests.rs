@@ -1,0 +1,254 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Tests for MIR's request loop: the option mapping, its refusals, and whole
+//! requests over the tiny model with a tokenizer of words `w0`..`w39`.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde_json::json;
+
+use super::*;
+use crate::models::deepseek_v4::deepseek_v4_tests::{TINY_MASK, tiny_mir_model};
+use crate::models::diffusion_gemma::DiffusionSamplerKind;
+use crate::models::embedding_test_support::mlx_test_guard;
+use crate::server::model_provider::{GenerationResult, StopKind};
+use crate::server::routes::chat::build_generate_options_with_live;
+use crate::server::types::CompletionRequest;
+
+const MODES: [NldGenerationMode; 2] = [
+    NldGenerationMode::Diffusion,
+    NldGenerationMode::LinearSpeculative,
+];
+
+fn server_options(extra: serde_json::Value) -> ServerGenerateOptions {
+    let mut body = json!({"model": "mir", "prompt": "w2", "max_tokens": 40});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let request: CompletionRequest = serde_json::from_value(body).unwrap();
+    let config = crate::server::ServerConfig::default();
+    build_generate_options_with_live(&request.params, &config, &config.live_settings(), false)
+}
+
+fn engine_options(
+    options: &ServerGenerateOptions,
+    defaults: &DiffusionServeDefaults,
+    settings: &MirServeOptions,
+) -> Result<MirGenerateOptions, String> {
+    mir_options_from_server(
+        options,
+        NldGenerationMode::Diffusion,
+        defaults,
+        settings,
+        &[7, 8],
+    )
+}
+
+#[test]
+fn options_take_the_request_then_the_serve_flag_then_the_default() {
+    let unset = DiffusionServeDefaults::default();
+    let flags = DiffusionServeDefaults::from_flags(
+        DiffusionSamplerKind::EntropyBound,
+        Some(0.8),
+        Some(24),
+        1,
+    );
+    let none = MirServeOptions::default();
+    let plain = server_options(json!({}));
+    let engine = engine_options(&plain, &unset, &none).unwrap();
+    assert_eq!(engine.max_new_tokens, 40);
+    assert_eq!((engine.block_length, engine.threshold), (16, 0.9));
+    assert_eq!((engine.max_steps, engine.edit_threshold), (None, None));
+    assert_eq!(engine.extra_eos_token_ids, [7, 8]);
+    assert!(!engine.ignore_eos);
+
+    let settings = MirServeOptions {
+        block_length: Some(32),
+        edit_threshold: Some(0.95),
+    };
+    let engine = engine_options(&plain, &flags, &settings).unwrap();
+    assert_eq!((engine.block_length, engine.threshold), (32, 0.8));
+    assert_eq!(
+        (engine.max_steps, engine.edit_threshold),
+        (Some(24), Some(0.95))
+    );
+
+    let own = server_options(json!({
+        "max_denoising_steps": 5, "diffusion_threshold": 0.25, "ignore_eos": true
+    }));
+    let engine = engine_options(&own, &flags, &none).unwrap();
+    assert_eq!((engine.max_steps, engine.threshold), (Some(5), 0.25));
+    assert!(engine.ignore_eos);
+}
+
+/// The server default temperature is not zero, so only the request's own can
+/// tell a sampling request from one that did not say.
+#[test]
+fn only_an_explicit_nonzero_temperature_is_refused() {
+    let defaults = DiffusionServeDefaults::default();
+    let none = MirServeOptions::default();
+    let unset = server_options(json!({}));
+    assert!(unset.sampling.temperature > 0.0);
+    engine_options(&unset, &defaults, &none).unwrap();
+    engine_options(&server_options(json!({"temperature": 0})), &defaults, &none).unwrap();
+    let err = engine_options(
+        &server_options(json!({"temperature": 0.7})),
+        &defaults,
+        &none,
+    )
+    .unwrap_err();
+    assert!(err.contains("does not support temperature 0.7"), "{err}");
+
+    // The client is told it sent a bad request.
+    let response = crate::server::routes::generation_error_response(&anyhow::Error::msg(err));
+    assert_eq!(response.status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(response.error.error_type, "invalid_request_error");
+}
+
+fn word_tokenizer() -> MlxcelTokenizer {
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..80).map(|id| (format!("w{id}"), json!(id))).collect();
+    let tokenizer = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"},
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    crate::tokenizer::load_tokenizer(dir.path()).expect("the tokenizer loads")
+}
+
+struct Answer {
+    previews: Vec<String>,
+    committed: String,
+    end: Result<GenerationResult, String>,
+}
+
+/// Serve `requests` through the worker loop, in order.
+fn serve(mode: NldGenerationMode, requests: Vec<ServerGenerateOptions>) -> Vec<Answer> {
+    let (tx, rx) = mpsc::channel();
+    let answers: Vec<_> = requests
+        .into_iter()
+        .map(|options| {
+            let (response_tx, response_rx) = mpsc::channel();
+            let request = ModelRequest::Generate {
+                prompt: "w3 w10 w17 w24 w31".to_string(),
+                prompt_token_ids: None,
+                options,
+                runtime: None,
+                images: Vec::new(),
+                audio: Vec::new(),
+                videos: Vec::new(),
+                media: Default::default(),
+                queue_reservation: None,
+                response_tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            assert!(tx.send(request).is_ok());
+            response_rx
+        })
+        .collect();
+    assert!(tx.send(ModelRequest::Shutdown).is_ok());
+    run_mir_worker_loop(
+        &tiny_mir_model(&[0, 128, 4]),
+        &word_tokenizer(),
+        rx,
+        mode,
+        DiffusionServeDefaults::default(),
+        MirServeOptions::default(),
+        &[],
+    );
+    answers
+        .into_iter()
+        .map(|events| {
+            let (mut previews, mut committed, mut end) = (Vec::new(), String::new(), None);
+            for event in events.try_iter() {
+                match event {
+                    GenerateEvent::Token(text, meta) if meta.diffusion_snapshot => {
+                        previews.push(text);
+                    }
+                    GenerateEvent::Token(text, _) => committed.push_str(&text),
+                    GenerateEvent::Done(done) => end = Some(Ok(done)),
+                    GenerateEvent::Error(error) => end = Some(Err(error)),
+                    _ => {}
+                }
+            }
+            Answer {
+                previews,
+                committed,
+                end: end.expect("every request is answered"),
+            }
+        })
+        .collect()
+}
+
+/// Streaming, previews, a stop string and a refused request through one
+/// worker, in both modes.
+#[test]
+fn requests_run_through_the_worker_loop() {
+    let _guard = mlx_test_guard();
+    for mode in MODES {
+        let plain = json!({"ignore_eos": true});
+        let first = serve(mode, vec![server_options(plain)]).remove(0);
+        let text = first.end.unwrap().text;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(words.len(), 40);
+        // A word that first appears inside a block, as the stop string.
+        let at = (5..40)
+            .find(|&at| {
+                at % 16 != 0
+                    && !text[..].starts_with(words[at])
+                    && !words[..at].contains(&words[at])
+            })
+            .expect("the text is not one word");
+        let stop = format!(" {}", words[at]);
+
+        let mut preview = server_options(json!({"ignore_eos": true}));
+        preview.diffusion.diffusing = true;
+        let answers = serve(
+            mode,
+            vec![
+                server_options(json!({"temperature": 0.5})),
+                preview,
+                server_options(json!({"ignore_eos": true, "stop": [stop]})),
+            ],
+        );
+
+        // A refused request does not take the worker down.
+        assert!(answers[0].end.as_ref().unwrap_err().contains("temperature"));
+
+        let result = answers[1].end.as_ref().unwrap();
+        assert_eq!(result.text, text, "previews do not change the answer");
+        assert_eq!(answers[1].committed, "");
+        assert!(answers[1].previews.len() > 1);
+        for word in answers[1]
+            .previews
+            .iter()
+            .flat_map(|p| p.split_whitespace())
+        {
+            let id: i32 = word[1..].parse().unwrap();
+            assert!(id < TINY_MASK, "{word} is a mask");
+        }
+
+        let result = answers[2].end.as_ref().unwrap();
+        assert!(matches!(&result.stop_kind, StopKind::Word(word) if *word == stop));
+        assert_eq!(result.finish_reason, "stop");
+        assert_eq!(answers[2].committed, result.text);
+        assert!(text.starts_with(&result.text));
+        assert!(!result.text.contains(&stop));
+    }
+}

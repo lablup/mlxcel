@@ -37,6 +37,7 @@ pub(crate) mod generate_image;
 mod generate_indic_ocr;
 mod generate_lfm3_audio;
 mod generate_llada2;
+mod generate_mir;
 pub(crate) mod generate_music;
 mod generate_nemotron_parse;
 mod generate_nld;

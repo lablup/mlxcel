@@ -167,10 +167,11 @@ impl Drop for SingleStreamQueueReservation {
 /// Whether the model at `model_path` is served one request at a time, so the
 /// provider admits requests against the single-stream queue.
 ///
-/// Nemotron-Labs-Diffusion is single-stream only in a model-owned decode
-/// mode: `nld_generation_mode` is the server's `--generation-mode`, and
-/// without it the checkpoint's `default_generation_mode` decides. `ar` keeps
-/// the batched scheduler. The argument does not affect other families.
+/// Nemotron-Labs-Diffusion and MIR (a DeepSeek-V4 checkpoint) are
+/// single-stream only in a model-owned decode mode: `nld_generation_mode` is
+/// the server's `--generation-mode`, and without it the checkpoint's default
+/// decides. `ar` keeps the batched scheduler. The argument does not affect
+/// other families.
 pub(crate) fn uses_single_stream_queue_admission(
     model_path: &std::path::Path,
     nld_generation_mode: Option<&str>,
@@ -181,7 +182,7 @@ pub(crate) fn uses_single_stream_queue_admission(
         | crate::models::ModelType::Florence2VLM
         | crate::models::ModelType::NemotronParseVLM
         | crate::models::ModelType::NemotronVoiceChat => true,
-        crate::models::ModelType::NemotronLabsDiffusion => {
+        crate::models::ModelType::NemotronLabsDiffusion | crate::models::ModelType::DeepSeekV4 => {
             crate::server::nld_serve::resolve_serve_mode(model_path, nld_generation_mode)
                 .is_some_and(|mode| {
                     mode != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar

@@ -641,6 +641,10 @@ fn serve_takes_the_nemotron_labs_diffusion_mode_and_sampler_flags() {
         "8",
         "--ar-weight",
         "0.5",
+        "--diffusion-block-length",
+        "32",
+        "--diffusion-edit-threshold",
+        "0.95",
         "--diffusion-threshold",
         "0.8",
     ])
@@ -656,8 +660,13 @@ fn serve_takes_the_nemotron_labs_diffusion_mode_and_sampler_flags() {
             num_to_transfer: Some(4),
             max_transfer_per_step: Some(8),
             ar_weight: Some(0.5),
+            mir: mlxcel::server::nld_serve::MirServeOptions {
+                block_length: Some(32),
+                edit_threshold: Some(0.95),
+            },
         }
     );
+    assert!(parse_serve(&["--diffusion-block-length", "12"]).is_err());
     assert!(parse_serve(&["--diffusion-transfer-sampler", "entropy-bound"]).is_err());
     assert!(parse_serve(&["--ar-weight", "2"]).is_err());
 

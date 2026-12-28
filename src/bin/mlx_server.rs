@@ -237,6 +237,16 @@ fn parse_unit_interval(s: &str) -> Result<f32, String> {
     }
 }
 
+/// Validate `--diffusion-block-length` at parse time against the block
+/// lengths MIR decodes in.
+fn parse_mir_block_length(s: &str) -> Result<usize, String> {
+    let lengths = mlxcel::models::mir::BLOCK_LENGTHS;
+    s.parse()
+        .ok()
+        .filter(|length| lengths.contains(length))
+        .ok_or_else(|| "must be 8, 16 or 32".to_string())
+}
+
 /// Clap value parser: a finite, strictly positive f32.
 ///
 /// Used by: `--diffusion-scaling-factor`. The factor feeds the positional
@@ -1103,11 +1113,11 @@ struct ServerArgs {
     )]
     diffusion_threshold: Option<f32>,
 
-    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
-    /// for every request (default: the checkpoint's
-    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
-    /// scheduler; `diffusion` and `linear_speculative` serve one request at
-    /// a time. Other models refuse them.
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion or MIR
+    /// checkpoint in for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent and for MIR). `ar` keeps
+    /// the batched scheduler; `diffusion` and `linear_speculative` serve one
+    /// request at a time. Other models refuse them.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
@@ -1163,6 +1173,25 @@ struct ServerArgs {
         value_parser = parse_unit_interval
     )]
     ar_weight: Option<f32>,
+
+    /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
+    /// 16 or 32 (default 16)
+    #[arg(
+        long = "diffusion-block-length",
+        value_name = "N",
+        value_parser = parse_mir_block_length
+    )]
+    diffusion_block_length: Option<usize>,
+
+    /// Let MIR block diffusion rewrite a token it already placed when its new
+    /// prediction reaches this confidence, with up to two extra passes per
+    /// block (0.9 is the checkpoint's setting; default: no editing)
+    #[arg(
+        long = "diffusion-edit-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    diffusion_edit_threshold: Option<f32>,
 
     /// Preemption policy: "longest-first" (default) or "lowest-priority"
     #[arg(long = "preemption-policy", default_value = "longest-first")]
@@ -3531,6 +3560,10 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
             num_to_transfer: args.diffusion_num_to_transfer,
             max_transfer_per_step: args.diffusion_max_transfer_per_step,
             ar_weight: args.ar_weight,
+            mir: mlxcel::server::nld_serve::MirServeOptions {
+                block_length: args.diffusion_block_length,
+                edit_threshold: args.diffusion_edit_threshold,
+            },
         },
         rope: args.rope.clone(),
         cache_compat: args.cache_compat.clone(),

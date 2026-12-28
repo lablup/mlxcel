@@ -911,7 +911,8 @@ pub(crate) fn attach_native_chat_renderer_for_model(
 /// keeps Jinja: an operator `--chat-template` / `--chat-template-file`
 /// override keeps the Jinja path, and so does a checkpoint template that
 /// already renders DSML itself (`｜DSML｜` in its source), which a future
-/// release may ship.
+/// release may ship. MIR shares the architecture but not the vocabulary, so
+/// the encoder's role tokens are plain text to it.
 fn deepseek_v4_uses_native_encoder(
     model_dir: &std::path::Path,
     chat_template: &ChatTemplateProcessor,
@@ -924,6 +925,7 @@ fn deepseek_v4_uses_native_encoder(
             crate::models::get_model_type(model_dir),
             Ok(crate::models::ModelType::DeepSeekV4)
         )
+        && !crate::models::mir::is_mir_checkpoint(model_dir)
 }
 
 impl AppState {

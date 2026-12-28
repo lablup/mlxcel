@@ -251,18 +251,18 @@ impl Canvas {
 struct Finished(NldFinishReason);
 
 /// The state both loops share: what was emitted, and who is told.
-struct Run<'a> {
+struct Run<'a, 's> {
     options: &'a MirGenerateOptions,
     eos: Vec<i32>,
     /// Set to keep stop ids from being predicted (`ignore_eos`).
     no_eos: Option<BannedIds>,
     on_token: &'a mut dyn FnMut(i32) -> bool,
-    snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+    snapshots: Option<(NonZeroUsize, SnapshotCallback<'s>)>,
     committed: Vec<i32>,
     stats: MirGenerationStats,
 }
 
-impl Run<'_> {
+impl Run<'_, '_> {
     fn remaining(&self) -> usize {
         self.options.max_new_tokens - self.stats.generated_tokens
     }
@@ -352,13 +352,13 @@ impl DeepSeekV4Model {
     /// `snapshots` additionally receives, every given number of denoising
     /// passes (or speculative rounds), the committed tokens followed by the
     /// block as it stands. It never contains a mask or a stop id.
-    pub(crate) fn generate_mir<'a>(
+    pub(crate) fn generate_mir(
         &self,
         prompt_tokens: &[i32],
         mode: NldGenerationMode,
-        options: &'a MirGenerateOptions,
-        on_token: &'a mut dyn FnMut(i32) -> bool,
-        snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+        options: &MirGenerateOptions,
+        on_token: &mut dyn FnMut(i32) -> bool,
+        snapshots: Option<(NonZeroUsize, SnapshotCallback<'_>)>,
     ) -> Result<MirGenerationStats, String> {
         self.generate_mir_traced(
             prompt_tokens,
@@ -382,13 +382,13 @@ impl DeepSeekV4Model {
     }
 
     /// [`Self::generate_mir`] that also reports every pass to `on_step`.
-    pub fn generate_mir_traced<'a>(
+    pub fn generate_mir_traced(
         &self,
         prompt_tokens: &[i32],
         mode: NldGenerationMode,
-        options: &'a MirGenerateOptions,
-        on_token: &'a mut dyn FnMut(i32) -> bool,
-        snapshots: Option<(NonZeroUsize, SnapshotCallback<'a>)>,
+        options: &MirGenerateOptions,
+        on_token: &mut dyn FnMut(i32) -> bool,
+        snapshots: Option<(NonZeroUsize, SnapshotCallback<'_>)>,
         on_step: &mut dyn FnMut(MirStepTrace),
     ) -> Result<MirGenerationStats, String> {
         let vocab = self.validate_mir_request(prompt_tokens, options)?;
@@ -476,7 +476,7 @@ impl DeepSeekV4Model {
         &self,
         prompt: &[i32],
         sequence: &mut CanvasSequence,
-        run: &Run<'_>,
+        run: &Run<'_, '_>,
     ) -> Result<i32, Finished> {
         let chunk = match mlxcel_core::generate::prefill_chunk_len() {
             0 => prompt.len(),
@@ -498,7 +498,7 @@ impl DeepSeekV4Model {
 
     fn diffuse(
         &self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, '_>,
         sequence: &mut CanvasSequence,
         on_step: &mut dyn FnMut(MirStepTrace),
     ) -> Finished {
@@ -536,7 +536,7 @@ impl DeepSeekV4Model {
 
     fn speculate(
         &self,
-        run: &mut Run<'_>,
+        run: &mut Run<'_, '_>,
         sequence: &mut CanvasSequence,
         mut next: i32,
         on_step: &mut dyn FnMut(MirStepTrace),

@@ -1577,11 +1577,9 @@ fn muse_glimmer_distributed_requested(startup: &ServerStartupConfig) -> bool {
         || startup.serving_bind.is_some()
 }
 
-/// Refuse `--generation-mode` and the Nemotron-Labs-Diffusion sampler flags
-/// before loading when the server cannot honor them (#3792): a non-`ar` mode
-/// on another model family, with tensor or pipeline parallelism, with a
-/// draft model or on a non-hybrid serving role, a sampler flag outside
-/// `diffusion` mode, and either kind of flag with `--no-batch`.
+/// Refuse `--generation-mode` and its flags before loading when the server
+/// cannot honor them (#3792, #4601). See
+/// [`crate::server::nld_serve::validate_startup`] for the rules.
 pub(super) fn validate_nld_generation_mode_startup(startup: &ServerStartupConfig) -> Result<()> {
     crate::server::nld_serve::validate_startup(&crate::server::nld_serve::NldServeStartup {
         model_path: &startup.model_path,
@@ -1595,6 +1593,8 @@ pub(super) fn validate_nld_generation_mode_startup(startup: &ServerStartupConfig
         draft_model: startup.draft_model_path.is_some(),
         no_batch: startup.no_batch,
         serving_mode: resolve_serving_mode(startup),
+        max_batch_size: startup.max_batch_size,
+        temperature: startup.temperature_was_set.then_some(startup.temperature),
     })
 }
 

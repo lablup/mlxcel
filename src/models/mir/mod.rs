@@ -104,3 +104,7 @@ pub fn is_mir_checkpoint(model_dir: &Path) -> bool {
 #[cfg(test)]
 #[path = "tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "real_checkpoint_tests.rs"]
+mod real_checkpoint;

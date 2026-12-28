@@ -42,7 +42,7 @@ fn other_dir() -> tempfile::TempDir {
     dir
 }
 
-fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
+pub(crate) fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
     let mut argv: Vec<String> = ["mlxcel", "generate", "-m"].map(String::from).to_vec();
     argv.push(model.display().to_string());
     argv.extend(["-p", "x"].map(String::from));
@@ -236,8 +236,11 @@ fn the_resolved_mode_is_the_flag_then_the_checkpoint_default() {
     };
     let ar = nld_dir("");
     let diffusion = nld_dir(r#", "default_generation_mode": "diffusion""#);
-    let resolve =
-        |dir: &tempfile::TempDir, mode| validate_mode_request(dir.path(), &request(mode)).unwrap();
+    let resolve = |dir: &tempfile::TempDir, mode| {
+        validate_mode_request(dir.path(), &request(mode))
+            .unwrap()
+            .map(|(_, mode)| mode)
+    };
     assert_eq!(resolve(&ar, None), Some(NldGenerationMode::Ar));
     assert_eq!(
         resolve(&diffusion, None),

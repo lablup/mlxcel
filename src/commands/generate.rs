@@ -4003,6 +4003,20 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
                 );
             }
         }
+        // MIR (a DeepSeek-V4 checkpoint) likewise runs its own driver for the
+        // two modes the flag selects.
+        if let mlxcel::LoadedModel::DeepSeekV4(mir_model) = &model
+            && let Some(mode) = super::generate_mir::requested_mode(&args)?
+        {
+            return super::generate_mir::run_mir_generation(
+                mir_model,
+                mode,
+                &args,
+                &tokenizer,
+                &prompt_tokens,
+                &user_prompt,
+            );
+        }
         // Florence-2 is an encoder-decoder (seq2seq) VLM: the decoder
         // cross-attends to cached encoder output over the fused image+prompt
         // sequence, so route it to its task pipeline before the
