@@ -198,7 +198,8 @@ fn serve(sched: &mut BatchScheduler, rx: &mpsc::Receiver<GenerateEvent>) -> Outc
             Ok(GenerateEvent::Token(_, _)) | Ok(GenerateEvent::TokenWithLogprobs(_, _, _)) => {
                 outcome.tokens += 1;
             }
-            Ok(GenerateEvent::Prefill(_)) | Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Prefill(_) | GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {
+            }
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }

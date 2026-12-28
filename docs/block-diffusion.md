@@ -158,6 +158,10 @@ with a non-null `finish_reason` carries the committed result, even if no
 preview was due. Omit `diffusing` for ordinary append-only streaming;
 non-streaming requests and autoregressive models ignore it.
 
+Every preview carries the whole text so far, so the bytes sent grow with the
+square of the answer's length; raise `--diffusing-interval` to send fewer. A
+client that reads slowly receives the newest preview, not every one.
+
 A stop string ends the generation in the block that completes it. The answer
 and every preview end before the stop string.
 
@@ -342,7 +346,7 @@ self-speculative round.
 - Per request, on both OpenAI endpoints: `max_denoising_steps` and
   `diffusion_threshold` override the serve flags, which override the
   checkpoint's defaults. `temperature`, `top_k`, `top_p`, `seed`,
-  `max_tokens`, `stop` and `stop_token_ids` apply.
+  `max_tokens` and `stop` apply.
 - The six sampler flags above are serve-level and apply to every request.
 - `diffusion_sampler` names DiffusionGemma's samplers and is ignored.
   `diffusing: true` is ignored: committed tokens stream append-only.
@@ -448,7 +452,10 @@ pass. Reasoning and tool calls are parsed as in `ar`.
   `linear_speculative` each round previews its draft and then its verified
   text.
 - `max_denoising_steps` and `diffusion_threshold` override the serve flags for
-  one request. `max_tokens`, `stop`, `stop_token_ids` and `ignore_eos` apply.
+  one request. `max_tokens`, `stop` and `ignore_eos` apply.
+- `--ctx-size` and `--max-kv-size` bound a request as in `ar`: a prompt that
+  does not fit is refused, and an answer that reaches the bound ends with
+  `finish_reason: "length"`. One request has the whole `--ctx-size`.
 - A request for constrained output (`response_format`, a grammar, or a forced
   tool call) is refused; use `ar` for it.
 - Startup refuses the two modes with tensor or pipeline parallelism, a draft

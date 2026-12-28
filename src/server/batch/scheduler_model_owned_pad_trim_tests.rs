@@ -280,7 +280,7 @@ fn run(prompt_len: usize, chunk: usize, align: bool, backend: DecodeStorageBacke
             | Ok(GenerateEvent::TokenWithLogprobs(..))
             | Ok(GenerateEvent::Prefill(_)) => {}
             Ok(GenerateEvent::Done(result)) => break result.generated_token_ids,
-            Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }
@@ -449,7 +449,7 @@ fn padded_prefill_keeps_snapshot_reuse() {
     loop {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(GenerateEvent::Done(_)) => break,
-            Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }

@@ -18,6 +18,7 @@
 //! Used by: DiffusionGemma, LLaDA-2 MoE, Nemotron-Labs-Diffusion and MIR. The
 //! first and the last produce previews.
 
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -26,7 +27,7 @@ use std::time::Instant;
 use crate::server::anthropic_translator::apply_stop_sequences;
 use crate::server::batch::stop_matcher::StopMatcher;
 use crate::server::model_provider::model_worker::StreamingDecodeState;
-use crate::server::model_provider::{GenerateEvent, StopKind, TokenMeta};
+use crate::server::model_provider::{GenerateEvent, PreviewSlot, StopKind, TokenMeta};
 use crate::tokenizer::MlxcelTokenizer;
 
 /// One request of a single-stream decode loop.
@@ -36,6 +37,9 @@ pub(super) struct StreamRequest<'a> {
     /// the detokenizer its context and count as prompt tokens.
     pub engine_prompt: &'a [i32],
     pub max_new_tokens: usize,
+    /// `max_new_tokens` is what the context leaves room for, less than the
+    /// request asked for: running into it is reported as `truncated`.
+    pub context_bound: bool,
     /// Text that ends the generation and is not part of it.
     pub stop_sequences: &'a [String],
     /// Send replacement previews every this many engine steps instead of
@@ -53,40 +57,19 @@ pub(super) type Snapshots<'a> = (NonZeroUsize, &'a mut dyn FnMut(&[i32]) -> bool
 /// Sends the replacement previews of one request.
 struct Previews<'a> {
     request: &'a StreamRequest<'a>,
-    /// The prompt, with the ids of the current preview after it.
-    ids: Vec<u32>,
-    prompt_text: String,
+    /// Shared with the committed tokens, whose text every preview starts with.
+    decode_state: &'a RefCell<StreamingDecodeState>,
+    slot: PreviewSlot,
     previous: Option<String>,
 }
 
-impl<'a> Previews<'a> {
-    fn new(request: &'a StreamRequest<'a>) -> Self {
-        let ids: Vec<u32> = request.engine_prompt.iter().map(|&id| id as u32).collect();
-        let prompt_text = request.tokenizer.decode(&ids, false).unwrap_or_default();
-        Self {
-            request,
-            ids,
-            prompt_text,
-            previous: None,
-        }
-    }
-
+impl Previews<'_> {
     /// The text of `snapshot`, up to a stop string or an incomplete last
     /// character.
-    fn text(&mut self, snapshot: &[i32]) -> String {
-        // Decode with prompt context so the first word retains the same
-        // leading space as a normal committed-token stream.
-        let prompt_len = self.request.engine_prompt.len();
-        self.ids.truncate(prompt_len);
-        self.ids.extend(snapshot.iter().map(|&id| id as u32));
-        let tokenizer = self.request.tokenizer;
-        let decoded = tokenizer.decode(&self.ids, false).unwrap_or_default();
-        let text = match decoded.strip_prefix(&self.prompt_text) {
-            Some(text) => text.to_owned(),
-            None => tokenizer
-                .decode(&self.ids[prompt_len..], false)
-                .unwrap_or_default(),
-        };
+    fn text(&self, snapshot: &[i32]) -> String {
+        let mut state = self.decode_state.borrow_mut();
+        let provisional = snapshot.get(state.committed_tokens()..).unwrap_or_default();
+        let text = state.preview(provisional, self.request.tokenizer);
         let text = apply_stop_sequences(&text, Some(self.request.stop_sequences)).0;
         text.trim_end_matches('\u{FFFD}').to_owned()
     }
@@ -105,14 +88,7 @@ impl<'a> Previews<'a> {
     }
 
     fn send(&self, text: String) -> bool {
-        let meta = TokenMeta {
-            diffusion_snapshot: true,
-            ..TokenMeta::default()
-        };
-        self.request
-            .response_tx
-            .send(GenerateEvent::Token(text, meta))
-            .is_ok()
+        self.slot.offer(text, self.request.response_tx)
     }
 }
 
@@ -137,7 +113,7 @@ where
         ..
     } = *request;
     let start = Instant::now();
-    let mut decode_state = StreamingDecodeState::new(tokenizer, engine_prompt);
+    let decode_state = RefCell::new(StreamingDecodeState::new(tokenizer, engine_prompt));
     let mut stops = StopMatcher::new(request.stop_sequences.iter().cloned());
     let append_only = request.preview_interval.is_none();
     // Committed text goes out in append-only streams; a preview stream gets
@@ -150,11 +126,10 @@ where
                 .is_ok()
     };
 
-    // The on_token closure borrows `decode_state`; scope it so the borrow ends
-    // before the usage result is built from the same state below.
     let result = {
         let mut on_token = |token_id: i32| -> bool {
-            if let Some(text) = decode_state.on_token(token_id, tokenizer) {
+            let text = decode_state.borrow_mut().on_token(token_id, tokenizer);
+            if let Some(text) = text {
                 let chunk = stops.push(&text);
                 if !send(chunk.emit) || chunk.matched.is_some() {
                     return false;
@@ -166,7 +141,12 @@ where
             None => generate(&mut on_token, None),
             Some(None) => Err("diffusing interval must be positive".to_string()),
             Some(Some(interval)) => {
-                let mut previews = Previews::new(request);
+                let mut previews = Previews {
+                    request,
+                    decode_state: &decode_state,
+                    slot: PreviewSlot::default(),
+                    previous: None,
+                };
                 let mut show = |snapshot: &[i32]| previews.show(snapshot);
                 let result = generate(&mut on_token, Some((interval, &mut show)));
                 // Even a short generation with no interval tick must put committed
@@ -178,6 +158,7 @@ where
             }
         }
     };
+    let mut decode_state = decode_state.into_inner();
     // Read before the tail goes out: a client leaving after this point leaves
     // a finished generation (#4307).
     let ran_to_end = !cancelled.load(Ordering::Relaxed);
@@ -212,10 +193,10 @@ where
                     // actually reported (issue #1466). `finish_with_cache`
                     // derived it from the token counts, which disagrees when the
                     // engine stops on its own at exactly `max_new_tokens`.
-                    result.stop_kind = if result.finish_reason == "length" {
-                        StopKind::Limit
-                    } else {
-                        StopKind::Eos
+                    result.stop_kind = match (finish_reason, request.context_bound) {
+                        ("length", true) => StopKind::ContextExhausted,
+                        ("length", false) => StopKind::Limit,
+                        _ => StopKind::Eos,
                     };
                     result
                 }

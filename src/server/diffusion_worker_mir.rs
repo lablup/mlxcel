@@ -31,7 +31,7 @@ use crate::models::nemotron_labs_diffusion::{
     MODE_REFUSAL_ADVICE, NldGenerationMode, refuse_sampled_mir_mode,
 };
 use crate::server::ServerGenerateOptions;
-use crate::server::model_provider::{GenerateEvent, ModelRequest};
+use crate::server::model_provider::{GenerateEvent, ModelRequest, context_exceeded_message};
 use crate::server::nld_serve::MirServeOptions;
 use crate::tokenizer::MlxcelTokenizer;
 
@@ -82,7 +82,9 @@ pub(super) fn mir_options_from_server(
 ///
 /// `mode` is the non-`ar` decode mode for every request. `defaults` are the
 /// serve-level step, threshold and preview flags at startup; a request carries
-/// the live values, which override them.
+/// the live values, which override them. `context` is the bound of
+/// `--ctx-size` and `--max-kv-size`, in tokens.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_mir_worker_loop(
     model: &DeepSeekV4Model,
     tokenizer: &MlxcelTokenizer,
@@ -90,10 +92,12 @@ pub(crate) fn run_mir_worker_loop(
     mode: NldGenerationMode,
     defaults: DiffusionServeDefaults,
     settings: MirServeOptions,
+    context: Option<usize>,
     config_eos: &[i32],
 ) {
     tracing::info!(
-        "MIR {} worker ready (single-stream, batch-1; steps={:?}, threshold={:?}, {settings:?})",
+        "MIR {} worker ready (single-stream, batch-1; steps={:?}, threshold={:?}, \
+         context={context:?}, {settings:?})",
         mode.name(),
         defaults.max_denoising_steps,
         defaults.threshold_override,
@@ -130,7 +134,12 @@ pub(crate) fn run_mir_worker_loop(
                     Err("MIR is text-only; send a text-only request".to_string())
                 } else {
                     mir_options_from_server(&options, mode, &defaults, &settings, config_eos)
-                        .and_then(|engine| Ok((engine, encode(tokenizer, &prompt)?)))
+                        .and_then(|mut engine| {
+                            let prompt = encode(tokenizer, &prompt)?;
+                            let room = context_room(prompt.len(), context)?;
+                            engine.max_new_tokens = engine.max_new_tokens.min(room);
+                            Ok((engine, prompt))
+                        })
                 };
                 let (mut engine, prompt_tokens) = match prepared {
                     Ok(prepared) => prepared,
@@ -146,6 +155,7 @@ pub(crate) fn run_mir_worker_loop(
                         tokenizer,
                         engine_prompt: &prompt_tokens,
                         max_new_tokens: engine.max_new_tokens,
+                        context_bound: engine.max_new_tokens < options.max_tokens,
                         stop_sequences: options.stop_sequences.as_deref().unwrap_or_default(),
                         preview_interval: options
                             .diffusion
@@ -162,6 +172,22 @@ pub(crate) fn run_mir_worker_loop(
                 );
             }
         }
+    }
+}
+
+/// How many tokens may follow a prompt of `prompt` tokens, or the refusal of
+/// one that does not fit.
+///
+/// The rules of `ar` in the batched scheduler: a prompt that fills the context
+/// is refused, and a generation stops when one more token would
+/// (`ContextBound::stop_due`). `--context-shift` changes neither, in `ar` too:
+/// nothing can trim the state of a DeepSeek-V4 sequence. A block may be decoded
+/// past the bound; what lies beyond is not emitted.
+fn context_room(prompt: usize, context: Option<usize>) -> Result<usize, String> {
+    match context {
+        None => Ok(usize::MAX),
+        Some(max) if prompt >= max => Err(context_exceeded_message(prompt, max)),
+        Some(max) => Ok((max - prompt - 1).max(1)),
     }
 }
 

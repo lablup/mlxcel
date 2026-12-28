@@ -37,27 +37,43 @@ fn serve(
     let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
     let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
     let (tx, rx) = mpsc::channel();
+    let mut outcome = (Vec::new(), String::new(), None);
+    let mut receive = || {
+        for event in rx.try_iter() {
+            match event {
+                GenerateEvent::Preview(slot) => outcome.0.extend(slot.take()),
+                GenerateEvent::Token(text, _) => outcome.1.push_str(&text),
+                GenerateEvent::Done(done) => outcome.2 = Some(done),
+                _ => panic!("unexpected event"),
+            }
+        }
+    };
     serve_streaming_request(
         &StreamRequest {
             tokenizer: &tokenizer,
             engine_prompt: &ids("? "),
             max_new_tokens: 64,
+            context_bound: false,
             stop_sequences: &stops,
             preview_interval,
             response_tx: &tx,
             cancelled,
         },
-        |on_token, snapshots| Ok(engine(on_token, snapshots)),
+        |on_token, snapshots| {
+            let Some((interval, show)) = snapshots else {
+                return Ok(engine(on_token, None));
+            };
+            // A client that keeps up: it takes each preview as it is sent.
+            let mut show = |snapshot: &[i32]| {
+                let go_on = show(snapshot);
+                receive();
+                go_on
+            };
+            Ok(engine(on_token, Some((interval, &mut show))))
+        },
     );
-    let (mut previews, mut committed, mut result) = (Vec::new(), String::new(), None);
-    for event in rx.try_iter() {
-        match event {
-            GenerateEvent::Token(text, meta) if meta.diffusion_snapshot => previews.push(text),
-            GenerateEvent::Token(text, _) => committed.push_str(&text),
-            GenerateEvent::Done(done) => result = Some(done),
-            _ => panic!("unexpected event"),
-        }
-    }
+    receive();
+    let (previews, committed, result) = outcome;
     Outcome {
         previews,
         committed,
@@ -163,4 +179,70 @@ fn a_preview_stream_without_a_preview_is_still_marked_as_one() {
         "stop"
     });
     assert!(plain.previews.is_empty());
+}
+
+/// A preview is the committed text and the provisional ids after it, however
+/// the characters fall on the border.
+#[test]
+fn previews_continue_the_committed_text() {
+    let live = AtomicBool::new(false);
+    let text = "a caf\u{e9} b";
+    let all = ids(text);
+    let outcome = serve(&[], Some(1), &live, |on_token, snapshots| {
+        let (_, show) = snapshots.expect("the request asked for previews");
+        for done in 0..all.len() {
+            // The two-byte character is complete in every one of these.
+            assert!(show(&all));
+            assert!(show(&[&all[..done], &ids("-")].concat()));
+            assert!(on_token(all[done]));
+        }
+        "stop"
+    });
+    assert_eq!(outcome.result.text, text);
+    for (index, preview) in outcome.previews.iter().enumerate() {
+        if index % 2 == 0 {
+            assert_eq!(preview, text);
+        } else {
+            let kept = preview.trim_end_matches(['-', '\u{FFFD}']);
+            assert!(text.starts_with(kept), "{preview:?}");
+        }
+    }
+    assert_eq!(outcome.previews.len(), 2 * all.len());
+}
+
+/// Running into the context is a length stop that llama-server's `truncated`
+/// tells apart; running into the request's own budget is not.
+#[test]
+fn a_context_bound_stop_is_reported_as_one() {
+    let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
+    for (context_bound, reason, want) in [
+        (true, "length", StopKind::ContextExhausted),
+        (false, "length", StopKind::Limit),
+        (true, "stop", StopKind::Eos),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        serve_streaming_request(
+            &StreamRequest {
+                tokenizer: &tokenizer,
+                engine_prompt: &ids("? "),
+                max_new_tokens: 2,
+                context_bound,
+                stop_sequences: &[],
+                preview_interval: None,
+                response_tx: &tx,
+                cancelled: &AtomicBool::new(false),
+            },
+            |on_token, _| {
+                commit(on_token, "ab");
+                Ok(reason)
+            },
+        );
+        let done = rx.try_iter().find_map(|event| match event {
+            GenerateEvent::Done(done) => Some(done),
+            _ => None,
+        });
+        let done = done.expect("the run is answered");
+        assert_eq!(done.stop_kind, want);
+        assert_eq!(done.finish_reason, reason);
+    }
 }

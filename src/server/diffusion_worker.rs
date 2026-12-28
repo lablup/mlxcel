@@ -379,6 +379,7 @@ fn handle_diffusion_request(
             tokenizer,
             engine_prompt,
             max_new_tokens: opts.max_new_tokens,
+            context_bound: false,
             stop_sequences: options.stop_sequences.as_deref().unwrap_or_default(),
             preview_interval: options
                 .diffusion
@@ -611,6 +612,7 @@ fn handle_llada2_request(
             tokenizer,
             engine_prompt: &prompt_tokens,
             max_new_tokens: opts.max_new_tokens,
+            context_bound: false,
             stop_sequences: options.stop_sequences.as_deref().unwrap_or_default(),
             preview_interval: None,
             response_tx,

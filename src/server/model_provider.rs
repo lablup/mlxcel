@@ -556,6 +556,10 @@ pub enum GenerateEvent {
     /// [`GenerateEvent::Done`] to learn them. A consumer that does not care
     /// ignores the variant; nothing else in the stream changes.
     Prefill(PrefillStats),
+    /// A replacement preview is waiting in the slot. The drain functions of
+    /// this module hand it on as a [`GenerateEvent::Token`] whose metadata
+    /// says `diffusion_snapshot`, so their handlers never see this variant.
+    Preview(PreviewSlot),
     Done(GenerationResult),
     Error(String),
 }
@@ -812,6 +816,10 @@ pub mod model_worker;
 
 #[path = "model_provider_prompt_count.rs"]
 mod prompt_count;
+
+#[path = "model_provider_preview.rs"]
+mod preview;
+pub use preview::PreviewSlot;
 
 /// Thread-safe model provider using channels
 pub struct ModelProvider {
@@ -3517,7 +3525,7 @@ where
             GenerateEvent::Prefill(_) => Ok(None),
             GenerateEvent::Done(result) => Ok(Some(result)),
             GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
-            GenerateEvent::Admitted => Ok(None),
+            GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
             GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
         })?;
 
@@ -3567,7 +3575,7 @@ where
             }
             GenerateEvent::Done(result) => Ok(Some(result)),
             GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
-            GenerateEvent::Admitted => Ok(None),
+            GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
             GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
         },
     )?;
@@ -3608,7 +3616,7 @@ where
         GenerateEvent::Prefill(_) => Ok(None),
         GenerateEvent::Done(result) => Ok(Some(result)),
         GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
-        GenerateEvent::Admitted => Ok(None),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
         GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
     })
 }
@@ -3642,7 +3650,7 @@ where
         }
         GenerateEvent::Done(result) => Ok(Some(result)),
         GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
-        GenerateEvent::Admitted => Ok(None),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
         GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
     })
 }
@@ -3683,7 +3691,7 @@ where
         }
         GenerateEvent::Done(result) => Ok(Some(result)),
         GenerateEvent::Error(err) => Err(anyhow::anyhow!(err)),
-        GenerateEvent::Admitted => Ok(None),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
         GenerateEvent::RequestMemoryRejected(err) => Err(anyhow::Error::new(err)),
     })
 }
@@ -3768,6 +3776,17 @@ where
             }
         };
 
+        let event = match event {
+            GenerateEvent::Preview(slot) => {
+                let meta = TokenMeta {
+                    diffusion_snapshot: true,
+                    ..TokenMeta::default()
+                };
+                GenerateEvent::Token(slot.take().unwrap_or_default(), meta)
+            }
+            event => event,
+        };
+
         // Transition to decode phase on any token or result event.
         match &event {
             GenerateEvent::Token(_, _)
@@ -3781,6 +3800,7 @@ where
             GenerateEvent::Prefill(_) => {}
             GenerateEvent::Error(_)
             | GenerateEvent::Admitted
+            | GenerateEvent::Preview(_)
             | GenerateEvent::RequestMemoryRejected(_) => {}
         }
 

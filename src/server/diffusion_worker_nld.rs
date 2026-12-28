@@ -276,6 +276,7 @@ fn handle_nld_request(
             tokenizer,
             engine_prompt: &prompt_tokens,
             max_new_tokens: options.max_new_tokens,
+            context_bound: false,
             stop_sequences,
             preview_interval: None,
             response_tx,

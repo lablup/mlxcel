@@ -640,6 +640,25 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                 sched_config.max_denoising_steps,
                                 sched_config.diffusing_interval,
                             );
+                        // One request at a time has the whole context, as when
+                        // the scheduler clamps its width to 1 below.
+                        let context = resolve_worker_effective_max_kv_size(
+                            sched_config.max_kv_size,
+                            sched_config.context_size_total,
+                            sched_config.explicit_max_kv_size,
+                            sched_config.max_batch_size,
+                            1,
+                            sched_config.kv_unified,
+                        );
+                        if sched_config.max_batch_size > 1
+                            && !sched_config.kv_unified
+                            && sched_config.context_size_total > 0
+                        {
+                            batch_metrics.publish_runtime_context_geometry(
+                                sched_config.context_size_total,
+                                context,
+                            );
+                        }
                         crate::server::diffusion_worker::run_mir_worker_loop(
                             &mir,
                             &tokenizer,
@@ -647,6 +666,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             mir_serve_mode(sched_config.nld_generation_mode.as_deref()),
                             defaults,
                             sched_config.nld_diffusion.mir,
+                            context,
                             &config_eos,
                         );
                         return;
@@ -5344,6 +5364,26 @@ impl StreamingDecodeState {
         }
         self.generated_text.push_str(&delta);
         Some(delta)
+    }
+
+    /// The text so far as it would read with `provisional` after the committed
+    /// tokens. Changes nothing; only the open window is decoded, so a preview
+    /// does not cost more as the committed text grows.
+    ///
+    /// Used by: the replacement previews of `diffusion_worker_stream`.
+    pub(crate) fn preview(&mut self, provisional: &[i32], tokenizer: &MlxcelTokenizer) -> String {
+        let committed = self.all_ids.len();
+        self.all_ids.extend(provisional.iter().map(|&id| id as u32));
+        let prefix_text = self.decode_window(tokenizer, self.prefix_offset, self.read_offset);
+        let new_text = self.decode_window(tokenizer, self.prefix_offset, self.all_ids.len());
+        let delta = self.window_delta(tokenizer, &prefix_text, &new_text);
+        self.all_ids.truncate(committed);
+        format!("{}{delta}", self.generated_text)
+    }
+
+    /// Tokens committed through [`Self::on_token`].
+    pub(crate) fn committed_tokens(&self) -> usize {
+        self.completion_tokens
     }
 
     /// Flush any remaining windowed text (including an unresolved trailing

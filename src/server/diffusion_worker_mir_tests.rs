@@ -138,8 +138,17 @@ struct Answer {
     end: Result<GenerationResult, String>,
 }
 
-/// Serve `requests` through the worker loop, in order.
+/// Serve `requests` through the worker loop, in order. Nothing is received
+/// before all of them are done.
 fn serve(mode: NldGenerationMode, requests: Vec<ServerGenerateOptions>) -> Vec<Answer> {
+    serve_within(None, mode, requests)
+}
+
+fn serve_within(
+    context: Option<usize>,
+    mode: NldGenerationMode,
+    requests: Vec<ServerGenerateOptions>,
+) -> Vec<Answer> {
     let (tx, rx) = mpsc::channel();
     let answers: Vec<_> = requests
         .into_iter()
@@ -170,6 +179,7 @@ fn serve(mode: NldGenerationMode, requests: Vec<ServerGenerateOptions>) -> Vec<A
         mode,
         DiffusionServeDefaults::default(),
         MirServeOptions::default(),
+        context,
         &[],
     );
     answers
@@ -178,9 +188,7 @@ fn serve(mode: NldGenerationMode, requests: Vec<ServerGenerateOptions>) -> Vec<A
             let (mut previews, mut committed, mut end) = (Vec::new(), String::new(), None);
             for event in events.try_iter() {
                 match event {
-                    GenerateEvent::Token(text, meta) if meta.diffusion_snapshot => {
-                        previews.push(text);
-                    }
+                    GenerateEvent::Preview(slot) => previews.extend(slot.take()),
                     GenerateEvent::Token(text, _) => committed.push_str(&text),
                     GenerateEvent::Done(done) => end = Some(Ok(done)),
                     GenerateEvent::Error(error) => end = Some(Err(error)),
@@ -234,7 +242,7 @@ fn requests_run_through_the_worker_loop() {
         let result = answers[1].end.as_ref().unwrap();
         assert_eq!(result.text, text, "previews do not change the answer");
         assert_eq!(answers[1].committed, "");
-        assert!(answers[1].previews.len() > 1);
+        assert_eq!(answers[1].previews.len(), 1, "unread previews do not queue");
         for word in answers[1]
             .previews
             .iter()
@@ -250,5 +258,58 @@ fn requests_run_through_the_worker_loop() {
         assert_eq!(answers[2].committed, result.text);
         assert!(text.starts_with(&result.text));
         assert!(!result.text.contains(&stop));
+    }
+}
+
+/// The room left for the answer is that of the batched scheduler, which serves
+/// `ar` from the same checkpoint and flags.
+#[test]
+fn the_context_leaves_the_room_the_scheduler_would() {
+    use crate::server::batch::finish::ContextBound;
+    for max in 2..40 {
+        let bound = ContextBound {
+            max_kv_size: Some(max),
+            ..ContextBound::default()
+        };
+        for prompt in 1..max {
+            let stop = (1..).find(|&n| bound.stop_due(prompt, n, false)).unwrap();
+            assert_eq!(
+                context_room(prompt, Some(max)),
+                Ok(stop),
+                "{prompt} of {max}"
+            );
+        }
+        assert!(context_room(max, Some(max)).is_err());
+    }
+    assert_eq!(context_room(1 << 20, None), Ok(usize::MAX));
+}
+
+#[test]
+fn the_context_bounds_the_prompt_and_the_answer() {
+    let _guard = mlx_test_guard();
+    let request =
+        |max_tokens: usize| server_options(json!({"ignore_eos": true, "max_tokens": max_tokens}));
+    for mode in MODES {
+        let text = |answer: &Answer| answer.end.as_ref().unwrap().text.clone();
+        let free = serve(mode, vec![request(40)]).remove(0);
+
+        // The prompt has 5 tokens; the answer ends inside its second block.
+        let answers = serve_within(Some(26), mode, vec![request(40), request(12)]);
+        let cut = answers[0].end.as_ref().unwrap();
+        assert_eq!(cut.completion_tokens, 20);
+        assert_eq!(cut.stop_kind, StopKind::ContextExhausted);
+        assert_eq!(cut.finish_reason, "length");
+        assert!(text(&free).starts_with(&cut.text));
+        let own = answers[1].end.as_ref().unwrap();
+        assert_eq!(
+            (own.completion_tokens, &own.stop_kind),
+            (12, &StopKind::Limit)
+        );
+
+        let refused = serve_within(Some(5), mode, vec![request(40)]).remove(0);
+        let err = refused.end.unwrap_err();
+        assert!(err.contains("exceeds the available context size"), "{err}");
+        let response = crate::server::routes::generation_error_response(&anyhow::Error::msg(err));
+        assert_eq!(response.status, axum::http::StatusCode::BAD_REQUEST);
     }
 }
