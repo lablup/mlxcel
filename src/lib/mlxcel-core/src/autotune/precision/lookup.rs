@@ -32,13 +32,13 @@ use std::fmt;
 use std::path::Path;
 
 use super::digest_cache::DigestCache;
-use super::entry::{PrecisionEntry, decode_precision_section};
+use super::entry::{MAX_PRECISION_ENTRIES, PrecisionEntry, decode_precision_section};
 use super::identity::{
     AdapterFiles, CheckpointFiles, ExecutionIdentity, IdentityError, WeightHashing, read_adapters,
 };
 use super::{PrecisionCandidate, PrecisionError};
 use crate::autotune::catalog::{
-    ProfileFileRead, ProfileSource, collect_profile_files, source_rank,
+    ModelSignature, ProfileFileRead, ProfileSource, collect_profile_files, source_rank,
 };
 use crate::autotune::profile_file::printable;
 
@@ -63,11 +63,15 @@ pub enum RefusalReason {
     Disabled,
     /// It was measured on other weights, metadata or adapters.
     DifferentCheckpoint(Vec<&'static str>),
-    /// The file, the section or the entry cannot be read.
+    /// The section or the entry cannot be read.
     Unreadable(PrecisionError),
+    /// The whole file cannot be read. It need not be about precision or this
+    /// model, so it never names a refusal and is only a finding.
+    UnreadableProfile(String),
     /// It is for this checkpoint, from a source that may not supply one.
     Untrusted(&'static str),
-    /// It was measured on another device or under other settings.
+    /// It was measured on another device or under other settings. Lists the
+    /// fields, and each differing setting by name.
     IncompatibleExecution(Vec<&'static str>),
     /// Only the build differs: measure again after an upgrade.
     Stale(Vec<&'static str>),
@@ -81,7 +85,7 @@ impl RefusalReason {
     /// How close to a match this is. The closest one names the refusal.
     fn closeness(&self) -> u8 {
         match self {
-            Self::Disabled | Self::NoEntry => 0,
+            Self::Disabled | Self::NoEntry | Self::UnreadableProfile(_) => 0,
             Self::DifferentCheckpoint(_) => 1,
             Self::Unreadable(_) => 2,
             Self::Untrusted(_) => 3,
@@ -102,6 +106,7 @@ impl fmt::Display for RefusalReason {
                 format!("measured on another checkpoint ({})", fields.join(", "))
             }
             Self::Unreadable(e) => e.to_string(),
+            Self::UnreadableProfile(e) => format!("unreadable: {e}"),
             Self::Untrusted(why) => format!("not trusted: {why}"),
             Self::IncompatibleExecution(fields) => format!(
                 "measured on another device or under other settings ({})",
@@ -168,7 +173,15 @@ impl std::error::Error for PrecisionRefusal {}
 ///
 /// Reads the same files as the ordinary profile lookup. The checkpoint is
 /// touched only when an entry exists, and its weights only when everything
-/// else about a trusted entry matches. Call it once, before loading.
+/// else about a trusted entry matches. With [`WeightHashing::HashMissing`] the
+/// weights are read for any trusted entry that fits the metadata, so that a
+/// later start finds the digests. Adapters are small and always hashed.
+///
+/// Call it once a start, when the KV storage and the load options are known
+/// and before the first forward, and not in a process that loads only a part
+/// of the model. A selection holds only while the adapters and their scales
+/// stay as they were looked up: a server that lets a request change them
+/// must drop it.
 pub fn lookup_precision(
     lookup: &PrecisionLookup<'_>,
 ) -> Result<PrecisionSelection, PrecisionRefusal> {
@@ -199,32 +212,58 @@ pub(super) fn lookup_in(
 ) -> Result<PrecisionSelection, PrecisionRefusal> {
     let mut findings: Vec<PrecisionFinding> = Vec::new();
     let mut found: Vec<(ProfileSource, Option<&'static str>, PrecisionEntry)> = Vec::new();
+    let has_sections = files.iter().any(|f| match &f.profiles {
+        Ok(profiles) => profiles.iter().any(|p| p.precision.is_some()),
+        Err(_) => false,
+    });
+    let model = has_sections
+        .then(|| ModelSignature::from_model_dir(lookup.model_dir))
+        .flatten();
     for file in files {
         let distrusted = distrust(&file);
-        let mut unreadable = |e: PrecisionError| {
+        let source = &file.source;
+        let mut note = |reason| {
             findings.push(PrecisionFinding {
-                source: file.source.clone(),
-                reason: RefusalReason::Unreadable(e),
+                source: source.clone(),
+                reason,
             });
         };
         let profiles = match file.profiles {
             Ok(profiles) => profiles,
             Err(e) => {
-                unreadable(PrecisionError::Malformed(printable(&e)));
+                note(RefusalReason::UnreadableProfile(printable(&e)));
                 continue;
             }
         };
-        for section in profiles.iter().filter_map(|p| p.precision.as_ref()) {
+        // A file may list many profiles, so the limit of one section is also
+        // the limit of the file.
+        let mut left = MAX_PRECISION_ENTRIES;
+        for profile in &profiles {
+            let Some(section) = &profile.precision else {
+                continue;
+            };
+            if left == 0 {
+                note(RefusalReason::Unreadable(PrecisionError::Invalid(format!(
+                    "the file has more than {MAX_PRECISION_ENTRIES} entries; the rest is ignored"
+                ))));
+                break;
+            }
+            left -= 1;
+            if model.as_ref().is_some_and(|m| !profile.matches_model(m)) {
+                note(RefusalReason::DifferentCheckpoint(vec!["model"]));
+                continue;
+            }
             match decode_precision_section(section) {
                 Ok(entries) => {
+                    left = left.saturating_sub(entries.len().saturating_sub(1));
                     for entry in entries {
                         match entry {
-                            Ok(entry) => found.push((file.source.clone(), distrusted, entry)),
-                            Err(e) => unreadable(e),
+                            Ok(entry) => found.push((source.clone(), distrusted, entry)),
+                            Err(e) => note(RefusalReason::Unreadable(e)),
                         }
                     }
                 }
-                Err(e) => unreadable(e),
+                Err(e) => note(RefusalReason::Unreadable(e)),
             }
         }
     }
@@ -258,37 +297,40 @@ pub(super) fn lookup_in(
         {
             differs.push("weight files");
         }
-        if wanted.adapters.len() != lookup.adapters.len() {
-            differs.push("adapters");
-        }
         let execution = wanted.execution.differences(lookup.execution);
         let build = wanted.execution.build.differences(&lookup.execution.build);
         let reason = if !differs.is_empty() {
             Some(RefusalReason::DifferentCheckpoint(differs))
         } else if let Some(why) = distrusted {
             Some(RefusalReason::Untrusted(why))
-        } else if !execution.is_empty() {
-            Some(RefusalReason::IncompatibleExecution(execution))
-        } else if !build.is_empty() {
-            Some(RefusalReason::Stale(build))
         } else {
-            if adapters.is_none() {
-                match read_adapters(lookup.adapters, lookup.digests, lookup.hashing) {
+            let same_adapters = wanted.adapters.len() == lookup.adapters.len();
+            let fits = same_adapters && execution.is_empty() && build.is_empty();
+            if fits && adapters.is_none() {
+                let hashing = WeightHashing::HashMissing;
+                match read_adapters(lookup.adapters, lookup.digests, hashing) {
                     Ok(read) => adapters = Some(read),
                     Err(e) => return stop(e, findings),
                 }
             }
-            if adapters.as_ref() != Some(&wanted.adapters) {
-                Some(RefusalReason::DifferentCheckpoint(vec!["adapters"]))
-            } else {
-                if weights.is_none() {
-                    match checkpoint.identity(lookup.digests, lookup.hashing) {
-                        Ok(identity) => weights = Some(identity),
-                        Err(e) => return stop(e, findings),
-                    }
+            let fits = fits && adapters.as_ref() == Some(&wanted.adapters);
+            let read_weights = fits || lookup.hashing == WeightHashing::HashMissing;
+            if read_weights && weights.is_none() {
+                match checkpoint.identity(lookup.digests, lookup.hashing) {
+                    Ok(identity) => weights = Some(identity),
+                    Err(e) => return stop(e, findings),
                 }
-                (weights.as_ref() != Some(&wanted.checkpoint))
-                    .then(|| RefusalReason::DifferentCheckpoint(vec!["weights"]))
+            }
+            if read_weights && weights.as_ref() != Some(&wanted.checkpoint) {
+                Some(RefusalReason::DifferentCheckpoint(vec!["weights"]))
+            } else if !execution.is_empty() {
+                Some(RefusalReason::IncompatibleExecution(execution))
+            } else if !same_adapters {
+                Some(RefusalReason::DifferentCheckpoint(vec!["adapters"]))
+            } else if !build.is_empty() {
+                Some(RefusalReason::Stale(build))
+            } else {
+                (!fits).then(|| RefusalReason::DifferentCheckpoint(vec!["adapters"]))
             }
         };
         match reason {

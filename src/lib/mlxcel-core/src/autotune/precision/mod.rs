@@ -56,11 +56,11 @@ pub use candidate::{
 pub use digest_cache::DigestCache;
 pub use entry::{
     MAX_PRECISION_ENTRIES, PRECISION_SECTION_SCHEMA, PrecisionEntry, PrecisionProvenance,
-    decode_precision_section, store_precision_entry,
+    check_precision_target, decode_precision_section, store_precision_entry,
 };
 pub use identity::{
     AdapterFiles, AdapterIdentity, BuildIdentity, CheckpointIdentity, ExecutionIdentity,
-    IdentityError, KvStorage, PRECISION_SETTINGS, PrecisionIdentity, WeightHashing,
+    IdentityError, KvStorage, PRECISION_SETTINGS, PrecisionIdentity, ProcessSetup, WeightHashing,
 };
 pub use lookup::{
     PrecisionFinding, PrecisionLookup, PrecisionRefusal, PrecisionSelection, RefusalReason,

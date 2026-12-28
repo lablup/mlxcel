@@ -148,7 +148,7 @@ A knob only changes speed, so a profile may match every checkpoint of an archite
 |---|---|
 | Name, size and SHA-256 of every weight file | The quality was measured on these weights. A fine-tune has the same architecture and another loss |
 | `config.json`, `hf_quant_config.json`, `model.safetensors.index.json`, `engram_token_map.json`, each present or absent | They decide how the weights are read. Some ModelOpt checkpoints declare FP4 only in `hf_quant_config.json` |
-| LoRA adapters: config, weights, scale and order | They change the activations that W4A4 quantizes |
+| LoRA adapters: config, weights, scale and order | They change the activations that W4A4 quantizes. A selection ends when a request changes a scale |
 | Backend, device name and architecture | Kernels, and the row counts where W4A4 pays off, differ by device |
 | KV cache format, and whether the last layer is exempt from it | Lossy KV changes the activations and the reference |
 | The settings that select an FP4 route, a weight layout, a load dtype, int8 activations or a lossy KV detail (`PRECISION_SETTINGS` in `autotune/precision/identity.rs`) | Each changes which arithmetic runs. A value counts as written, so `1` and `true` differ. `MLXCEL_FP4_MODE=auto` counts as unset |
@@ -158,20 +158,21 @@ A knob only changes speed, so a profile may match every checkpoint of an archite
 |---|---|
 | Paths, host names, file times, repository names | They say nothing about content. An identical copy on another machine matches |
 | An immutable revision instead of the weight bytes | A local directory does not prove which revision it holds, and edits keep the name |
-| Tokenizer, chat template, generation and image processor files | They choose the input, not the arithmetic. The corpus fingerprint names the text that was scored, and a changed tokenizer changes what a user sends, as another prompt does |
+| Tokenizer, chat template, generation and image processor files | They choose the input, not the arithmetic. The corpus fingerprint names the text that was scored, and a changed tokenizer changes what a user sends, as another prompt does. The exception is an Engram model without `engram_token_map.json`, which derives that map from `tokenizer.json`: there it is bound |
 | Scheduler knobs, attention kernels, kernel tactics, graph capture | They change the order of sums, if anything, by about as much as a change of batch size does. Binding them would make every serving retune invalidate the entry |
 | Drafter checkpoints | Speculative decoding verifies every token with the target model |
+| cuBLAS, cuDNN and NVRTC versions | They run no FP4 kernel. An update can change the order of sums in other products |
 | CUDA driver, clocks, memory size | They change speed. The recorded timing is evidence and is not checked again |
 | Rust sources between two builds of one version | Not covered. A developer who changes FP4 code without changing the version or a native source must measure again |
 | Multi-host and pipeline roles | Not covered. A process that loads a part of the model must not look an entry up |
 
 ### When there is no identity
 
-Anything ambiguous refuses every entry: a shard the index names and the directory lacks, a `.safetensors` file the index does not name, several weight files or one numbered shard without an index, `.gguf` or `.npz` files beside the weights, an external embedding table (`ple-store.json`), a malformed or unreadable configuration file, a dangling link, and a file that changes while it is read.
+Anything ambiguous refuses every entry: a shard the index names and the directory lacks, a `.safetensors` file the index does not name, several weight files or one numbered shard without an index, `.gguf` or `.npz` files beside the weights, an external embedding table (`ple-store.json`), a malformed or unreadable configuration file, a dangling link, and a file that changes while it is read. An option that changes the model while it is loaded (`--surgery`, `--rope-*`, `--yarn-*`) refuses them too, because the model that runs is then not the checkpoint on disk. A device that reports no architecture has no identity either, which includes every Mac.
 
 ### What a start pays
 
-Hashing reads every weight byte, which a start must not do. The digest of each weight file is kept under `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/checkpoint-digests/` with the size, inode, modification time and change time the file had, and is used only while all four are the same. A start that finds no valid digest gets a refusal instead of a long read; a tuner and `--show-profile` hash what is missing. The checkpoint is looked at only when a profile has a precision entry, and the weights only when a trusted entry fits in everything else. Nothing runs per token.
+Hashing reads every weight byte, which a start must not do. The digest of each weight file is kept under `${MLXCEL_CACHE_DIR:-~/.cache/mlxcel}/checkpoint-digests/` with the size, inode, modification time and change time the file had, and is used only while all four are the same. A start that finds no valid digest gets a refusal instead of a long read; a tuner and `--show-profile` hash what is missing. `--show-profile` assumes fp16 KV and no adapters, but computes the digests for any trusted entry that fits the checkpoint, so it also prepares a start with other KV. Adapters are small and always hashed. The checkpoint is looked at only when a profile has a precision entry, and in a start the weights only when a trusted entry fits in everything else. Nothing runs per token.
 
 | Checkpoint, on a GB10 | Reading all weights once | Lookup in a start, digests cached |
 |---|---|---|
@@ -180,7 +181,7 @@ Hashing reads every weight byte, which a start must not do. The digest of each w
 
 The local figure is with an empty page cache. The NFS figure is not: only the client's cache was emptied, and the server may have had the files in memory.
 
-An edit in place, a replaced shard and a restored modification time all move the change time, so they are noticed. The following are not noticed: a write by someone who can set the system clock or write the block device, a write through a memory mapping that was open before the hash and is flushed later, corruption below the file system, and a file swapped between the lookup and the load. All but the corruption need the user's own rights or more. Digests in a directory that others can write are ignored. A file touched less than two seconds before it is hashed is not cached. On Windows there is no change time, so nothing is cached and a start cannot use an entry.
+An edit in place, a replaced shard and a restored modification time all move the change time, so they are noticed. The following are not noticed: a write by someone who can set the system clock or write the block device, a write through a memory mapping that was open before the hash and is flushed later, corruption below the file system, and a file swapped between the lookup and the load. The clock and the block device need more than your rights. The mapping and the swap need only write access to the checkpoint, which every member of a shared model store may have. Digests in a directory that others can write are ignored. A file touched less than two seconds before it is hashed is not cached. On Windows there is no change time, so nothing is cached and a start cannot use an entry.
 
 ### Which files may supply an entry
 
@@ -189,14 +190,14 @@ Sources are searched in the order given in [Where profiles are found](#where-pro
 | Source | May supply an entry |
 |---|---|
 | `MLXCEL_TUNING_PROFILE=<file>` | Yes, you named it |
-| Your tuning directory | Yes, if the file belongs to you or root and neither others nor a shared group can write it |
+| Your tuning directory | Yes, if the file belongs to you or root, is not a link, and neither others nor a shared group can write it or a directory above it |
 | Built-in catalog | Yes |
 | `MLXCEL_TUNING_CATALOG` directories | No. It is reported |
 | `mlxcel-tuning.json` in the model directory | No. It is reported |
 
 The last two can be written by someone else, and their knobs are limited to registered values that change speed. A precision entry decides how much quality is given up, so copy the file into your tuning directory, or name it, to adopt it.
 
-Profile files over 8 MiB, sections over 32 entries, strings over 256 bytes and strings with control characters are refused. A section or entry that is corrupt or has another schema is reported and does not affect the rest of the file.
+Profile files over 8 MiB, sections over 32 entries, entries beyond the 32nd of a file, strings over 256 bytes and strings with control characters are refused. A section or entry that is corrupt or has another schema is reported and does not affect the rest of the file.
 
 ### Writing a profile
 

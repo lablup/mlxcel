@@ -27,13 +27,12 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 /// Lowercase hex.
-#[must_use]
-pub fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Feed everything `reader` holds to `hash`, returning the byte count.
-pub fn hash_reader(hash: &mut Sha256, reader: &mut impl Read) -> io::Result<u64> {
+pub(crate) fn hash_reader(hash: &mut Sha256, reader: &mut impl Read) -> io::Result<u64> {
     let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {

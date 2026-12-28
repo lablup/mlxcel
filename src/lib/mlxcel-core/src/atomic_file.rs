@@ -24,6 +24,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Mode of a file only its owner may read.
+const PRIVATE: u32 = 0o600;
+
 /// `path` with a final symlink followed, so replacing the file keeps the
 /// link. A dangling link is an error, because its target was never read.
 pub(crate) fn resolve_target(path: &Path) -> io::Result<PathBuf> {
@@ -66,9 +69,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_with(path, bytes, 0o644, || Ok(()))
 }
 
-/// [`write_atomic`] for a file only its owner may read.
+/// [`write_atomic`] for a file only its owner may read, which also repairs
+/// the mode of an existing one.
 pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, bytes, 0o600, || Ok(()))
+    write_atomic_with(path, bytes, PRIVATE, || Ok(()))
 }
 
 /// [`write_atomic`] with the mode of a new file, and with `before_rename` run
@@ -94,7 +98,7 @@ pub(crate) fn write_atomic_with(
     let (temporary, mut file) = create_temporary(&path, mode)?;
     let written = (|| {
         file.write_all(bytes)?;
-        if let Some(permissions) = existing {
+        if let Some(permissions) = existing.filter(|_| mode != PRIVATE) {
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
@@ -117,7 +121,7 @@ pub(crate) fn write_atomic_with(
 
 /// A file that did not exist before. One left behind by a killed process with
 /// the same id is skipped, never reused.
-fn create_temporary(path: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
+pub(crate) fn create_temporary(path: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

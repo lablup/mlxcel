@@ -50,6 +50,8 @@ use crate::weights::{
 
 const CONFIG_FILE: &str = "config.json";
 const INDEX_FILE: &str = "model.safetensors.index.json";
+const TOKEN_MAP_FILE: &str = "engram_token_map.json";
+const TOKENIZER_FILE: &str = "tokenizer.json";
 
 /// The files beside the weights that decide how they are read, with the size
 /// each is read up to. `hf_quant_config.json` is the only place some ModelOpt
@@ -58,7 +60,7 @@ const METADATA_FILES: [(&str, u64); 4] = [
     (CONFIG_FILE, MAX_CONFIG_JSON_BYTES),
     ("hf_quant_config.json", MAX_CONFIG_JSON_BYTES),
     (INDEX_FILE, MAX_SHARD_INDEX_BYTES),
-    ("engram_token_map.json", MAX_SHARD_INDEX_BYTES),
+    (TOKEN_MAP_FILE, MAX_SHARD_INDEX_BYTES),
 ];
 
 /// Manifest of an embedding table that lives outside the weight files.
@@ -92,6 +94,8 @@ pub const PRECISION_SETTINGS: &[&str] = &[
     "MLX_ENABLE_TF32",
     "MLX_ENABLE_INT8_QMM",
     "MLXCEL_QWEN4_SKIP_NGRAM_SCALE",
+    "MLXCEL_QWEN4_NORM_STORAGE",
+    "MLXCEL_DSA_DENSE",
     MLA_LATENT_QUANT_ENV,
     BOUNDARY_V_ENV,
     BOUNDARY_V_ENV_ALT,
@@ -217,28 +221,40 @@ pub struct BuildIdentity {
 /// How the process stores KV. Lossy KV changes the activations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvStorage {
-    /// The mode the caches really use, not the one that was asked for.
-    pub mode: KVCacheMode,
-    /// Whether the last layer stays at fp16 (`--kv-skip-last-layer`).
-    pub fp16_last_layer: bool,
+    mode: KVCacheMode,
+    fp16_last_layer: bool,
 }
 
-impl From<KVCacheMode> for KvStorage {
-    fn from(mode: KVCacheMode) -> Self {
-        Self {
-            mode,
-            fp16_last_layer: false,
+impl KvStorage {
+    /// The storage that `--kv-cache-mode` and the `--kv-bits` family give
+    /// together: `batch` wins where it is enabled, as in the scheduler.
+    /// `mode` is the one the caches really use, not the one that was asked
+    /// for: the server settles FP8 KV only after it has loaded the model.
+    #[must_use]
+    pub fn resolve(mode: KVCacheMode, batch: &BatchKvQuantConfig) -> Self {
+        if batch.is_enabled() {
+            Self {
+                mode: batch.base_mode(),
+                fp16_last_layer: batch.skip_last_layer,
+            }
+        } else {
+            Self {
+                mode,
+                fp16_last_layer: false,
+            }
         }
     }
 }
 
-impl From<&BatchKvQuantConfig> for KvStorage {
-    fn from(config: &BatchKvQuantConfig) -> Self {
-        Self {
-            mode: config.base_mode(),
-            fp16_last_layer: config.skip_last_layer,
-        }
-    }
+/// What the caller has to say about its process, because this crate cannot
+/// see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessSetup {
+    pub kv: KvStorage,
+    /// Whether an option changes the model while it is loaded, so that it is
+    /// no longer the checkpoint on disk: `--surgery`, or a RoPE override
+    /// (`--rope-*`, `--yarn-*`). Such a process has no identity.
+    pub changes_model_at_load: bool,
 }
 
 impl fmt::Display for KvStorage {
@@ -324,9 +340,14 @@ impl BuildIdentity {
 }
 
 impl ExecutionIdentity {
-    /// This process, storing KV as `kv_cache`. Call it after everything that
-    /// sets environment variables or the MLA latent option at startup.
-    pub fn current(kv_cache: impl Into<KvStorage>) -> Result<Self, IdentityError> {
+    /// This process. Call it after everything that sets environment variables
+    /// or the MLA latent option at startup.
+    pub fn current(setup: &ProcessSetup) -> Result<Self, IdentityError> {
+        if setup.changes_model_at_load {
+            return Err(IdentityError::Process(
+                "an option changes the model while it is loaded".into(),
+            ));
+        }
         let backend = match gpu_backend_kind() {
             GpuBackendKind::Cuda => "cuda",
             GpuBackendKind::Rocm => "rocm",
@@ -342,7 +363,7 @@ impl ExecutionIdentity {
         Ok(Self {
             backend: backend.to_string(),
             device,
-            kv_cache: kv_cache.into().to_string(),
+            kv_cache: setup.kv.to_string(),
             settings: settings_from(|name| {
                 if name == MLA_LATENT_QUANT_ENV {
                     // A flag can set it too, so record what is in force.
@@ -409,24 +430,25 @@ pub(super) fn settings_from(
 }
 
 impl PrecisionIdentity {
-    /// The identity a tuner stores with its result.
+    /// The identity a tuner stores with its result. Read it before measuring
+    /// and again before storing, and drop the result when the two differ:
+    /// the checkpoint was replaced in between.
     pub fn read(
         model_dir: &Path,
         adapters: &[AdapterFiles],
-        kv_cache: impl Into<KvStorage>,
+        setup: &ProcessSetup,
         cache: &DigestCache,
     ) -> Result<Self, IdentityError> {
         Ok(Self {
             checkpoint: CheckpointIdentity::read(model_dir, cache, WeightHashing::HashMissing)?,
             adapters: read_adapters(adapters, cache, WeightHashing::HashMissing)?,
-            execution: ExecutionIdentity::current(kv_cache)?,
+            execution: ExecutionIdentity::current(setup)?,
         })
     }
 
     /// Whether the two differ in nothing but the build, so that a new
     /// measurement of one replaces the other.
-    #[must_use]
-    pub fn same_except_build(&self, other: &Self) -> bool {
+    pub(super) fn same_except_build(&self, other: &Self) -> bool {
         self.checkpoint == other.checkpoint
             && self.adapters == other.adapters
             && self.execution.differences(&other.execution).is_empty()
@@ -566,6 +588,14 @@ impl CheckpointFiles {
         if let Some(text) = metadata.get("hf_quant_config.json") {
             parse_object("hf_quant_config.json", text)?;
         }
+        // Without its shipped map an Engram model derives one from the
+        // tokenizer, which is then part of the arithmetic.
+        if has_engram(&config) && !metadata.contains_key(TOKEN_MAP_FILE) {
+            let tokenizer = read_metadata(&dir, TOKENIZER_FILE, MAX_SHARD_INDEX_BYTES)?;
+            hash.update(TOKENIZER_FILE.as_bytes());
+            hash.update([u8::from(tokenizer.is_some())]);
+            hash.update(tokenizer.unwrap_or_default().as_bytes());
+        }
         if config.get("ple_storage").is_some_and(|v| !v.is_null())
             || std::fs::symlink_metadata(dir.join(EXTERNAL_TABLE_FILE)).is_ok()
         {
@@ -619,6 +649,14 @@ impl CheckpointIdentity {
     ) -> Result<Self, IdentityError> {
         CheckpointFiles::scan(model_dir)?.identity(cache, hashing)
     }
+}
+
+fn has_engram(config: &serde_json::Value) -> bool {
+    [Some(config), config.get("text_config")]
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("engram_layer_ids")?.as_array())
+        .any(|layers| !layers.is_empty())
 }
 
 fn malformed(file: &str, why: impl Into<String>) -> IdentityError {

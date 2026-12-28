@@ -197,3 +197,24 @@ fn printed_text_has_no_control_or_direction_characters() {
     let e = ProfileFileError::Refused("x\r\ny".into());
     assert_eq!(e.to_string(), "x??y");
 }
+
+/// In a shared directory another user can put a link or a pipe under any
+/// name this writer uses.
+#[cfg(unix)]
+#[test]
+fn a_planted_link_or_pipe_is_neither_followed_nor_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.json");
+    let victim = dir.path().join("victim");
+    let lock = dir.path().join(".p.json.lock");
+    std::os::unix::fs::symlink(&victim, &lock).unwrap();
+    let write = || update_profile(&path, &device(), &model(), |_| Ok(()));
+    assert!(matches!(write(), Err(ProfileFileError::Io { .. })));
+    assert!(check_profile_target(&path, &device(), &model()).is_err());
+    assert!(!victim.exists() && !path.exists());
+    std::fs::remove_file(&lock).unwrap();
+    let name = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a valid C string for the whole call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(matches!(write(), Err(ProfileFileError::Io { .. })));
+}

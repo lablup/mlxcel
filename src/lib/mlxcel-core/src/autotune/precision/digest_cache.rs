@@ -24,8 +24,8 @@
 //! time are all noticed. Not noticed: an edit by someone who can set the
 //! clock or write the block device, a write through a mapping made before the
 //! file was hashed and not yet flushed, and corruption below the file system.
-//! These need the user's own rights or more, which would also allow replacing
-//! the binary.
+//! The first needs more than the user's rights; the second only write access
+//! to the file, as in a model store that a group shares.
 //!
 //! The cache holds digests and numbers. Its file names are digests of paths,
 //! so it reveals neither a path nor a model name, and nothing from it is
@@ -147,17 +147,17 @@ impl DigestCache {
     }
 
     /// A cache under another root, which must exist and be private.
-    #[must_use]
-    pub fn at(root: PathBuf) -> Self {
+    #[cfg(test)]
+    pub(super) fn at(root: PathBuf) -> Self {
         Self {
-            root: Some((root, false)).filter(|_| cfg!(unix)),
+            root: cfg!(unix).then_some((root, false)),
             settle: SETTLE,
         }
     }
 
     /// Never reads or writes a digest.
-    #[must_use]
-    pub fn disabled() -> Self {
+    #[cfg(test)]
+    pub(super) fn disabled() -> Self {
         Self {
             root: None,
             settle: SETTLE,
@@ -194,7 +194,9 @@ impl DigestCache {
             stamp: stamp.clone(),
             sha256: sha256.to_string(),
         };
-        let saved = ensure_private_dir(root, Path::new(SUBDIR), *default, current_euid())
+        // As in `load`: the root may be a link to another disk.
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let saved = ensure_private_dir(&root, Path::new(SUBDIR), *default, current_euid())
             .map_err(|e| e.to_string())
             .and_then(|dir| {
                 let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;

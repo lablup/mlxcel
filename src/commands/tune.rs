@@ -703,7 +703,10 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     );
     println!(
         "model:  {} {} {} layers x {}",
-        sig.model_type, sig.quantization, sig.num_hidden_layers, sig.hidden_size
+        printable(&sig.model_type),
+        printable(&sig.quantization),
+        sig.num_hidden_layers,
+        sig.hidden_size
     );
     let (profiles, errors) = collect_profiles(model);
     for e in errors {
@@ -741,17 +744,27 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
 
 /// The precision entry for a start of `model` with an fp16 KV cache, no
 /// adapter and this environment, or why there is none. Reads the weights
-/// when an entry fits in everything else and their digests are not cached.
+/// when an entry fits the checkpoint and their digests are not cached, also
+/// when it is for another KV cache, so that a start finds the digests.
 fn precision_lines(model: &Path) -> Vec<String> {
     use mlxcel_core::autotune::precision::{
-        DigestCache, ExecutionIdentity, PrecisionLookup, WeightHashing, lookup_precision,
+        DigestCache, ExecutionIdentity, KvStorage, PrecisionLookup, ProcessSetup, WeightHashing,
+        lookup_precision,
     };
     use mlxcel_core::autotune::profile_file::printable;
-    use mlxcel_core::cache::KVCacheMode;
-    let execution = match ExecutionIdentity::current(KVCacheMode::Fp16) {
+    use mlxcel_core::cache::{BatchKvQuantConfig, KVCacheMode};
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    let setup = ProcessSetup {
+        kv: KvStorage::resolve(KVCacheMode::Fp16, &BatchKvQuantConfig::default()),
+        changes_model_at_load: false,
+    };
+    let execution = match ExecutionIdentity::current(&setup) {
         Ok(execution) => execution,
+        // Without a CUDA device there is no FP4 precision to choose.
+        Err(_) if gpu_backend_kind() != GpuBackendKind::Cuda => return Vec::new(),
         Err(e) => return vec![format!("precision: none ({e})")],
     };
+    const FOR: &str = "precision for fp16 KV without adapters";
     let (mut lines, findings) = match lookup_precision(&PrecisionLookup {
         model_dir: model,
         adapters: &[],
@@ -763,16 +776,13 @@ fn precision_lines(model: &Path) -> Vec<String> {
             let candidate = serde_json::to_string(&found.candidate).unwrap_or_default();
             (
                 vec![
-                    printable(&format!("precision: {candidate} from {}", found.source)),
+                    printable(&format!("{FOR}: {candidate} from {}", found.source)),
                     "  measured and valid here, but no start applies precision entries yet".into(),
                 ],
                 found.findings,
             )
         }
-        Err(refusal) => (
-            vec![format!("precision: none ({refusal})")],
-            refusal.findings,
-        ),
+        Err(refusal) => (vec![format!("{FOR}: none ({refusal})")], refusal.findings),
     };
     lines.extend(findings.iter().map(|f| format!("  not used: {f}")));
     lines

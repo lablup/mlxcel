@@ -463,6 +463,15 @@ impl TuningProfile {
         }
     }
 
+    /// Whether the profile may be about `model`, on whatever device.
+    pub(crate) fn matches_model(&self, model: &ModelSignature) -> bool {
+        let own = DeviceSignature {
+            name: self.device.name.clone().unwrap_or_default(),
+            arch: self.device.arch.clone(),
+        };
+        self.match_score(&own, model).is_some()
+    }
+
     /// How many fields match, or `None` when one contradicts.
     #[must_use]
     pub fn match_score(&self, device: &DeviceSignature, model: &ModelSignature) -> Option<u32> {

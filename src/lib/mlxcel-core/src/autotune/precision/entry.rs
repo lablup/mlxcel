@@ -26,11 +26,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    EvaluationSplit, PRECISION_REPORT_SCHEMA, PrecisionCandidate, PrecisionError,
+    DispatchRecord, EvaluationSplit, PRECISION_REPORT_SCHEMA, PrecisionCandidate, PrecisionError,
     PrecisionIdentity, PrecisionReport, Trial, TrialArm, TrialOutcome, invalid,
 };
 use crate::autotune::catalog::{DeviceSignature, ModelSignature, TuningProfile};
-use crate::autotune::profile_file::{ProfileFileError, printable, update_profile};
+use crate::autotune::profile_file::{
+    ProfileFileError, check_profile_target, printable, read_profile, update_profile,
+};
 
 /// Schema of the section and its entries. Raise it for any change that an
 /// older build would misread, which includes every new field.
@@ -41,7 +43,7 @@ pub const MAX_PRECISION_ENTRIES: usize = 32;
 /// Longest string or field name in an entry. Everything in one is a digest,
 /// a version, a name or an enum value.
 const MAX_STRING_BYTES: usize = 256;
-/// Longest list in an entry: the protected ranges of a candidate.
+/// Longest list in an entry: protected ranges, or distinct dispatch records.
 const MAX_LIST: usize = super::MAX_CANDIDATE_RANGES;
 
 /// Where an entry came from.
@@ -70,7 +72,8 @@ impl PrecisionEntry {
     ///
     /// Losing trials and the reasons for a fallback are free text for a
     /// person reading the report. They are left out, so an entry holds no
-    /// text a corpus or a path could have reached.
+    /// text a corpus or a path could have reached. Equal dispatch records are
+    /// kept once. More than 1024 distinct ones in a trial are refused.
     pub fn from_report(
         identity: PrecisionIdentity,
         report: &PrecisionReport,
@@ -95,8 +98,17 @@ impl PrecisionEntry {
                 .collect(),
             selected: Some(selected.clone()),
         };
-        for record in kept.trials.iter_mut().flat_map(|t| &mut t.dispatch) {
-            record.fallback_reason = None;
+        for trial in &mut kept.trials {
+            // One record for each distinct launch: a trace repeats them for
+            // every layer and token.
+            let mut seen: Vec<DispatchRecord> = Vec::new();
+            for mut record in std::mem::take(&mut trial.dispatch) {
+                record.fallback_reason = None;
+                if !seen.contains(&record) {
+                    seen.push(record);
+                }
+            }
+            trial.dispatch = seen;
         }
         let entry = Self {
             identity,
@@ -111,8 +123,7 @@ impl PrecisionEntry {
     }
 
     /// The candidate to apply. [`Self::validate`] guarantees there is one.
-    #[must_use]
-    pub fn candidate(&self) -> Option<&PrecisionCandidate> {
+    pub(super) fn candidate(&self) -> Option<&PrecisionCandidate> {
         self.report.selected.as_ref()
     }
 
@@ -283,26 +294,48 @@ pub fn decode_precision_section(
         .collect())
 }
 
-/// `section` with `entry` added. It replaces the entries that differ from it
-/// in nothing but the build, which a newer measurement makes useless. All
-/// others are kept as they are, readable or not.
-fn with_entry(section: Option<&Value>, entry: &PrecisionEntry) -> Result<Value, PrecisionError> {
-    let value = entry.to_value()?;
+/// The entries of `section` that stay when one for `identity` is added. Those
+/// that differ from it in nothing but the build go, because a newer
+/// measurement makes them useless. All others are kept as they are, readable
+/// or not.
+fn remaining(
+    section: Option<&Value>,
+    identity: &PrecisionIdentity,
+) -> Result<Vec<Value>, PrecisionError> {
     let mut entries = match section {
         Some(section) => raw_entries(section)?.clone(),
         None => Vec::new(),
     };
     entries.retain(|old| {
-        !PrecisionEntry::from_value(old)
-            .is_ok_and(|old| old.identity.same_except_build(&entry.identity))
+        !PrecisionEntry::from_value(old).is_ok_and(|old| old.identity.same_except_build(identity))
     });
     if entries.len() >= MAX_PRECISION_ENTRIES {
         return invalid(format!(
-            "the profile already holds {MAX_PRECISION_ENTRIES} precision entries"
+            "it already holds {MAX_PRECISION_ENTRIES} entries; delete those no longer needed or \
+             choose another output file"
         ));
     }
-    entries.push(value);
-    Ok(serde_json::json!({"schema": PRECISION_SECTION_SCHEMA, "entries": entries}))
+    Ok(entries)
+}
+
+/// Check that [`store_precision_entry`] would accept an entry for `identity`.
+/// A search calls this before it spends hours measuring, in place of
+/// [`check_profile_target`].
+pub fn check_precision_target(
+    path: &Path,
+    device: &DeviceSignature,
+    model: &ModelSignature,
+    identity: &PrecisionIdentity,
+) -> Result<(), ProfileFileError> {
+    check_profile_target(path, device, model)?;
+    let profile = read_profile(path, device, model)?;
+    remaining(profile.and_then(|p| p.precision).as_ref(), identity)
+        .map(|_| ())
+        .map_err(refused)
+}
+
+fn refused(e: PrecisionError) -> ProfileFileError {
+    ProfileFileError::Refused(format!("the precision section is left as it is: {e}"))
 }
 
 /// Add `entry` to the profile at `path`, creating the file when there is
@@ -317,9 +350,12 @@ pub fn store_precision_entry(
     entry: &PrecisionEntry,
 ) -> Result<TuningProfile, ProfileFileError> {
     update_profile(path, device, model, |profile| {
-        profile.precision = Some(with_entry(profile.precision.as_ref(), entry).map_err(|e| {
-            ProfileFileError::Refused(format!("the precision section is left as it is: {e}"))
-        })?);
+        let value = entry.to_value().map_err(refused)?;
+        let mut entries =
+            remaining(profile.precision.as_ref(), &entry.identity).map_err(refused)?;
+        entries.push(value);
+        profile.precision =
+            Some(serde_json::json!({"schema": PRECISION_SECTION_SCHEMA, "entries": entries}));
         Ok(())
     })
 }

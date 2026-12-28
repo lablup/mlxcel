@@ -152,6 +152,13 @@ fn look_with(
     )
 }
 
+fn setup(mode: crate::cache::KVCacheMode) -> ProcessSetup {
+    ProcessSetup {
+        kv: KvStorage::resolve(mode, &Default::default()),
+        changes_model_at_load: false,
+    }
+}
+
 fn device() -> DeviceSignature {
     execution().device
 }
@@ -489,6 +496,14 @@ fn a_cache_that_cannot_be_trusted_counts_as_empty() {
     assert!(get(&cache, WeightHashing::CachedOnly).is_err());
     assert_eq!(get(&cache, WeightHashing::HashMissing).unwrap(), id);
 
+    // A record someone else could have written is refused and then repaired.
+    for path in &paths {
+        chmod(path, 0o664);
+    }
+    assert!(get(&cache, WeightHashing::CachedOnly).is_err());
+    get(&cache, WeightHashing::HashMissing).unwrap();
+    assert_eq!(get(&cache, WeightHashing::CachedOnly).unwrap(), id);
+
     // A file written within the timestamp granularity is hashed every time.
     let fresh = checkpoint(["a", "b"]);
     let strict = DigestCache::at(root.path().to_path_buf());
@@ -556,7 +571,7 @@ fn settings_record_what_is_set_and_treat_auto_as_unset() {
 /// Needs the device of the machine it runs on.
 #[test]
 fn this_process_has_a_stable_identity_or_says_why_not() {
-    let kv = crate::cache::KVCacheMode::Fp16;
+    let kv = &setup(crate::cache::KVCacheMode::Fp16);
     match ExecutionIdentity::current(kv) {
         Ok(current) => {
             println!("{current:?}");
@@ -565,8 +580,12 @@ fn this_process_has_a_stable_identity_or_says_why_not() {
                 current.backend == "cuda",
                 current.build.cublaslt_version > 0
             );
-            let other = ExecutionIdentity::current(crate::cache::KVCacheMode::Int8).unwrap();
+            let other =
+                ExecutionIdentity::current(&setup(crate::cache::KVCacheMode::Int8)).unwrap();
             assert_eq!(current.differences(&other), ["kv_cache"]);
+            let mut changed = *kv;
+            changed.changes_model_at_load = true;
+            assert!(ExecutionIdentity::current(&changed).is_err());
             let dir = checkpoint(["one", "two"]);
             let identity = PrecisionIdentity::read(dir.path(), &[], kv, &DigestCache::disabled());
             let entry =
@@ -797,6 +816,7 @@ fn a_bad_section_does_not_spoil_the_profile_and_is_not_overwritten() {
             store_precision_entry(&path, &device(), &model, &entry),
             Err(ProfileFileError::Refused(_))
         ));
+        assert!(check_precision_target(&path, &device(), &model, &entry.identity).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let refusal = look(
             vec![ProfileFileRead {
@@ -879,6 +899,8 @@ fn a_full_section_refuses_one_more_entry() {
     let mut entry = entry_for(&dir);
     for n in 0..=MAX_PRECISION_ENTRIES {
         entry.identity.checkpoint.weight_bytes = n as u64 + 1;
+        let checked = check_precision_target(&path, &device(), &model, &entry.identity);
+        assert_eq!(checked.is_ok(), n < MAX_PRECISION_ENTRIES, "{n}");
         let stored = store_precision_entry(&path, &device(), &model, &entry);
         assert_eq!(stored.is_ok(), n < MAX_PRECISION_ENTRIES, "{n}");
     }
@@ -1085,12 +1107,26 @@ fn a_file_others_can_write_is_marked() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.json");
+    let chmod = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(dir.path(), 0o755);
     std::fs::write(&path, "{}").unwrap();
     for (mode, marked) in [(0o600, false), (0o644, false), (0o646, true), (0o666, true)] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         let read = read_profile_text(&path, false).unwrap();
         assert_eq!(read.writable_by.is_some(), marked, "{mode:o}");
     }
+    chmod(&path, 0o644);
+    let marked = |path: &Path| read_profile_text(path, false).unwrap().writable_by;
+    assert_eq!(marked(&path), None);
+    // Anyone who can write the directory could have linked the user's own
+    // copy of a downloaded model here.
+    let link = dir.path().join("link.json");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert_eq!(marked(&link), Some("it is a link"));
+    chmod(dir.path(), 0o777);
+    assert_eq!(marked(&path), Some("others can write its directory"));
 }
 
 fn another_candidate(mut entry: PrecisionEntry) -> PrecisionEntry {
@@ -1169,7 +1205,8 @@ fn one_bad_entry_does_not_hide_the_others() {
         writable_by: None,
     };
     let refusal = look(vec![broken], dir.path(), &execution()).unwrap_err();
-    assert!(matches!(refusal.reason, RefusalReason::Unreadable(_)));
+    // It may have nothing to do with precision, so it is only a finding.
+    assert_eq!(refusal.reason, RefusalReason::NoEntry);
     let printed = format!("{} / {refusal}", refusal.findings[0]);
     assert!(!printed.contains('\u{1b}'), "{printed:?}");
 }
@@ -1200,9 +1237,105 @@ fn the_checkpoint_is_read_only_as_far_as_needed() {
         find(&entry),
         RefusalReason::Unidentified(IdentityError::NotHashed(_))
     ));
-    let mut stale = entry;
+    let mut stale = entry.clone();
     stale.identity.execution.build.mlxcel_version = "0.9.0".into();
     assert!(matches!(find(&stale), RefusalReason::Stale(_)));
+}
+
+/// `tune --show-profile` runs with fp16 KV. It must still compute the digests
+/// that a start with another KV format was refused for.
+#[cfg(unix)]
+#[test]
+fn hashing_does_not_depend_on_the_kv_format() {
+    let dir = checkpoint(["one", "two"]);
+    let root = tempfile::tempdir().unwrap();
+    let digests = caching(&root);
+    let mut entry = entry_for(&dir);
+    entry.identity.execution.kv_cache = "fp8_e4m3".into();
+    let find = |execution: &ExecutionIdentity, hashing| {
+        lookup_in(
+            vec![file(user("a"), std::slice::from_ref(&entry))],
+            &PrecisionLookup {
+                model_dir: dir.path(),
+                adapters: &[],
+                execution,
+                digests: &digests,
+                hashing,
+            },
+        )
+        .map_err(|r| r.reason)
+    };
+    let fp8 = entry.identity.execution.clone();
+    assert!(matches!(
+        find(&fp8, WeightHashing::CachedOnly),
+        Err(RefusalReason::Unidentified(IdentityError::NotHashed(_)))
+    ));
+    assert_eq!(
+        find(&execution(), WeightHashing::HashMissing).unwrap_err(),
+        RefusalReason::IncompatibleExecution(vec!["kv_cache"])
+    );
+    find(&fp8, WeightHashing::CachedOnly).unwrap();
+}
+
+/// A downloaded file can list any number of profiles.
+#[test]
+fn a_file_with_many_sections_is_cut_off() {
+    let dir = checkpoint(["one", "two"]);
+    let mut many = file(user("a"), &[]);
+    let bad = many.profiles.as_mut().unwrap();
+    bad[0].precision = Some(json!({"schema": 1, "entries": vec![json!({}); 20]}));
+    let one = bad[0].clone();
+    bad.resize(10_000, one);
+    let refusal = look(vec![many], dir.path(), &execution()).unwrap_err();
+    assert!(refusal.findings.len() < 2 * MAX_PRECISION_ENTRIES);
+}
+
+/// An entry for another model says nothing about this one, not even when
+/// this one has no identity.
+#[test]
+fn entries_of_other_models_do_not_name_the_refusal() {
+    let dir = checkpoint(["one", "two"]);
+    let mut other = file(user("a"), &[entry_for(&dir)]);
+    other.profiles.as_mut().unwrap()[0].model.model_type = Some("llama".into());
+    drop_file(&dir, SHARDS[1]);
+    let refusal = look(vec![other], dir.path(), &execution()).unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        RefusalReason::DifferentCheckpoint(vec!["model"])
+    );
+}
+
+#[test]
+fn a_derived_token_map_binds_the_tokenizer() {
+    let dir = checkpoint(["one", "two"]);
+    put(&dir, "tokenizer.json", "{}");
+    let plain = read(&dir).unwrap();
+    put(&dir, "tokenizer.json", "{\"a\": 1}");
+    assert_eq!(read(&dir).unwrap(), plain);
+    put(&dir, "config.json", "{\"engram_layer_ids\": [1]}");
+    let derived = read(&dir).unwrap();
+    put(&dir, "tokenizer.json", "{\"a\": 2}");
+    assert_ne!(read(&dir).unwrap(), derived);
+    put(&dir, "engram_token_map.json", "[0]");
+    let shipped = read(&dir).unwrap();
+    put(&dir, "tokenizer.json", "{}");
+    assert_eq!(read(&dir).unwrap(), shipped);
+}
+
+/// A trace holds one record a launch, most of them equal.
+#[test]
+fn repeated_launches_are_stored_once() {
+    let identity = entry_for(&checkpoint(["one", "two"])).identity;
+    let mut long = report();
+    for trial in &mut long.trials {
+        let records = trial.dispatch.clone();
+        for _ in 0..2000 {
+            trial.dispatch.extend(records.clone());
+        }
+    }
+    let same = PrecisionEntry::from_report(identity.clone(), &report(), "2026-12-29").unwrap();
+    let entry = PrecisionEntry::from_report(identity, &long, "2026-12-29").unwrap();
+    assert_eq!(entry, same);
 }
 
 /// Cost and result on a real sharded checkpoint, on request only because it
@@ -1217,7 +1350,7 @@ fn a_real_checkpoint_is_identified_cheaply_once_it_was_hashed() {
     let model_dir = model_dir.expect("MLXCEL_TEST_PRECISION_MODEL");
     assert!(std::env::var_os("MLXCEL_CACHE_DIR").is_some());
     let cache = DigestCache::from_cache_root();
-    let kv = crate::cache::KVCacheMode::Fp16;
+    let kv = &setup(crate::cache::KVCacheMode::Fp16);
     let started = Instant::now();
     let identity = PrecisionIdentity::read(&model_dir, &[], kv, &cache).unwrap();
     println!("hash or cache: {:?}", started.elapsed());
@@ -1258,16 +1391,16 @@ fn no_ordinary_knob_is_part_of_the_identity() {
 #[test]
 fn the_kv_text_names_what_is_lossy() {
     use crate::cache::{BatchKvQuantConfig, KVCacheMode, KvQuantScheme};
-    let text = |kv: KvStorage| kv.to_string();
-    let batch = |bits, skip| {
-        let config = BatchKvQuantConfig::new(KvQuantScheme::Uniform, bits, 64, skip).unwrap();
-        KvStorage::from(&config).to_string()
+    let text = |mode, bits, skip| {
+        let batch = BatchKvQuantConfig::new(KvQuantScheme::Uniform, bits, 64, skip).unwrap();
+        KvStorage::resolve(mode, &batch).to_string()
     };
-    assert_eq!(text(KVCacheMode::Int8.into()), "int8");
-    assert_eq!(batch(8, false), "int8");
-    assert_eq!(batch(8, true), "int8, last layer fp16");
-    // Without quantization the policy has nothing to skip.
-    assert_eq!(batch(0, true), text(KVCacheMode::Fp16.into()));
+    let (fp16, turbo) = (KVCacheMode::Fp16, KVCacheMode::Turbo4);
+    assert_eq!(text(fp16, 0, true), "fp16");
+    // `--kv-cache-mode` counts while `--kv-bits` is off, and not after.
+    assert_eq!(text(turbo, 0, true), "turbo4");
+    assert_eq!(text(turbo, 8, false), "int8");
+    assert_eq!(text(fp16, 8, true), "int8, last layer fp16");
 }
 
 /// The MLA latent precision has a flag, which no environment variable shows.
@@ -1276,7 +1409,7 @@ fn the_latent_option_in_force_is_recorded() {
     use crate::mla::{MLA_LATENT_QUANT_ENV, MlaLatentQuant, with_mla_latent_quant};
     let get = |option| {
         with_mla_latent_quant(option, || {
-            ExecutionIdentity::current(crate::cache::KVCacheMode::Fp16)
+            ExecutionIdentity::current(&setup(crate::cache::KVCacheMode::Fp16))
         })
     };
     let Ok(auto) = get(MlaLatentQuant::Auto) else {

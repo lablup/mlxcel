@@ -59,15 +59,17 @@ The NFS server may have had the files in memory, so the two rows do not compare 
 
 - On the real GPT-OSS checkpoint, `--show-profile` of the CLI selected an entry that another program had written, also for a linked copy in another directory. It refused the same entry under `MLXCEL_FP4_MODE=w4a4`, from a shared catalog, from the model directory, with an older version, with a corrupt section and after an edit of `config.json`, each with its own reason. The entry was a test fixture, not a search result.
 - That run found two problems that the unit tests had not. A refusal said only "settings", so it now names the variable. Checking the difference showed that int8 activations and the lossy KV switches were not bound, and now they are.
-- Removing each of 23 checks one at a time (three in the CLI together) made a test fail in 22 cases, among them trust, weight digests, adapters, device, stale builds, atomic writes and locking. The exception is the second look at a file right after it is read. The later look at all files covers the same change, so no test isolates it.
+- One review pass covered correctness, interface and security. It found that `--surgery` and RoPE overrides change the model without changing its identity. The caller must now state them, and such a process has no identity. The review also led to a check of the directory and of links in the user's tuning directory, a lock and a probe that follow no planted link, a limit on entries per file, a check that a search can call before it measures, and digests that `--show-profile` computes whatever the KV format is.
+- Before those changes, removing each of 23 checks one at a time (three in the CLI together) made a test fail in 22 cases, among them trust, weight digests, adapters, device, stale builds, atomic writes and locking. The exception is the second look at a file right after it is read. The later look at all files covers the same change, so no test isolates it.
 - The digests of the external prefix cache are persisted keys. A test with values from a separate Python implementation passed before and after the code was shared.
 - Tests of `autotune`, `atomic_file`, `content_digest`, `fp4_capability`, `weights`, `external_prefix` and the tune commands pass on the GB10 CUDA build.
 
 ## 6. Caveats and Follow-ups
 
 - The digest cache does not notice a write by someone who can set the clock or write the block device, a flush of an older memory mapping, or corruption below the file system. `docs/tuning-profiles.md` lists the cases.
+- A selection holds only while adapters and their scales stay as they were looked up. The server can change them for each request, which #4593 has to handle.
 - Two builds of one version that differ only in Rust code have the same identity.
 - Windows reports no change time, so nothing is cached there and a start cannot use an entry.
 - A checkpoint with an external embedding table, or with GGUF or NPZ weights, has no identity.
-- #4593 must call the lookup after startup has set its environment variables, with the KV storage really in use, and not in a process that loads only a part of the model.
+- #4593 must call the lookup after startup has set its environment variables and settled the KV storage, which for FP8 happens after loading, and not in a process that loads only a part of the model.
 - Metal, ROCm and Windows were not built or run.

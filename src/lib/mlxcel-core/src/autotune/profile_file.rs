@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::catalog::{DeviceSignature, ModelSignature, TuningProfile, parse_profiles};
-use crate::atomic_file::{hidden_sibling, parent_dir, resolve_target, write_atomic};
+use crate::atomic_file::{
+    create_temporary, hidden_sibling, parent_dir, resolve_target, write_atomic,
+};
 
 /// Largest profile file read. A profile with every section filled is well
 /// under 1 MiB.
@@ -84,7 +86,11 @@ impl std::error::Error for ProfileFileError {
 pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| match c {
-            '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '?',
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '?',
             c if c.is_control() => '?',
             c => c,
         })
@@ -94,7 +100,7 @@ pub fn printable(text: &str) -> String {
 /// A profile file's text, with what is wrong with its ownership, if anything.
 pub(crate) struct ProfileText {
     pub(crate) text: String,
-    /// `Some` when another user could have written it.
+    /// `Some` when another user could have written it or put it there.
     pub(crate) writable_by: Option<&'static str>,
 }
 
@@ -107,7 +113,7 @@ pub(crate) fn read_profile_text(path: &Path, any_file: bool) -> io::Result<Profi
         return Err(refuse("not a regular file"));
     }
     let file = File::open(path)?;
-    let writable_by = foreign_writer(&file.metadata()?);
+    let writable_by = foreign_writer(&file.metadata()?).or_else(|| foreign_place(path));
     let mut bytes = Vec::new();
     file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_PROFILE_BYTES {
@@ -136,6 +142,20 @@ fn foreign_writer(meta: &std::fs::Metadata) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether another user could have put the file at `path`. Someone who can
+/// write the directory can place a link there to a file this user owns, such
+/// as one that came with a model.
+fn foreign_place(path: &Path) -> Option<&'static str> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Some("it is a link");
+    }
+    let euid = crate::private_dir::current_euid();
+    std::fs::canonicalize(parent_dir(path))
+        .ok()
+        .and_then(|dir| crate::private_dir::verify_trusted_ancestors(&dir, euid).ok())
+        .map_or(Some("others can write its directory"), |()| None)
 }
 
 #[cfg(not(unix))]
@@ -191,10 +211,8 @@ pub fn check_profile_target(
 ) -> Result<(), ProfileFileError> {
     with_lock(path, LOCK_TIMEOUT, |path| {
         read_profile(path, device, model)?;
-        let probe = hidden_sibling(path, &format!(".{}.probe", std::process::id()))
-            .and_then(|probe| File::create(&probe).map(|_| probe));
-        match probe {
-            Ok(probe) => {
+        match create_temporary(path, 0o600) {
+            Ok((probe, _)) => {
                 let _ = std::fs::remove_file(probe);
                 Ok(())
             }
@@ -237,6 +255,26 @@ pub fn update_profile(
     })
 }
 
+/// Open or create a lock file. A link or a pipe that someone put in its place
+/// is an error: the first would create a file elsewhere, the second block.
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the lock is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Run `body` on the real path of `path` while holding its lock file, a
 /// hidden sibling that stays behind: removing it would let two writers lock
 /// two different files.
@@ -252,15 +290,10 @@ fn with_lock<T>(
     std::fs::create_dir_all(parent_dir(path)).map_err(io_error)?;
     let target = resolve_target(path).map_err(io_error)?;
     let lock_path = hidden_sibling(&target, ".lock").map_err(io_error)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|source| ProfileFileError::Io {
-            path: lock_path.clone(),
-            source,
-        })?;
+    let lock = open_lock(&lock_path).map_err(|source| ProfileFileError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
     let started = Instant::now();
     loop {
         match lock.try_lock() {
