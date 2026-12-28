@@ -33,7 +33,7 @@ use mlxcel_core::cache::SequenceId;
 use mlxcel_xla::{
     DeepStackFeatures, DeepStackPreparedPrefill, EngineEvent, SampleParams, XlaBatchEngine,
     XlaInferenceSession, XlaPreparedPrefillLogits, local_task_executor_probe,
-    prepare_gemma3_vlm_prefill, set_prefill_chunk_for_thread,
+    open_device_failing_late, prepare_gemma3_vlm_prefill, set_prefill_chunk_for_thread,
 };
 use safetensors::{Dtype, tensor::TensorView};
 use tempfile::TempDir;
@@ -1061,6 +1061,15 @@ fn gemma3_vlm_prefill_parity_arm(
         });
     }
     rows
+}
+
+/// Issue #4574: IREE releases a CUDA device that fails late but leaves the
+/// pointer set, and every caller of the shim releases the pointer it finds.
+#[test]
+#[ignore = "requires the pinned IREE runtime"]
+fn a_device_that_fails_late_leaves_no_pointer_to_release() {
+    const RESOURCE_EXHAUSTED: i32 = 8;
+    assert_eq!(open_device_failing_late(), (RESOURCE_EXHAUSTED, false));
 }
 
 /// Issue #2790: the shim builds the local-task executor itself with 8 MiB

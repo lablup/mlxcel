@@ -31,6 +31,7 @@
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_scale_cache.h"
 #include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
@@ -43,10 +44,8 @@
 
 #include <climits>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace mlx::core {
 
@@ -135,47 +134,11 @@ void check_vector(const array& a, int64_t n, const char* name) {
   }
 }
 
-// A weight's block scales in the SM120 tile layout, built on first use and
-// kept for the life of the process. The entry holds the source scales array,
-// so its buffer (the key) cannot be freed and reused while the entry exists.
 array cached_tile_weight_sf(const array& scales, cu::CommandEncoder& encoder, const Stream& s) {
-  struct Key {
-    int device;
-    const void* buffer;
-    cu::Fp4KernelVariant variant;
-
-    bool operator==(const Key& other) const {
-      return device == other.device && buffer == other.buffer &&
-          variant == other.variant;
-    }
-  };
-  struct KeyHash {
-    size_t operator()(const Key& key) const noexcept {
-      size_t hash = std::hash<int>{}(key.device);
-      hash ^= std::hash<const void*>{}(key.buffer) + 0x9e3779b9 +
-          (hash << 6) + (hash >> 2);
-      hash ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.variant)) +
-          0x9e3779b9 + (hash << 6) + (hash >> 2);
-      return hash;
-    }
-  };
-  static std::mutex mu;
-  static std::unordered_map<Key, std::pair<array, array>, KeyHash> cache;
-  const Key key{
-      encoder.device().cuda_device(),
-      scales.buffer().ptr(),
-      cu::Fp4KernelVariant::NvGroupedMoe};
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
-      return it->second.second;
-    }
-  }
-  array tiled = mlxcel_moe_sm1xx_tile_weight_sf(scales, encoder, s);
-  std::lock_guard<std::mutex> lock(mu);
-  cache.insert_or_assign(key, std::make_pair(scales, tiled));
-  return tiled;
+  return cu::cached_fp4_scales(
+      scales, encoder, s, cu::Fp4KernelVariant::NvGroupedMoe, [&] {
+        return mlxcel_moe_sm1xx_tile_weight_sf(scales, encoder, s);
+      });
 }
 
 // Input order: x, topk_ids, topk_weights, w_gate, s_gate, w_up, s_up, w_down,

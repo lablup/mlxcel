@@ -36,6 +36,7 @@
 
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_scale_cache.h"
 #include "mlx/backend/cuda/quantized/fp4_policy.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/fp4_trace.h"
@@ -62,8 +63,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
-#include <unordered_map>
 
 namespace mlx::core {
 
@@ -116,54 +115,15 @@ bool fp_qmv_tc_rows(
 
 namespace {
 
-// [mlxcel] A weight's FP4 block scales in CUTLASS/cuBLASLt's tiled layout, swizzled
-// on first use and kept for the life of the process. The W4A4 paths below
-// otherwise re-swizzle every weight's scales on every call (5 us per Gemma 4
-// 31B MLP projection, about as long as an activation quantization). The
-// entry also holds the source scales array, so its buffer, the key, cannot be
-// freed and reused while the entry exists.
 array cached_tiled_weight_scales(
     const array& scales,
     cu::CommandEncoder& encoder,
     const Stream& s,
     cu::Fp4KernelVariant variant) {
-  struct Key {
-    int device;
-    const void* buffer;
-    cu::Fp4KernelVariant variant;
-
-    bool operator==(const Key& other) const {
-      return device == other.device && buffer == other.buffer &&
-          variant == other.variant;
-    }
-  };
-  struct KeyHash {
-    size_t operator()(const Key& key) const noexcept {
-      size_t hash = std::hash<int>{}(key.device);
-      hash ^= std::hash<const void*>{}(key.buffer) + 0x9e3779b9 +
-          (hash << 6) + (hash >> 2);
-      hash ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.variant)) +
-          0x9e3779b9 + (hash << 6) + (hash >> 2);
-      return hash;
-    }
-  };
-  static std::mutex mu;
-  static std::unordered_map<Key, std::pair<array, array>, KeyHash> cache;
-  const Key key{
-      encoder.device().cuda_device(),
-      scales.buffer().ptr(),
-      variant};
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
-      return it->second.second;
-    }
-  }
-  array tiled = pad_and_swizzle_scales(scales, encoder, s);
-  std::lock_guard<std::mutex> lock(mu);
-  cache.insert_or_assign(key, std::make_pair(scales, tiled));
-  return tiled;
+  return cu::cached_fp4_scales(
+      scales, encoder, s, variant, [&] {
+        return pad_and_swizzle_scales(scales, encoder, s);
+      });
 }
 
 // One-shot report of the quantized-matmul path this build actually takes,
