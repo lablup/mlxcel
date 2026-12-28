@@ -5,7 +5,7 @@
 Keep automatic execution on W4A16 for both GPT-OSS checkpoints.
 
 - **GPT-OSS 20B:** do not promote. Explicit W4A4 reached `mxfp4_cutlass_grouped_gemm`, remained finite, and changed 1 of 439 decided positions, but increased held-out corpus perplexity by 16.379%. No throughput result offsets that regression.
-- **GPT-OSS 120B:** do not promote. Explicit W4A4 reached `mxfp4_cutlass_grouped_gemm`, remained finite, and changed 1 of 474 decided positions with a 0.628% perplexity increase, but the final shared-adapter revision, width/context ladder, task accuracy, serving throughput, and memory cells are unrun.
+- **GPT-OSS 120B:** do not promote. Explicit W4A4 reached `mxfp4_cutlass_grouped_gemm`, remained finite, and changed 1 of 474 decided positions with a 0.628% perplexity increase. The final shared-adapter and offset-cache rerun reproduces the earlier result byte for byte, but the width/context ladder, task accuracy, serving throughput, and memory cells are unrun.
 
 This is a conservative default decision, not a rejection of the explicit experiment. `MLXCEL_FP4_MODE=w4a4` remains available on supported shapes and exact registered Blackwell images. The evidence does not authorize a family-wide or per-model automatic exception to the weight-only policy.
 
@@ -16,12 +16,14 @@ This is a conservative default decision, not a rejection of the explicit experim
 | Hardware used by the retained traces | NVIDIA GB10, compute capability 12.1 |
 | W4A16 baseline source | `e8b07ca23` (`test(fp4): add independent arithmetic and execution evidence`) |
 | Final shared-adapter implementation source | `3c1e3ac7b` (`refactor(fp4): share routed expert adapters`), merged unchanged as `256bdb5c3` |
-| Padding-hardened grouped implementation used for the retained 120B candidate | `/tmp/mlx-fp4-plan-4525/mxr-cleared`, built from the full-plane-clear working tree immediately before that change was committed as `09104bc30` (`fix(cuda): initialize grouped MXFP4 scale padding`) |
+| Offset-cache runtime source | PR #4582 commit `85274365c`; the rerun binary was built at local merge `a94c24de3`, whose only additional #4579 changes are a Qwen4 assertion and its explanatory comment |
+| Rerun binary | `/tmp/mlx-fp4-plan-4525/cache4545`, SHA-256 `03c82a7e63ab4ab66e68a60167c11e154d36060cae8d31fe098af0bfe7d6a43e` |
+| Rerun command | `/tmp/mlx-fp4-plan-4525/routed.sh cache4545 <model>`, which ran each mode under `gpu-lock` with the fixed corpus and TF32 disabled |
 | 20B checkpoint | `mlx-community/gpt-oss-20b-MXFP4-Q4@f356f2747216d7e98fee755df25987459fc19089` |
 | 120B checkpoint | `mlx-community/gpt-oss-120b-MXFP4-Q4@bce781bef0f2fc85ed4e575af74054f5aad73ddd` |
 | Checkpoint conversion | mlx-lm 0.27.0, weight-only MXFP4 experts; affine attention; 8-bit routers |
 | Corpus | `/tmp/mlx-fp4-plan-4525/corpus.md`, SHA-256 `8de577aa727bcb529ba0ffd474109a1813bbba8886890262bd5f9b0397fedd6d`, 6,262 tokens |
-| Retained trace shape | 2 clean-process chunks × 512 teacher-forced positions, top-8 logits, no separate prefill, TF32 disabled |
+| Retained trace shape | One invocation per arm with two sequential 512-position teacher-forced chunks, top-8 logits, no separate prefill, TF32 disabled |
 | Decision margin | Reference top-two gap at least 2.0 logits |
 
 The local checkpoint metadata files match the pinned repository revisions. For 20B, SHA-256 is `e8ec3c105ab83e913a75baf587de778083ada1af3fac68d807e75ff926240e38` for `config.json`, `0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3` for `tokenizer.json`, and `065001869dd5ffd332419a432127467191b1bb0fd5c463dd0dc51f1359728a27` for `model.safetensors.index.json`. For 120B, the corresponding hashes are `d15a4db435befc6d28eff75c34f25386fb77ae56b88630857f372fd1fc25289d`, `0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3`, and `6b2aab23124d1b9761c64a4f0076c8ecaf8955ed1d09f217aa9fb82c568991a6`.
@@ -32,12 +34,12 @@ The W4A16 artifact is the unchanged base. `auto` is the weight-only control and 
 
 | Model | Candidate provenance | Arm | Requested → effective path | Kernel | Positions | Top-1 flips | Decided flips (gap ≥ 2) | Largest flipped gap | Reference-choice logit delta p50 / p90 / p99 / max | Perplexity, baseline → arm | Non-finite |
 |---|---|---|---|---|---:|---:|---:|---:|---|---|---:|
-| GPT-OSS 20B | `3c1e3ac7b`, shared adapter | `auto` | auto → W4A16 | `dequant_grouped_gemm` | 1,024 | 0 (0.000%) | 0 / 439 (0.000%) | none | 0 / 0 / 0 / 0 | 9.3207 → 9.3207 (+0.000%) | 0 / 0 |
-| GPT-OSS 20B | `3c1e3ac7b`, shared adapter | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 134 (13.086%) | 1 / 439 (0.228%) | 2.312 | 0.500 / 2.250 / 4.875 / 9.250 | 9.3207 → 10.8473 (+16.379%) | 0 / 0 |
-| GPT-OSS 120B | `mxr-cleared`, pre-commit padding-clear working tree | `auto` | auto → W4A16 | `fp_gather_qmv` | 1,024 | 0 (0.000%) | 0 / 474 (0.000%) | none | 0 / 0 / 0 / 0 | 6.5153 → 6.5153 (+0.000%) | 0 / 0 |
-| GPT-OSS 120B | `mxr-cleared`, pre-commit padding-clear working tree | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 64 (6.250%) | 1 / 474 (0.211%) | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | 6.5153 → 6.5563 (+0.628%) | 0 / 0 |
+| GPT-OSS 20B | `cache4545`, GPT-OSS runtime at `85274365c` | `auto` | auto → W4A16 | `dequant_grouped_gemm` | 1,024 | 0 (0.000%) | 0 / 439 (0.000%) | none | 0 / 0 / 0 / 0 | 9.3207 → 9.3207 (+0.000%) | 0 / 0 |
+| GPT-OSS 20B | `cache4545`, GPT-OSS runtime at `85274365c` | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 134 (13.086%) | 1 / 439 (0.228%) | 2.312 | 0.500 / 2.250 / 4.875 / 9.250 | 9.3207 → 10.8473 (+16.379%) | 0 / 0 |
+| GPT-OSS 120B | `cache4545`, GPT-OSS runtime at `85274365c` | `auto` | auto → W4A16 | `fp_gather_qmv` | 1,024 | 0 (0.000%) | 0 / 474 (0.000%) | none | 0 / 0 / 0 / 0 | 6.5153 → 6.5153 (+0.000%) | 0 / 0 |
+| GPT-OSS 120B | `cache4545`, GPT-OSS runtime at `85274365c` | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 64 (6.250%) | 1 / 474 (0.211%) | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | 6.5153 → 6.5563 (+0.628%) | 0 / 0 |
 
-The 20B `auto` TSV is byte-identical to the W4A16 baseline. Its W4A4 TSV is also byte-identical between the padding-hardened grouped implementation and the final shared-adapter implementation, so the adapter refactor did not move this retained 512-row result. The 120B `auto` TSV is byte-identical to its W4A16 baseline. Its `mxr-cleared` binary was built at 07:27 KST and the full-plane-clear change was committed as `09104bc30` at 07:34 KST, so the artifact is attributed to the pre-commit working tree rather than asserted to be a clean commit build. The final shared-adapter revision was not rerun on 120B, so that integrated cell remains open even though the shared adapter calls the same grouped projection.
+The final shared-adapter and offset-cache rerun is complete for both sizes. The 20B `auto` and W4A4 TSVs are byte-identical to `adapt4544-gpt-oss-20b-mxfp4-{auto,w4a4}.tsv`; the 120B pair is byte-identical to `mxr-cleared-gpt-oss-120b-mxfp4-q4-{auto,w4a4}.tsv`. Their generated `.compare` files are also byte-identical. This both resolves the earlier 120B integration-provenance gap and shows that the view-and-offset-aware cache change did not move these fixed-corpus logits. It does not establish any performance result.
 
 The arithmetic tolerance is defined independently in [`docs/fp4-execution.md`](../fp4-execution.md): `gamma(K) * sum(abs(a_i * w_i))` plus one ULP of the declared output dtype. The grouped implementation's independent per-expert oracle, swapped-scale negative control, route validation, affine-attention boundary, per-expert bias order, and clamped/alpha-scaled SwiGLU tests were recorded by PR #4573 and PR #4581. This qualification did not rebuild or rerun them.
 
@@ -70,7 +72,7 @@ export CORPUS=/tmp/mlx-fp4-plan-4525/corpus.md
 export OUT=/tmp/gpt-oss-mxfp4-qualification
 mkdir -p "$OUT"
 
-# Build examples from clean worktrees at e8b07ca23 and 3c1e3ac7b or 256bdb5c3.
+# Build examples from clean worktrees at e8b07ca23 and the exact candidate source, PR #4582 commit 85274365c (or local merge a94c24de3 when reproducing the retained binary).
 # CARGO_TARGET_DIR=/tmp/target-fp4-baseline MLX_CUDA_ARCHITECTURES=121 cargo build --profile test-fast --features cuda --example logit_trace
 # CARGO_TARGET_DIR=/tmp/target-fp4-candidate MLX_CUDA_ARCHITECTURES=121 cargo build --profile test-fast --features cuda --example logit_trace
 export BASE=/tmp/target-fp4-baseline/test-fast/examples/logit_trace
@@ -90,7 +92,7 @@ done
 
 ## Runnable missing quality cells
 
-The retained 512-wide trace is a prefill-like grouped projection. It does not cover decode, a verification block, a wider continuation behind context, chunked prefill, or final integrated 120B execution. Run the same forced token stream at widths 1, 4, and 32 behind both 512 and 4,096 tokens of context. These commands also preserve the W4A16 fallback control and actual-kernel validation.
+The retained 512-wide trace is a prefill-like grouped projection. It does not cover decode, a verification block, a wider continuation behind context, or chunked prefill. Run the same forced token stream at widths 1, 4, and 32 behind both 512 and 4,096 tokens of context. These commands also preserve the W4A16 fallback control and actual-kernel validation.
 
 ```bash
 export MLX_ENABLE_TF32=0
@@ -167,10 +169,10 @@ The three modes are intentionally separate processes because the policy is proce
 
 ## Unverified cells and limitations
 
-- No GPU command, build, task evaluation, or benchmark was run while preparing this report. All measured numbers come from the retained `/tmp/mlx-fp4-plan-4525` artifacts and the implementation PR evidence.
+- This documentation update launched no GPU command or build. It consumes the completed GB10 `gpu-lock` reruns under `/tmp/mlx-fp4-plan-4525/cache4545-*`, produced with the test-fast `cache4545` binary, the fixed corpus, and TF32 disabled.
 - Runtime execution is available only for GB10/SM121. SM100/103, SM110, and SM120 are unverified hardware cells, not passes.
 - The retained traces do not cover widths 1, 4, or 32 behind fixed context, chunked prefill, deterministic replay at those widths, task accuracy, serving c=1/8/32, TTFT, TPOT, output throughput, or peak memory.
-- 120B was not rerun after the shared adapter refactor. Its retained W4A4 numbers establish the grouped projection's behavior at the padding-hardened implementation, not final integrated parity.
+- The final 20B and 120B reruns cover only this one 512-wide, no-prefill teacher-forced shape. Byte identity with earlier artifacts is a correctness and regression result, not throughput, latency, memory, decode-width, or long-context coverage.
 - The issue remains incomplete until the missing matrices are run or explicitly waived. This report does not enable a default and does not close issue #4548.
 
 ## References
