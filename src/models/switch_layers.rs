@@ -364,6 +364,24 @@ pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
     backend
 }
 
+/// Whether the family of `config` hands its experts to [`RoutedNvfp4Adapter`].
+/// Every other family runs routed NVFP4 experts as W4A16 whatever the mode.
+/// Extend this together with a new caller of the adapter.
+///
+/// Used by: `fp4_inventory`. Families: Gemma 4 (`gemma4::Experts`),
+/// Qwen3-MoE and Qwen3-VL-MoE (`SwitchGLU::forward_weighted`)
+pub(crate) fn family_routes_nvfp4_w4a4(config: &serde_json::Value) -> bool {
+    [
+        Some(config),
+        config.get("text_config"),
+        config.get("llm_config"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|c| c.get("model_type")?.as_str())
+    .any(|t| t.starts_with("gemma4") || t.starts_with("qwen3_vl_moe") || t == "qwen3_moe")
+}
+
 /// The startup line [`fused_moe_nvfp4_backend`] logs: the selected backend,
 /// the mode, and the compute capability it was decided on.
 pub(crate) fn fused_moe_nvfp4_log_line(

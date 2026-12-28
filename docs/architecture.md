@@ -95,6 +95,8 @@ src/
   than the samples' own dispersion), the persistent tactic cache under
   `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/autotune`, and the per-op consumers. Off by default
   and fully inert unless `MLXCEL_AUTOTUNE` is set; `mlxcel tune` drives it offline.
+  `autotune/precision/` holds the precision candidate, quality budget and report types that the
+  tuner and the FP4 runtime share (issue #4587).
 - `src/lib/mlxcel-core/src/bench_rotation.rs`: last-level-cache-aware rotating input buffers for
   the microbench harnesses under `examples/` (see [benchmarks](benchmarks.md)).
 

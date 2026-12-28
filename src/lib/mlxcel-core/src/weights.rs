@@ -491,6 +491,33 @@ pub fn safetensors_header_has_any_key_prefix(path: &Path, prefixes: &[&str]) -> 
     read_safetensors_header(path).is_some_and(|header| header.contains_prefix(prefixes))
 }
 
+/// Name, dtype and shape of every tensor the loader would read from `dir`
+/// whose name `keep` accepts, from the shard headers alone. Sorted by name.
+///
+/// An unreadable header is an error rather than a missing tensor.
+///
+/// Used by: the FP4 inventory (`mlxcel::models::fp4_inventory`).
+pub fn safetensors_metas_from_dir(
+    dir: &Path,
+    mut keep: impl FnMut(&str) -> bool,
+) -> Result<Vec<(String, SafetensorsTensorMeta)>, String> {
+    let paths = collect_shard_paths(dir)?;
+    if paths.is_empty() {
+        return Err(format!(
+            "No safetensors files found in directory: {}",
+            dir.display()
+        ));
+    }
+    let mut metas = Vec::new();
+    for path in paths {
+        let header = read_safetensors_header(&path)
+            .ok_or_else(|| format!("Failed to read the header of {}", path.display()))?;
+        metas.extend(header.tensors.into_iter().filter(|(name, _)| keep(name)));
+    }
+    metas.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(metas)
+}
+
 fn read_safetensors_header_bytes(path: &Path) -> Option<u64> {
     safetensors_bytes_where(path, |_| true)
 }
