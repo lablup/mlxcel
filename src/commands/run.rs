@@ -239,9 +239,10 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
         // images keeps `generate`'s raw-prompt image handling.
         || (generation.no_chat_template && !generation.image.is_empty())
         // The block-diffusion and self-speculative modes of
-        // Nemotron-Labs-Diffusion and MIR run in `generate`'s driver, which reads the mode and the sampler
-        // flags per run; the in-process server fixes its mode at startup.
-        // `generate` also refuses them for other families.
+        // Nemotron-Labs-Diffusion and MIR run in `generate`'s driver, which
+        // reads the mode and its flags per run; the in-process server fixes
+        // its mode at startup. `generate` also refuses them for other
+        // families.
         || requests_nld_model_owned_decode(&generation.diffusion)
     {
         return true;

@@ -61,8 +61,9 @@ pub struct MirGenerateOptions {
     pub block_length: usize,
     /// Confidence in `[0, 1]` at which a denoising pass fills a slot.
     pub threshold: f32,
-    /// Confidence in `(0, 1]` at which a denoising pass replaces a filled
-    /// token; `None` turns editing off. Block diffusion only.
+    /// Confidence in `[0, 1]` at which a denoising pass replaces a filled
+    /// token; `None` and 0 turn editing off, as in the reference. Block
+    /// diffusion only.
     pub edit_threshold: Option<f32>,
     /// Cap on the denoising passes per block; the last one fills every slot.
     pub max_steps: Option<usize>,
@@ -167,13 +168,14 @@ pub(crate) struct FillRule {
 }
 
 impl FillRule {
-    fn new(options: &MirGenerateOptions) -> Self {
+    pub(crate) fn new(options: &MirGenerateOptions) -> Self {
+        let edit_threshold = options.edit_threshold.filter(|&edit| edit > 0.0);
         // Every pass fills at least one slot, so this never cuts a run short
         // unless the caller asks for fewer.
-        let natural = options.block_length + options.edit_threshold.map_or(0, |_| EDIT_PASSES);
+        let natural = options.block_length + edit_threshold.map_or(0, |_| EDIT_PASSES);
         Self {
             threshold: options.threshold,
-            edit_threshold: options.edit_threshold,
+            edit_threshold,
             max_passes: options.max_steps.unwrap_or(natural).max(1),
         }
     }

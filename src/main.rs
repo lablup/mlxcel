@@ -1546,7 +1546,7 @@ pub(crate) struct NldDiffusionCliOptions {
 
     /// Let MIR block diffusion rewrite a token it already placed when its new
     /// prediction reaches this confidence, with up to two extra passes per
-    /// block (0.9 is the checkpoint's setting; default: no editing)
+    /// block (0.9 is the checkpoint's setting; 0 or unset: no editing)
     #[arg(
         long = "diffusion-edit-threshold",
         value_name = "FLOAT",

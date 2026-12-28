@@ -407,7 +407,8 @@ writes nothing to the caches. A mask id is never predicted, shown or returned.
 every slot whose best token reaches `--diffusion-threshold` (0.9), and always
 the most confident one. `--diffusion-edit-threshold 0.9` also lets a pass
 replace a token it already placed when the new prediction reaches that
-confidence, and adds up to two passes once the block is full.
+confidence, and adds up to two passes once the block is full. Leaving the flag
+unset, or setting it to 0, turns editing off.
 `--max-denoising-steps` caps the passes per block; the last one fills every
 slot. A finished block is written to the caches by one causal pass.
 
@@ -416,7 +417,8 @@ exact one. One causal pass reads the draft and keeps the longest prefix it
 would have produced itself, plus its own next token, so a round emits 1 to 16
 tokens. Every token is the causal argmax, so the output is that of
 `--generation-mode ar --temp 0`, except where the two best tokens are within
-floating-point rounding of each other.
+floating-point rounding of each other. `--diffusion-threshold`,
+`--diffusion-edit-threshold` and `--max-denoising-steps` have no effect here.
 
 Both modes are greedy. An unset temperature decodes greedily whatever the
 server default is; an explicit non-zero one is an error, on the command line,
@@ -471,7 +473,11 @@ Prefer `linear_speculative`: it is faster than `ar` on all four prompts and
 returns the same tokens up to near ties. `diffusion` is only faster where the
 text is very predictable, and the two Korean runs were fast because they fell
 into a repetition loop. It also drops and doubles words. The model card reports
-repetition loops and lower quality than `ar` for this mode too.
+repetition loops in chat and lower quality than `ar` for this mode too, and
+says that only `ar` is validated on the bf16 weights.
+Editing does not repair this on the bf16 weights: at a slot that is already
+filled the model sometimes predicts the following word, with high confidence,
+and the edit then doubles it.
 
 The `nvfp4/` export in the MIR repository does not load yet. The upstream
 speed and quality numbers for the canvas modes use that export.

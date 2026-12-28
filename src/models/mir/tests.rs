@@ -159,6 +159,30 @@ fn editing_rewrites_filled_slots_for_at_most_two_more_passes() {
     assert_eq!(canvas.tokens, [7, 2]);
 }
 
+/// The reference reads an editing threshold of 0 as no editing, not as
+/// "replace on any disagreement".
+#[test]
+fn an_editing_threshold_of_zero_turns_editing_off() {
+    let rule = |edit_threshold| {
+        FillRule::new(&MirGenerateOptions {
+            block_length: 8,
+            edit_threshold,
+            ..MirGenerateOptions::default()
+        })
+    };
+    for off in [None, Some(0.0)] {
+        let rule = rule(off);
+        assert_eq!((rule.edit_threshold, rule.max_passes), (None, 8));
+    }
+    let on = rule(Some(0.9));
+    assert_eq!((on.edit_threshold, on.max_passes), (Some(0.9), 10));
+
+    let mut canvas = Canvas::masked(100, 2);
+    assert!(!canvas.step(&[1, 2], &[0.95, 0.1], &rule(Some(0.0))));
+    assert!(canvas.step(&[7, 2], &[0.99, 0.95], &rule(Some(0.0))));
+    assert_eq!(canvas.tokens, [1, 2]);
+}
+
 // Read-only passes.
 
 /// Neither kind of read changes any cache component, and the canvas contents
