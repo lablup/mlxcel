@@ -599,8 +599,15 @@ under the BSD 3-Clause License, reproduced as required below. The source tree
 also carries modified copies of two of those headers under
 src/lib/mlxcelverse/overlays/cuda/cutlass/include (the SM100 block-scaled
 GEMM collective and its builder helpers), and a kernel file modified from
-the CUTLASS example 79d_blackwell_geforce_nvfp4_grouped_gemm.cu at
+the CUTLASS examples 79d_blackwell_geforce_nvfp4_grouped_gemm.cu and
+75_blackwell_grouped_gemm_block_scaled.cu at
 src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/fused_moe_sm120.cu,
+and the dense MXFP4 kernel construction adapted from example
+79a_blackwell_geforce_nvfp4_bf16_gemm.cu at
+src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/mxfp4_dense.cu,
+and the grouped MXFP4 construction adapted from example
+79d_blackwell_geforce_nvfp4_grouped_gemm.cu at
+src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/mxfp4_grouped.cu,
 which keep their upstream license headers and are covered by the same terms:
 
     Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

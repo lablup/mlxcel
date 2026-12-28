@@ -29,7 +29,11 @@
 #include "mlx/backend/cuda/device/utils.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
 #include "mlx/backend/cuda/quantized/nvfp4_quantize.cuh"
+#include "mlx/backend/cuda/quantized/nvfp4_dense.h"
+#include "mlx/backend/cuda/quantized/qqmm_impl.h"
+#include "mlx/backend/cuda/quantized/qqmm_utils.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/dtype_utils.h"
 
@@ -42,9 +46,11 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -61,6 +67,31 @@
 #include <cstdlib>
 
 namespace mlx::core {
+
+uint64_t mlxcel_nvfp4_dense_compiled_target_mask() {
+  uint64_t mask = 0;
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED) && \
+    defined(MLXCEL_FP4_NV_DENSE_SM100A_TARGET)
+  mask |= cu::kFp4NvDenseSm100a | cu::kFp4NvGatedSm100a;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM100F_TARGET)
+  mask |= cu::kFp4NvDenseSm100f | cu::kFp4NvGatedSm100f;
+#endif
+#if defined(CUTLASS_ARCH_MMA_SM103_SUPPORTED) && \
+    defined(MLXCEL_FP4_NV_DENSE_SM103A_TARGET)
+  mask |= cu::kFp4NvDenseSm103a | cu::kFp4NvGatedSm103a;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET)
+  mask |= cu::kFp4NvDenseSm110Cublas | cu::kFp4NvGatedSm110Cublas;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM120_CUBLAS_TARGET)
+  mask |= cu::kFp4NvDenseSm120Cublas | cu::kFp4NvGatedSm120Cublas;
+#endif
+#if defined(MLXCEL_FP4_NV_DENSE_SM121_CUBLAS_TARGET)
+  mask |= cu::kFp4NvDenseSm121Cublas | cu::kFp4NvGatedSm121Cublas;
+#endif
+  return mask;
+}
 
 constexpr int rows_per_block = 8;
 
@@ -310,7 +341,8 @@ constexpr int fp_qmv_tc_k_step = 128;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t fp_qmv_tc_e2m1x2_to_f16x2(uint32_t b) {
 #if (CUDART_VERSION >= 12080) && (__CUDA_ARCH__ >= 1000) && \
-    defined(__CUDA_ARCH_SPECIFIC__)
+    (defined(__CUDA_ARCH_SPECIFIC__) || \
+     defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
   uint32_t d;
   asm("{\n .reg .b8 b8;\n cvt.u8.u32 b8, %1;\n cvt.rn.f16x2.e2m1x2 %0, b8;\n}"
       : "=r"(d)
@@ -710,8 +742,8 @@ int fp_qmv_n_per_thread(
 }
 
 // [mlxcel] Device-side tensor amax for the opt-in W4A4 NVFP4 prefill in the
-// quantized overlay: amax[0] = max |x| (as the global scale fp_quantize
-// expects), and unit[0] = 448 * 6, the global scale that makes a weight's own
+// quantized overlay: amax[0] = max |x| (as the dynamic packer expects), and
+// unit[0] = 448 * 6, the global scale that makes a weight's own
 // e4m3 block scales absolute in compute_qqmm_pointers.
 namespace cu {
 
@@ -734,6 +766,59 @@ __global__ void mlxcel_amax(const T* __restrict__ x, int64_t n, float* amax) {
     // Non-negative floats order like their bit patterns.
     atomicMax(reinterpret_cast<unsigned int*>(amax), __float_as_uint(m));
   }
+}
+
+__global__ void mlxcel_zero_u8(uint8_t* dst, int64_t n) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    dst[i] = 0;
+  }
+}
+
+template <typename T>
+__global__ void mlxcel_nvfp4_quant_dynamic_rows(
+    const T* __restrict__ x,
+    int rows,
+    int k_groups,
+    const float* __restrict__ tensor_amax,
+    uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ scales_tiled,
+    int tiled_cols) {
+  const int col = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int row = int(blockIdx.y);
+  if (col >= k_groups || row >= rows) {
+    return;
+  }
+  const int64_t gi = int64_t(row) * k_groups + col;
+  const T* src = x + gi * 16;
+  alignas(16) T values[16];
+  reinterpret_cast<uint4*>(values)[0] = reinterpret_cast<const uint4*>(src)[0];
+  reinterpret_cast<uint4*>(values)[1] = reinterpret_cast<const uint4*>(src)[1];
+  float block_amax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    block_amax = fmaxf(block_amax, fabsf(static_cast<float>(values[j])));
+  }
+  constexpr float scale_max = F8E4M3_MAX * F4E2M1_MAX;
+  const float scale_enc =
+      *tensor_amax > 0.0f ? scale_max / *tensor_amax : 1.0f;
+  auto scale = cutlass::float_e4m3_t(
+      block_amax / F4E2M1_MAX * scale_enc);
+  const float scale_f = float(scale);
+  const float block_scale_enc = scale_f > 0.0f ? scale_enc / scale_f : 0.0f;
+  using Tx4 = Vector4_t<T>;
+  alignas(8) uint16_t packed[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    packed[j] = scale_cvt_Tx4_to_fp4x4<T, false>(
+        *reinterpret_cast<const Tx4*>(values + 4 * j), block_scale_enc, 0u);
+  }
+  *reinterpret_cast<uint2*>(xq + gi * 8) =
+      *reinterpret_cast<const uint2*>(packed);
+  const int64_t word =
+      ((int64_t(row) / 128) * (tiled_cols / 4) + col / 4) * 128 +
+      (row % 32) * 4 + ((row / 32) % 4);
+  scales_tiled[word * 4 + (col % 4)] = scale.storage;
 }
 
 } // namespace cu
@@ -768,6 +853,48 @@ void mlxcel_nvfp4_tensor_amax(
           gpu_ptr<T>(x),
           n,
           gpu_ptr<float>(amax));
+    }
+  });
+}
+
+void mlxcel_nvfp4_quant_dynamic(
+    const array& x,
+    const array& amax,
+    array& xq,
+    array& scales_tiled,
+    cu::CommandEncoder& encoder) {
+  constexpr int threads = 128;
+  encoder.set_output_array(scales_tiled);
+  encoder.add_kernel_node(
+      cu::mlxcel_zero_u8,
+      dim3{static_cast<uint32_t>(
+          std::min<int64_t>((scales_tiled.size() + threads - 1) / threads, 65535))},
+      dim3{threads},
+      gpu_ptr<uint8_t>(scales_tiled),
+      scales_tiled.size());
+  encoder.set_input_array(x);
+  encoder.set_input_array(amax);
+  encoder.set_output_array(xq);
+  encoder.set_output_array(scales_tiled);
+  int K = x.shape(-1);
+  int rows = static_cast<int>(x.size() / K);
+  int k_groups = K / 16;
+  int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
+  dispatch_float_types(x.dtype(), "mlxcel_nvfp4_quant_dynamic_rows", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+      encoder.add_kernel_node(
+          cu::mlxcel_nvfp4_quant_dynamic_rows<T>,
+          dim3{static_cast<uint32_t>((k_groups + threads - 1) / threads),
+               static_cast<uint32_t>(rows)},
+          dim3{threads},
+          gpu_ptr<T>(x),
+          rows,
+          k_groups,
+          gpu_ptr<float>(amax),
+          gpu_ptr<uint8_t>(xq),
+          gpu_ptr<uint8_t>(scales_tiled),
+          tiled_cols);
     }
   });
 }
@@ -1236,7 +1363,8 @@ __global__ __launch_bounds__(act_prep_threads) void mlxcel_nvfp4_act_prep(
     float scale_dec_b = bmax / F4E2M1_MAX;
     scale_dec_b *= scale_enc;
     auto sc = cutlass::float_e4m3_t(scale_dec_b);
-    const float scale_enc_b = scale_enc / float(sc);
+    const float scale_f = float(sc);
+    const float scale_enc_b = scale_f > 0.0f ? scale_enc / scale_f : 0.0f;
     uint16_t q[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1454,9 +1582,15 @@ struct W4A4Ptrs {
 };
 
 inline int w4a4_sm_count(int device) {
-  static const int n =
-      cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
-  return n;
+  static std::mutex mutex;
+  static std::unordered_map<int, int> counts;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [found, inserted] = counts.try_emplace(device, 0);
+  if (inserted) {
+    found->second =
+        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device);
+  }
+  return found->second;
 }
 
 // Whether tactic `tag` can run `rows` rows of an M x K weight; `pad32` says
@@ -1659,11 +1793,24 @@ struct W4A4TuneCache {
   bool loaded = false;
   std::string path;
   std::unordered_map<std::string, int> tags;
+  void* scratch = nullptr;
+  size_t scratch_bytes = 0;
+  void* flush = nullptr;
+  cudaStream_t stream = nullptr;
 };
 
-inline W4A4TuneCache& w4a4_tune_cache() {
-  static W4A4TuneCache c;
-  return c;
+// A tactic, scratch allocation and stream belong to one physical device and
+// this one kernel variant. A process serving mixed devices must never reuse a
+// pointer or a timing result produced on another adapter.
+inline W4A4TuneCache& w4a4_tune_cache(int device) {
+  static std::mutex mutex;
+  static std::unordered_map<int, std::unique_ptr<W4A4TuneCache>> caches;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [found, _] = caches.try_emplace(device, nullptr);
+  if (!found->second) {
+    found->second = std::make_unique<W4A4TuneCache>();
+  }
+  return *found->second;
 }
 
 inline std::string w4a4_tune_key(int M, int K, int bucket, bool can_pad) {
@@ -1820,7 +1967,7 @@ inline int w4a4_tactic(
     return rule;
   }
   const int bucket = w4a4_bucket(rows);
-  auto& c = w4a4_tune_cache();
+  auto& c = w4a4_tune_cache(device);
   std::lock_guard<std::mutex> lock(c.mu);
   w4a4_tune_load(c, device);
   const std::string key = w4a4_tune_key(M, K, bucket, can_pad);
@@ -1832,36 +1979,34 @@ inline int w4a4_tactic(
     return w4a4_tag_ok(tag, rows, M, pad) && (!pad || can_pad) ? tag : rule;
   }
   // Scratch activations, output and an L2-sized flush buffer, once.
-  static void* scratch = nullptr;
-  static size_t scratch_bytes = 0;
-  static void* flush = nullptr;
   constexpr size_t flush_bytes = size_t(256) << 20;
-  static cudaStream_t stream = nullptr;
   const size_t rows_sf = size_t(bucket + 127) / 128 * 128 * 4;
   const size_t need = size_t(bucket) * K / 2 + rows_sf * (K / 16) +
       size_t(bucket) * M * 2 + (size_t(3) << 8);
   CHECK_CUDA_ERROR(cudaDeviceSynchronize());
-  if (stream == nullptr) {
-    CHECK_CUDA_ERROR(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CHECK_CUDA_ERROR(cudaMalloc(&flush, flush_bytes));
-    CHECK_CUDA_ERROR(cudaMemsetAsync(flush, 0, flush_bytes, stream));
+  if (c.stream == nullptr) {
+    CHECK_CUDA_ERROR(
+        cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
+    CHECK_CUDA_ERROR(cudaMalloc(&c.flush, flush_bytes));
+    CHECK_CUDA_ERROR(cudaMemsetAsync(c.flush, 0, flush_bytes, c.stream));
   }
-  if (need > scratch_bytes) {
-    if (scratch != nullptr) {
-      CHECK_CUDA_ERROR(cudaFree(scratch));
+  if (need > c.scratch_bytes) {
+    if (c.scratch != nullptr) {
+      CHECK_CUDA_ERROR(cudaFree(c.scratch));
     }
-    CHECK_CUDA_ERROR(cudaMalloc(&scratch, need));
-    scratch_bytes = need;
+    CHECK_CUDA_ERROR(cudaMalloc(&c.scratch, need));
+    c.scratch_bytes = need;
   }
-  auto* base = static_cast<uint8_t*>(scratch);
+  auto* base = static_cast<uint8_t*>(c.scratch);
   W4A4Ptrs p = real;
   p.xq = base;
   p.sx = base + size_t(bucket) * K / 2;
   p.out = base + size_t(bucket) * K / 2 + rows_sf * (K / 16) + 256;
   // Codes of 0.5 and scales of 1.0 (e4m3 0x38): plain finite values.
-  CHECK_CUDA_ERROR(cudaMemsetAsync(base, 0x11, size_t(bucket) * K / 2, stream));
+  CHECK_CUDA_ERROR(
+      cudaMemsetAsync(base, 0x11, size_t(bucket) * K / 2, c.stream));
   CHECK_CUDA_ERROR(cudaMemsetAsync(
-      const_cast<void*>(p.sx), 0x38, rows_sf * (K / 16), stream));
+      const_cast<void*>(p.sx), 0x38, rows_sf * (K / 16), c.stream));
   int best = rule;
   float rule_us = -1.0f;
   float best_us = -1.0f;
@@ -1871,7 +2016,16 @@ inline int w4a4_tactic(
       continue;
     }
     const float us = w4a4_time(
-        tag, p, bucket, M, K, pad, device, stream, flush, flush_bytes);
+        tag,
+        p,
+        bucket,
+        M,
+        K,
+        pad,
+        device,
+        c.stream,
+        c.flush,
+        flush_bytes);
     if (us < 0.0f) {
       continue;
     }
@@ -1883,7 +2037,7 @@ inline int w4a4_tactic(
       best = tag;
     }
   }
-  CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(c.stream));
   if (rule_us > 0.0f && best_us > 0.98f * rule_us) {
     best = rule;
   }
@@ -1942,7 +2096,8 @@ bool mlxcel_nvfp4_w4a4_wants_pad32(
     const array& alpha,
     cu::CommandEncoder& encoder) {
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
-  if (rows <= 32 || rows > 64 || out_dtype != bfloat16 || M % 128 != 0 ||
+  if (encoder.device().compute_capability_major() != 10 || rows <= 32 ||
+      rows > 64 || out_dtype != bfloat16 || M % 128 != 0 ||
       K % 256 != 0) {
     return false;
   }
@@ -1962,60 +2117,113 @@ bool mlxcel_nvfp4_w4a4_wants_pad32(
 }
 
 // out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
-// tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
-// GEMM cannot take the shape, leaving the caller to its other paths.
+// tiled e4m3 block scales; `alpha` and `beta` are device scalars. Returns
+// Unavailable when the GEMM cannot safely take the layout or cuBLASLt has no
+// usable algorithm, leaving a general matmul caller to its W4A16 path.
 // `scales_x_pad32` says the activation scales of row r sit at padded row
 // (r / 32) * 128 + r % 32 (mlxcel_nvfp4_quant_static with pad32, as
 // mlxcel_nvfp4_w4a4_wants_pad32 asks); only the 32-wide tile reads that.
-bool mlxcel_nvfp4_w4a4_gemm(
+Nvfp4W4a4Backend mlxcel_nvfp4_w4a4_gemm(
     const array& xq,
     const array& scales_x_tiled,
     const array& w,
     const array& scales_w_tiled,
     const array& alpha,
+    const array& beta,
     array& out,
     int rows,
     int M,
     int K,
     cu::CommandEncoder& encoder,
     bool scales_x_pad32) {
+  const int tiled_rows =
+      scales_x_pad32 ? ((rows + 31) / 32) * 128 : rows;
+  const auto [x_scale_rows, x_scale_cols] =
+      get_padded_scale_dims(tiled_rows, K / 16);
+  const auto [w_scale_rows, w_scale_cols] =
+      get_padded_scale_dims(M, K / 16);
+  if (rows < 1 || M < 1 || K % 64 != 0 ||
+      (out.dtype() != bfloat16 && out.dtype() != float16) ||
+      xq.dtype() != uint32 || xq.ndim() != 2 ||
+      xq.shape(0) != rows || xq.shape(1) * 8 != K ||
+      w.dtype() != uint32 || w.ndim() != 2 || w.shape(0) != M ||
+      w.shape(1) * 8 != K || scales_x_tiled.dtype() != uint8 ||
+      scales_x_tiled.ndim() != 2 ||
+      scales_x_tiled.shape(0) != x_scale_rows ||
+      scales_x_tiled.shape(1) != x_scale_cols ||
+      scales_w_tiled.dtype() != uint8 || scales_w_tiled.ndim() != 2 ||
+      scales_w_tiled.shape(0) != w_scale_rows ||
+      scales_w_tiled.shape(1) != w_scale_cols ||
+      alpha.dtype() != float32 || alpha.size() < 1 ||
+      beta.dtype() != float32 || beta.size() < 1 ||
+      out.size() != int64_t(rows) * M) {
+    return Nvfp4W4a4Backend::Unavailable;
+  }
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
-  if (rows < 1 || M % 128 != 0 || K % 256 != 0 ||
-      (out.dtype() != bfloat16 && out.dtype() != float16)) {
-    return false;
-  }
-  if (scales_x_pad32 &&
-      (out.dtype() != bfloat16 || M % 256 != 0 || rows > 64)) {
-    return false;
-  }
-  const int device = encoder.device().cuda_device();
-  encoder.set_input_array(xq);
-  encoder.set_input_array(scales_x_tiled);
-  encoder.set_input_array(w);
-  encoder.set_input_array(scales_w_tiled);
-  encoder.set_input_array(alpha);
-  encoder.set_output_array(out);
-  const auto p =
-      cu::w4a4_ptrs(xq, scales_x_tiled, w, scales_w_tiled, alpha, &out);
-  if (out.dtype() != bfloat16) {
-    return cu::w4a4_dispatch<cutlass::half_t>(
-        0, p, rows, M, K, false, device, &encoder, nullptr);
-  }
-  if (scales_x_pad32) {
-    return cu::w4a4_dispatch<cutlass::bfloat16_t>(
-        64, p, rows, M, K, true, device, &encoder, nullptr);
-  }
-  const int tag = cu::w4a4_tactic(rows, M, K, false, p, device);
-  for (int t : {tag, 1, 0}) {
-    if (cu::w4a4_dispatch<cutlass::bfloat16_t>(
-            t, p, rows, M, K, false, device, &encoder, nullptr)) {
-      return true;
+  if (encoder.device().compute_capability_major() == 10 && M % 128 == 0 &&
+      K % 256 == 0 &&
+      (!scales_x_pad32 ||
+       (out.dtype() == bfloat16 && M % 256 == 0 && rows <= 64))) {
+    const int device = encoder.device().cuda_device();
+    encoder.set_input_array(xq);
+    encoder.set_input_array(scales_x_tiled);
+    encoder.set_input_array(w);
+    encoder.set_input_array(scales_w_tiled);
+    encoder.set_input_array(alpha);
+    encoder.set_output_array(out);
+    const auto p =
+        cu::w4a4_ptrs(xq, scales_x_tiled, w, scales_w_tiled, alpha, &out);
+    if (out.dtype() != bfloat16) {
+      if (cu::w4a4_dispatch<cutlass::half_t>(
+              0, p, rows, M, K, false, device, &encoder, nullptr)) {
+        return Nvfp4W4a4Backend::Cutlass;
+      }
+    } else if (scales_x_pad32) {
+      if (cu::w4a4_dispatch<cutlass::bfloat16_t>(
+              64, p, rows, M, K, true, device, &encoder, nullptr)) {
+        return Nvfp4W4a4Backend::Cutlass;
+      }
+    } else {
+      const int tag = cu::w4a4_tactic(rows, M, K, false, p, device);
+      for (int t : {tag, 1, 0}) {
+        if (cu::w4a4_dispatch<cutlass::bfloat16_t>(
+                t, p, rows, M, K, false, device, &encoder, nullptr)) {
+          return Nvfp4W4a4Backend::Cutlass;
+        }
+      }
     }
   }
-  return false;
-#else
-  return false;
 #endif
+  // The 32-wide CUTLASS tactic uses a private padded scale layout. Every
+  // other activation scale plane is in cuBLASLt's documented tiled layout.
+  if (scales_x_pad32) {
+    return Nvfp4W4a4Backend::Unavailable;
+  }
+  GemmScalars scalars{alpha, beta};
+  try {
+    qqmm_impl(
+        encoder,
+        rows,
+        M,
+        K,
+        /* a_transposed = */ false,
+        /* lda = */ K,
+        /* b_transposed = */ true,
+        /* ldb = */ K,
+        out,
+        xq,
+        w,
+        scales_x_tiled,
+        scales_w_tiled,
+        QuantizationMode::Nvfp4,
+        scalars);
+  } catch (const std::runtime_error& error) {
+    if (std::string_view(error.what()) == "Can not find algorithm for matmul.") {
+      return Nvfp4W4a4Backend::Unavailable;
+    }
+    throw;
+  }
+  return Nvfp4W4a4Backend::CublasLt;
 }
 
 // [mlxcel] Activation quantization for the opt-in W4A4 Gemma MLP
@@ -2025,8 +2233,9 @@ bool mlxcel_nvfp4_w4a4_gemm(
 // value quantized is gelu_tanh(gate) * up rounded to T, which fuses the GeGLU
 // activation into the down projection's quantization. Block scales go
 // straight into the 128 x 4 tiled layout the block-scaled GEMM reads; the
-// padding rows of that layout are left unwritten, since a GEMM column only
-// reads its own row's scales and the problem's N stops at `rows`.
+// Padding cells of that layout are cleared before packing. cuBLASLt requires
+// out-of-bounds block scales to be zero, and the async allocator may recycle a
+// scale plane whose padding still contains a previous projection's values.
 namespace cu {
 
 constexpr int quant_static_threads = 128;
@@ -2177,6 +2386,13 @@ void mlxcel_nvfp4_quant_static(
     array& scales_tiled,
     cu::CommandEncoder& encoder,
     bool pad32) {
+  encoder.set_output_array(scales_tiled);
+  encoder.add_kernel_node(
+      cu::mlxcel_zero_u8,
+      dim3{static_cast<uint32_t>((scales_tiled.size() + 255) / 256)},
+      dim3{256},
+      gpu_ptr<uint8_t>(scales_tiled),
+      scales_tiled.size());
   encoder.set_input_array(a);
   encoder.set_input_array(input_scale);
   encoder.set_output_array(xq);

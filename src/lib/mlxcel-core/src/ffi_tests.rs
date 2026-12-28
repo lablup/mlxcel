@@ -5498,6 +5498,500 @@ fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
     item_bool(&eq)
 }
 
+fn nvfp4_dense_w4a4_available() -> bool {
+    use crate::fp4_capability::Fp4KernelVariant;
+    crate::fp4_capability::current_variant_available(Fp4KernelVariant::NvDenseSm100Cutlass)
+        || crate::fp4_capability::current_variant_available(
+            Fp4KernelVariant::NvDenseBlackwellCublasLt,
+        )
+}
+
+fn nvfp4_gated_w4a4_experimental_available() -> bool {
+    use crate::fp4_capability::Fp4KernelVariant;
+    if crate::fp4_capability::current_variant_available(Fp4KernelVariant::NvGatedMlpSm100Cutlass) {
+        return true;
+    }
+    let Some(device) = crate::fp4_capability::current_cuda_device() else {
+        return false;
+    };
+    let target = match device.compute_capability {
+        (11, 0) => crate::fp4_capability::NV_GATED_SM110_CUBLAS,
+        (12, 0) => crate::fp4_capability::NV_GATED_SM120_CUBLAS,
+        (12, 1) => crate::fp4_capability::NV_GATED_SM121_CUBLAS,
+        _ => return false,
+    };
+    fp4_compiled_target_mask() & target != 0
+}
+
+const TRACE_DENSE_W4A4_CUTLASS: u64 = 1 << 0;
+const TRACE_DENSE_W4A4_CUBLASLT: u64 = 1 << 1;
+const TRACE_DENSE_W4A4_PREFILL: u64 = 1 << 3;
+// MXFP4 trace sites occupy the upper 32 bits so a shared dispatch-site id can
+// be observed independently for NVFP4 and MXFP4.
+const TRACE_GROUPED_MX_W4A4: u64 = 1u64 << (32 + 19);
+const TRACE_DENSE_W4A4: u64 =
+    TRACE_DENSE_W4A4_CUTLASS | TRACE_DENSE_W4A4_CUBLASLT | TRACE_DENSE_W4A4_PREFILL;
+
+fn fp4_trace_test_enabled() -> bool {
+    std::env::var("MLXCEL_FP4_TRACE").as_deref() == Ok("1")
+}
+
+/// The sorted MXFP4 grouped projection must agree with a literal per-expert
+/// dequantized product for narrow decode and a skewed prefill that leaves
+/// experts empty. The 160 x 288 plane deliberately exercises residue tiles;
+/// GPT-OSS 20B uses the same group-32-valid, non-128-aligned 2880 width.
+#[test]
+fn grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a4 {
+        eprintln!(
+            "skipping grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes: set MLXCEL_FP4_MODE=w4a4"
+        );
+        return;
+    }
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this acceptance test proves grouped W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4543);
+    let (experts, n, k) = (4, 160, 288);
+    let mut packed = Vec::new();
+    let mut scales = Vec::new();
+    let mut dequantized = Vec::new();
+    for magnitude in [0.02f32, 0.05, 0.1, 0.2] {
+        let full = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+        let full = multiply(&full, &scale_scalar(magnitude));
+        let quant = quantize_weights_with_mode(&full, 32, 4, "mxfp4");
+        let weight = quantized_weights_w(&quant);
+        let scale = quantized_weights_scales(&quant);
+        let dequantized_weight =
+            unsafe { dequantize(&weight, &scale, std::ptr::null(), 32, 4, "mxfp4") };
+        dequantized.push(astype(&dequantized_weight, dtype::FLOAT32));
+        packed.push(weight);
+        scales.push(scale);
+    }
+    let packed = stack_owned(&packed, 0);
+    let scales = stack_owned(&scales, 0);
+    assert_eq!(array_shape(&packed), vec![experts, n, k / 8]);
+    assert_eq!(array_shape(&scales), vec![experts, n, k / 32]);
+
+    let mut skewed = vec![0u32; 129];
+    skewed.push(1);
+    skewed.extend(std::iter::repeat_n(3, 65));
+    for ids_host in [vec![3u32], vec![0, 0, 2, 2, 2], skewed] {
+        let pairs = ids_host.len() as i32;
+        let x = unsafe { random_normal(&[pairs, k], dtype::FLOAT32, std::ptr::null()) };
+        let x = astype(&x, dtype::BFLOAT16);
+        let ids = from_slice_u32(&ids_host, &[pairs]);
+        let got = grouped_mxfp4_qmm(&x, &ids, &packed, &scales)
+            .expect("eligible grouped MXFP4 projection must construct");
+        assert_eq!(array_shape(&got), vec![pairs, n]);
+        assert_eq!(array_dtype(&got), dtype::BFLOAT16);
+
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        while start < ids_host.len() {
+            let expert = ids_host[start] as usize;
+            let mut end = start + 1;
+            while end < ids_host.len() && ids_host[end] == ids_host[start] {
+                end += 1;
+            }
+            let rows = slice(&x, &[start as i32, 0], &[end as i32, k]);
+            pieces.push(matmul(
+                &astype(&rows, dtype::FLOAT32),
+                &transpose(&dequantized[expert]),
+            ));
+            start = end;
+        }
+        let refs: Vec<&MlxArray> = pieces.iter().map(|piece| &**piece).collect();
+        let reference = concatenate_many(&refs, 0);
+        let error = subtract(&astype(&got, dtype::FLOAT32), &reference);
+        let numerator = sum_all(&square(&error));
+        let denominator = sum_all(&square(&reference));
+        eval(&numerator);
+        eval(&denominator);
+        let relative = (item_f32(&numerator) / item_f32(&denominator)).sqrt();
+        assert!(
+            relative < 0.35,
+            "ids={ids_host:?}: grouped MXFP4 relative L2 error {relative}"
+        );
+    }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & TRACE_GROUPED_MX_W4A4,
+        0,
+        "eligible fixtures did not execute grouped MXFP4 W4A4 (trace mask {trace:#x})"
+    );
+}
+
+/// Invalid widths are rejected while the graph is constructed, before a
+/// custom CUDA primitive can launch. The GPT-OSS caller uses the same shape
+/// predicate to retain its existing sorted `gather_qmm` fallback.
+#[test]
+fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
+    let x = zeros(&[1, 64], dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0], &[1]);
+    let weight = zeros(&[1, 10, 8], dtype::UINT32);
+    let scales = zeros(&[1, 10, 2], dtype::UINT8);
+    let err = match grouped_mxfp4_qmm(&x, &ids, &weight, &scales) {
+        Err(err) => err,
+        Ok(_) => panic!("an output width not divisible by 8 must be rejected"),
+    };
+    assert!(
+        err.to_string()
+            .contains("output must be a positive multiple of 8")
+    );
+}
+
+/// Two contiguous slices share one MLX allocation. Reusing the first tiled
+/// plane for the second view silently applies the wrong exponent to every row.
+#[test]
+fn grouped_mxfp4_distinguishes_same_shape_scale_views_on_replay() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!("skipping scale view replay without a grouped MXFP4 kernel");
+        return;
+    }
+    let (n, k) = (160, 288);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let doubled = quantize_weights_with_mode(&multiply_scalar(&dense, 2.0), 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let low = quantized_weights_scales(&quant);
+    let high = quantized_weights_scales(&doubled);
+    let bank = stack_owned(&[copy(&low), low, copy(&high), high], 0);
+    eval(&bank);
+    let first = slice(&bank, &[0, 0, 0], &[2, n, k / 32]);
+    let second = slice(&bank, &[2, 0, 0], &[4, n, k / 32]);
+    let x = astype(&ones(&[2, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0, 1], &[2]);
+    let project = |scales| {
+        let out = grouped_mxfp4_qmm(&x, &ids, &packed, scales).expect("valid scale view");
+        eval(&out);
+        item_f32(&sum_all(&abs(&astype(&out, dtype::FLOAT32))))
+    };
+    let baseline = project(&first);
+    assert!(baseline.is_finite() && baseline > 0.0);
+    for _ in 0..3 {
+        assert_eq!(project(&second), 2.0 * baseline);
+        assert_eq!(project(&first), baseline);
+    }
+}
+
+/// The public primitive must not expose uninitialized cudaMallocAsync memory
+/// when an internal caller violates its sorted-id contract. Validation remains
+/// entirely device-side: malformed routes zero every group, setup clears the
+/// compact output, and CUTLASS therefore cannot read a missing packed row.
+#[test]
+fn grouped_mxfp4_invalid_or_descending_routes_fail_closed_to_zero() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_invalid_or_descending_routes_fail_closed_to_zero: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    let (experts, n, k) = (2, 160, 288);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let scale = quantized_weights_scales(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let scales = stack_owned(&[copy(&scale), scale], 0);
+    assert_eq!(array_shape(&packed), vec![experts, n, k / 8]);
+
+    let x = astype(&ones(&[2, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let valid = grouped_mxfp4_qmm(&x, &from_slice_u32(&[0, 1], &[2]), &packed, &scales)
+        .expect("valid sorted ids must construct");
+    eval(&valid);
+    assert!(
+        item_f32(&sum_all(&abs(&astype(&valid, dtype::FLOAT32)))) > 0.0,
+        "positive control must produce a nonzero projection"
+    );
+
+    let expected = zeros(&[2, n], dtype::BFLOAT16);
+    for ids in [[0u32, 2], [1, 0]] {
+        let got = grouped_mxfp4_qmm(&x, &from_slice_u32(&ids, &[2]), &packed, &scales)
+            .expect("device validation must remain a lazy, synchronization-free op");
+        assert!(
+            bit_identical(&got, &expected),
+            "malformed route {ids:?} must fail closed to a zero result"
+        );
+    }
+}
+
+/// GPT-OSS 20B uses N=K=2880: 90 logical group-32 scales occupy 92 physical
+/// bytes per CUTLASS tiled row. Poisoning an exactly sized allocator block with
+/// 0xff before every launch makes an uninitialized tail deterministically turn
+/// the second chunk non-finite. The grouped packer must clear the full physical
+/// scale plane, including K tails and 128-row expert padding, on every launch.
+#[test]
+fn grouped_mxfp4_gpt_oss_width_clears_scale_padding_on_repeated_launches() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!(
+            "skipping grouped_mxfp4_gpt_oss_width_clears_scale_padding_on_repeated_launches: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    let (pairs, n, k) = (4, 2880, 2880);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let scale = quantized_weights_scales(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let scales = stack_owned(&[copy(&scale), scale], 0);
+    let x = astype(&ones(&[pairs, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0, 0, 1, 1], &[pairs]);
+
+    // The primitive's conservative upper bound is 384 rows here. K=2880 has
+    // 90 logical groups rounded to 92 physical scale bytes per tiled row.
+    let (padded_rows, groups4) = (384, 92);
+    let mut reference = None;
+    for iteration in 0..3 {
+        {
+            let poison = full_f32(&[padded_rows, groups4], 255.0, dtype::UINT8);
+            eval(&poison);
+        }
+        let out = grouped_mxfp4_qmm(&x, &ids, &packed, &scales)
+            .expect("canonical GPT-OSS width must construct");
+        let out = astype(&out, dtype::FLOAT32);
+        eval(&out);
+        let values = crate::utils::array_to_vec_f32(&out);
+        assert!(
+            values.iter().all(|value| value.is_finite()),
+            "launch {iteration} retained a non-finite activation-scale padding code"
+        );
+        if let Some(expected) = &reference {
+            assert_eq!(
+                &values, expected,
+                "launch {iteration} changed with allocator reuse"
+            );
+        } else {
+            reference = Some(values);
+        }
+    }
+}
+
+/// Dynamic NVFP4 activation packing and the block-scaled dense GEMM cover
+/// decode, verification, the first prefill row beyond the small-row path and a
+/// full prefill tile. The outlier channel makes a wrong tensor-scale factor
+/// dominate the error; the zero case also guards the finite all-zero scale.
+/// Run with `MLXCEL_FP4_MODE=w4a4` so this opt-in kernel test does not change
+/// the default execution policy exercised by the general suite.
+#[test]
+fn nvfp4_dynamic_dense_w4a4_rows_track_the_dequantized_reference() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a4 {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a4_rows_track_the_dequantized_reference: set MLXCEL_FP4_MODE=w4a4"
+        );
+        return;
+    }
+    if !nvfp4_dense_w4a4_available() {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a4_rows_track_the_dequantized_reference: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this acceptance test proves the W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4539);
+    let (n, k) = (256, 256);
+    let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+    let weight = multiply(&weight, &scale_scalar(0.05));
+    let quant = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+    let w = quantized_weights_w(&quant);
+    let scales = quantized_weights_scales(&quant);
+    let dequantized = unsafe { dequantize(&w, &scales, std::ptr::null(), 16, 4, "nvfp4") };
+    let dequantized = astype(&dequantized, dtype::FLOAT32);
+    let mut gain = vec![1.0f32; k as usize];
+    gain[17] = 128.0;
+    let gain = from_slice_f32(&gain, &[1, 1, k]);
+
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+        for rows in [1, 2, 8, 16, 32, 33, 512, 513] {
+            let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
+            let x = astype(&multiply(&x, &gain), dt);
+            let got = unsafe {
+                quantized_matmul(&x, &w, &scales, std::ptr::null(), true, 16, 4, "nvfp4")
+            };
+            assert_eq!(array_dtype(&got), dt, "rows={rows}");
+            let reference = matmul(&astype(&x, dtype::FLOAT32), &transpose(&dequantized));
+            let error = subtract(&astype(&got, dtype::FLOAT32), &reference);
+            let numerator = sum_all(&square(&error));
+            let denominator = sum_all(&square(&reference));
+            eval(&numerator);
+            eval(&denominator);
+            let relative = (item_f32(&numerator) / item_f32(&denominator)).sqrt();
+            assert!(
+                relative < 0.35,
+                "dtype={dt} rows={rows}: relative L2 error {relative}"
+            );
+        }
+
+        let zero = zeros(&[1, 33, k], dt);
+        let got =
+            unsafe { quantized_matmul(&zero, &w, &scales, std::ptr::null(), true, 16, 4, "nvfp4") };
+        let energy = sum_all(&square(&astype(&got, dtype::FLOAT32)));
+        eval(&energy);
+        assert_eq!(item_f32(&energy), 0.0, "all-zero dtype={dt}");
+    }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & (TRACE_DENSE_W4A4_CUTLASS | TRACE_DENSE_W4A4_CUBLASLT),
+        0,
+        "decode fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
+    assert_ne!(
+        trace & TRACE_DENSE_W4A4_PREFILL,
+        0,
+        "prefill fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
+}
+
+/// Negative control for the trace assertion above: the same eligible dense
+/// fixture under explicit W4A16 must execute without recording a W4A4 site.
+#[test]
+fn nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a16 {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace: set MLXCEL_FP4_MODE=w4a16"
+        );
+        return;
+    }
+    if !nvfp4_dense_w4a4_available() {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a16_negative_control_has_no_w4a4_trace: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this negative control observes dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4539);
+    let (rows, n, k) = (33, 256, 256);
+    let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
+    let x = astype(&x, dtype::BFLOAT16);
+    let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+    let quant = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+    let out = unsafe {
+        quantized_matmul(
+            &x,
+            &quantized_weights_w(&quant),
+            &quantized_weights_scales(&quant),
+            std::ptr::null(),
+            true,
+            16,
+            4,
+            "nvfp4",
+        )
+    };
+    eval(&out);
+    let trace = fp4_trace_execution_mask();
+    assert_eq!(
+        trace & TRACE_DENSE_W4A4,
+        0,
+        "explicit W4A16 reached a W4A4 site (trace mask {trace:#x})"
+    );
+}
+
+/// An NVFP4 reduction width that cuBLASLt cannot take must stay on the
+/// existing W4A16 path rather than reaching the W4A4 helper or throwing.
+#[test]
+fn nvfp4_dynamic_dense_w4a4_misaligned_k_falls_back() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a4 {
+        eprintln!(
+            "skipping nvfp4_dynamic_dense_w4a4_misaligned_k_falls_back: set MLXCEL_FP4_MODE=w4a4"
+        );
+        return;
+    }
+    random_seed(4540);
+    let (rows, n, k) = (33, 128, 96);
+    let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+    let quant = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+    let w = quantized_weights_w(&quant);
+    let scales = quantized_weights_scales(&quant);
+    let dequantized = unsafe { dequantize(&w, &scales, std::ptr::null(), 16, 4, "nvfp4") };
+    let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
+    let x = astype(&x, dtype::FLOAT16);
+    let got = unsafe { quantized_matmul(&x, &w, &scales, std::ptr::null(), true, 16, 4, "nvfp4") };
+    let reference = matmul(&astype(&x, dtype::FLOAT32), &transpose(&dequantized));
+    let error = subtract(&astype(&got, dtype::FLOAT32), &reference);
+    let numerator = sum_all(&square(&error));
+    let denominator = sum_all(&square(&reference));
+    eval(&numerator);
+    eval(&denominator);
+    let relative = (item_f32(&numerator) / item_f32(&denominator)).sqrt();
+    assert!(
+        relative < 0.02,
+        "W4A16 fallback relative L2 error {relative}"
+    );
+}
+
+/// The tiled-scale cache must distinguish two live scale buffers with the
+/// same shape. A shape-only hit would reuse the first weight's much larger
+/// E4M3 scales and fail the second dequantized-weight reference.
+#[test]
+fn nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers() {
+    if crate::fp4_policy::fp4_mode().mode != crate::fp4_policy::Fp4Mode::W4a4 {
+        eprintln!(
+            "skipping nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers: set MLXCEL_FP4_MODE=w4a4"
+        );
+        return;
+    }
+    if !nvfp4_dense_w4a4_available() {
+        eprintln!(
+            "skipping nvfp4_dense_weight_scale_cache_distinguishes_same_shape_buffers: no compatible compiled CUDA kernel"
+        );
+        return;
+    }
+    assert!(
+        fp4_trace_test_enabled(),
+        "set MLXCEL_FP4_TRACE=1 so this cache test proves the W4A4 dispatch"
+    );
+    fp4_trace_reset_execution_mask();
+    random_seed(4541);
+    let (rows, n, k) = (33, 256, 256);
+    let x = unsafe { random_normal(&[1, rows, k], dtype::FLOAT32, std::ptr::null()) };
+    let x = astype(&x, dtype::BFLOAT16);
+    for magnitude in [0.5, 0.005] {
+        let weight = unsafe { random_normal(&[n, k], dtype::FLOAT32, std::ptr::null()) };
+        let weight = multiply(&weight, &scale_scalar(magnitude));
+        let quant = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+        let w = quantized_weights_w(&quant);
+        let scales = quantized_weights_scales(&quant);
+        let dequantized = unsafe { dequantize(&w, &scales, std::ptr::null(), 16, 4, "nvfp4") };
+        let got =
+            unsafe { quantized_matmul(&x, &w, &scales, std::ptr::null(), true, 16, 4, "nvfp4") };
+        let reference = matmul(&astype(&x, dtype::FLOAT32), &transpose(&dequantized));
+        let error = subtract(&astype(&got, dtype::FLOAT32), &reference);
+        let numerator = sum_all(&square(&error));
+        let denominator = sum_all(&square(&reference));
+        eval(&numerator);
+        eval(&denominator);
+        let relative = (item_f32(&numerator) / item_f32(&denominator)).sqrt();
+        assert!(
+            relative < 0.35,
+            "magnitude={magnitude}: relative L2 error {relative}"
+        );
+    }
+    let trace = fp4_trace_execution_mask();
+    assert_ne!(
+        trace & TRACE_DENSE_W4A4_PREFILL,
+        0,
+        "cache fixture silently fell back to W4A16 (trace mask {trace:#x})"
+    );
+}
+
 /// The NVFP4 vector path (`fp_qmv_tc_single`, one token) and the multi-row
 /// path (`fp_qmv_tc_multi`, a speculative verify block) must sum each output
 /// row in the same order, so a token verified in a block gets the logits it
@@ -5520,9 +6014,9 @@ fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
 /// landing in the wrong output slot, misses by the size of the output.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
-    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+    if !nvfp4_gated_w4a4_experimental_available() {
         eprintln!(
-            "skipping nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference: needs CUDA compute capability 10.x"
+            "skipping nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference: no compatible compiled CUDA kernel"
         );
         return;
     }
@@ -5551,7 +6045,7 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     let (in_gu, in_d) = (enc(&xf), enc(&h));
     let run = |alpha_down: &MlxArray| {
         let out = nvfp4_w4a4_gelu_mlp(&x, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, alpha_down)
-            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+            .expect("the W4A4 MLP takes this shape on a compatible Blackwell device");
         eval(&out);
         assert_eq!(crate::array_shape(&out), vec![1, rows, m]);
         crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
@@ -5584,25 +6078,28 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     );
 }
 
+/// Experimental direct-kernel coverage for #4541. The SM11/12 static gated
+/// path is deliberately not registered for production selection because a
+/// lazy cuBLASLt no-algorithm result cannot yet return to Gemma's W4A16 path.
 /// Up to 8 rows run the W4A4 GEMMs on an 8-wide activation tile, up to 16 on
 /// a 16-wide one, up to 32 on a 32-wide one, 33 to 64 rows the down GEMM on
 /// 32-wide tiles over scales padded to a 128-row block per tile, and more on
 /// the 64-wide tiles (`W4A4Gemm` in the CUDA overlay's fp_qmv.cu, backed by
 /// the CUTLASS header overlays). The tile width does not change the K order,
 /// and the static activation scales make each row's quantization independent
-/// of the others, so a row must come out bit for bit the same in a 5-, 12-,
-/// 21-, 40- and 64-row call, and in a 300-row prefill call, which spans five
-/// 64-row tiles (the last one partial): its last row must also equal that
+/// of the others, so a row must come out bit for bit the same in each small
+/// acceptance call and a 513-row prefill call, which spans eight full 64-row
+/// tiles plus one row: its last row must also equal that
 /// row run alone. A narrow tile that read the wrong scale factors, ran past
 /// its first tile, a second 32-wide tile that read the first one's scales,
 /// or a prefill tile that wrote the wrong rows, breaks this. From 128 rows the
 /// activations are quantized by a second kernel (one thread per 16-value
-/// group), so the 300-row call also holds it to the bytes of the narrow one.
+/// group), so the 513-row call also holds it to the bytes of the narrow one.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
-    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+    if !nvfp4_gated_w4a4_experimental_available() {
         eprintln!(
-            "skipping nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width: needs CUDA compute capability 10.x"
+            "skipping nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width: no compatible compiled CUDA kernel"
         );
         return;
     }
@@ -5617,55 +6114,44 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     let (uw, us) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
     let (dw, ds) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
     let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
-    let x = astype(&normal(&[1, 300, k]), dtype::BFLOAT16);
+    let mut gain = vec![1.0f32; k as usize];
+    gain[17] = 128.0;
+    let gain = from_slice_f32(&gain, &[1, 1, k]);
+    let x = astype(&multiply(&normal(&[1, 513, k]), &gain), dtype::BFLOAT16);
     let in_gu = scale_scalar(4.0 / (448.0 * 6.0));
     let in_d = scale_scalar(1.0 / (448.0 * 6.0));
     let run_from = |start: i32, rows: i32| {
+        // Poison and release the two exact tiled-scale allocation sizes used
+        // below. The CUDA async allocator normally recycles them into `sx`
+        // and `sh`; every padded byte must be cleared before static packing.
+        for shape in [[128, 64], [128, 128]] {
+            let poison = ones(&shape, dtype::UINT8);
+            eval(&poison);
+            drop(poison);
+        }
         let xr = contiguous(&slice(&x, &[0, start, 0], &[1, start + rows, k]), false);
         let out = nvfp4_w4a4_gelu_mlp(&xr, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
-            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+            .expect("the W4A4 MLP takes this shape on a compatible Blackwell device");
         eval(&out);
         crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
     };
     let run = |rows: i32| run_from(0, rows);
-    let (narrow8, narrow16, wide) = (run(5), run(12), run(21));
-    let prefill = run(300);
+    let prefill = run(513);
     assert_eq!(
-        prefill[..21 * m as usize],
-        wide[..],
-        "300-row call against 21-row call"
+        prefill[512 * m as usize..],
+        run_from(512, 1)[..],
+        "the 513-row call's last row against that row alone"
     );
-    assert_eq!(
-        prefill[299 * m as usize..],
-        run_from(299, 1)[..],
-        "the 300-row call's last row against that row alone"
-    );
-    for rows in [40, 64] {
+    for rows in [1, 2, 8, 16, 32, 33] {
         assert_eq!(
             run(rows)[..],
             prefill[..(rows * m) as usize],
-            "{rows}-row call against the 300-row call"
+            "{rows}-row call against the 513-row call"
         );
     }
-    let first = 5 * m as usize;
     assert!(
-        narrow8.iter().any(|v| *v != 0.0),
-        "the 5-row call produced zeros"
-    );
-    assert_eq!(
-        narrow8[..],
-        wide[..first],
-        "8-wide tile against 64-wide tile"
-    );
-    assert_eq!(
-        narrow16[..first],
-        wide[..first],
-        "16-wide tile against 64-wide tile"
-    );
-    assert_eq!(
-        narrow16[..],
-        wide[..12 * m as usize],
-        "all 12 rows of the 16-wide call"
+        prefill.iter().any(|v| *v != 0.0),
+        "the 513-row call produced zeros"
     );
 }
 

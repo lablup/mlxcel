@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fused NVFP4 MoE experts for CUDA compute capability 12.x (lablup/mlxcel#4390).
+// Fused NVFP4 MoE experts for exact CUDA SM100/103/110/120/121 targets
+// (lablup/mlxcel#4390, lablup/mlxcel#4542).
 //
 // One MLX op runs a whole routed-experts block:
 //   1. route map: per-expert counts and offsets, sorted pair -> token row and
@@ -29,6 +30,9 @@
 // The op reads no environment variable; the opt-in flag is read in Rust.
 
 #include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_scale_cache.h"
+#include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/backend/gpu/copy.h"
@@ -36,15 +40,12 @@
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
-#include <cuda_runtime.h>
 #include <nvtx3/nvtx3.hpp>
 
 #include <climits>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace mlx::core {
 
@@ -133,34 +134,11 @@ void check_vector(const array& a, int64_t n, const char* name) {
   }
 }
 
-int current_device_major() {
-  int dev = 0;
-  int major = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-    return -1;
-  }
-  return major;
-}
-
-// A weight's block scales in the SM120 tile layout, built on first use and
-// kept for the life of the process. The entry holds the source scales array,
-// so its buffer (the key) cannot be freed and reused while the entry exists.
 array cached_tile_weight_sf(const array& scales, cu::CommandEncoder& encoder, const Stream& s) {
-  static std::mutex mu;
-  static std::unordered_map<const void*, std::pair<array, array>> cache;
-  const void* key = scales.buffer().ptr();
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
-      return it->second.second;
-    }
-  }
-  array tiled = mlxcel_moe_sm12x_tile_weight_sf(scales, encoder, s);
-  std::lock_guard<std::mutex> lock(mu);
-  cache.insert_or_assign(key, std::make_pair(scales, tiled));
-  return tiled;
+  return cu::cached_fp4_scales(
+      scales, encoder, s, cu::Fp4KernelVariant::NvGroupedMoe, [&] {
+        return mlxcel_moe_sm1xx_tile_weight_sf(scales, encoder, s);
+      });
 }
 
 // Input order: x, topk_ids, topk_weights, w_gate, s_gate, w_up, s_up, w_down,
@@ -177,6 +155,11 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     nvtx3::scoped_range r("MlxcelFusedMoe::eval_gpu");
     auto& s = stream();
     auto& encoder = cu::get_command_encoder(s);
+    if (!cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvGroupedMoe, encoder.device())) {
+      throw std::runtime_error(
+          std::string(kOp) + "no compatible compiled kernel for device");
+    }
     array x = ensure_row_contiguous(inputs[0], encoder, s);
     array ids = ensure_row_contiguous(inputs[1], encoder, s);
     array weights = ensure_row_contiguous(inputs[2], encoder, s);
@@ -219,8 +202,8 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 
     // 2. Expand + quantize x.
     array aq = alloc({static_cast<int>(z.P_pad), H / 8}, uint32);
-    array aq_sf = alloc_bytes(mlxcel_moe_sm12x_sf_bytes(z.P_pad, H));
-    if (!mlxcel_moe_sm12x_expand_quant(
+    array aq_sf = alloc_bytes(mlxcel_moe_sm1xx_sf_bytes(z.P_pad, H));
+    if (!mlxcel_moe_sm1xx_expand_quant(
             x, pair_token, pair_slot, inputs[12], aq, aq_sf, T, P, z.P_pad, H, encoder)) {
       throw std::runtime_error(std::string(kOp) + "expand + quantize rejected the shape");
     }
@@ -233,12 +216,13 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     array sf_down = cached_tile_weight_sf(inputs[8], encoder, s);
     const int tactic = 0;
     {
-      array ws = alloc_bytes(std::max<int64_t>(1, mlxcel_moe_sm12x_gemm_workspace_bytes(2 * E)));
+      array ws = alloc_bytes(
+          std::max<int64_t>(1, mlxcel_moe_sm1xx_gemm_workspace_bytes(2 * E, encoder)));
       MoeWeightSet sets[2] = {
           {&w_gate, &sf_gate, &inputs[9], &gate},
           {&w_up, &sf_up, &inputs[10], &up},
       };
-      if (!mlxcel_moe_sm12x_grouped_gemm(
+      if (!mlxcel_moe_sm1xx_grouped_gemm(
               aq, aq_sf, grp_rows, grp_row_off, grp_out_off, sets, 2, E, I, H, bfloat16, tactic,
               ws, encoder)) {
         throw std::runtime_error(std::string(kOp) + "gate/up grouped GEMM rejected the shape");
@@ -247,8 +231,8 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 
     // 4. Activation + quantize.
     array hq = alloc({static_cast<int>(z.P_pad), I / 8}, uint32);
-    array hq_sf = alloc_bytes(mlxcel_moe_sm12x_sf_bytes(z.P_pad, I));
-    if (!mlxcel_moe_sm12x_act_quant(
+    array hq_sf = alloc_bytes(mlxcel_moe_sm1xx_sf_bytes(z.P_pad, I));
+    if (!mlxcel_moe_sm1xx_act_quant(
             gate, up, pair_slot, inputs[13], activation_, hq, hq_sf, P, z.P_pad, I, encoder)) {
       throw std::runtime_error(std::string(kOp) + "activation + quantize rejected the shape");
     }
@@ -256,9 +240,10 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     // 5. Down, f32 out.
     array y = alloc({P, H}, float32);
     {
-      array ws = alloc_bytes(std::max<int64_t>(1, mlxcel_moe_sm12x_gemm_workspace_bytes(E)));
+      array ws = alloc_bytes(
+          std::max<int64_t>(1, mlxcel_moe_sm1xx_gemm_workspace_bytes(E, encoder)));
       MoeWeightSet set{&w_down, &sf_down, &inputs[11], &y};
-      if (!mlxcel_moe_sm12x_grouped_gemm(
+      if (!mlxcel_moe_sm1xx_grouped_gemm(
               hq, hq_sf, grp_rows, grp_row_off, grp_out_off, &set, 1, E, H, I, float32, tactic, ws,
               encoder)) {
         throw std::runtime_error(std::string(kOp) + "down grouped GEMM rejected the shape");
@@ -268,6 +253,23 @@ class MlxcelFusedMoe : public UnaryPrimitive {
     // 6. Unsort + weighted sum.
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     mlxcel_moe_unsort_sum(y, weights, pair_pos, out, T, K, H, encoder);
+    if (fp4_trace::enabled()) {
+      fp4_trace::execution_once(
+          fp4_trace::kFusedMoeNvfp4,
+          "nvfp4",
+          "routed_moe",
+          E,
+          T,
+          H,
+          I,
+          encoder.device().compute_capability_major(),
+          encoder.device().compute_capability_minor(),
+          encoder.device().compute_capability_major() <= 11
+              ? "fused_moe_sm100_kernel"
+              : "fused_moe_sm12x",
+          "w4a4",
+          nullptr);
+    }
   }
 
   const char* name() const override {
@@ -284,10 +286,13 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 
 } // namespace
 
-// True when this build carries the SM12x kernels and the current GPU is a
-// compute capability 12.x device.
+// True when this build carries a routed NVFP4 kernel matching the current
+// exact SM100a/SM103a/SM110a/SM120a/SM121a device image.
 MLX_API bool mlxcel_fused_moe_nvfp4_available() {
-  return mlxcel_moe_sm12x_compiled() && current_device_major() == 12;
+  auto s = to_stream({});
+  return s.device.type == Device::gpu && mlxcel_moe_sm1xx_compiled() &&
+      cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGroupedMoe, cu::device(s.device));
 }
 
 // Inputs (T token rows, K top-k, E experts, H hidden, I expert width):
@@ -350,12 +355,16 @@ MLX_API array mlxcel_fused_moe_nvfp4(
   if (activation != kMoeGeGluTanh && activation != kMoeSwiGlu) {
     reject("activation must be 0 (GeGLU-tanh) or 1 (SwiGLU)");
   }
-  if (!mlxcel_moe_sm12x_compiled()) {
-    throw std::runtime_error(std::string(kOp) + "this build has no SM12x kernels");
+  if (!mlxcel_moe_sm1xx_compiled()) {
+    throw std::runtime_error(
+        std::string(kOp) + "this build has no compatible SM1xx grouped kernels");
   }
   auto s = to_stream(s_);
-  if (s.device != Device::gpu || current_device_major() != 12) {
-    throw std::runtime_error(std::string(kOp) + "needs a compute capability 12.x GPU stream");
+  if (s.device.type != Device::gpu ||
+      !cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGroupedMoe, cu::device(s.device))) {
+    throw std::runtime_error(
+        std::string(kOp) + "no compatible compiled kernel for GPU stream");
   }
   auto v1 = [&](const array& a) { return reshape(a, {1}, s); };
   auto vE = [&](const array& a) { return reshape(a, {static_cast<int>(E)}, s); };

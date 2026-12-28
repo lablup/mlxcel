@@ -1303,7 +1303,10 @@ impl SwitchMLP {
         // contiguous and the backends take their sorted gather kernels (on
         // ROCm the expert-batched ones, issue #2665). Decode keeps the
         // unsorted layout.
-        if indices_shape[0] * indices_shape[1] >= 64 {
+        if indices_shape[0] * indices_shape[1] >= 64
+            || self.fc1.uses_grouped_mxfp4_w4a4()
+            || self.fc2.uses_grouped_mxfp4_w4a4()
+        {
             let (sorted_x, sorted_idx, inv_order) = gather_sort(&x_exp, indices);
             let rhs = mlxcel_core::astype(&sorted_idx, mlxcel_core::dtype::UINT32);
             let h = self.fc1.forward(&sorted_x, &rhs, true);

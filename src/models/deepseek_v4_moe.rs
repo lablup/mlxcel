@@ -54,8 +54,8 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::switch_layers::{
-    SwitchLinear, moe_weighted_sum, prepare_gather_indices, validate_expert_quantization_params,
-    validate_expert_quantization_shapes,
+    SwitchLinear, gather_sort, moe_weighted_sum, prepare_gather_indices, scatter_unsort,
+    validate_expert_quantization_params, validate_expert_quantization_shapes,
 };
 
 use super::{ModelArgs, ScoringFunc, get_weight_copy};
@@ -287,6 +287,19 @@ impl LimitedSwitchGlu {
         // Share the `uint32` expert ids across all three projections and the
         // broadcast `lhs_indices` across gate/up (issues #1713, #1859).
         let x_exp = mlxcel_core::expand_dims_multi(x, &[-3, -2]);
+        if self.gate_proj.uses_grouped_mxfp4_w4a4()
+            || self.up_proj.uses_grouped_mxfp4_w4a4()
+            || self.down_proj.uses_grouped_mxfp4_w4a4()
+        {
+            let indices_shape = mlxcel_core::array_shape(indices);
+            let (sorted_x, sorted_idx, inv_order) = gather_sort(&x_exp, indices);
+            let rhs = mlxcel_core::astype(&sorted_idx, mlxcel_core::dtype::UINT32);
+            let gate = self.gate_proj.forward(&sorted_x, &rhs, true);
+            let up = self.up_proj.forward(&sorted_x, &rhs, true);
+            let h = limited_swiglu(&gate, &up, self.limit);
+            let out = self.down_proj.forward(&h, &rhs, true);
+            return scatter_unsort(&out, &inv_order, &indices_shape);
+        }
         let gi = prepare_gather_indices(&x_exp, indices);
         let lhs = gi.lhs.as_deref();
         let gate = self.gate_proj.forward_indexed(&x_exp, lhs, &gi.rhs, false);

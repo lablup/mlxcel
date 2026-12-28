@@ -1084,22 +1084,48 @@ fn prepare_checkpoint(
                 // sidecar, which lands as `inv_global_scale` (issue #2351).
                 for k in crate::models::switch_layers::EXPERT_PLANE_LEAVES {
                     let check_key = format!("{layer_prefix}.experts.0.{m}.{k}");
-                    if weights.contains_key(&check_key) {
+                    let has_leaf = weights.contains_key(&check_key)
+                        || (k == "input_scale"
+                            && (0..n_routed).any(|e| {
+                                weights.contains_key(&format!("{layer_prefix}.experts.{e}.{m}.{k}"))
+                            }));
+                    if has_leaf {
                         let expert_key = |e: usize| format!("{layer_prefix}.experts.{e}.{m}.{k}");
-                        let parts: Vec<(usize, &MlxArray)> = (0..n_routed)
-                            .map(|e| {
-                                let key = expert_key(e);
-                                let w = weights
-                                    .get(&key)
-                                    .ok_or_else(|| format!("Missing weight: {key}"))?;
-                                Ok((e, w.as_ref().expect("weight map holds no null handles")))
-                            })
-                            .collect::<Result<_, String>>()?;
+                        let parts: Vec<(usize, &MlxArray)> = if k == "input_scale" {
+                            (0..n_routed)
+                                .filter_map(|e| {
+                                    weights.get(&expert_key(e)).map(|w| {
+                                        (e, w.as_ref().expect("weight map holds no null handles"))
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            (0..n_routed)
+                                .map(|e| {
+                                    let key = expert_key(e);
+                                    let w = weights
+                                        .get(&key)
+                                        .ok_or_else(|| format!("Missing weight: {key}"))?;
+                                    Ok((e, w.as_ref().expect("weight map holds no null handles")))
+                                })
+                                .collect::<Result<_, String>>()?
+                        };
                         if !parts.is_empty() {
+                            if k == "input_scale"
+                                && !crate::models::switch_layers::expert_input_scale_bank_usable(
+                                    &parts, n_routed,
+                                )
+                            {
+                                drop(parts);
+                                for e in 0..n_routed {
+                                    weights.remove(&expert_key(e));
+                                }
+                                continue;
+                            }
                             // `stack` aborts on a shape mismatch, so refuse
                             // one before it runs (issue #3320). The sidecar
                             // is concatenated, not stacked.
-                            if k != "global_scale" {
+                            if !matches!(k, "global_scale" | "input_scale") {
                                 crate::models::switch_layers::refuse_mismatched_expert_parts(
                                     &parts, expert_key,
                                 )?;

@@ -35,7 +35,13 @@
 // that silently reverts an upstream change is how #830 / #831 happened.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
+#include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_scale_cache.h"
 #include "mlx/backend/cuda/quantized/fp4_policy.h"
+#include "mlx/backend/cuda/quantized/fused_moe_sm120.h"
+#include "mlx/backend/cuda/quantized/fp4_trace.h"
+#include "mlx/backend/cuda/quantized/mxfp4_dense.h"
+#include "mlx/backend/cuda/quantized/nvfp4_dense.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
 #include "mlx/backend/cuda/quantized/qqmm_impl.h"
@@ -57,10 +63,35 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
-#include <unordered_map>
 
 namespace mlx::core {
+
+// Build-time FP4 facts exposed through the mlxcel-core bridge. Target images
+// and linked entry points are separate so a reduced build and a missing
+// optional symbol have distinct fallback reasons.
+MLX_API uint64_t mlxcel_fp4_compiled_target_mask() {
+  uint64_t mask = mlxcel_nvfp4_dense_compiled_target_mask() |
+      mlxcel_mxfp4_dense_compiled_target_mask();
+  if (mlxcel_moe_sm1xx_compiled()) {
+    mask |= cu::fp4_compiled_target_mask() &
+        (cu::kFp4NvGroupedSm100a | cu::kFp4NvGroupedSm103a |
+         cu::kFp4NvGroupedSm110a |
+         cu::kFp4NvGroupedSm120 | cu::kFp4NvGroupedSm121);
+  }
+  return mask;
+}
+
+MLX_API uint64_t mlxcel_fp4_kernel_symbol_mask() {
+  return cu::fp4_kernel_symbol_mask();
+}
+
+MLX_API uint64_t mlxcel_fp4_trace_execution_mask() {
+  return fp4_trace::execution_mask();
+}
+
+MLX_API void mlxcel_fp4_trace_reset_execution_mask() {
+  fp4_trace::reset_execution_mask();
+}
 
 // Defined in the mlxcel overlay of qmm/qmv.cu.
 bool affine_qmv_tc(
@@ -73,49 +104,6 @@ bool affine_qmv_tc(
     int group_size,
     cu::CommandEncoder& encoder);
 
-// Defined in the mlxcel overlay of qmm/fp_qmv.cu.
-void mlxcel_nvfp4_tensor_amax(
-    const array& x,
-    array& amax,
-    array& unit,
-    cu::CommandEncoder& encoder);
-void mlxcel_nvfp4_act_prep(
-    const array& x,
-    array& xq,
-    array& scales_tiled,
-    array& alpha,
-    array& beta,
-    int group_size,
-    cu::CommandEncoder& encoder);
-bool mlxcel_nvfp4_w4a4_gemm(
-    const array& xq,
-    const array& scales_x_tiled,
-    const array& w,
-    const array& scales_w_tiled,
-    const array& alpha,
-    array& out,
-    int rows,
-    int M,
-    int K,
-    cu::CommandEncoder& encoder,
-    bool scales_x_pad32 = false);
-bool mlxcel_nvfp4_w4a4_wants_pad32(
-    int rows,
-    int M,
-    int K,
-    Dtype out_dtype,
-    const array& w,
-    const array& scales_w_tiled,
-    const array& alpha,
-    cu::CommandEncoder& encoder);
-void mlxcel_nvfp4_quant_static(
-    const array& a,
-    bool gelu_mul,
-    const array& input_scale,
-    array& xq,
-    array& scales_tiled,
-    cu::CommandEncoder& encoder,
-    bool pad32 = false);
 bool fp_qmv_tc_rows(
     const array& x,
     const array& w,
@@ -127,30 +115,15 @@ bool fp_qmv_tc_rows(
 
 namespace {
 
-// [mlxcel] A weight's NVFP4 block scales in cuBLASLt's tiled layout, swizzled
-// on first use and kept for the life of the process. The W4A4 paths below
-// otherwise re-swizzle every weight's scales on every call (5 us per Gemma 4
-// 31B MLP projection, about as long as an activation quantization). The
-// entry also holds the source scales array, so its buffer, the key, cannot be
-// freed and reused while the entry exists.
 array cached_tiled_weight_scales(
     const array& scales,
     cu::CommandEncoder& encoder,
-    const Stream& s) {
-  static std::mutex mu;
-  static std::unordered_map<const void*, std::pair<array, array>> cache;
-  const void* key = scales.buffer().ptr();
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
-      return it->second.second;
-    }
-  }
-  array tiled = pad_and_swizzle_scales(scales, encoder, s);
-  std::lock_guard<std::mutex> lock(mu);
-  cache.insert_or_assign(key, std::make_pair(scales, tiled));
-  return tiled;
+    const Stream& s,
+    cu::Fp4KernelVariant variant) {
+  return cu::cached_fp4_scales(
+      scales, encoder, s, variant, [&] {
+        return pad_and_swizzle_scales(scales, encoder, s);
+      });
 }
 
 // One-shot report of the quantized-matmul path this build actually takes,
@@ -353,37 +326,93 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }
 
-  auto supports = [&](auto&& f) {
-    return f(
-        x,
-        w,
-        scales,
-        biases,
-        out,
-        transpose_,
-        bits_,
-        group_size_,
-        mode_,
-        encoder.device());
-  };
-  bool can_use_qmm_sm90 =
-      !global_scale.has_value() && supports(supports_qmm_sm90);
-  bool can_use_qmm_sm80 =
-      !global_scale.has_value() && supports(supports_qmm_sm80);
-  bool can_use_qmm_naive = supports(supports_qmm_naive);
-  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
-  bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
-
   int M = out.ndim() > 1 ? out.shape(-2) : 1;
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+  const int trace_M = M;
+  const int trace_B = B;
+  const char* fp4_format = mode_ == QuantizationMode::Nvfp4
+      ? "nvfp4"
+      : mode_ == QuantizationMode::Mxfp4 ? "mxfp4" : nullptr;
+  auto trace_fp4 = [&](uint64_t site,
+                       const char* kernel,
+                       const char* effective,
+                       bool fallback) {
+    if (!fp4_format || !fp4_trace::enabled()) {
+      return;
+    }
+    fp4_trace::execution_once(
+        site,
+        fp4_format,
+        "dense",
+        trace_B,
+        trace_M,
+        N,
+        K,
+        encoder.device().compute_capability_major(),
+        encoder.device().compute_capability_minor(),
+        kernel,
+        effective,
+        fallback ? fp4_trace::w4a16_reason() : nullptr);
+  };
 
-  // [mlxcel] 2 to 32 NVFP4 rows on compute capability 10.x (speculative
+  // MXFP4 owns group-32 UE8M0 scales on both operands. Unlike NVFP4 there is
+  // no global multiplier and no ModelOpt input_scale: the MX-specific rowwise
+  // packer computes one power-of-two scale per 32 activation values, then
+  // this path feeds both untouched checkpoint bytes and dynamic
+  // activations to CUTLASS's native MX block-scaled MMA. `auto` deliberately
+  // declines this path until the epic's final policy issue changes defaults.
+  {
+    static const bool w4a4 = fp4_policy::dense_w4a4_forced();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4 && mode_ == QuantizationMode::Mxfp4 && inputs.size() == 3 &&
+        transpose_ && w.ndim() == 2 && group_size_ == 32 && bits_ == 4 &&
+        rows >= 1 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && x.flags().row_contiguous &&
+        K % 128 == 0 && N % 128 == 0 &&
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::MxDense, encoder.device())) {
+      array x_q(
+          cu::malloc_async(x.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(rows * (K / group_size_), encoder),
+          {static_cast<int>(rows), K / group_size_},
+          uint8);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      mlxcel_mxfp4_quantize(x, x_q, scales_x, encoder);
+      array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::MxDense);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      if (mlxcel_mxfp4_dense_gemm(
+              x_q,
+              scales_x_tiled,
+              w,
+              scales_w_tiled,
+              out,
+              static_cast<int>(rows),
+              N,
+              K,
+              encoder)) {
+        trace_fp4(
+            fp4_trace::kDenseMxW4a4Cutlass,
+            "mxfp4_cutlass_block_scaled_gemm",
+            "w4a4",
+            false);
+        return;
+      }
+    }
+  }
+
+  // [mlxcel] 2 to 32 NVFP4 rows on a compatible exact Blackwell image (speculative
   // verify blocks, batched decode): the multi-row tensor-core kernel reads the
   // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
   // Gemma 4 31B MLP projection in the server's batched decode.
-  // [mlxcel] Opt-in W4A4 NVFP4 decode on compute capability 10.x
+  // [mlxcel] Opt-in W4A4 NVFP4 decode on a compatible exact Blackwell image
   // (MLXCEL_NVFP4_W4A4_DECODE=1), up to 32 rows: one kernel prepares the
   // activation side (mlxcel_nvfp4_act_prep) and CUTLASS's block-scaled FP4
   // GEMM (mlxcel_nvfp4_w4a4_gemm, cuBLASLt for shapes it does not take) runs
@@ -399,7 +428,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w.ndim() == 2 && group_size_ == 16 &&
         (x.dtype() == bfloat16 || x.dtype() == float16) &&
         out.dtype() == x.dtype() && K % 64 == 0 && x.flags().row_contiguous &&
-        encoder.device().compute_capability_major() == 10) {
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvDense, encoder.device())) {
       auto [pad_outer, pad_inner] =
           get_padded_scale_dims(static_cast<int>(rows), K / group_size_);
       array x_q(
@@ -418,48 +448,46 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(beta);
       mlxcel_nvfp4_act_prep(
           x, x_q, scales_x, alpha, beta, group_size_, encoder);
-      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::NvDense);
       out.set_data(cu::malloc_async(out.nbytes(), encoder));
-      if (mlxcel_nvfp4_w4a4_gemm(
+      const auto backend = mlxcel_nvfp4_w4a4_gemm(
               x_q,
               scales_x,
               w,
               scales_w_tiled,
               alpha,
+              beta,
               out,
               static_cast<int>(rows),
               N,
               K,
-              encoder)) {
+              encoder);
+      if (backend != Nvfp4W4a4Backend::Unavailable) {
+        const bool cutlass = backend == Nvfp4W4a4Backend::Cutlass;
+        trace_fp4(
+            cutlass ? fp4_trace::kDenseW4a4Cutlass
+                    : fp4_trace::kDenseW4a4Qqmm,
+            cutlass ? "nvfp4_cutlass_block_scaled_gemm"
+                    : "nvfp4_cublaslt_block_scaled_gemm",
+            "w4a4",
+            false);
         return;
       }
-      GemmScalars scalars{alpha, beta};
-      qqmm_impl(
-          encoder,
-          static_cast<int>(rows),
-          N,
-          K,
-          /* a_transposed = */ false,
-          /* lda = */ K,
-          /* b_transposed = */ true,
-          /* ldb = */ K,
-          out,
-          x_q,
-          w,
-          scales_x,
-          scales_w_tiled,
-          mode_,
-          scalars);
-      return;
     }
   }
 
   if (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
       fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    trace_fp4(
+        fp4_trace::kDenseFpQmv,
+        "nvfp4_fp_qmv_tc",
+        "w4a16",
+        true);
     return;
   }
 
-  // [mlxcel] Opt-in W4A4 NVFP4 prefill on compute capability 10.x
+  // [mlxcel] Opt-in W4A4 NVFP4 prefill on a compatible exact Blackwell image
   // (MLXCEL_NVFP4_W4A4_PREFILL=1): quantize the activations to NVFP4 with a
   // per-call tensor amax, swizzle both scale planes into cuBLASLt's tiled
   // layout and run the block-scaled FP4 GEMM, as upstream QQMatmul does. The
@@ -481,9 +509,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int64_t rows = static_cast<int64_t>(x.size()) / K;
     if (w4a4 && w4a4_min_rows > 0 && rows >= w4a4_min_rows &&
         mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
-        w.ndim() == 2 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        rows <= 65535 && w.ndim() == 2 &&
+        (x.dtype() == bfloat16 || x.dtype() == float16) &&
         out.dtype() == x.dtype() && K % 64 == 0 &&
-        encoder.device().compute_capability_major() == 10) {
+        cu::fp4_kernel_available(
+            cu::Fp4KernelVariant::NvDense, encoder.device())) {
       // x is row-contiguous, so the rowwise quantizer and the amax kernel take
       // it as is.
       const array& x2 = x;
@@ -503,42 +533,78 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           cu::malloc_async(x2.size() * bits_ / 8, encoder),
           {static_cast<int>(rows), K * bits_ / 32},
           uint32);
-      array scales_x(
+      array scales_x_tiled(
           cu::malloc_async(int64_t(pad_outer) * pad_inner, encoder),
-          {pad_outer, scales_inner},
+          {pad_outer, pad_inner},
           uint8);
       encoder.add_temporary(x_q);
-      encoder.add_temporary(scales_x);
-      fp_quantize(x2, x_q, scales_x, group_size_, bits_, amax, encoder, s);
-      array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
-      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      encoder.add_temporary(scales_x_tiled);
+      mlxcel_nvfp4_quant_dynamic(
+          x2, amax, x_q, scales_x_tiled, encoder);
+      array scales_w_tiled = cached_tiled_weight_scales(
+          scales, encoder, s, cu::Fp4KernelVariant::NvDense);
 
       array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
       array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
       compute_qqmm_pointers(alpha, beta, amax, unit, encoder);
       encoder.add_temporary(alpha);
       encoder.add_temporary(beta);
-      GemmScalars scalars{alpha, beta};
-
       out.set_data(cu::malloc_async(out.nbytes(), encoder));
-      qqmm_impl(
-          encoder,
+      const auto backend = mlxcel_nvfp4_w4a4_gemm(
+          x_q,
+          scales_x_tiled,
+          w,
+          scales_w_tiled,
+          alpha,
+          beta,
+          out,
           static_cast<int>(rows),
           N,
           K,
-          /* a_transposed = */ false,
-          /* lda = */ K,
-          /* b_transposed = */ true,
-          /* ldb = */ K,
-          out,
-          x_q,
-          w,
-          scales_x_tiled,
-          scales_w_tiled,
-          mode_,
-          scalars);
-      return;
+          encoder);
+      if (backend != Nvfp4W4a4Backend::Unavailable) {
+        trace_fp4(
+            fp4_trace::kDenseW4a4Prefill,
+            backend == Nvfp4W4a4Backend::Cutlass
+                ? "nvfp4_cutlass_block_scaled_prefill"
+                : "nvfp4_cublaslt_block_scaled_prefill",
+            "w4a4",
+            false);
+        return;
+      }
     }
+  }
+
+  // A dense FP4 projection whose activation policy forbids dynamic W4A4 is
+  // presented by mlxcel as a singleton-batched weight. Every W4A4 admission
+  // above therefore sees ndim == 3 and declines before packing activations.
+  // For an unbatched matrix input the singleton carries no mathematical batch
+  // semantics, so recover zero-copy 2-D views here, after all dynamic
+  // admission, and let the ordinary W4A16 selectors retain qmv, qmm and
+  // dequant-GEMM performance. A genuinely batched input remains on the
+  // supported batched composition. This is CUDA-only and performs no host
+  // copy or synchronization.
+  const bool guarded_singleton_fp4 =
+      (mode_ == QuantizationMode::Nvfp4 ||
+       mode_ == QuantizationMode::Mxfp4) &&
+      inputs.size() == 3 && transpose_ && x.ndim() == 2 && w.ndim() == 3 &&
+      w.shape(0) == 1 && scales.ndim() == 3 && scales.shape(0) == 1;
+  if (guarded_singleton_fp4) {
+    w = row_view(w, 0, w.shape(1), w.shape(2));
+    scales = row_view(scales, 0, scales.shape(1), scales.shape(2));
+  }
+
+  // The normal NVFP4 path already tried this before prefill W4A4 admission.
+  // Try it once more only for the sentinel that was deliberately kept 3-D at
+  // that earlier point and has now been restored to its ordinary 2-D layout.
+  if (guarded_singleton_fp4 && mode_ == QuantizationMode::Nvfp4 &&
+      fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    trace_fp4(
+        fp4_trace::kDenseFpQmv,
+        "nvfp4_fp_qmv_tc",
+        "w4a16",
+        true);
+    return;
   }
 
   // [mlxcel] NVFP4 and MXFP8 prefill on compute capability 10.x: dequantize the weight
@@ -586,9 +652,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           /* a_batch_stride = */ 0,
           /* b_batch_stride = */ 0);
       gemm.run(encoder, out, x, w_deq, {1}, {0}, {0});
+      trace_fp4(
+          fp4_trace::kDenseDequantGemm,
+          "nvfp4_dequant_cublas_gemm",
+          "w4a16",
+          true);
       return;
     }
   }
+
+  auto supports = [&](auto&& f) {
+    return f(
+        x,
+        w,
+        scales,
+        biases,
+        out,
+        transpose_,
+        bits_,
+        group_size_,
+        mode_,
+        encoder.device());
+  };
+  bool can_use_qmm_sm90 =
+      !global_scale.has_value() && supports(supports_qmm_sm90);
+  bool can_use_qmm_sm80 =
+      !global_scale.has_value() && supports(supports_qmm_sm80);
+  bool can_use_qmm_naive = supports(supports_qmm_naive);
+  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
+  bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
 
   // [mlxcel #2690] Fold a batch that shares one 2D weight into rows.
   // Batched decode hands every projection x = [B, 1, K]; taken as B
@@ -734,8 +826,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const int cc_major = encoder.device().compute_capability_major();
   const int cc_minor = encoder.device().compute_capability_minor();
-  auto trace = [&](const char* path) {
+  auto trace = [&](const char* path, uint64_t site) {
     trace_quantized_matmul_path(path, cc_major, cc_minor);
+    trace_fp4(site, path, "w4a16", true);
   };
 
   // [mlxcel] 1 to 64 rows of a 4-bit affine product on compute capability
@@ -743,46 +836,54 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // weight once for every row, in place of qmv, multirow qmv and qmm_sm80.
   if (mode_ == QuantizationMode::Affine && biases && transpose_ &&
       affine_qmv_tc(x, w, scales, *biases, out, bits_, group_size_, encoder)) {
-    trace("affine_qmv_tc");
+    trace("affine_qmv_tc", fp4_trace::kDenseQmv);
     return;
   }
 
   if (can_use_qmm_sm90) {
     if (can_use_qmv && (M == 1 && B == 1 && N <= 16384 && K <= 16384)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_sm90");
       call_qmm_sm90();
+      trace("qmm_sm90", fp4_trace::kDenseQmmSm90);
     }
     return;
   }
 
   if (can_use_qmm_sm80) {
     if (can_use_qmv && (M * B < qmv_below)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_sm80");
       call_qmm_sm80();
+      trace("qmm_sm80", fp4_trace::kDenseQmmSm80);
     }
     return;
   }
 
   if (can_use_qmm_naive) {
     if (can_use_qmv && (M * B < qmv_below)) {
-      trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
       call_qmv();
+      trace(
+          can_use_fp_qmv ? "fp_qmv" : "qmv",
+          can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     } else {
-      trace("qmm_naive");
       call_qmm_naive();
+      trace("qmm_naive", fp4_trace::kDenseQmmNaive);
     }
     return;
   }
 
   if (can_use_qmv) {
-    trace(can_use_fp_qmv ? "fp_qmv" : "qmv");
     call_qmv();
+    trace(
+        can_use_fp_qmv ? "fp_qmv" : "qmv",
+        can_use_fp_qmv ? fp4_trace::kDenseFpQmvGeneric : fp4_trace::kDenseQmv);
     return;
   }
 
@@ -844,6 +945,27 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+  const char* fp4_format = mode_ == QuantizationMode::Nvfp4
+      ? "nvfp4"
+      : mode_ == QuantizationMode::Mxfp4 ? "mxfp4" : nullptr;
+  auto trace_fp4 = [&](uint64_t site, const char* kernel) {
+    if (!fp4_format || !fp4_trace::enabled()) {
+      return;
+    }
+    fp4_trace::execution_once(
+        site,
+        fp4_format,
+        "routed_moe",
+        B,
+        M,
+        N,
+        K,
+        encoder.device().compute_capability_major(),
+        encoder.device().compute_capability_minor(),
+        kernel,
+        "w4a16",
+        fp4_trace::w4a16_reason());
+  };
 
   auto supports = [&](auto&& f) {
     return f(
@@ -977,6 +1099,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         rhs_indices,
         out,
         encoder);
+    trace_fp4(fp4_trace::kGatherGroupedGemm, "dequant_grouped_gemm");
     return;
   }
 
@@ -1068,14 +1191,19 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         group_size_,
         mode_,
         encoder);
+    trace_fp4(fp4_trace::kGatherQmmRhsSm80, "gather_qmm_rhs_sm80");
     return;
   }
 
   if (can_use_qmm_sm80) {
     if (prefer_qmv) {
       call_qmv();
+      trace_fp4(
+          can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+          can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     } else {
       call_qmm_sm80();
+      trace_fp4(fp4_trace::kGatherQmmSm80, "gather_qmm_sm80");
     }
     return;
   }
@@ -1097,14 +1225,21 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (can_use_qmm_naive) {
     if (prefer_qmv || one_row_qmv) {
       call_qmv();
+      trace_fp4(
+          can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+          can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     } else {
       call_qmm_naive();
+      trace_fp4(fp4_trace::kGatherQmmNaive, "gather_qmm_naive");
     }
     return;
   }
 
   if (can_use_qmv) {
     call_qmv();
+    trace_fp4(
+        can_use_fp_gather_qmv ? fp4_trace::kGatherFpQmv : fp4_trace::kGatherQmv,
+        can_use_fp_gather_qmv ? "fp_gather_qmv" : "gather_qmv");
     return;
   }
 
@@ -1232,19 +1367,45 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
     auto [xq, sx] = quantized(K, false);
     mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
     array gu = alloc({rows, N2}, x.dtype());
-    array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
-    array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
+    array sgu = cached_tiled_weight_scales(
+        inputs[2], encoder, s, cu::Fp4KernelVariant::NvGatedMlp);
+    array sd = cached_tiled_weight_scales(
+        inputs[4], encoder, s, cu::Fp4KernelVariant::NvGatedMlp);
     const bool pad_down = mlxcel_nvfp4_w4a4_wants_pad32(
         rows, M, N, out.dtype(), wd, sd, inputs[8], encoder);
     auto [hq, sh] = quantized(N, pad_down);
+    array beta = alloc({4}, float32);
+    array zero(0.0f);
+    fill_gpu(zero, beta, s);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
-    if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wgu, sgu, inputs[7], gu, rows, N2, K, encoder)) {
+    const auto gate_backend = mlxcel_nvfp4_w4a4_gemm(
+        xq, sx, wgu, sgu, inputs[7], beta, gu, rows, N2, K, encoder);
+    if (gate_backend == Nvfp4W4a4Backend::Unavailable) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] gate/up GEMM rejected the shape");
     }
     mlxcel_nvfp4_quant_static(gu, true, inputs[6], hq, sh, encoder, pad_down);
-    if (!mlxcel_nvfp4_w4a4_gemm(
-            hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder, pad_down)) {
+    const auto down_backend = mlxcel_nvfp4_w4a4_gemm(
+        hq, sh, wd, sd, inputs[8], beta, out, rows, M, N, encoder, pad_down);
+    if (down_backend == Nvfp4W4a4Backend::Unavailable) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] down GEMM rejected the shape");
+    }
+    if (fp4_trace::enabled()) {
+      fp4_trace::execution_once(
+          fp4_trace::kStaticGatedMlp,
+          "nvfp4",
+          "gated_mlp",
+          1,
+          rows,
+          M,
+          K,
+          encoder.device().compute_capability_major(),
+          encoder.device().compute_capability_minor(),
+          gate_backend == Nvfp4W4a4Backend::Cutlass &&
+                  down_backend == Nvfp4W4a4Backend::Cutlass
+              ? "nvfp4_static_cutlass_gelu_mlp"
+              : "nvfp4_static_cublaslt_gelu_mlp",
+          "w4a4",
+          nullptr);
     }
   }
 
@@ -1266,8 +1427,8 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
 // Inputs: x [..., K] (bf16 or f16); gate and up stacked [2N, K/8] (gate rows
 // first) and down [M, N/8] NVFP4 weights (uint32) with their e4m3 block scales; the static input scales of
 // gate/up and of down; alpha (input_scale * weight_scale_2) for gate/up and
-// for down, all f32 scalars. Requires compute capability 10.x, N and M
-// multiples of 128 and K and N multiples of 256.
+// for down, all f32 scalars. Requires a compatible exact Blackwell image, N
+// and M multiples of 128 and K and N multiples of 256.
 MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
     const array& gate_up_w,
@@ -1280,6 +1441,12 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& alpha_down,
     StreamOrDevice s_) {
   auto s = to_stream(s_);
+  if (s.device.type != Device::gpu ||
+      !cu::fp4_kernel_available(
+          cu::Fp4KernelVariant::NvGatedMlp, cu::device(s.device))) {
+    throw std::runtime_error(
+        "[mlxcel_nvfp4_w4a4_gelu_mlp] no compatible compiled kernel for device");
+  }
   const int K = x.shape(-1);
   const int N = gate_up_w.shape(0) / 2;
   const int M = down_w.shape(0);

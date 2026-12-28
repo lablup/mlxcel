@@ -538,6 +538,8 @@ impl TensorParallelQwen35Model {
         args.validate_supported()?;
         let mut weights = load_qwen35_tp_text_weights(model_dir, &config_json, &args)?;
         ensure_qwen35_lm_head_weights(&mut weights);
+        models::annotate_dense_fp4_execution(&mut weights, Some(&config_json), Some(model_dir))
+            .map_err(anyhow::Error::msg)?;
         let mrope = qwen35_mrope_params(&args);
         Self::from_full_weights(&args, &weights, &support.summary.plan, mrope)
     }
@@ -1255,6 +1257,8 @@ impl TensorParallelGemma4Model {
         // paths before sharding the weight map.
         crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
         models::sanitize_tied_embeddings(&mut weights, &config_value);
+        models::annotate_dense_fp4_execution(&mut weights, Some(&config_value), Some(model_dir))
+            .map_err(anyhow::Error::msg)?;
         Self::from_full_weights(&args, &weights, &support.summary.plan)
     }
 

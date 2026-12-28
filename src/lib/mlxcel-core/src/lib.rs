@@ -1203,6 +1203,14 @@ mod raw_ffi {
             mode: &str,
         ) -> UniquePtr<MlxArray>;
 
+        /// Exact architecture-specific FP4 target images carried by this
+        /// binary. Kept separate from linked kernel-family symbols so reduced
+        /// builds and missing optional entry points have different reasons.
+        fn fp4_compiled_target_mask() -> u64;
+        fn fp4_kernel_symbol_mask() -> u64;
+        fn fp4_trace_execution_mask() -> u64;
+        fn fp4_trace_reset_execution_mask();
+
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
         /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate
         /// and up stacked into one plane (gate rows first) as one block-scaled
@@ -1253,6 +1261,25 @@ mod raw_ffi {
         /// True when this build carries the fused MoE kernels and the
         /// default GPU is compute capability 12.x. Always false off CUDA.
         fn fused_moe_nvfp4_available() -> bool;
+
+        /// Sorted MXFP4 expert projection with group-32 dynamic activation
+        /// quantization and native block-scaled grouped GEMM. `x` is `[P, K]`,
+        /// `sorted_ids` is `[P]`, and weight/scales are `[E, N, K/8]` /
+        /// `[E, N, K/32]`. Returns `[P, N]` in the same sorted order. The op
+        /// does not read routing metadata on the host and does not apply the
+        /// model's per-expert linear bias.
+        /// Used by: the shared SwitchLinear routed adapter and GPT-OSS's
+        /// custom bias-carrying expert adapter.
+        fn grouped_mxfp4_qmm(
+            x: &MlxArray,
+            sorted_ids: &MlxArray,
+            weight: &MlxArray,
+            scales: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// True when the build and default GPU carry an exact grouped MXFP4
+        /// kernel image.
+        fn grouped_mxfp4_qmm_available() -> bool;
 
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
@@ -3477,6 +3504,10 @@ mod raw_ffi {
         /// Check whether the current default device is GPU
         fn default_device_is_gpu() -> bool;
 
+        /// Index of the current thread's default GPU, or -1 on CPU. This reads
+        /// MLX device state only and performs no CUDA attribute query.
+        fn default_gpu_device_index() -> i32;
+
         /// True when the active MLX backend exposes at least one usable GPU
         /// (issue #1421): the unclamped `device_count(Device::gpu) > 0`, so
         /// a CPU-only build and a CUDA build on a host without a driver both
@@ -4739,20 +4770,6 @@ mod ffi {
 // Re-export the FFI types and functions
 pub use ffi::*;
 
-/// Factor the callers of [`fused_moe_nvfp4`] multiply a layer's static
-/// down-projection activation scale (`in2`) by (lablup/mlxcel#4390).
-///
-/// ModelOpt calibrates `input_scale` as amax / (448 * 6) over its calibration
-/// set, and the op quantizes with that scale as given: a 16-value block whose
-/// amax is past 448 * 6 * `in2` gets its E4M3 block scale clamped to 448 and
-/// its FP4 values saturate. On Gemma-4-26B-A4B-NVFP4 the first rows of a
-/// prompt (the BOS side) push `gelu(gate) * up` up to about 10x past that
-/// range, and those rows carry much of a layer's output, so a prefill that
-/// holds them comes out wrong. With 32x the largest such row measured stays
-/// in range and the other rows' error is unchanged; the gate/up scale (`in13`)
-/// is left as calibrated.
-pub const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
-
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
 pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};
@@ -5678,6 +5695,15 @@ pub mod rocm_arch;
 // parser is process-wide; checkpoint, layer and backend facts stay per call.
 pub mod fp4_policy;
 
+// Per-device FP4 kernel capability registry and exact target dispatch (#4537).
+pub mod fp4_capability;
+#[cfg(test)]
+#[path = "fp4_capability_tests.rs"]
+mod fp4_capability_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "mxfp4_w4a4_tests.rs"]
+mod mxfp4_w4a4_tests;
+
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;
@@ -6216,8 +6242,8 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// Pin quantized-matmul activations to the full input dtype for this test
 /// process (#3877).
 ///
-/// With `MLX_ENABLE_INT8_QMM=1` (upstream ml-explore/mlx#4802; the default
-/// until ml-explore/mlx#5178 made it 0), on a NAX Apple GPU
+/// With `MLX_ENABLE_INT8_QMM=1`, or unset with 4-bit weights (upstream
+/// ml-explore/mlx#4802; the unset case is mlxcel's), on a NAX Apple GPU
 /// (`metal::is_nax_available()`, generation 17 and later on macOS 26.2+) an
 /// affine 4-, 6- or 8-bit `quantized_matmul` with at least 32 rows, group size
 /// 64 or more and a large enough output first quantizes each activation group
@@ -6228,7 +6254,7 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// on `lablup-macmini14`, a NAX host, in the 2026-12-21 nightly. Upstream's
 /// own pytest conftest pins the same variable to 0 for its test session.
 /// `int8_qmm_pin_tests` fails if this pin stops taking effect. Shipped
-/// numerics stay on MLX defaults and an explicit operator setting wins; this
+/// numerics are not pinned and an explicit operator setting wins; this
 /// runs before `main`, before MLX latches the value into its process-wide
 /// static.
 #[cfg(test)]

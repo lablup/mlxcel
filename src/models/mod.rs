@@ -128,6 +128,11 @@ pub mod fp8_checkpoint;
 // re-encoding a weight byte. Kept separate from `fp8_block` because that path
 // dequantizes a block-scaled tensor and this one must not.
 pub mod fp8_tensor;
+// `fp4_metadata` normalizes vendor config groups, mixed per-module entries,
+// MLX quantization maps and namespace aliases into the projection facts used
+// by the shared FP4 execution policy. It carries checkpoint facts only; kernel
+// and device selection stay in mlxcel-core and the CUDA dispatch layer.
+pub(crate) mod fp4_metadata;
 pub mod gated_delta;
 // `ssd_scan` is the float32-hardened chunked Mamba2 SSD scan shared by the
 // hybrid families, so its working set is bounded by a chunk, not the prefill
@@ -615,11 +620,11 @@ pub use recurrent_gemma::GriffinModel;
 pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
-    Gemma4WeightBacking, config_has_quantization_metadata, inherit_config_keys_if_missing,
-    is_modelopt_nvfp4_text_checkpoint, load_gemma4_text_weights_with_backing,
-    load_gemma4_unified_weights_with_backing, load_gemma4_vlm_weights_with_backing,
-    merge_modelopt_nvfp4_quantization, sanitize_gemma4_nvfp4_weights,
-    sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
+    Gemma4WeightBacking, annotate_dense_fp4_execution, config_has_quantization_metadata,
+    inherit_config_keys_if_missing, is_modelopt_nvfp4_text_checkpoint,
+    load_gemma4_text_weights_with_backing, load_gemma4_unified_weights_with_backing,
+    load_gemma4_vlm_weights_with_backing, merge_modelopt_nvfp4_quantization,
+    sanitize_gemma4_nvfp4_weights, sanitize_modelopt_nvfp4_weights, strip_gemma4_kv_shared_weights,
 };
 // The only consumer outside `sanitize` is the diagnostics-gated Molmo2 vision
 // reference loader, so an unconditional re-export is dead in a default build

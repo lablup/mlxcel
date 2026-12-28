@@ -252,7 +252,11 @@ pub(crate) enum FusedMoeNvfp4Mode {
 pub enum FusedMoeNvfp4Backend {
     /// The existing path (sorted `gather_qmm` and the single-token kernel).
     None,
-    /// `mlxcel_core::fused_moe_nvfp4` on a compute capability 12.x device.
+    /// `mlxcel_core::fused_moe_nvfp4` on an exact SM100a or SM103a target.
+    CudaSm100x,
+    /// `mlxcel_core::fused_moe_nvfp4` on an exact SM110a target.
+    CudaSm110,
+    /// `mlxcel_core::fused_moe_nvfp4` on an exact SM120a or SM121a target.
     CudaSm12x,
 }
 
@@ -311,34 +315,46 @@ pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
 
 /// Pure decision behind [`fused_moe_nvfp4_backend`], so the architecture rule
 /// is testable without a device: the primitive runs only when the flag asks
-/// for it, the live device is compute capability 12.x (GB10 is 12.1, RTX 50
-/// series 12.0), and the build carries the primitive. Compute capability 10.x
-/// (B200), 9.x, 8.x and a non-CUDA backend (`cc = None`: Metal, ROCm, CPU)
-/// keep the existing path whatever the flag says.
+/// for it, the live device is an explicitly registered compute capability
+/// 10.0, 10.3, 11.0, 12.0 or 12.1 target, and the build carries the primitive.
+/// Other 10.x/11.x/12.x minors, 9.x, 8.x and a non-CUDA backend
+/// (`cc = None`: Metal, ROCm, CPU) keep the existing path whatever the flag says.
 pub(crate) fn fused_moe_nvfp4_backend_from(
     mode: FusedMoeNvfp4Mode,
     cc: Option<(u32, u32)>,
     available: impl FnOnce() -> bool,
 ) -> FusedMoeNvfp4Backend {
-    if mode == FusedMoeNvfp4Mode::Off || !matches!(cc, Some((12, _))) || !available() {
+    if mode == FusedMoeNvfp4Mode::Off
+        || !matches!(cc, Some((10, 0 | 3) | (11, 0) | (12, 0 | 1)))
+        || !available()
+    {
         return FusedMoeNvfp4Backend::None;
     }
-    FusedMoeNvfp4Backend::CudaSm12x
+    match cc {
+        Some((10, _)) => FusedMoeNvfp4Backend::CudaSm100x,
+        Some((11, _)) => FusedMoeNvfp4Backend::CudaSm110,
+        _ => FusedMoeNvfp4Backend::CudaSm12x,
+    }
 }
 
 /// Whether Gemma 4's NVFP4 experts run through the fused primitive on the
 /// live device. Environment parsing is process-wide, while device capability
 /// is deliberately resolved on every call so a prior device or checkpoint
-/// cannot leak its selection. The current CUDA capability helper reports GPU
-/// 0; per-device dispatch belongs to #4537.
+/// cannot leak its selection. The capability registry caches attributes per
+/// physical device and reads only the current default device index per call.
 ///
 /// Used by: the ModelOpt NVFP4 repack and Gemma 4 expert stacking
 /// (`src/models/sanitize.rs`, to keep the experts' `input_scale`), and
 /// `gemma4::Experts` (`from_weights`)
 pub fn fused_moe_nvfp4_backend() -> FusedMoeNvfp4Backend {
     let mode = fused_moe_nvfp4_mode();
-    let cc = mlxcel_core::cuda_arch::cuda_compute_capability();
-    let backend = fused_moe_nvfp4_backend_from(mode, cc, mlxcel_core::fused_moe_nvfp4_available);
+    let device = mlxcel_core::fp4_capability::current_cuda_device();
+    let cc = device.map(|device| device.compute_capability);
+    let backend = fused_moe_nvfp4_backend_from(mode, cc, || {
+        mlxcel_core::fp4_capability::current_variant_available(
+            mlxcel_core::fp4_capability::Fp4KernelVariant::NvGroupedMoeBlackwell,
+        ) && mlxcel_core::fused_moe_nvfp4_available()
+    });
     if mode != FusedMoeNvfp4Mode::Off {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -365,6 +381,8 @@ pub(crate) fn fused_moe_nvfp4_log_line(
     };
     let backend = match backend {
         FusedMoeNvfp4Backend::None => "none (existing expert path)",
+        FusedMoeNvfp4Backend::CudaSm100x => "cuda-sm100x",
+        FusedMoeNvfp4Backend::CudaSm110 => "cuda-sm110",
         FusedMoeNvfp4Backend::CudaSm12x => "cuda-sm12x",
     };
     format!("fused NVFP4 MoE: backend={backend} mode={mode} compute_capability={cc}")
@@ -379,6 +397,282 @@ pub(crate) struct Nvfp4ExpertPlane<'a> {
     pub(crate) scales: &'a MlxArray,
     /// `[E]` f32 per-expert multiplier (ModelOpt `weight_scale_2`).
     pub(crate) global_scale: &'a MlxArray,
+}
+
+/// Activation implemented by the native routed NVFP4 primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutedNvfp4Activation {
+    GeGluTanh,
+    SwiGlu,
+}
+
+impl RoutedNvfp4Activation {
+    pub(crate) const fn kernel_value(self) -> i32 {
+        match self {
+            Self::GeGluTanh => 0,
+            Self::SwiGlu => 1,
+        }
+    }
+}
+
+/// Shared binding between a routed model layer and the native NVFP4 expert
+/// primitive. The packed planes remain owned by the model's `SwitchLinear`s;
+/// this adapter owns only the two layer activation scales and the semantic
+/// activation selector.
+pub(crate) struct RoutedNvfp4Adapter {
+    in13: UniquePtr<MlxArray>,
+    in2: UniquePtr<MlxArray>,
+    activation: RoutedNvfp4Activation,
+}
+
+impl RoutedNvfp4Adapter {
+    /// Bind one three-projection expert stack. A mixed plane, missing or bad
+    /// static calibration, unsupported build/device, or invalid model-local
+    /// scale multiplier leaves the existing expert path intact.
+    ///
+    /// `down_scale_multiplier` is one for shared SwiGLU families. Gemma 4
+    /// passes its measured model-local down-projection headroom.
+    pub(crate) fn from_weights(
+        weights: &WeightMap,
+        prefixes: [&str; 3],
+        projections: [&SwitchLinear; 3],
+        activation: RoutedNvfp4Activation,
+        down_scale_multiplier: f32,
+    ) -> Option<Self> {
+        if fused_moe_nvfp4_backend() == FusedMoeNvfp4Backend::None {
+            return None;
+        }
+        Self::from_weights_when_available(
+            weights,
+            prefixes,
+            projections,
+            activation,
+            down_scale_multiplier,
+        )
+    }
+
+    fn from_weights_when_available(
+        weights: &WeightMap,
+        prefixes: [&str; 3],
+        projections: [&SwitchLinear; 3],
+        activation: RoutedNvfp4Activation,
+        down_scale_multiplier: f32,
+    ) -> Option<Self> {
+        if !down_scale_multiplier.is_finite() || down_scale_multiplier <= 0.0 {
+            return None;
+        }
+        for projection in projections {
+            projection.nvfp4_expert_plane()?;
+        }
+        let [gate_prefix, up_prefix, down_prefix] = prefixes;
+        let (in13, in2) = routed_activation_scales(
+            routed_input_scale(weights, gate_prefix)?,
+            routed_input_scale(weights, up_prefix)?,
+            routed_input_scale(weights, down_prefix)?,
+            down_scale_multiplier,
+        )?;
+        Some(Self {
+            in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
+            in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
+            activation,
+        })
+    }
+
+    /// Execute and combine one routed expert block. A runtime refusal is
+    /// returned to the caller so it can run its unchanged fallback.
+    pub(crate) fn forward(
+        &self,
+        projections: [&SwitchLinear; 3],
+        x: &MlxArray,
+        indices: &MlxArray,
+        routing_weights: &MlxArray,
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        let [gate, up, down] = projections.map(SwitchLinear::nvfp4_expert_plane);
+        let (gate, up, down) = (gate?, up?, down?);
+        Some(
+            mlxcel_core::fused_moe_nvfp4(
+                x,
+                indices,
+                routing_weights,
+                gate.weight,
+                gate.scales,
+                up.weight,
+                up.scales,
+                down.weight,
+                down.scales,
+                gate.global_scale,
+                up.global_scale,
+                down.global_scale,
+                &self.in13,
+                &self.in2,
+                self.activation.kernel_value(),
+            )
+            .map_err(|err| err.to_string()),
+        )
+    }
+}
+
+pub(crate) fn routed_activation_scales(
+    gate: f32,
+    up: f32,
+    down: f32,
+    down_scale_multiplier: f32,
+) -> Option<(f32, f32)> {
+    let usable = |value: f32| value.is_finite() && value > 0.0;
+    let down = down * down_scale_multiplier;
+    if !usable(gate) || !usable(up) || !usable(down) {
+        return None;
+    }
+    Some((gate.max(up), down))
+}
+
+/// Read one scalar or expert-order vector of static activation calibration
+/// and reduce it to the positive layer maximum expected by the fused kernel.
+fn routed_input_scale(weights: &WeightMap, prefix: &str) -> Option<f32> {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+
+    let scale = weights.get(&format!("{prefix}.input_scale"))?;
+    if mlxcel_core::array_size(scale) == 0
+        || !matches!(
+            mlxcel_core::array_dtype(scale),
+            FLOAT16 | BFLOAT16 | FLOAT32
+        )
+    {
+        return None;
+    }
+    let scale = mlxcel_core::reshape(&mlxcel_core::astype(scale, FLOAT32), &[-1]);
+    mlxcel_core::eval(&scale);
+    let values = mlxcel_core::utils::array_to_vec_f32(&scale);
+    if values
+        .iter()
+        .any(|value| !value.is_finite() || *value < 0.0)
+    {
+        return None;
+    }
+    values
+        .into_iter()
+        .reduce(f32::max)
+        .filter(|value| *value > 0.0)
+}
+
+/// Borrowed group-32 MXFP4 expert projection shared by the generic
+/// `SwitchLinear` and GPT-OSS's bias-carrying custom `ExpertLinear`.
+pub(crate) struct Mxfp4ExpertPlane<'a> {
+    weight: &'a MlxArray,
+    scales: &'a MlxArray,
+}
+
+impl<'a> Mxfp4ExpertPlane<'a> {
+    pub(crate) fn from_parts(
+        weight: &'a MlxArray,
+        scales: &'a MlxArray,
+        quant_biases_present: bool,
+        group_size: i32,
+        bits: i32,
+        mode: &str,
+    ) -> Option<Self> {
+        if quant_biases_present || group_size != 32 || bits != 4 || mode != "mxfp4" {
+            return None;
+        }
+        let plane = Self { weight, scales };
+        plane.valid_shape().then_some(plane)
+    }
+
+    fn valid_shape(&self) -> bool {
+        let w_shape = mlxcel_core::array_shape(self.weight);
+        let s_shape = mlxcel_core::array_shape(self.scales);
+        let [experts, output, packed_reduction] = w_shape[..] else {
+            return false;
+        };
+        let [scale_experts, scale_output, scale_groups] = s_shape[..] else {
+            return false;
+        };
+        (1..=1024).contains(&experts)
+            && output >= 8
+            && output % 8 == 0
+            && packed_reduction >= 4
+            && packed_reduction % 4 == 0
+            && scale_experts == experts
+            && scale_output == output
+            && scale_groups * 32 == packed_reduction * 8
+    }
+
+    pub(crate) fn uses_grouped_w4a4_with(
+        &self,
+        setting: mlxcel_core::fp4_policy::Fp4ModeSetting,
+        kernel_available: bool,
+    ) -> bool {
+        use mlxcel_core::fp4_policy::{
+            Fp4ActivationKind, Fp4ActivationScheme, Fp4Exclusion, Fp4Format, Fp4KernelCapability,
+            Fp4Operation, Fp4Precision, Fp4Projection, resolve_fp4_plan,
+        };
+
+        if !kernel_available {
+            return false;
+        }
+        let capability = Fp4KernelCapability {
+            weight_format: Fp4Format::MxFp4,
+            activation_format: Fp4Format::MxFp4,
+            activation_kind: Fp4ActivationKind::Dynamic,
+            operation: Fp4Operation::RoutedMoe,
+        };
+        resolve_fp4_plan(
+            setting,
+            Fp4Projection {
+                compatible: true,
+                weight_format: Some(Fp4Format::MxFp4),
+                activation: Fp4ActivationScheme::WeightOnly,
+                operation: Fp4Operation::RoutedMoe,
+                exclusion: Fp4Exclusion::Included,
+            },
+            &[capability],
+        )
+        .precision
+            == Fp4Precision::W4a4
+    }
+
+    pub(crate) fn uses_grouped_w4a4(&self) -> bool {
+        self.uses_grouped_w4a4_with(
+            mlxcel_core::fp4_policy::fp4_mode(),
+            mlxcel_core::fp4_capability::current_variant_available(
+                mlxcel_core::fp4_capability::Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
+            ) && mlxcel_core::grouped_mxfp4_qmm_available(),
+        )
+    }
+
+    pub(crate) fn forward(
+        &self,
+        x: &MlxArray,
+        sorted_indices: &MlxArray,
+    ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        let mut out_shape = mlxcel_core::array_shape(x);
+        let output_axis = out_shape.len().checked_sub(1)?;
+        let input_width = out_shape[output_axis];
+        let rows: i32 = out_shape[..output_axis].iter().product();
+        let flat = mlxcel_core::reshape(x, &[rows, input_width]);
+        Some(
+            mlxcel_core::grouped_mxfp4_qmm(&flat, sorted_indices, self.weight, self.scales)
+                .map(|grouped| {
+                    out_shape[output_axis] = mlxcel_core::array_shape(self.weight)[1];
+                    mlxcel_core::reshape(&grouped, &out_shape)
+                })
+                .map_err(|err| err.to_string()),
+        )
+    }
+}
+
+pub(crate) fn warn_grouped_mxfp4_fallback(err: &dyn std::fmt::Display) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!("grouped MXFP4 expert projection declined ({err}); using gather_qmm");
+    });
+}
+
+fn warn_routed_nvfp4_fallback(err: &dyn std::fmt::Display) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!("routed NVFP4 expert adapter declined ({err}); using the existing expert path");
+    });
 }
 
 /// Refuse an f16/bf16 unquantized expert plane on a CPU process.
@@ -756,7 +1050,7 @@ impl SwitchLinear {
     /// `native_global_scale` means a different dequantization and is not
     /// taken.
     ///
-    /// Used by: `gemma4::Experts::from_weights` and `gemma4::Experts::forward`
+    /// Used by: [`RoutedNvfp4Adapter`] for Gemma 4 and shared SwitchGLU families.
     pub(crate) fn nvfp4_expert_plane(&self) -> Option<Nvfp4ExpertPlane<'_>> {
         match self {
             SwitchLinear::Quantized {
@@ -775,6 +1069,39 @@ impl SwitchLinear {
             }),
             _ => None,
         }
+    }
+
+    /// The shared grouped MXFP4 view, without changing ownership of the
+    /// packed expert stack. Per-expert affine zero points and either NVFP4
+    /// tensor-scale convention are incompatible with this kernel.
+    ///
+    /// Used by: [`Self::forward_indexed`] and [`SwitchGLU::uses_grouped_mxfp4_w4a4`].
+    pub(crate) fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+                inv_global_scale: None,
+                native_global_scale: None,
+            } => Mxfp4ExpertPlane::from_parts(
+                weight,
+                scales,
+                biases.is_some(),
+                *group_size,
+                *bits,
+                mode,
+            ),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn uses_grouped_mxfp4_w4a4(&self) -> bool {
+        self.mxfp4_expert_plane()
+            .is_some_and(|plane| plane.uses_grouped_w4a4())
     }
 
     /// Like [`Self::forward`], with the gather indices supplied by the caller.
@@ -830,6 +1157,16 @@ impl SwitchLinear {
                 inv_global_scale,
                 native_global_scale,
             } => {
+                if sorted
+                    && let Some(plane) = self.mxfp4_expert_plane()
+                    && plane.uses_grouped_w4a4()
+                    && let Some(grouped) = plane.forward(x, indices)
+                {
+                    match grouped {
+                        Ok(out) => return out,
+                        Err(err) => warn_grouped_mxfp4_fallback(&err),
+                    }
+                }
                 let biases_ptr: *const MlxArray = match biases {
                     Some(b) => b.as_ref().unwrap() as *const MlxArray,
                     None => std::ptr::null(),
@@ -1080,12 +1417,20 @@ impl SwitchLinear {
             let native_global_scale = weights
                 .get(&format!("{prefix}.{NATIVE_GLOBAL_SCALE_LEAF}"))
                 .map(|w| mlxcel_core::copy(w));
+            // Static routed-activation calibration is consumed by the
+            // enclosing SwitchGLU adapter, not by one projection. Keep it in
+            // the common parts bundle so the numbered-expert materializer can
+            // carry the same leaf without inventing a parallel return type.
+            let input_scale = weights
+                .get(&format!("{prefix}.input_scale"))
+                .map(|w| mlxcel_core::copy(w));
             let parts = StackedParts {
                 weight,
                 scales,
                 biases,
                 inv_global_scale,
                 native_global_scale,
+                input_scale,
             };
             refuse_unstacked_expert_sidecars(weights, prefix, &parts)?;
             let (mode, group_size) = resolve_mode(mode, &parts, group_size);
@@ -1139,6 +1484,7 @@ impl SwitchLinear {
             biases,
             inv_global_scale,
             native_global_scale,
+            input_scale: _,
         } = parts;
         match scales {
             Some(scales) => {
@@ -1327,6 +1673,10 @@ pub(crate) struct StackedParts {
     pub(crate) biases: Option<UniquePtr<MlxArray>>,
     pub(crate) inv_global_scale: Option<UniquePtr<MlxArray>>,
     pub(crate) native_global_scale: Option<UniquePtr<MlxArray>>,
+    /// Optional expert-order static activation calibration. SwitchLinear does
+    /// not consume it; the enclosing routed adapter reads the materialized
+    /// `{prefix}.input_scale` from the weight map.
+    pub(crate) input_scale: Option<UniquePtr<MlxArray>>,
 }
 
 /// In-process key of the per-expert post-matmul multiplier,
@@ -1600,8 +1950,10 @@ fn resolve_mode<'a>(
 /// `experts.{e}.{proj}.{leaf}`, in order. `global_scale` is the ModelOpt
 /// `weight_scale_2` sidecar the NVFP4 repack leaves on each expert plane
 /// (issue #2351); [`stack_expert_leaf`] stores it under
-/// [`INV_GLOBAL_SCALE_LEAF`].
-pub(crate) const EXPERT_PLANE_LEAVES: [&str; 4] = ["weight", "scales", "biases", "global_scale"];
+/// [`INV_GLOBAL_SCALE_LEAF`]. `input_scale` is optional static activation
+/// calibration and is flattened into an expert-order f32 vector.
+pub(crate) const EXPERT_PLANE_LEAVES: [&str; 5] =
+    ["weight", "scales", "biases", "global_scale", "input_scale"];
 
 /// Stack one leaf of every expert's projection into a `[num_experts, ...]`
 /// tensor and name the key it belongs under, so the family stacking loops
@@ -1622,7 +1974,7 @@ pub(crate) fn stack_expert_leaf(
     parts: &[*const MlxArray],
 ) -> (&'static str, UniquePtr<MlxArray>) {
     match leaf {
-        "global_scale" => {
+        "global_scale" | "input_scale" => {
             let flat: Vec<UniquePtr<MlxArray>> = parts
                 .iter()
                 .map(|p| {
@@ -1635,10 +1987,12 @@ pub(crate) fn stack_expert_leaf(
                 .iter()
                 .map(|a| a.as_ref().expect("reshape returns an array"))
                 .collect();
-            (
-                INV_GLOBAL_SCALE_LEAF,
-                mlxcel_core::concatenate_many(&refs, 0),
-            )
+            let output = if leaf == "global_scale" {
+                INV_GLOBAL_SCALE_LEAF
+            } else {
+                "input_scale"
+            };
+            (output, mlxcel_core::concatenate_many(&refs, 0))
         }
         "weight" => ("weight", mlxcel_core::stack(parts, 0)),
         "scales" => ("scales", mlxcel_core::stack(parts, 0)),
@@ -1681,6 +2035,38 @@ pub(crate) fn refuse_mismatched_expert_parts(
         }
     }
     Ok(())
+}
+
+/// Static activation calibration is optional. Return false for a partial,
+/// non-scalar, non-finite or wholly-zero expert bank so callers drop only the
+/// calibration and keep otherwise valid W4A16 weights. Zero entries inside a
+/// bank are allowed: calibration may never have routed tokens to that expert.
+pub(crate) fn expert_input_scale_bank_usable(parts: &[(usize, &MlxArray)], experts: usize) -> bool {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    if parts.len() != experts || parts.iter().enumerate().any(|(slot, (e, _))| slot != *e) {
+        return false;
+    }
+    if parts.iter().any(|(_, part)| {
+        mlxcel_core::array_size(part) != 1
+            || !matches!(mlxcel_core::array_dtype(part), FLOAT16 | BFLOAT16 | FLOAT32)
+    }) {
+        return false;
+    }
+    let scalars: Vec<UniquePtr<MlxArray>> = parts
+        .iter()
+        .map(|(_, part)| mlxcel_core::reshape(&mlxcel_core::astype(part, FLOAT32), &[1]))
+        .collect();
+    let refs: Vec<&MlxArray> = scalars
+        .iter()
+        .map(|scalar| scalar.as_ref().expect("scale is non-null"))
+        .collect();
+    let bank = mlxcel_core::concatenate_many(&refs, 0);
+    mlxcel_core::eval(&bank);
+    let values = mlxcel_core::utils::array_to_vec_f32(&bank);
+    values
+        .iter()
+        .all(|value| value.is_finite() && *value >= 0.0)
+        && values.iter().any(|value| *value > 0.0)
 }
 
 /// Drain the numbered per-expert planes `{experts_root}.{e}.{src_proj}.{leaf}`
@@ -1773,8 +2159,15 @@ pub(crate) fn drain_expert_bank(
         if parts.is_empty() {
             continue;
         }
+        let borrowed: Vec<(usize, &MlxArray)> = parts
+            .iter()
+            .map(|(e, part)| (*e, part.as_ref().expect("weight map holds no null handles")))
+            .collect();
         // Never compact a sparse sidecar: row e must belong to expert e.
         // A leaf absent on every expert is optional (e.g. bias-free packs).
+        if *leaf == "input_scale" && !expert_input_scale_bank_usable(&borrowed, expert) {
+            continue;
+        }
         if expected.is_some() && parts.len() != expert {
             let missing = parts
                 .iter()
@@ -1786,11 +2179,7 @@ pub(crate) fn drain_expert_bank(
                 parts.len()
             ));
         }
-        let borrowed: Vec<(usize, &MlxArray)> = parts
-            .iter()
-            .map(|(e, part)| (*e, part.as_ref().expect("weight map holds no null handles")))
-            .collect();
-        if *leaf != "global_scale" {
+        if !matches!(*leaf, "global_scale" | "input_scale") {
             refuse_mismatched_expert_parts(&borrowed, |e| {
                 format!("{experts_root}.{e}.{src_proj}.{leaf}")
             })?;
@@ -2037,6 +2426,7 @@ fn stack_individual_experts_with_count(
     let mut scales_ptrs: Vec<*const MlxArray> = Vec::new();
     let mut biases_ptrs: Vec<*const MlxArray> = Vec::new();
     let mut sidecar_ptrs: Vec<*const MlxArray> = Vec::new();
+    let mut input_scale_parts: Vec<(usize, *const MlxArray)> = Vec::new();
     let required = |idx: usize, leaf: &str| {
         weights.get(&expert_key(idx, leaf)).ok_or_else(|| {
             format!(
@@ -2057,6 +2447,9 @@ fn stack_individual_experts_with_count(
         }
         if has_sidecar && let Some(sidecar) = weights.get(&expert_key(idx, "global_scale")) {
             sidecar_ptrs.push(as_ptr(sidecar));
+        }
+        if let Some(input_scale) = weights.get(&expert_key(idx, "input_scale")) {
+            input_scale_parts.push((idx, as_ptr(input_scale)));
         }
         idx += 1;
     }
@@ -2082,6 +2475,16 @@ fn stack_individual_experts_with_count(
     let scales = has_scales.then(|| mlxcel_core::stack(&scales_ptrs, 0));
     let biases = has_biases.then(|| mlxcel_core::stack(&biases_ptrs, 0));
     let inv_global_scale = has_sidecar.then(|| stack_expert_leaf("global_scale", &sidecar_ptrs).1);
+    let borrowed_input_scales: Vec<(usize, &MlxArray)> = input_scale_parts
+        .iter()
+        // SAFETY: the pointers were taken from `weights`, which remains
+        // immutably borrowed for this entire helper.
+        .map(|(e, p)| (*e, unsafe { &**p }))
+        .collect();
+    let input_scale = expert_input_scale_bank_usable(&borrowed_input_scales, idx).then(|| {
+        let ptrs: Vec<*const MlxArray> = input_scale_parts.iter().map(|(_, p)| *p).collect();
+        stack_expert_leaf("input_scale", &ptrs).1
+    });
     Ok(Some((
         StackedParts {
             weight,
@@ -2089,6 +2492,7 @@ fn stack_individual_experts_with_count(
             biases,
             inv_global_scale,
             native_global_scale: None,
+            input_scale,
         },
         idx,
     )))
@@ -2165,6 +2569,9 @@ pub struct SwitchGLU {
     /// Gating nonlinearity; SwiGLU unless a caller opts into SiTU through
     /// [`SwitchGLU::with_activation`].
     activation: SwitchGluActivation,
+    /// Static NVFP4 binding for the three projections. `None` is the normal
+    /// path for affine, MXFP4, mixed, uncalibrated and unsupported stacks.
+    routed_nvfp4: Option<RoutedNvfp4Adapter>,
 }
 
 impl SwitchGLU {
@@ -2263,6 +2670,9 @@ impl SwitchGLU {
     /// [`SwitchGluActivation::SwiGlu`]; Kimi K3 chains this to select SiTU.
     pub fn with_activation(mut self, activation: SwitchGluActivation) -> Self {
         self.activation = activation;
+        if activation != SwitchGluActivation::SwiGlu {
+            self.routed_nvfp4 = None;
+        }
         self
     }
 
@@ -2277,6 +2687,62 @@ impl SwitchGLU {
     /// Used by: Inkling 2 (`kernels::grouped_expert_projections`, #3359)
     pub(crate) fn projections(&self) -> [&SwitchLinear; 3] {
         [&self.gate_proj, &self.up_proj, &self.down_proj]
+    }
+
+    fn bind_routed_nvfp4(mut self, weights: &WeightMap, prefix: &str, leaves: [&str; 3]) -> Self {
+        let prefixes = leaves.map(|leaf| format!("{prefix}.{leaf}"));
+        self.routed_nvfp4 = RoutedNvfp4Adapter::from_weights(
+            weights,
+            [&prefixes[0], &prefixes[1], &prefixes[2]],
+            self.projections(),
+            RoutedNvfp4Activation::SwiGlu,
+            1.0,
+        );
+        self
+    }
+
+    fn uses_grouped_mxfp4_w4a4(&self) -> bool {
+        self.projections()
+            .into_iter()
+            .any(SwitchLinear::uses_grouped_mxfp4_w4a4)
+    }
+
+    /// Run a conventional routed SwiGLU and combine it with `scores`. The
+    /// shared NVFP4 adapter is attempted first; all refusals preserve the
+    /// existing per-projection graph and f32 weighted-sum behavior.
+    ///
+    /// Used by: Qwen3-MoE's text decoder.
+    pub(crate) fn forward_weighted(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        scores: &MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(out) = self.try_forward_routed_nvfp4(x, indices, scores) {
+            return out;
+        }
+        let dtype = mlxcel_core::array_dtype(x);
+        let expert_out = self.forward(x, indices);
+        moe_weighted_sum(&expert_out, scores, dtype)
+    }
+
+    pub(crate) fn try_forward_routed_nvfp4(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        scores: &MlxArray,
+    ) -> Option<UniquePtr<MlxArray>> {
+        let dtype = mlxcel_core::array_dtype(x);
+        if matches!(dtype, dtype::BFLOAT16 | dtype::FLOAT16)
+            && let Some(adapter) = &self.routed_nvfp4
+            && let Some(result) = adapter.forward(self.projections(), x, indices, scores)
+        {
+            match result {
+                Ok(out) => return Some(out),
+                Err(err) => warn_routed_nvfp4_fallback(&err),
+            }
+        }
+        None
     }
 
     /// Apply the configured activation to a gate / up pair.
@@ -2323,7 +2789,7 @@ impl SwitchGLU {
         let n_tokens = indices_shape[0];
         let top_k = indices_shape[1];
         let total = n_tokens * top_k;
-        let do_sort = total >= 64;
+        let do_sort = total >= 64 || self.uses_grouped_mxfp4_w4a4();
 
         // `[..., d]` -> `[..., 1, 1, d]` as one ExpandDims node.
         let x_exp = mlxcel_core::expand_dims_multi(x, &[-3, -2]);
@@ -2767,6 +3233,9 @@ impl SwitchGLU {
                 mode,
             )
         })
+        .map(|layer| {
+            layer.bind_routed_nvfp4(weights, prefix, ["gate_proj", "up_proj", "down_proj"])
+        })
     }
 
     /// Load each stack using its own quantization override where supplied.
@@ -2779,6 +3248,7 @@ impl SwitchGLU {
             up_proj: load("up_proj")?,
             down_proj: load("down_proj")?,
             activation: SwitchGluActivation::SwiGlu,
+            routed_nvfp4: None,
         })
     }
 
@@ -2820,7 +3290,9 @@ impl SwitchGLU {
                 bits,
             )?,
             activation: SwitchGluActivation::SwiGlu,
-        })
+            routed_nvfp4: None,
+        }
+        .bind_routed_nvfp4(weights, prefix, proj_names))
     }
 }
 
@@ -3344,6 +3816,10 @@ mod plane_dtype_tests;
 #[cfg(test)]
 #[path = "switch_layers_fused_moe_nvfp4_tests.rs"]
 mod fused_moe_nvfp4_tests;
+
+#[cfg(test)]
+#[path = "switch_layers_routed_fp4_tests.rs"]
+mod routed_fp4_tests;
 
 #[cfg(test)]
 #[path = "switch_layers_sorted_gather_test_support.rs"]

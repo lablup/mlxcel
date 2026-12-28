@@ -98,3 +98,38 @@ fn factor_one_disables_the_attention_scale() {
     });
     assert_eq!(factor, 1.0);
 }
+
+/// Both the legacy gather path and grouped W4A4 return through the same bias
+/// helper. Distinct expert planes and a nontrivial repeated-id permutation pin
+/// the GPT-OSS rule that `.bias` follows the routed expert, not the sorted row.
+#[test]
+fn expert_linear_bias_follows_repeated_expert_ids() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let experts = ExpertLinear::Quantized {
+        weight: mlxcel_core::zeros(&[3, 3, 4], mlxcel_core::dtype::UINT32),
+        scales: mlxcel_core::zeros(&[3, 3, 1], mlxcel_core::dtype::UINT8),
+        quant_biases: None,
+        linear_bias: Some(mlxcel_core::from_slice_f32(
+            &[
+                0.25, -0.5, 1.0, // expert 0
+                2.0, 0.75, -1.25, // expert 1
+                -3.0, 4.5, 0.125, // expert 2
+            ],
+            &[3, 3],
+        )),
+        group_size: 32,
+        bits: 4,
+        mode: "mxfp4".into(),
+    };
+    let routed = mlxcel_core::from_slice_i32(&[2, 0, 2, 1], &[4]);
+    let zeros = mlxcel_core::zeros(&[4, 1, 3], mlxcel_core::dtype::FLOAT32);
+    let got = experts.add_linear_bias(zeros, &routed);
+    mlxcel_core::eval(&got);
+
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(&got),
+        vec![
+            -3.0, 4.5, 0.125, 0.25, -0.5, 1.0, -3.0, 4.5, 0.125, 2.0, 0.75, -1.25,
+        ]
+    );
+}

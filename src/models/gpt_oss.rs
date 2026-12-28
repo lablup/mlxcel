@@ -320,7 +320,13 @@ impl GptOssSwitchGLU {
         let n_tokens = indices_shape[0];
         let top_k = indices_shape[1];
         let total = n_tokens * top_k;
-        let do_sort = total >= 64;
+        // The native grouped MXFP4 path needs expert-contiguous rows even for
+        // narrow decode. `auto` stays on the legacy threshold and W4A16 path;
+        // only an explicit eligible W4A4 projection forces the device sort.
+        let do_sort = total >= 64
+            || self.gate_proj.uses_grouped_mxfp4_w4a4()
+            || self.up_proj.uses_grouped_mxfp4_w4a4()
+            || self.down_proj.uses_grouped_mxfp4_w4a4();
         let hidden_size = mlxcel_core::array_shape(x)[1];
 
         // Python writes this as `mx.expand_dims(x, (-2, -3))`, producing
@@ -1598,6 +1604,27 @@ mod tests {
 
             assert_eq!(mlxcel_core::array_shape(&out), vec![1, 4]);
             assert_eq!(mlxcel_core::array_dtype(&out), dtype);
+
+            let got = mlxcel_core::utils::array_to_vec_f32(&mlxcel_core::astype(
+                &out,
+                mlxcel_core::dtype::FLOAT32,
+            ));
+            let alpha = mlxcel_model_spec::gpt_oss::SWIGLU_ALPHA;
+            let expected: Vec<f32> = [-4.0f32, -1.0, 2.0, 4.0]
+                .into_iter()
+                .zip([-2.0f32, 0.5, 2.0, 5.0])
+                .map(|(linear, gate)| {
+                    let linear = linear.clamp(-6.0, 6.0);
+                    let gate = gate.min(6.0);
+                    (linear + 1.0) * gate * (1.0 / (1.0 + (-alpha * gate).exp()))
+                })
+                .collect();
+            for (index, (actual, reference)) in got.iter().zip(expected).enumerate() {
+                assert!(
+                    (actual - reference).abs() < 0.08,
+                    "clamped SwiGLU element {index}: got {actual}, expected {reference}"
+                );
+            }
         }
     }
 

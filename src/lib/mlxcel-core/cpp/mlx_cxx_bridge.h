@@ -932,6 +932,13 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
     rust::Str mode
 );
 
+// Exact architecture-specific FP4 target images and linked kernel families.
+// The bit ABI is documented by mlxcel-core::fp4_capability.
+uint64_t fp4_compiled_target_mask();
+uint64_t fp4_kernel_symbol_mask();
+uint64_t fp4_trace_execution_mask();
+void fp4_trace_reset_execution_mask();
+
 // Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability 10.x
 // (gate and up stacked into one plane). Used by: Gemma 4 dense MLP.
 std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
@@ -967,6 +974,16 @@ std::unique_ptr<MlxArray> fused_moe_nvfp4(
 // True when this build carries the fused MoE kernels and the default GPU is
 // compute capability 12.x; false on every other build or device.
 bool fused_moe_nvfp4_available();
+// Sorted grouped MXFP4 projection: dynamic group-32 E8M0 activation packing
+// and native block-scaled grouped GEMM. Used by: GPT-OSS experts (explicit
+// W4A4 only). Throws on unsupported inputs before constructing a lazy op.
+std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
+    const MlxArray& x,
+    const MlxArray& sorted_ids,
+    const MlxArray& weight,
+    const MlxArray& scales);
+// True only when the build and default GPU carry the exact MX kernel image.
+bool grouped_mxfp4_qmm_available();
 // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
 // sidecars folded in (issues #698/#705). The gate scale is applied before the
 // GeGLU activation, the up scale on the up product, and the down scale on the
@@ -1740,6 +1757,10 @@ void set_default_stream(const MlxStream& stream);
 // the answer flips to false the moment any caller runs
 // `set_default_device(false)`, on a machine that has a GPU.
 bool default_device_is_gpu();
+
+// GPU index of the current thread's default device, or -1 when the default is
+// CPU. This reads MLX's device value only; it does not query CUDA attributes.
+int32_t default_gpu_device_index();
 
 // True when the active MLX backend exposes at least one usable GPU: the
 // unclamped `device_count(Device::gpu) > 0` (compare `gpu_device_count`, which
