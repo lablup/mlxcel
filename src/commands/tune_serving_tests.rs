@@ -116,3 +116,65 @@ fn civil_dates() {
     assert_eq!(civil_date(20_434), "2025-12-12");
     assert_eq!(civil_date(11_016), "2000-02-29");
 }
+
+/// A retune replaces what this tuner measured and keeps the other tuners'
+/// sections, the precision entries and anything a later version added.
+#[test]
+fn a_serving_retune_keeps_the_sections_it_does_not_own() {
+    use mlxcel_core::autotune::catalog::{RocmSlots, parse_profiles};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.json");
+    let device = DeviceSignature {
+        name: "NVIDIA GB10".into(),
+        arch: Some("sm_121".into()),
+    };
+    let model = ModelSignature {
+        model_type: "gemma4".into(),
+        quantization: "nvfp4".into(),
+        hidden_size: 8,
+        num_hidden_layers: 2,
+    };
+    let mut old = serde_json::to_value(TuningProfile::empty_for(&device, &model)).unwrap();
+    old["env"] = json!({"MLXCEL_PREFILL_CHUNK": "1024"});
+    old["kernel_tactics"] =
+        json!([{"op": "gemma_norm_lane", "geometry": 8, "rows": 8, "value": 1}]);
+    old["precision"] = json!({"schema": 9, "from": "another version"});
+    old["later"] = json!({"x": 1});
+    old["rocm_slots"] = serde_json::to_value(RocmSlots {
+        uma: true,
+        ctx_size: 1,
+        kv_unified: true,
+        pairs: 5,
+        greedy_matches: true,
+        slab_plan: true,
+        prefill_rows: true,
+        kv_scatter: true,
+    })
+    .unwrap();
+    std::fs::write(&path, old.to_string()).unwrap();
+    let write = |value: &str| {
+        write_serving(
+            &path,
+            &device,
+            &model,
+            Workload::default(),
+            BTreeMap::from([("MLXCEL_PREFILL_CHUNK".to_string(), value.to_string())]),
+            Measured::default(),
+        )
+    };
+    write("4096").unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let new: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for kept in ["kernel_tactics", "precision", "later", "device", "model"] {
+        assert_eq!(new[kept], old[kept], "{kept}");
+    }
+    assert_eq!(new["env"]["MLXCEL_PREFILL_CHUNK"], "4096");
+    assert!(new.get("rocm_slots").is_none());
+    assert_eq!(parse_profiles(&text).unwrap().len(), 1);
+
+    // A file that is not a profile is reported, not replaced.
+    std::fs::write(&path, "{ broken").unwrap();
+    assert!(write("2048").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+}

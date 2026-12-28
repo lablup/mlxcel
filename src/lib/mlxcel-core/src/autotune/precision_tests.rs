@@ -38,7 +38,7 @@ fn rows(min: u32, max: impl Into<Option<u32>>) -> RowRange {
 }
 
 /// Prefill-only W4A4 with the outer four layers of 24 protected.
-fn candidate() -> PrecisionCandidate {
+pub(super) fn candidate() -> PrecisionCandidate {
     PrecisionCandidate::new(
         Fp4Format::MxFp4,
         PhaseModes::prefill_only(),
@@ -95,7 +95,7 @@ fn timing(total_ms: f64) -> TimingMeasurement {
     }
 }
 
-fn report() -> PrecisionReport {
+pub(super) fn report() -> PrecisionReport {
     let mut report = PrecisionReport::new(PrecisionSearch {
         format: Fp4Format::MxFp4,
         objective: PrecisionObjective::Latency,

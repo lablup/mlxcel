@@ -16,7 +16,10 @@
 // This builds the MLX C++ library and the cxx bridge
 
 use cmake::Config;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 // Shared backend selection for CMake and the runtime-control bridge.
 #[path = "build_support/metal_backend.rs"]
@@ -61,6 +64,53 @@ mod windows_rocm;
 #[path = "build_support/rocm_rpath.rs"]
 mod rocm_rpath;
 
+/// SHA-256 over the native sources this crate builds, by path relative to the
+/// checkout. A measured precision selection is bound to it, because two builds
+/// of one mlxcel version can hold different kernels (#4588).
+///
+/// It needs no rerun rule of its own: a source that does not trigger a rerun
+/// is not recompiled either, so the value describes what is in the library.
+fn kernel_sources_sha256(manifest_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let root = manifest_dir.join("..");
+    let mut pending: Vec<PathBuf> = [
+        "mlxcel-core/cpp",
+        "mlxcelverse/CMakeLists.txt",
+        "mlxcelverse/kernels",
+        "mlxcelverse/overlays",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let mut files = Vec::new();
+    while let Some(relative) = pending.pop() {
+        let path = root.join(&relative);
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path)
+                .unwrap_or_else(|e| panic!("mlxcel-core: read {}: {e}", path.display()));
+            pending.extend(entries.flatten().map(|e| relative.join(e.file_name())));
+        } else {
+            files.push(relative);
+        }
+    }
+    let mut files: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|f| (f.to_string_lossy().replace('\\', "/"), f))
+        .collect();
+    files.sort();
+    let mut hash = Sha256::new();
+    for (name, relative) in files {
+        let path = root.join(relative);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("mlxcel-core: read {}: {e}", path.display()));
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -80,6 +130,10 @@ fn main() {
     // Expose the pinned MLX commit to the crate so the runtime can scope the
     // persistent CUDA PTX cache directory by it (see ensure_persistent_ptx_cache).
     println!("cargo:rustc-env=MLXCEL_MLX_COMMIT={mlx_commit}");
+    println!(
+        "cargo:rustc-env=MLXCEL_KERNEL_SOURCES_SHA256={}",
+        kernel_sources_sha256(&manifest_dir)
+    );
 
     // Resolve the CUDA architecture list once, before CMake runs, and record it
     // in the crate so the binary knows what it was compiled for and not only

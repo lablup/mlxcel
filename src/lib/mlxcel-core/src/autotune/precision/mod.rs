@@ -16,11 +16,12 @@
 //! epic #4586).
 //!
 //! These types say what a precision candidate is, what it was measured on and
-//! what the measurement found. They do not measure, store, resolve or apply
+//! what the measurement found. They do not measure, resolve or apply
 //! anything:
 //!
-//! - #4588 stores a [`PrecisionCandidate`] in a tuning profile, bound to a
-//!   checkpoint and device identity that a report deliberately does not carry.
+//! - #4588 stores a selection in a tuning profile as a [`PrecisionEntry`],
+//!   bound to a checkpoint and device identity that a report deliberately does
+//!   not carry, and finds it again with [`lookup_precision`].
 //! - #4589 asks a candidate for a mode with
 //!   [`PrecisionCandidate::requested_mode`] and passes the answer through the
 //!   eligibility checks of [`crate::fp4_policy`].
@@ -41,12 +42,29 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 mod candidate;
+mod digest_cache;
+mod entry;
+mod identity;
+mod lookup;
 mod quality;
 mod report;
 
 pub use candidate::{
     InferencePhase, LayerPosition, LayerRange, MAX_CANDIDATE_RANGES, PhaseModes,
     PrecisionCandidate, PrecisionQuery, ProjectionGroup, ProtectedRange, RowRange, RowRules,
+};
+pub use digest_cache::DigestCache;
+pub use entry::{
+    MAX_PRECISION_ENTRIES, PRECISION_SECTION_SCHEMA, PrecisionEntry, PrecisionProvenance,
+    check_precision_target, decode_precision_section, store_precision_entry,
+};
+pub use identity::{
+    AdapterFiles, AdapterIdentity, BuildIdentity, CheckpointIdentity, ExecutionIdentity,
+    IdentityError, KvStorage, PRECISION_SETTINGS, PrecisionIdentity, ProcessSetup, WeightHashing,
+};
+pub use lookup::{
+    PrecisionFinding, PrecisionLookup, PrecisionRefusal, PrecisionSelection, RefusalReason,
+    lookup_precision,
 };
 pub use quality::{CorpusFingerprint, EvaluationSplit, QualityBudget, QualityMeasurement};
 pub use report::{
@@ -135,3 +153,7 @@ pub(crate) fn measured_digits(value: f64) -> f64 {
 #[cfg(test)]
 #[path = "../precision_tests.rs"]
 mod precision_tests;
+
+#[cfg(test)]
+#[path = "../precision_profile_tests.rs"]
+mod precision_profile_tests;

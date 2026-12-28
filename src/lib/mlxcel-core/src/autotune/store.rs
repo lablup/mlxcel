@@ -333,12 +333,10 @@ impl TacticStore {
         Some(record)
     }
 
-    /// Persist a record for `key`. Best-effort: creates the directory, writes
-    /// a temporary file, and renames it into place (atomic on the same
-    /// volume). One file per key, so concurrent writers for different buckets
-    /// never contend. Returns the IO error for the caller to log; never
-    /// panics. On rename failure the temporary file is removed so no orphaned
-    /// `.tmp.<pid>` files accumulate.
+    /// Persist a record for `key`. Best-effort: creates the directory and
+    /// replaces the file atomically ([`crate::atomic_file::write_atomic`]).
+    /// One file per key, so concurrent writers for different buckets never
+    /// contend. Returns the IO error for the caller to log; never panics.
     pub fn save(&self, key: &TuneKey, record: &TacticRecord) -> std::io::Result<()> {
         let Some(dir) = self.dir.clone() else {
             return Ok(());
@@ -349,12 +347,6 @@ impl TacticStore {
         std::fs::create_dir_all(&dir)?;
         let body = serde_json::to_string_pretty(record)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = dir.join(format!("{}.json.tmp.{}", key.hash(), std::process::id()));
-        std::fs::write(&tmp, body.as_bytes())?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        crate::atomic_file::write_atomic(&path, body.as_bytes())
     }
 }
