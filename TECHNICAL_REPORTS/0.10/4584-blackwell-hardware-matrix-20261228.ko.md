@@ -9,7 +9,7 @@
 
 PR #4584는 B200/GB200, B300/GB300, Jetson Thor, RTX Blackwell, GB10에서 NVFP4와 MXFP4의 dense, gated MLP, grouped MoE 실행을 다루는 재현 가능한 30개 셀 검증 매트릭스를 게시한다. 한 compute capability에서 얻은 컴파일 또는 실행 결과를 다른 장치의 승인으로 해석하지 않도록 각 셀을 native, composed, fallback, compile-only, untested 중 정확히 하나로 분류한다.
 
-실제 하드웨어 런타임 승인은 GB10/SM121에만 있다. 나머지 대상은 정확한 빌드 및 실행 명령과 함께 미완료 상태로 남는다. 유지보수 가능한 하네스는 미리 빌드된 테스트 바이너리를 `gpu-lock` 아래에서 직렬 실행하고, 물리 compute capability와 바이너리 해시를 기록에 결합하며, 선택적으로 실제 체크포인트의 W4A16/W4A4 쌍 trace를 생성한다.
+실제 하드웨어 런타임 승인은 GB10/SM121에만 있다. 나머지 대상은 정확한 빌드 및 실행 명령과 함께 미완료 상태로 남는다. 유지보수 가능한 하네스는 미리 빌드된 `mlxcel_core` 라이브러리 테스트 바이너리를 직렬 실행하고, GB10에서만 `gpu-lock`을 적용하며, 물리 compute capability와 바이너리 해시를 기록에 결합하고, 선택적으로 실제 체크포인트의 W4A16/W4A4 쌍 trace를 생성한다.
 
 ## 1. 문제 정의
 
@@ -22,8 +22,8 @@ FP4 구현 과정에서 PR #4565, #4569, #4570, #4572, #4573, #4581에 exact-tar
 | 영역 | 변경 내용 |
 |---|---|
 | 증거 매트릭스 | 다섯 하드웨어 계열 × 두 format × 세 operator 계열의 고유한 30개 셀을 추가했다. 각 행은 필수 row 1/8/32/33/512, dtype, 분류, 실제 또는 예상 kernel, 수치 관찰, fallback 이유, 출처를 기록한다. |
-| GB10 기록 | 런타임 증거를 driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, 정확한 source revision, build flag, binary 이름, SHA-256 hash에 결합했다. |
-| 재현 하네스 | 미리 빌드된 binary를 받고 device/expected-capability 불일치를 거부하며, 집중 테스트를 `gpu-lock` 아래에서 직렬 실행하고, checkout 밖에 provenance를 기록하며, invalid-device-function 증거가 있으면 실패하는 `scripts/fp4_hardware_qualification.sh`를 추가했다. |
+| GB10 기록 | 런타임 증거를 driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, 정확한 source revision, build flag, core test-binary 이름과 SHA-256 hash에 결합했다. |
+| 재현 하네스 | 미리 빌드된 core 라이브러리 테스트 바이너리를 받고 device/expected-capability 불일치를 거부하며, 집중 테스트를 직렬 실행하고, GB10 `gpu-lock` 규칙을 적용하며, checkout 밖에 provenance를 기록하고, 일치한 테스트가 0개이거나 실행 trace가 잘못되었거나 명시적 skip 또는 invalid-device-function 증거가 있으면 실패하는 `scripts/fp4_hardware_qualification.sh`를 추가했다. |
 | 실제 체크포인트 | NV/MX dense 및 grouped 모델에 선택적 W4A16/W4A4 teacher-forced trace 쌍, trace 검증, 결정 위치 비교를 추가했다. |
 | 문서 | benchmark 결과 index와 FP4 실행 가이드에서 매트릭스를 연결하고, 누락된 정확한 routed-row fixture를 미완료 항목으로 기록했다. |
 
@@ -35,13 +35,13 @@ FP4 구현 과정에서 PR #4565, #4569, #4570, #4572, #4573, #4581에 exact-tar
 
 `native`는 이름이 기록된 W4A4 kernel이 일치하는 하드웨어에서 실행되어야 한다. `composed`는 실제 graph가 unfused activation 전후로 여러 native projection을 실행해야 한다. `fallback`은 의도적인 W4A16 실행과 이유를 기록한다. `compile-only`는 exact target image와, 명시된 경우 SASS 증거를 요구하지만 런타임 승인을 부여하지 않는다. `untested`는 어느 쪽도 부여하지 않는다. 이 분류법은 누락된 작업을 machine-readable하게 만들고 capability fixture가 암묵적으로 하드웨어 주장이 되는 것을 막는다.
 
-### 검증 중 재빌드하지 않고 불변 바이너리 재사용
+### 검증 중 재빌드하지 않고 불변 바이너리 하나 재사용
 
-GB10 증거는 구현 commit `3c1e3ac7b`에서 만든 테스트 바이너리를 사용하며 merge commit `256bdb5c3`은 같은 구현을 포함한다. 이후 실행에서 source identity와 binary identity를 구별할 수 있도록 SHA-256 hash를 기록한다. 하네스는 명시적인 binary path를 받아 빌드하지 않으므로 하드웨어 재실행 중 검증 대상 artifact가 바뀌지 않는다.
+GB10 증거는 구현 commit `3c1e3ac7b`에서 만든 `mlxcel_core` 라이브러리 테스트 바이너리를 사용하며 merge commit `256bdb5c3`은 같은 구현을 포함한다. 이후 실행에서 source identity와 binary identity를 구별할 수 있도록 SHA-256 hash를 기록한다. 하네스는 명시적인 binary path를 받아 빌드하지 않으므로 하드웨어 재실행 중 검증 대상 artifact가 바뀌지 않는다.
 
 ### 실행을 물리 target에 결합
 
-하네스는 보이는 GPU가 정확히 하나이며 예상 compute capability와 일치할 것을 요구한다. 알 수 없거나 불일치하는 장치는 launch 전에 거부하고, 각 테스트를 `gpu-lock`을 통해 별도로 실행한다. fat binary가 여러 image와 forward-compatible PTX를 포함할 수 있지만 의도한 exact FP4 image 선택까지 증명하지는 않기 때문이다.
+하네스는 보이는 GPU가 정확히 하나이며 예상 compute capability와 일치할 것을 요구한다. 알 수 없거나 불일치하는 장치는 launch 전에 거부하고 각 테스트를 별도로 실행하며, 장치 이름이 `NVIDIA GB10`일 때만 `gpu-lock`을 적용한다. 이렇게 하면 다른 대상 장비에 무관한 유틸리티 설치를 요구하지 않으면서 GB10 호스트 규칙을 지킬 수 있다. 런타임 case가 통과하려면 nonzero exact-filter match, 명시적 skip 없음, 예상 structured W4A4 실행 trace가 모두 필요하다. fat binary가 여러 image와 forward-compatible PTX를 포함할 수 있지만 의도한 exact FP4 image 선택까지 증명하지는 않기 때문이다.
 
 ### 누락 row를 보간하지 않고 보존
 
@@ -49,7 +49,7 @@ Dense NVFP4와 MXFP4는 GB10에서 정확한 1/8/32/33/512 fixture를 갖는다.
 
 ## 4. 검증 결과
 
-PR branch에서 CPU-only 검증이 통과했다. Bash 문법, 30개 셀 schema 고유성, 다섯 증거 분류, NVFP4 및 MXFP4 arithmetic golden, `tests.test_fp4_reference` 12개, cross-repository reference, technical-report layout, benchmark raw-log 정책, `git diff --check`를 확인했다.
+PR branch에서 CPU-only 검증이 통과했다. Bash 문법, ShellCheck, 정확한 test-filter source inspection, 30개 셀 schema 고유성, 다섯 증거 분류, NVFP4 및 MXFP4 arithmetic golden, `tests.test_fp4_reference` 12개, cross-repository reference, technical-report layout, benchmark raw-log 정책, `git diff --check`를 확인했다.
 
 통합된 GB10 증거는 native NVFP4 dense, native routed NVFP4, native MXFP4 dense, composed MXFP4 gated MLP, native grouped MXFP4, production NVFP4 gated fallback을 기록한다. 실제 Qwen3, Gemma 4, MiniCPM-V, GPT-OSS trace는 모두 finite였다. GB10 증거에서 `invalid device function` 또는 `no kernel image is available`은 보고되지 않았다.
 

@@ -12,10 +12,9 @@ This record qualifies the merged FP4 implementation for issue #4546 without turn
 | Driver / CUDA compiler | 580.196.07 / CUDA 13.0.88 |
 | Rust / CUTLASS | rustc 1.97.1 / pinned CUTLASS 4.4.2 |
 | Build | `--profile test-fast --features cuda`, `MLX_CUDA_ARCHITECTURES=121`, CMake Release CUDA flags `-O3 -DNDEBUG` |
-| Root test binary | `mlxcel-9d684ffc1613e966`, SHA-256 `643f5c0a450fa1d8674e8014007e3f115662e1cc3fcfb5abbfdce6e7f5e9ecad` |
 | Core test binary | `mlxcel_core-c3e1fb29017b6fb3`, SHA-256 `eb8b68f9fe546d4848fe2ec3737dcb0953301edcf6c704376468c2907a1277e1` |
 
-The two binaries were built from the implementation commit before it merged; the merge commit changes no implementation relative to them. They were reused rather than rebuilt. All focused GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
+The core library-test binary was built from the implementation commit before it merged; the merge commit changes no implementation relative to it. It was reused rather than rebuilt. The cited focused GB10 GPU processes ran serially through `gpu-lock`, after the sibling full CUDA suite released the lock.
 
 ## Classification matrix
 
@@ -55,7 +54,7 @@ The exact-target compile evidence comes from the implementation reports:
 
 ## Reproduction on each missing target
 
-Build once on the target host, then run the maintained harness against the resulting binaries. The harness refuses a compute-capability mismatch, records hashes and toolchain identity, runs one test process at a time under `gpu-lock`, checks the negative fixtures, and rejects invalid-device-function text. Raw logs default to a unique `/tmp/mlxcel-fp4-hardware-qualification-<UTC>-<PID>` directory; do not copy them into this result tree.
+Build once on the target host, then run the maintained harness against the resulting `mlxcel_core` library-test binary. The harness refuses a compute-capability mismatch, records its hash and the toolchain identity, runs one test process at a time, checks every exact filter matched a nonzero test count, validates structured execution traces, reports explicit skips as `UNVERIFIED`, and rejects invalid-device-function text. It applies `gpu-lock` only on NVIDIA GB10, as required by that host's policy; other target machines do not need the utility installed. Raw logs and `summary.tsv` default to a unique `/tmp/mlxcel-fp4-hardware-qualification-<UTC>-<PID>` directory; do not copy them into this result tree.
 
 ```bash
 case "$TARGET" in
@@ -68,7 +67,6 @@ esac
 
 MLX_CUDA_ARCHITECTURES="$ARCH" cargo test --workspace --profile test-fast --features cuda --lib --no-run -- --test-threads=1
 
-MLXCEL_FP4_ROOT_TEST_BIN=/path/to/mlxcel-test \
 MLXCEL_FP4_CORE_TEST_BIN=/path/to/mlxcel-core-test \
 MLXCEL_FP4_SOURCE_REVISION="$(git rev-parse HEAD)" \
 MLXCEL_FP4_EXPECTED_CC="$CC" \

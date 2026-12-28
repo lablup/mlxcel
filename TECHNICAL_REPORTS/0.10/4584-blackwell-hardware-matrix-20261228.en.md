@@ -9,7 +9,7 @@
 
 PR #4584 publishes a reproducible 30-cell qualification matrix for NVFP4 and MXFP4 dense, gated-MLP, and grouped-MoE execution across B200/GB200, B300/GB300, Jetson Thor, RTX Blackwell, and GB10. It prevents compilation or execution on one compute capability from being reported as acceptance for another by assigning every cell exactly one evidence class: native, composed, fallback, compile-only, or untested.
 
-The only matching-hardware runtime acceptance is GB10/SM121. The other targets remain outstanding with exact build-and-run commands. A maintained harness runs prebuilt test binaries serially under `gpu-lock`, binds the record to the physical compute capability and binary hashes, and optionally produces paired real-checkpoint W4A16/W4A4 traces.
+The only matching-hardware runtime acceptance is GB10/SM121. The other targets remain outstanding with exact build-and-run commands. A maintained harness runs a prebuilt `mlxcel_core` library-test binary serially, applies `gpu-lock` on GB10 only, binds the record to the physical compute capability and binary hash, and optionally produces paired real-checkpoint W4A16/W4A4 traces.
 
 ## 1. Problem Statement
 
@@ -22,8 +22,8 @@ Issue #4546 requires one hardware-independent view that names the actual kernel,
 | Area | Change |
 |---|---|
 | Evidence matrix | Added 30 unique cells: five hardware families × two formats × three operator families. Each row records required rows 1/8/32/33/512, dtype, classification, actual or expected kernel, numerical observation, fallback reason, and source. |
-| GB10 record | Bound runtime evidence to driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, exact source revisions, build flags, binary names, and SHA-256 hashes. |
-| Reproduction harness | Added `scripts/fp4_hardware_qualification.sh`, which accepts prebuilt binaries, refuses device/expected-capability mismatches, serializes focused tests through `gpu-lock`, records provenance outside the checkout, and fails on invalid-device-function evidence. |
+| GB10 record | Bound runtime evidence to driver 580.196.07, CUDA 13.0.88, rustc 1.97.1, CUTLASS 4.4.2, exact source revisions, build flags, the core test-binary name, and its SHA-256 hash. |
+| Reproduction harness | Added `scripts/fp4_hardware_qualification.sh`, which accepts a prebuilt core library-test binary, refuses device/expected-capability mismatches, serializes focused tests, applies the GB10 `gpu-lock` rule, records provenance outside the checkout, and fails on zero matched tests, invalid execution traces, explicit skips, or invalid-device-function evidence. |
 | Real checkpoints | Added optional paired W4A16/W4A4 teacher-forced traces for NV/MX dense and grouped models, including trace validation and decided-position comparison. |
 | Documentation | Linked the matrix from the benchmark-result index and FP4 execution guide, and recorded missing exact routed-row fixtures as outstanding. |
 
@@ -35,13 +35,13 @@ The initial implementation changes five files with 241 added lines. This report 
 
 `native` requires the named W4A4 kernel to execute on matching hardware. `composed` requires a real graph to execute multiple native projections around an unfused activation. `fallback` records deliberate W4A16 execution and its reason. `compile-only` requires an exact target image, with SASS evidence where stated, but grants no runtime acceptance. `untested` grants neither. The taxonomy makes the missing work machine-readable and prevents a capability fixture from silently becoming a hardware claim.
 
-### Reuse immutable binaries instead of rebuilding during qualification
+### Reuse an immutable binary instead of rebuilding during qualification
 
-The GB10 evidence uses test binaries from implementation commit `3c1e3ac7b`; merge commit `256bdb5c3` contains the same implementation. Their SHA-256 hashes are recorded so a later run can distinguish source identity from binary identity. The harness consumes explicit binary paths and never builds, which keeps a hardware replay from changing the artifact under test.
+The GB10 evidence uses the `mlxcel_core` library-test binary from implementation commit `3c1e3ac7b`; merge commit `256bdb5c3` contains the same implementation. Its SHA-256 hash is recorded so a later run can distinguish source identity from binary identity. The harness consumes an explicit binary path and never builds, which keeps a hardware replay from changing the artifact under test.
 
 ### Bind execution to the physical target
 
-The harness requires exactly one visible GPU and an expected compute capability. It refuses unknown or mismatched devices before launching, then runs each test separately through `gpu-lock`. This matters because a fat binary can contain several images and forward-compatible PTX without proving that the intended exact FP4 image was selected.
+The harness requires exactly one visible GPU and an expected compute capability. It refuses unknown or mismatched devices before launching, then runs each test separately and applies `gpu-lock` only when the device name is `NVIDIA GB10`. This preserves the GB10 host rule without requiring an unrelated utility on other target machines. A passing runtime case additionally requires a nonzero exact-filter match, no explicit skip, and the expected structured W4A4 execution trace. This matters because a fat binary can contain several images and forward-compatible PTX without proving that the intended exact FP4 image was selected.
 
 ### Preserve missing rows instead of interpolating
 
@@ -49,7 +49,7 @@ Dense NVFP4 and MXFP4 have exact 1/8/32/33/512 fixtures on GB10. Routed NVFP4 la
 
 ## 4. Verification Results
 
-CPU-only verification on the PR branch passed: Bash syntax, 30-cell schema uniqueness, all five evidence classes, NVFP4 and MXFP4 arithmetic goldens, 12 `tests.test_fp4_reference` cases, cross-repository references, technical-report layout, benchmark raw-log policy, and `git diff --check`.
+CPU-only verification on the PR branch passed: Bash syntax, ShellCheck, exact test-filter source inspection, 30-cell schema uniqueness, all five evidence classes, NVFP4 and MXFP4 arithmetic goldens, 12 `tests.test_fp4_reference` cases, cross-repository references, technical-report layout, benchmark raw-log policy, and `git diff --check`.
 
 The consolidated GB10 evidence records native NVFP4 dense, native routed NVFP4, native MXFP4 dense, composed MXFP4 gated MLP, native grouped MXFP4, and production NVFP4 gated fallback. The real Qwen3, Gemma 4, MiniCPM-V, and GPT-OSS traces were finite. No GB10 evidence reported `invalid device function` or `no kernel image is available`.
 
