@@ -67,13 +67,15 @@ Two per-step acceptance samplers are available via `--diffusion-sampler`:
 ## CLI flags
 
 All diffusion flags appear in the `mlxcel generate --help` output under the
-`Diffusion Options` heading. Autoregressive models ignore them entirely.
+`Diffusion Options` heading. Autoregressive models ignore the DiffusionGemma
+flags; the flags of the [Nemotron-Labs-Diffusion](#nemotron-labs-diffusion)
+and [MIR](#mir) decode modes are refused for every other model.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--max-denoising-steps N` | checkpoint `generation_config` (typically 48) | Maximum denoising iterations per canvas block. Lower values trade quality for speed. |
+| `--max-denoising-steps N` | checkpoint `generation_config` (typically 48) | Maximum denoising iterations per canvas block. Lower values trade quality for speed. MIR defaults to its block length, plus 2 with editing. |
 | `--diffusion-sampler entropy-bound\|confidence-threshold` | `entropy-bound` | Per-step token acceptance strategy. See above. |
-| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. Nemotron-Labs-Diffusion takes its checkpoint's `default_diffusion_threshold` before the 0.9. |
+| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. Also the threshold of MIR block diffusion. Nemotron-Labs-Diffusion takes its checkpoint's `default_diffusion_threshold` before the 0.9. |
 | `--diffusion-min-canvas-length N` | `64` | Shortest canvas for the generation tail. Prevents tiny final blocks. |
 | `--diffusion-max-canvas-length N` | model `canvas_length` (typically 256) | Cap on the per-block canvas length. |
 | `--diffusion-full-canvas` | off | Always allocate the model's full `canvas_length` per block. |
@@ -129,6 +131,25 @@ Preprocessing reuses the Gemma 4 vision pipeline: images are resized and padded 
 
 Video and audio inputs are not supported and are rejected with a clear error message.
 
+## Usage example
+
+```
+mlxcel generate -m google/diffusiongemma-26B-A4B-it \
+  -p "Why is the sky blue?" \
+  --max-tokens 256 \
+  --seed 42
+```
+
+For a 4-bit quantized snapshot in the model store:
+
+```
+mlxcel generate -m diffusiongemma-26B-A4B-it-4bit \
+  -p "Explain TCP vs UDP in one paragraph." \
+  --max-tokens 512 \
+  --diffusion-sampler entropy-bound \
+  --max-denoising-steps 32
+```
+
 ## Server mode
 
 `mlxcel-server --model <diffusion-model>` (or `mlxcel serve -m <diffusion-model>`) loads the checkpoint and serves `/v1/chat/completions` and `/v1/completions`. Both streaming (SSE) and non-streaming responses are supported. Requests are served serially: DiffusionGemma cannot join the batch scheduler, so the server queues them in arrival order and processes one at a time. The pending request queue still honors `--max-queue-depth` and returns the same overloaded response as batched serving when full. That is the intended design, not a temporary limitation.
@@ -165,7 +186,20 @@ client that reads slowly receives the newest preview, not every one.
 A stop string ends the generation in the block that completes it. The answer
 and every preview end before the stop string.
 
+Image input follows the standard OpenAI `image_url` content part format. Requests that include video or audio are rejected with a clear error; the connection stays open and the next request is served normally.
+
+### Operational caveats
+
+The checkpoint is a thinking-channel model. The assistant fills a `reasoning_content` channel before writing the visible reply. A few practical consequences:
+
+- **Give requests enough `max_tokens`.** With a budget of 64 tokens a simple question may produce only reasoning, leaving `content` empty with `finish_reason: "length"`. A budget of 256 produces the full answer for most short prompts.
+- **Reasoning is surfaced on both paths.** Streaming responses carry it as `delta.reasoning_content` and an identical `delta.reasoning` alias; non-streaming `/v1/chat/completions` responses include both fields on the assistant message. They are omitted when the model produces no reasoning, and `--reasoning-alias-field none` suppresses only the `reasoning` duplicate.
+- **`/v1/completions` works but raw prompts degrade.** The endpoint accepts un-templated text mechanically, but the model depends on its chat structure, so output quality degrades significantly. Prefer `/v1/chat/completions`.
+- **Cancellation resolution.** A cancelled request is aborted within at most one denoising step, not instantaneously.
+
 ### Streaming with `curl`
+
+The examples assume a server that previews, for instance `mlxcel serve -m models/mir-11b-preview --generation-mode diffusion`; the [table above](#block-diffusion-generation) lists which models and modes do.
 
 Append-only, committed text (`choices[0].delta.content` is added to what came
 before):
@@ -186,17 +220,6 @@ curl -N http://localhost:8080/v1/chat/completions \
   -d '{"model": "mir", "stream": true, "diffusing": true, "max_tokens": 256,
        "messages": [{"role": "user", "content": "Write a haiku about rain."}]}'
 ```
-
-Image input follows the standard OpenAI `image_url` content part format. Requests that include video or audio are rejected with a clear error; the connection stays open and the next request is served normally.
-
-### Operational caveats
-
-The checkpoint is a thinking-channel model. The assistant fills a `reasoning_content` channel before writing the visible reply. A few practical consequences:
-
-- **Give requests enough `max_tokens`.** With a budget of 64 tokens a simple question may produce only reasoning, leaving `content` empty with `finish_reason: "length"`. A budget of 256 produces the full answer for most short prompts.
-- **Reasoning is surfaced on both paths.** Streaming responses carry it as `delta.reasoning_content` and an identical `delta.reasoning` alias; non-streaming `/v1/chat/completions` responses include both fields on the assistant message. They are omitted when the model produces no reasoning, and `--reasoning-alias-field none` suppresses only the `reasoning` duplicate.
-- **`/v1/completions` works but raw prompts degrade.** The endpoint accepts un-templated text mechanically, but the model depends on its chat structure, so output quality degrades significantly. Prefer `/v1/chat/completions`.
-- **Cancellation resolution.** A cancelled request is aborted within at most one denoising step, not instantaneously.
 
 ## Remaining limitations
 
@@ -443,9 +466,10 @@ mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 
 ### MIR in the server
 
-The mode is fixed at startup for every request, and requests are served one at
-a time in arrival order. A cancelled request stops before the next forward
-pass. Reasoning and tool calls are parsed as in `ar`.
+The mode is fixed at startup for every request. `ar` is batched like any text
+model. The rest of this section is about `diffusion` and `linear_speculative`,
+which serve one request at a time in arrival order. A cancelled request stops
+before the next forward pass. Reasoning and tool calls are parsed as in `ar`.
 
 - `diffusing: true` previews the committed text followed by the model's current
   prediction for every slot of the block, so edits are visible. In
@@ -493,22 +517,3 @@ and the edit then doubles it.
 
 The `nvfp4/` export in the MIR repository does not load yet. The upstream
 speed and quality numbers for the canvas modes use that export.
-
-## Usage example
-
-```
-mlxcel generate -m google/diffusiongemma-26B-A4B-it \
-  -p "Why is the sky blue?" \
-  --max-tokens 256 \
-  --seed 42
-```
-
-For a 4-bit quantized snapshot in the model store:
-
-```
-mlxcel generate -m diffusiongemma-26B-A4B-it-4bit \
-  -p "Explain TCP vs UDP in one paragraph." \
-  --max-tokens 512 \
-  --diffusion-sampler entropy-bound \
-  --max-denoising-steps 32
-```

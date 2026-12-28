@@ -1085,11 +1085,13 @@ struct ServerArgs {
     allowed_origins: Vec<String>,
 
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     max_denoising_steps: Option<usize>,
 
-    /// Emit a diffusion progress update every N denoising steps.
+    /// Emit a diffusion progress update every N denoising steps, or every
+    /// N rounds of MIR's self-speculation.
     #[arg(long, value_name = "N", default_value = "1")]
     diffusing_interval: std::num::NonZeroUsize,
 
@@ -1103,9 +1105,9 @@ struct ServerArgs {
     diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
-    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
-    /// `default_diffusion_threshold` first)
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (diffusion
+    /// models only; default 0.9, and Nemotron-Labs-Diffusion takes the
+    /// checkpoint's `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
@@ -3768,6 +3770,30 @@ mod tests {
             );
         }
         assert!(try_parse_cli(["mlxcel-server", "--max-video-decode-bytes", "-1"]).is_err());
+    }
+
+    #[test]
+    fn mir_decode_flags_reach_the_startup_input() {
+        let _lock = cli_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let model = tmp.path().to_string_lossy().to_string();
+        let args = parse_server_args(&[
+            "mlxcel-server",
+            "-m",
+            &model,
+            "--generation-mode",
+            "diffusion",
+            "--diffusion-block-length",
+            "32",
+            "--diffusion-edit-threshold",
+            "0.95",
+        ]);
+        let input = build_startup_input(args).expect("startup input");
+        assert_eq!(input.nld_generation_mode.as_deref(), Some("diffusion"));
+        assert_eq!(input.nld_diffusion.mir.block_length, Some(32));
+        assert_eq!(input.nld_diffusion.mir.edit_threshold, Some(0.95));
+        assert!(try_parse_cli(["mlxcel-server", "--diffusion-block-length", "12"]).is_err());
+        assert!(try_parse_cli(["mlxcel-server", "--diffusion-edit-threshold", "2"]).is_err());
     }
 
     #[test]

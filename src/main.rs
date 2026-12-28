@@ -1422,7 +1422,8 @@ fn parse_reasoning_effort(s: &str) -> Result<String, String> {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionCliOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
@@ -1436,7 +1437,7 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (default 0.9;
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (default 0.9;
     /// Nemotron-Labs-Diffusion takes the checkpoint's
     /// `default_diffusion_threshold` first)
     #[arg(
@@ -3835,11 +3836,13 @@ pub(crate) struct ServeArgs {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionServeOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
-    /// Emit a diffusion progress update every N denoising steps.
+    /// Emit a diffusion progress update every N denoising steps, or every
+    /// N rounds of MIR's self-speculation.
     #[arg(long, value_name = "N", default_value = "1")]
     pub(crate) diffusing_interval: std::num::NonZeroUsize,
 
@@ -3853,9 +3856,9 @@ pub(crate) struct DiffusionServeOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
-    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
-    /// `default_diffusion_threshold` first)
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (diffusion
+    /// models only; default 0.9, and Nemotron-Labs-Diffusion takes the
+    /// checkpoint's `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
