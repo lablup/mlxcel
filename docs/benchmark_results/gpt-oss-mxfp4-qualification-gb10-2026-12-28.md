@@ -45,9 +45,41 @@ The arithmetic tolerance is defined independently in [`docs/fp4-execution.md`](.
 
 The campaign froze a 2.0-logit decided-position boundary and required zero non-finite values before the retained candidate traces. It did not freeze acceptable decided-flip, perplexity, or task-accuracy thresholds before observing the candidates. Consequently, these traces may reject a default on clear regression or incomplete evidence, but cannot retrospectively approve one.
 
-## Performance evidence
+## Phase switching on GB10
 
-No retained artifact is a publishable performance measurement. The per-chunk wall times in the trace logs are single readings from different binaries and cache states; they are not repeated, counterbalanced, or serving-path measurements.
+A separate experiment on `c7441702e` used a temporary GPT-OSS expert mask in the CUDA test-fast build with TF32 disabled. It toggled grouped W4A4 independently by layer before prefill and before decode, with ordinary W4A16 sorting thresholds for disabled layers. The mask was local instrumentation. Production automatic selection is unchanged.
+
+For timing, use the first 512 README tokens, evaluate the final prompt logits, then feed 64 fixed continuation tokens individually through the same KV state. Synchronize each forward. Warm each arm once, rotate the starting arm between rounds and take independent medians of rates and paired wall times. This excludes sampling and HTTP overhead. The 20B runs used five rounds and 120B used three.
+
+| Model | Expert prefill | Expert decode | Prompt tok/s | Decode tok/s | Total s |
+|---|---|---|---:|---:|---:|
+| 20B | W4A16 | W4A16 | 936 | 79.7 | 1.349 |
+| 20B | W4A4 | W4A4 | 3,817 | 60.0 | 1.200 |
+| 20B | W4A4 | W4A16 | 3,803 | 80.0 | 0.933 |
+| 20B | W4A4 on layers 4–19 only | W4A16 | 1,867 | 77.3 | 1.102 |
+| 120B | W4A16 | W4A16 | 406 | 53.6 | 2.453 |
+| 120B | W4A4 | W4A4 | 1,299 | 41.7 | 1.927 |
+| 120B | W4A4 | W4A16 | 1,297 | 52.2 | 1.620 |
+
+At 256 single-token steps on 20B, the median total over three measured rounds rose from 3.789 s on W4A16 to 4.417 s on full W4A4. Switching back to W4A16 after prefill took 3.425 s. A faster prompt can conceal slower decoding in short runs.
+
+### Continuation quality with retained KV
+
+On the same build, split the first 5,184 tokens of `docs/architecture.md` into nine disjoint windows. For each arm and window reset state, evaluate the last prompt row after 512 tokens, then feed 63 identical ground-truth tokens one by one with the original KV state. Score 64 targets per window including the first prediction. Switch precision only after evaluating the prompt. Compare with a zero mask for all expert projections using the same binary. Both models traced `mxfp4_cutlass_grouped_gemm` and W4A16 kernels. The corpus informed earlier exploratory work and cannot serve as an independent acceptance set.
+
+| Model | W4A4 expert coverage | Relative PPL | Top-1 flips | Decided flips | Largest flipped margin |
+|---|---|---:|---:|---:|---:|
+| 20B | Prefill only | +5.060% | 35/576 | 0/132 | 0.8125 |
+| 20B | Prefill only, layers 4–19 (zero-based) | +1.644% | 32/576 | 0/132 | 1.5625 |
+| 20B | Prefill and decode | +7.483% | 60/576 | 0/132 | 1.125 |
+| 120B | Prefill only | +0.831% | 35/576 | 0/163 | 0.75 |
+| 120B | Prefill and decode | +3.069% | 46/576 | 0/163 | 0.75 |
+
+The PPL change uses the exponential of the mean paired NLL difference, minus one. All recorded NLLs and top-eight logits were finite. On 20B the faster all-layer prefill exceeded the exploratory 2% budget. Protecting the outer layers reduced that loss. Neither result establishes a safe default. Recheck candidate selection through the production path and independent held-out data in #4586.
+
+## Serving acceptance matrix
+
+The original traces provide no serving throughput measurement. The per-chunk wall times in the trace logs are single readings from different binaries and cache states; they are not repeated, counterbalanced, or serving-path measurements.
 
 | Hardware / CC | Model | Mode | Shape / concurrency | Repeats | Prefill rate | Decode rate | TTFT | TPOT | Output throughput | Peak memory | Status |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -169,10 +201,10 @@ The three modes are intentionally separate processes because the policy is proce
 
 ## Unverified cells and limitations
 
-- This documentation update launched no GPU command or build. It consumes the completed GB10 `gpu-lock` reruns under `/tmp/mlx-fp4-plan-4525/cache4545-*`, produced with the test-fast `cache4545` binary, the fixed corpus, and TF32 disabled.
+- The original full-width evidence uses the completed GB10 `gpu-lock` reruns under `/tmp/mlx-fp4-plan-4525/cache4545-*`, produced with the test-fast `cache4545` binary, the fixed corpus, and TF32 disabled.
 - Runtime execution is available only for GB10/SM121. SM100/103, SM110, and SM120 are unverified hardware cells, not passes.
-- The retained traces do not cover widths 1, 4, or 32 behind fixed context, chunked prefill, deterministic replay at those widths, task accuracy, serving c=1/8/32, TTFT, TPOT, output throughput, or peak memory.
-- The final 20B and 120B reruns cover only this one 512-wide, no-prefill teacher-forced shape. Byte identity with earlier artifacts is a correctness and regression result, not throughput, latency, memory, decode-width, or long-context coverage.
+- The original full-width traces do not cover widths 1, 4, or 32 behind fixed context, chunked prefill, deterministic replay at those widths, task accuracy, serving c=1/8/32, TTFT, TPOT, output throughput, or peak memory.
+- The full-width 20B and 120B reruns cover only this one 512-wide, no-prefill teacher-forced shape. Byte identity with earlier artifacts is a correctness and regression result, not throughput, latency, memory, decode-width, or long-context coverage.
 - The issue remains incomplete until the missing matrices are run or explicitly waived. This report does not enable a default and does not close issue #4548.
 
 ## References
