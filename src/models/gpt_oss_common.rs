@@ -25,7 +25,7 @@
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::switch_layers::validate_expert_quantization_params;
+use crate::models::switch_layers::{Mxfp4ExpertPlane, validate_expert_quantization_params};
 
 /// Inputs of [`yarn_rope_freqs`].
 ///
@@ -152,6 +152,28 @@ pub(crate) enum ExpertLinear {
 }
 
 impl ExpertLinear {
+    fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                quant_biases,
+                group_size,
+                bits,
+                mode,
+                ..
+            } => Mxfp4ExpertPlane::from_parts(
+                weight,
+                scales,
+                quant_biases.is_some(),
+                *group_size,
+                *bits,
+                mode,
+            ),
+            Self::Regular { .. } => None,
+        }
+    }
+
     /// Whether this projection can take the explicit grouped MXFP4 W4A4 path.
     /// `auto` deliberately resolves a weight-only GPT-OSS plane to W4A16; a
     /// valid unsupported width also stays on `gather_qmm` before any native
@@ -159,64 +181,8 @@ impl ExpertLinear {
     ///
     /// Used by: GptOssSwitchGLU route sorting and [`Self::forward`].
     pub(crate) fn uses_grouped_mxfp4_w4a4(&self) -> bool {
-        use mlxcel_core::fp4_policy::{
-            Fp4ActivationKind, Fp4ActivationScheme, Fp4Exclusion, Fp4Format, Fp4KernelCapability,
-            Fp4Operation, Fp4Precision, Fp4Projection, fp4_mode, resolve_fp4_plan,
-        };
-
-        let Self::Quantized {
-            weight,
-            scales,
-            quant_biases: None,
-            group_size: 32,
-            bits: 4,
-            mode,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        if mode != "mxfp4" || !mlxcel_core::grouped_mxfp4_qmm_available() {
-            return false;
-        }
-        let w_shape = mlxcel_core::array_shape(weight);
-        let s_shape = mlxcel_core::array_shape(scales);
-        let [experts, output, packed_reduction] = w_shape[..] else {
-            return false;
-        };
-        let [scale_experts, scale_output, scale_groups] = s_shape[..] else {
-            return false;
-        };
-        if !(1..=1024).contains(&experts)
-            || output < 8
-            || output % 8 != 0
-            || packed_reduction < 4
-            || packed_reduction % 4 != 0
-            || scale_experts != experts
-            || scale_output != output
-            || scale_groups * 32 != packed_reduction * 8
-        {
-            return false;
-        }
-        let capability = Fp4KernelCapability {
-            weight_format: Fp4Format::MxFp4,
-            activation_format: Fp4Format::MxFp4,
-            activation_kind: Fp4ActivationKind::Dynamic,
-            operation: Fp4Operation::RoutedMoe,
-        };
-        resolve_fp4_plan(
-            fp4_mode(),
-            Fp4Projection {
-                compatible: true,
-                weight_format: Some(Fp4Format::MxFp4),
-                activation: Fp4ActivationScheme::WeightOnly,
-                operation: Fp4Operation::RoutedMoe,
-                exclusion: Fp4Exclusion::Included,
-            },
-            &[capability],
-        )
-        .precision
-            == Fp4Precision::W4a4
+        self.mxfp4_expert_plane()
+            .is_some_and(|plane| plane.uses_grouped_w4a4())
     }
 
     /// `x` is `[tokens, 1, 1, in]` (or its sorted `[tokens * k, 1, in]`
@@ -239,18 +205,14 @@ impl ExpertLinear {
                 mode,
                 ..
             } => {
-                if sorted && self.uses_grouped_mxfp4_w4a4() {
-                    let mut out_shape = mlxcel_core::array_shape(x);
-                    let input_width = *out_shape.last().unwrap_or(&0);
-                    let rows: i32 = out_shape[..out_shape.len() - 1].iter().product();
-                    let flat = mlxcel_core::reshape(x, &[rows, input_width]);
-                    if let Ok(grouped) =
-                        mlxcel_core::grouped_mxfp4_qmm(&flat, indices, weight, scales)
-                    {
-                        let output_axis = out_shape.len() - 1;
-                        out_shape[output_axis] = mlxcel_core::array_shape(weight)[1];
-                        let grouped = mlxcel_core::reshape(&grouped, &out_shape);
-                        return self.add_linear_bias(grouped, indices);
+                if sorted
+                    && let Some(plane) = self.mxfp4_expert_plane()
+                    && plane.uses_grouped_w4a4()
+                    && let Some(grouped) = plane.forward(x, indices)
+                {
+                    match grouped {
+                        Ok(grouped) => return self.add_linear_bias(grouped, indices),
+                        Err(err) => super::switch_layers::warn_grouped_mxfp4_fallback(&err),
                     }
                 }
                 let biases_ptr = quant_biases

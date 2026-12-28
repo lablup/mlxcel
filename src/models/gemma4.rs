@@ -1432,76 +1432,15 @@ impl Router {
 
 pub struct Experts {
     switch_geglu: SwitchGeGLU,
-    /// The fused NVFP4 MoE primitive's per-layer activation scales, present
-    /// only when it runs in this process
-    /// ([`crate::models::switch_layers::fused_moe_nvfp4_backend`]) and the
-    /// layer qualifies ([`FusedNvfp4Experts::from_weights`]). The weight
-    /// planes are not copied: `forward` borrows them from `switch_geglu`.
-    fused: Option<FusedNvfp4Experts>,
+    /// Shared NVFP4 routed adapter. The weight planes remain owned by
+    /// `switch_geglu`; the adapter retains only the calibrated layer scales.
+    fused: Option<crate::models::switch_layers::RoutedNvfp4Adapter>,
 }
-
-/// The two static activation scales the fused NVFP4 MoE primitive takes for
-/// one layer, each a `[1]` f32: `in13` for the gate and up GEMM, `in2` for
-/// the down GEMM.
-struct FusedNvfp4Experts {
-    in13: UniquePtr<MlxArray>,
-    in2: UniquePtr<MlxArray>,
-}
-
-/// `MoeActivation::kMoeGeGluTanh` of the primitive: Gemma 4's experts use the
-/// tanh-approximated GELU.
-const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
 
 /// Gemma 4's calibrated down-projection scale needs extra range for the
 /// BOS-side prompt rows measured in lablup/mlxcel#4390. This is deliberately
 /// model-local: other routed NVFP4 expert families keep their own calibration.
 const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
-
-/// The layer's activation scales from the per-projection maxima the loader
-/// stored (`stack_expert_input_scale_max`): `in13` is the larger of gate and
-/// up, `in2` is down's times
-/// [`FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM`], so the prompt rows
-/// whose down input runs past the calibrated range do not saturate. `None`, so the layer keeps the existing path, unless
-/// both are finite and positive: the quantize kernels divide by them, and a
-/// checkpoint can carry 0, a negative value, NaN or Inf.
-fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
-    let usable = |v: f32| v.is_finite() && v > 0.0;
-    let down = down * FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
-    if !usable(gate) || !usable(up) || !usable(down) {
-        return None;
-    }
-    Some((gate.max(up), down))
-}
-
-impl FusedNvfp4Experts {
-    /// Build the layer's scales when the primitive runs and every condition
-    /// holds: all three stacks are NVFP4 with group size 16 and a per-expert
-    /// multiplier ([`SwitchLinear::nvfp4_expert_plane`]), and the loader
-    /// stored a usable `input_scale` for each ([`fused_activation_scales`]).
-    fn from_weights(weights: &WeightMap, prefix: &str, switch_geglu: &SwitchGeGLU) -> Option<Self> {
-        if crate::models::switch_layers::fused_moe_nvfp4_backend()
-            == crate::models::switch_layers::FusedMoeNvfp4Backend::None
-        {
-            return None;
-        }
-        switch_geglu.gate_proj.nvfp4_expert_plane()?;
-        switch_geglu.up_proj.nvfp4_expert_plane()?;
-        switch_geglu.down_proj.nvfp4_expert_plane()?;
-        let scale = |proj: &str| -> Option<f32> {
-            let a = weights.get(&format!("{prefix}.{proj}.input_scale"))?;
-            let a = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
-            mlxcel_core::eval(&a);
-            let v = mlxcel_core::utils::array_to_vec_f32(&a);
-            (v.len() == 1).then(|| v[0])
-        };
-        let (in13, in2) =
-            fused_activation_scales(scale("gate_proj")?, scale("up_proj")?, scale("down_proj")?)?;
-        Some(Self {
-            in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
-            in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
-        })
-    }
-}
 
 /// Warn once per process that the fused NVFP4 MoE primitive refused a call
 /// and the experts fell back to the existing path.
@@ -1625,27 +1564,17 @@ impl Experts {
         if x_dtype != mlxcel_core::dtype::BFLOAT16 && x_dtype != mlxcel_core::dtype::FLOAT16 {
             return None;
         }
-        let gate = self.switch_geglu.gate_proj.nvfp4_expert_plane()?;
-        let up = self.switch_geglu.up_proj.nvfp4_expert_plane()?;
-        let down = self.switch_geglu.down_proj.nvfp4_expert_plane()?;
         let weights_flat = mlxcel_core::reshape(top_k_weights, &[rows, k]);
-        match mlxcel_core::fused_moe_nvfp4(
+        match fused.forward(
+            [
+                &self.switch_geglu.gate_proj,
+                &self.switch_geglu.up_proj,
+                &self.switch_geglu.down_proj,
+            ],
             x_flat,
             indices_flat,
             &weights_flat,
-            gate.weight,
-            gate.scales,
-            up.weight,
-            up.scales,
-            down.weight,
-            down.scales,
-            gate.global_scale,
-            up.global_scale,
-            down.global_scale,
-            &fused.in13,
-            &fused.in2,
-            FUSED_MOE_ACTIVATION_GEGLU_TANH,
-        ) {
+        )? {
             Ok(out) => Some(out),
             Err(err) => {
                 warn_fused_moe_nvfp4_fallback(&err);
@@ -1662,7 +1591,19 @@ impl Experts {
         let switch_prefix = format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU);
         let switch_geglu =
             SwitchGeGLU::from_weights(weights, &switch_prefix, config.group_size(), config.bits())?;
-        let fused = FusedNvfp4Experts::from_weights(weights, &switch_prefix, &switch_geglu);
+        let scale_prefixes = ["gate_proj", "up_proj", "down_proj"]
+            .map(|projection| format!("{switch_prefix}.{projection}"));
+        let fused = crate::models::switch_layers::RoutedNvfp4Adapter::from_weights(
+            weights,
+            [&scale_prefixes[0], &scale_prefixes[1], &scale_prefixes[2]],
+            [
+                &switch_geglu.gate_proj,
+                &switch_geglu.up_proj,
+                &switch_geglu.down_proj,
+            ],
+            crate::models::switch_layers::RoutedNvfp4Activation::GeGluTanh,
+            FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM,
+        );
         Ok(Self {
             switch_geglu,
             fused,

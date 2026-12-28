@@ -1268,7 +1268,8 @@ mod raw_ffi {
         /// `[E, N, K/32]`. Returns `[P, N]` in the same sorted order. The op
         /// does not read routing metadata on the host and does not apply the
         /// model's per-expert linear bias.
-        /// Used by: GPT-OSS explicit MXFP4 W4A4 experts.
+        /// Used by: the shared SwitchLinear routed adapter and GPT-OSS's
+        /// custom bias-carrying expert adapter.
         fn grouped_mxfp4_qmm(
             x: &MlxArray,
             sorted_ids: &MlxArray,

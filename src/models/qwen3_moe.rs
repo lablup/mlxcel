@@ -270,14 +270,9 @@ impl SparseMoeBlock {
             };
             match fused {
                 Some(out) => out,
-                None => {
-                    let expert_out = self.experts.forward(&x_flat, &topk_indices);
-                    crate::models::switch_layers::moe_weighted_sum(
-                        &expert_out,
-                        &scores,
-                        mlxcel_core::array_dtype(&x_flat),
-                    )
-                }
+                None => self
+                    .experts
+                    .forward_weighted(&x_flat, &topk_indices, &scores),
             }
         };
 
@@ -350,19 +345,28 @@ impl SparseMoeBlock {
                 (out, "fused", expert_ms, 0.0)
             }
             None => {
-                let expert_out = self.experts.forward(&x_flat, &topk_indices);
-                mlxcel_core::eval(&expert_out);
-                let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+                if let Some(out) =
+                    self.experts
+                        .try_forward_routed_nvfp4(&x_flat, &topk_indices, &scores)
+                {
+                    mlxcel_core::eval(&out);
+                    let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+                    (out, "routed_nvfp4", expert_ms, 0.0)
+                } else {
+                    let expert_out = self.experts.forward(&x_flat, &topk_indices);
+                    mlxcel_core::eval(&expert_out);
+                    let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
 
-                let combine_start = std::time::Instant::now();
-                let result = crate::models::switch_layers::moe_weighted_sum(
-                    &expert_out,
-                    &scores,
-                    mlxcel_core::array_dtype(&x_flat),
-                );
-                mlxcel_core::eval(&result);
-                let combine_ms = combine_start.elapsed().as_secs_f64() * 1000.0;
-                (result, "gather_qmm", expert_ms, combine_ms)
+                    let combine_start = std::time::Instant::now();
+                    let result = crate::models::switch_layers::moe_weighted_sum(
+                        &expert_out,
+                        &scores,
+                        mlxcel_core::array_dtype(&x_flat),
+                    );
+                    mlxcel_core::eval(&result);
+                    let combine_ms = combine_start.elapsed().as_secs_f64() * 1000.0;
+                    (result, "gather_qmm", expert_ms, combine_ms)
+                }
             }
         };
         let result = if orig_shape.len() > 2 {

@@ -21,15 +21,20 @@
 
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
-use super::{
-    FUSED_MOE_ACTIVATION_GEGLU_TANH, FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM, fused_activation_scales,
-};
+use super::FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
+use crate::models::switch_layers::{RoutedNvfp4Activation, routed_activation_scales};
 
 #[test]
 fn activation_scales_take_the_larger_of_gate_and_up() {
     let h = FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
-    assert_eq!(fused_activation_scales(2.0, 3.0, 5.0), Some((3.0, 5.0 * h)));
-    assert_eq!(fused_activation_scales(4.0, 1.0, 0.5), Some((4.0, 0.5 * h)));
+    assert_eq!(
+        routed_activation_scales(2.0, 3.0, 5.0, h),
+        Some((3.0, 5.0 * h))
+    );
+    assert_eq!(
+        routed_activation_scales(4.0, 1.0, 0.5, h),
+        Some((4.0, 0.5 * h))
+    );
 }
 
 /// A checkpoint can carry 0 (an expert calibration never routed to, when it
@@ -39,11 +44,20 @@ fn activation_scales_take_the_larger_of_gate_and_up() {
 #[test]
 fn activation_scales_refuse_zero_negative_nan_and_inf() {
     // A finite calibration can overflow when the down scale gains headroom.
-    assert_eq!(fused_activation_scales(1.0, 1.0, f32::MAX), None);
+    let h = FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM;
+    assert_eq!(routed_activation_scales(1.0, 1.0, f32::MAX, h), None);
     for bad in [0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(fused_activation_scales(bad, 1.0, 1.0), None, "gate {bad}");
-        assert_eq!(fused_activation_scales(1.0, bad, 1.0), None, "up {bad}");
-        assert_eq!(fused_activation_scales(1.0, 1.0, bad), None, "down {bad}");
+        assert_eq!(
+            routed_activation_scales(bad, 1.0, 1.0, h),
+            None,
+            "gate {bad}"
+        );
+        assert_eq!(routed_activation_scales(1.0, bad, 1.0, h), None, "up {bad}");
+        assert_eq!(
+            routed_activation_scales(1.0, 1.0, bad, h),
+            None,
+            "down {bad}"
+        );
     }
 }
 
@@ -116,7 +130,7 @@ fn run(p: &Planes, x: &MlxArray, ids: &MlxArray, wts: &MlxArray) -> Vec<f32> {
         &p.gs[2],
         &p.in13,
         &p.in2,
-        FUSED_MOE_ACTIVATION_GEGLU_TANH,
+        RoutedNvfp4Activation::GeGluTanh.kernel_value(),
     )
     .expect("the primitive accepts these shapes");
     let out = mlxcel_core::astype(&out, dtype::FLOAT32);
