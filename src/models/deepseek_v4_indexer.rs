@@ -132,6 +132,45 @@ pub(crate) fn use_hierarchy(
     !force_flat && index_block > 0 && i64::from(np) >= block_span && block_span >= i64::from(k)
 }
 
+/// One forward's rows through the indexer's projections: the queries before
+/// the head split, the f32 head weights, and the compressor's `kv` / `gate`.
+pub(crate) struct IndexRows {
+    q: UniquePtr<MlxArray>,
+    w: UniquePtr<MlxArray>,
+    pub(crate) kv: UniquePtr<MlxArray>,
+    pub(crate) gate: UniquePtr<MlxArray>,
+}
+
+/// Borrowed [`IndexRows`].
+#[derive(Clone, Copy)]
+pub(crate) struct IndexRowRefs<'a> {
+    q: &'a MlxArray,
+    w: &'a MlxArray,
+    kv: &'a MlxArray,
+    gate: &'a MlxArray,
+}
+
+impl IndexRows {
+    pub(crate) fn borrow(&self) -> IndexRowRefs<'_> {
+        IndexRowRefs {
+            q: &self.q,
+            w: &self.w,
+            kv: &self.kv,
+            gate: &self.gate,
+        }
+    }
+
+    /// Apply `f` to every tensor (a batch-row slice).
+    pub(crate) fn map(&self, f: impl Fn(&MlxArray) -> UniquePtr<MlxArray>) -> Self {
+        Self {
+            q: f(&self.q),
+            w: f(&self.w),
+            kv: f(&self.kv),
+            gate: f(&self.gate),
+        }
+    }
+}
+
 pub(crate) struct Indexer {
     wq_b: UnifiedLinear,
     weights_proj: UnifiedLinear,
@@ -142,6 +181,11 @@ pub(crate) struct Indexer {
     index_block: i32,
     index_keep: i32,
     scale: f32,
+    /// Score every pooled row, as DeepSeek's reference does, instead of the
+    /// HiSA hierarchy. Set for checkpoints whose decoding compares two passes
+    /// over the same rows (MIR), where an approximate selection could differ
+    /// between them.
+    pub(crate) exact: bool,
 }
 
 impl Indexer {
@@ -180,6 +224,7 @@ impl Indexer {
             index_block: args.index_block as i32,
             index_keep: args.index_keep as i32,
             scale: (head_dim as f32).powf(-0.5),
+            exact: false,
         })
     }
 
@@ -195,6 +240,7 @@ impl Indexer {
     /// Returns `None` when no pooled rows exist yet. `rope` is the OWNING
     /// attention's positional rope (`position_rope` in the reference), used
     /// on the indexer queries at `index_head_dim`.
+    #[cfg(test)]
     pub(crate) fn forward(
         &self,
         x: &MlxArray,
@@ -203,122 +249,81 @@ impl Indexer {
         pool: &mut PoolingCache,
         offset: i32,
     ) -> Option<UniquePtr<MlxArray>> {
-        let shape = mlxcel_core::array_shape(x);
-        let (b, l) = (shape[0], shape[1]);
-
-        // Borrowed straight out of the cache: `update_and_fetch` hands back
-        // the live pooled buffer rather than a copy of it, and the borrow
-        // ends at the `astype` below, before any selection path runs.
-        let pooled = self.compressor.forward(x, pool, offset);
-        let np = mlxcel_core::array_shape(pooled)[1];
-        if np == 0 {
-            return None;
-        }
-
-        let q = self.wq_b.forward(q_residual);
-        let q = mlxcel_core::reshape(&q, &[b, l, self.n_heads, self.head_dim]);
-        let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
-        let q = rope.apply(&q, offset, false);
-        let q = mlxcel_core::astype(&q, mlxcel_core::dtype::FLOAT32);
-        let pooled = mlxcel_core::astype(pooled, mlxcel_core::dtype::FLOAT32);
-
-        let k = self.index_topk.min(np);
-        let ratio = self.compressor.ratio;
-        let w = self.head_weights(x);
-        let hierarchical = use_hierarchy(
-            self.index_block,
-            self.index_keep,
-            np,
-            k,
-            force_flat_select(),
-        );
-
-        // Decode fast path: no pool mask exists for L == 1.
-        if l == 1 && hierarchical {
-            return Some(self.hisa_select_decode(&q, &pooled, &w, k));
-        }
-
-        if l > 1 && hierarchical {
-            let counts = pool_visible_counts(l, offset, ratio, np);
-            return Some(self.hisa_select_batched(&q, &pooled, &w, k, &counts));
-        }
-
-        let counts = (l > 1).then(|| pool_visible_counts(l, offset, ratio, np));
-        Some(self.flat_select(&q, &pooled, &w, k, counts.as_deref()))
+        let rows = self.project(x, q_residual);
+        self.forward_projected(rows.borrow(), rope, pool, offset)
     }
 
-    pub(crate) fn project(
-        &self,
-        x: &MlxArray,
-        q_residual: &MlxArray,
-    ) -> (
-        UniquePtr<MlxArray>,
-        UniquePtr<MlxArray>,
-        UniquePtr<MlxArray>,
-        UniquePtr<MlxArray>,
-    ) {
+    /// The indexer's projections of one forward's rows.
+    pub(crate) fn project(&self, x: &MlxArray, q_residual: &MlxArray) -> IndexRows {
         let (kv, gate) = self.compressor.project(x);
-        (
-            self.wq_b.forward(q_residual),
-            self.head_weights(x),
+        IndexRows {
+            q: self.wq_b.forward(q_residual),
+            w: self.head_weights(x),
             kv,
             gate,
-        )
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::forward`] over projections made by [`Self::project`].
     pub(crate) fn forward_projected(
         &self,
-        x: &MlxArray,
-        q: &MlxArray,
-        w: &MlxArray,
-        compressed: (&MlxArray, &MlxArray),
+        rows: IndexRowRefs<'_>,
         rope: &V4Rope,
         pool: &mut PoolingCache,
         offset: i32,
     ) -> Option<UniquePtr<MlxArray>> {
-        let shape = mlxcel_core::array_shape(x);
-        let (b, l) = (shape[0], shape[1]);
-
+        let l = mlxcel_core::array_shape(rows.q)[1];
         // Borrowed straight out of the cache: `update_and_fetch` hands back
-        // the live pooled buffer rather than a copy of it, and the borrow
-        // ends at the `astype` below, before any selection path runs.
+        // the live pooled buffer rather than a copy of it.
         let pooled = self
             .compressor
-            .forward_projected(x, compressed.0, compressed.1, pool, offset);
+            .forward_projected(rows.kv, rows.gate, pool, offset);
+        let np = mlxcel_core::array_shape(pooled)[1];
+        // Decode needs no pool mask: every pooled row is closed by then.
+        let counts = (l > 1).then(|| pool_visible_counts(l, offset, self.compressor.ratio, np));
+        self.select(rows, pooled, rope, offset, counts)
+    }
+
+    /// Select for every query out of `pooled` (`[B, Np, index_head_dim]`).
+    /// `visible` is the number of leading pooled rows each query may see;
+    /// `None` when all of them are. Returns `None` when there are no rows.
+    pub(crate) fn select(
+        &self,
+        rows: IndexRowRefs<'_>,
+        pooled: &MlxArray,
+        rope: &V4Rope,
+        offset: i32,
+        visible: Option<Vec<i32>>,
+    ) -> Option<UniquePtr<MlxArray>> {
+        let shape = mlxcel_core::array_shape(rows.q);
+        let (b, l) = (shape[0], shape[1]);
         let np = mlxcel_core::array_shape(pooled)[1];
         if np == 0 {
             return None;
         }
 
-        let q = mlxcel_core::reshape(q, &[b, l, self.n_heads, self.head_dim]);
+        let q = mlxcel_core::reshape(rows.q, &[b, l, self.n_heads, self.head_dim]);
         let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
         let q = rope.apply(&q, offset, false);
         let q = mlxcel_core::astype(&q, mlxcel_core::dtype::FLOAT32);
         let pooled = mlxcel_core::astype(pooled, mlxcel_core::dtype::FLOAT32);
 
         let k = self.index_topk.min(np);
-        let ratio = self.compressor.ratio;
         let hierarchical = use_hierarchy(
             self.index_block,
             self.index_keep,
             np,
             k,
-            force_flat_select(),
+            self.exact || force_flat_select(),
         );
-
-        // Decode fast path: no pool mask exists for L == 1.
-        if l == 1 && hierarchical {
-            return Some(self.hisa_select_decode(&q, &pooled, w, k));
+        if !hierarchical {
+            return Some(self.flat_select(&q, &pooled, rows.w, k, visible.as_deref()));
         }
-
-        if l > 1 && hierarchical {
-            let counts = pool_visible_counts(l, offset, ratio, np);
-            return Some(self.hisa_select_batched(&q, &pooled, w, k, &counts));
+        if l == 1 && visible.is_none() {
+            return Some(self.hisa_select_decode(&q, &pooled, rows.w, k));
         }
-
-        let counts = (l > 1).then(|| pool_visible_counts(l, offset, ratio, np));
-        Some(self.flat_select(&q, &pooled, w, k, counts.as_deref()))
+        let counts = visible.unwrap_or_else(|| vec![np; l as usize]);
+        Some(self.hisa_select_batched(&q, &pooled, rows.w, k, &counts))
     }
 
     /// Flat fallback: score all `Np` pooled positions, mask, `argpartition`.

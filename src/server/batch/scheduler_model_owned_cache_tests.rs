@@ -294,7 +294,7 @@ pub(super) fn run_to_completion(
             Ok(GenerateEvent::Token(_, _))
             | Ok(GenerateEvent::TokenWithLogprobs(_, _, _))
             | Ok(GenerateEvent::Prefill(_)) => {}
-            Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }

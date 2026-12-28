@@ -57,6 +57,8 @@ pub const BASE_DRAFT_WINDOW: usize = 8;
 /// Tokens a round accepts: the causal head's first token, plus one for every
 /// leading position where it reproduced the draft (`ar[i] == block[i + 1]`),
 /// capped at `budget`.
+///
+/// Used by: Nemotron-Labs-Diffusion and MIR (`models::mir::generate`).
 pub fn accept_length(ar: &[i32], block: &[i32], budget: usize) -> usize {
     let matched = ar
         .iter()

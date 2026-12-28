@@ -1422,7 +1422,8 @@ fn parse_reasoning_effort(s: &str) -> Result<String, String> {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionCliOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
@@ -1436,7 +1437,7 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (default 0.9;
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (default 0.9;
     /// Nemotron-Labs-Diffusion takes the checkpoint's
     /// `default_diffusion_threshold` first)
     #[arg(
@@ -1465,9 +1466,10 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_full_canvas: bool,
 
     /// Decode mode for models trained for autoregressive, block-diffusion
-    /// and self-speculative decoding (Nemotron-Labs-Diffusion; default: the
-    /// checkpoint's `default_generation_mode`, `ar` when absent). Other
-    /// models refuse `diffusion` and `linear_speculative` and ignore `ar`.
+    /// and self-speculative decoding (Nemotron-Labs-Diffusion and MIR;
+    /// default: the checkpoint's `default_generation_mode`, `ar` when absent
+    /// and for MIR). Other models refuse `diffusion` and
+    /// `linear_speculative` and ignore `ar`.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
@@ -1479,9 +1481,10 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) nld: NldDiffusionCliOptions,
 }
 
-/// Block-diffusion sampler flags of Nemotron-Labs-Diffusion, shared by
-/// `generate`/`run` and `serve`. They apply with `--generation-mode
-/// diffusion` only and are refused for every other family and mode.
+/// Flags of the Nemotron-Labs-Diffusion and MIR decode modes, shared by
+/// `generate`/`run` and `serve`. The last two are MIR's; the others are
+/// Nemotron-Labs-Diffusion's block-diffusion sampler. Each is refused for
+/// every other family and mode.
 #[derive(Args, Debug, Clone, Default, PartialEq)]
 pub(crate) struct NldDiffusionCliOptions {
     /// Reveal rule of Nemotron-Labs-Diffusion block diffusion: native,
@@ -1532,10 +1535,30 @@ pub(crate) struct NldDiffusionCliOptions {
         value_parser = parse_unit_interval
     )]
     pub(crate) ar_weight: Option<f32>,
+
+    /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
+    /// 16 or 32 (default 16)
+    #[arg(
+        long = "diffusion-block-length",
+        value_name = "N",
+        value_parser = parse_mir_block_length
+    )]
+    pub(crate) diffusion_block_length: Option<usize>,
+
+    /// Let MIR block diffusion rewrite a token it already placed when its new
+    /// prediction reaches this confidence, with up to two extra passes per
+    /// block (0.9 is the checkpoint's setting; 0 or unset: no editing)
+    #[arg(
+        long = "diffusion-edit-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    pub(crate) diffusion_edit_threshold: Option<f32>,
 }
 
 impl NldDiffusionCliOptions {
-    /// The first of these flags the command line set, as it is spelled.
+    /// The first Nemotron-Labs-Diffusion flag the command line set, as it is
+    /// spelled.
     pub(crate) fn first_set(&self) -> Option<&'static str> {
         [
             (
@@ -1563,6 +1586,32 @@ impl NldDiffusionCliOptions {
         .into_iter()
         .find_map(|(set, flag)| set.then_some(flag))
     }
+
+    /// The first MIR flag the command line set, as it is spelled.
+    pub(crate) fn first_mir_set(&self) -> Option<&'static str> {
+        [
+            (
+                self.diffusion_block_length.is_some(),
+                "--diffusion-block-length",
+            ),
+            (
+                self.diffusion_edit_threshold.is_some(),
+                "--diffusion-edit-threshold",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag))
+    }
+}
+
+/// Validate `--diffusion-block-length` at parse time against the block
+/// lengths MIR decodes in.
+fn parse_mir_block_length(s: &str) -> Result<usize, String> {
+    let lengths = mlxcel::models::mir::BLOCK_LENGTHS;
+    s.parse()
+        .ok()
+        .filter(|length| lengths.contains(length))
+        .ok_or_else(|| "must be 8, 16 or 32".to_string())
 }
 
 /// Validate `--diffusion-transfer-sampler` at parse time against the
@@ -3787,11 +3836,13 @@ pub(crate) struct ServeArgs {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionServeOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
-    /// Emit a diffusion progress update every N denoising steps.
+    /// Emit a diffusion progress update every N denoising steps, or every
+    /// N rounds of MIR's self-speculation.
     #[arg(long, value_name = "N", default_value = "1")]
     pub(crate) diffusing_interval: std::num::NonZeroUsize,
 
@@ -3805,9 +3856,9 @@ pub(crate) struct DiffusionServeOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
-    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
-    /// `default_diffusion_threshold` first)
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (diffusion
+    /// models only; default 0.9, and Nemotron-Labs-Diffusion takes the
+    /// checkpoint's `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
@@ -3815,11 +3866,11 @@ pub(crate) struct DiffusionServeOptions {
     )]
     pub(crate) diffusion_threshold: Option<f32>,
 
-    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
-    /// for every request (default: the checkpoint's
-    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
-    /// scheduler; `diffusion` and `linear_speculative` serve one request at
-    /// a time. Other models refuse them.
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion or MIR
+    /// checkpoint in for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent and for MIR). `ar` keeps
+    /// the batched scheduler; `diffusion` and `linear_speculative` serve one
+    /// request at a time. Other models refuse them.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",

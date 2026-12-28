@@ -738,7 +738,16 @@ MLXCEL_QMV_WIDE=0 \
 python3 scripts/compare_logit_traces.py b.tsv a.tsv
 ```
 
-Gemma 4 verify changes need the actual MTP path. Set `MLXCEL_TRACE_GEMMA4=chain|block|verify`: `chain` runs each traced token as an M=1 decode; `block` reproduces the ordinary block arithmetic; `verify` enables the MTP verification corrections. Both block arms prefill through the real target adapter, including its rotating-cache buffer. `MLXCEL_TRACE_START_TOKEN` starts the measured continuation after a fixed corpus context. `MLXCEL_TRACE_CONTIGUOUS=1` prefills once and advances the same forced token stream across chunks, exercising buffered full-accept progression as context grows (rejection/rollback is covered by generation tests); it requires a Gemma 4 mode and nonzero start/prefill.
+Gemma 4 verify changes need the actual MTP path. Set `MLXCEL_TRACE_GEMMA4=chain|block|verify`: `chain` runs each traced token as an M=1 decode; `block` reproduces the ordinary block arithmetic; `verify` enables the MTP verification corrections. Both block arms prefill through the real target adapter, including its rotating-cache buffer. `MLXCEL_TRACE_START_TOKEN` starts the measured continuation after a fixed corpus context. `MLXCEL_TRACE_CONTIGUOUS=1` prefills once and advances the same forced token stream across chunks, exercising buffered full-accept progression as context grows (rejection/rollback is covered by generation tests); with a Gemma 4 mode it requires a nonzero start/prefill.
+
+Without a Gemma 4 mode, `MLXCEL_TRACE_CONTIGUOUS=1` with `PREFILL` and the start token at 0 feeds one stream through one cache, `CHUNK_TOKENS` tokens per forward, and writes every row under its stream position. Traces of one corpus at different widths are then comparable row by row, which shows whether a model's cache depends on how its tokens are batched (DeepSeek-V4's compressor did, #4601). The comparison needs equal position counts, so drop the reference rows the narrower trace does not have.
+
+```bash
+# 2048 tokens in one forward, and one token at a time.
+MLXCEL_TRACE_CONTIGUOUS=1 ./target/release/examples/logit_trace MODEL CORPUS.txt 2048 1 8 0 > full.tsv
+MLXCEL_TRACE_CONTIGUOUS=1 ./target/release/examples/logit_trace MODEL CORPUS.txt 1 2048 8 0 > step.tsv
+python3 scripts/compare_logit_traces.py full.tsv step.tsv
+```
 
 ```bash
 # Same 256 teacher-forced tokens in all arms, behind 1536 tokens of context.

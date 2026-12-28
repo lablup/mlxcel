@@ -623,6 +623,54 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         );
                         return;
                     }
+                    // MIR (#4601): a DeepSeek-V4 checkpoint that also decodes by
+                    // block diffusion and self-speculation. Without
+                    // `--generation-mode` it falls through to the batched
+                    // scheduler like every other DeepSeek-V4.
+                    LoadedModel::DeepSeekV4(mir)
+                        if mir.is_mir()
+                            && mir_serve_mode(sched_config.nld_generation_mode.as_deref())
+                                != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
+                    {
+                        single_stream_queue_admission.store(true, Ordering::Release);
+                        let defaults =
+                            crate::server::diffusion_worker::DiffusionServeDefaults::from_flags(
+                                crate::models::diffusion_gemma::DiffusionSamplerKind::EntropyBound,
+                                sched_config.diffusion_threshold,
+                                sched_config.max_denoising_steps,
+                                sched_config.diffusing_interval,
+                            );
+                        // One request at a time has the whole context, as when
+                        // the scheduler clamps its width to 1 below.
+                        let context = resolve_worker_effective_max_kv_size(
+                            sched_config.max_kv_size,
+                            sched_config.context_size_total,
+                            sched_config.explicit_max_kv_size,
+                            sched_config.max_batch_size,
+                            1,
+                            sched_config.kv_unified,
+                        );
+                        if sched_config.max_batch_size > 1
+                            && !sched_config.kv_unified
+                            && sched_config.context_size_total > 0
+                        {
+                            batch_metrics.publish_runtime_context_geometry(
+                                sched_config.context_size_total,
+                                context,
+                            );
+                        }
+                        crate::server::diffusion_worker::run_mir_worker_loop(
+                            &mir,
+                            &tokenizer,
+                            request_rx,
+                            mir_serve_mode(sched_config.nld_generation_mode.as_deref()),
+                            defaults,
+                            sched_config.nld_diffusion.mir,
+                            context,
+                            &config_eos,
+                        );
+                        return;
+                    }
                     // Florence-2 (issue #1073): encoder-decoder (seq2seq) VLM
                     // whose decode cross-attends to a per-request encoder pass;
                     // it cannot join the BatchScheduler (`supports_batching() ==
@@ -5318,6 +5366,26 @@ impl StreamingDecodeState {
         Some(delta)
     }
 
+    /// The text so far as it would read with `provisional` after the committed
+    /// tokens. Changes nothing; only the open window is decoded, so a preview
+    /// does not cost more as the committed text grows.
+    ///
+    /// Used by: the replacement previews of `diffusion_worker_stream`.
+    pub(crate) fn preview(&mut self, provisional: &[i32], tokenizer: &MlxcelTokenizer) -> String {
+        let committed = self.all_ids.len();
+        self.all_ids.extend(provisional.iter().map(|&id| id as u32));
+        let prefix_text = self.decode_window(tokenizer, self.prefix_offset, self.read_offset);
+        let new_text = self.decode_window(tokenizer, self.prefix_offset, self.all_ids.len());
+        let delta = self.window_delta(tokenizer, &prefix_text, &new_text);
+        self.all_ids.truncate(committed);
+        format!("{}{delta}", self.generated_text)
+    }
+
+    /// Tokens committed through [`Self::on_token`].
+    pub(crate) fn committed_tokens(&self) -> usize {
+        self.completion_tokens
+    }
+
     /// Flush any remaining windowed text (including an unresolved trailing
     /// incomplete sequence) at the end of generation, returning the flushed
     /// delta so streaming callers can emit it as one final token event.
@@ -5475,4 +5543,15 @@ fn nld_serve_mode(
             crate::models::nemotron_labs_diffusion::NldGenerationMode::parse(mode).ok()
         })
         .unwrap_or_else(|| model.default_generation_mode())
+}
+
+/// The mode a server decodes a loaded MIR model in: the `--generation-mode`
+/// flag, which startup validated, else `ar`.
+fn mir_serve_mode(
+    generation_mode: Option<&str>,
+) -> crate::models::nemotron_labs_diffusion::NldGenerationMode {
+    use crate::models::nemotron_labs_diffusion::NldGenerationMode;
+    generation_mode
+        .and_then(|mode| NldGenerationMode::parse(mode).ok())
+        .unwrap_or(NldGenerationMode::Ar)
 }

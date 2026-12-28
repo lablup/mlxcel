@@ -1,0 +1,133 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Tests for `mlxcel generate --generation-mode` on MIR checkpoints: the
+//! refusals before loading, and the engine options the flags build.
+
+use std::path::Path;
+
+use mlxcel::models::mir::{MASK_TOKEN_ID, VOCAB_SIZE};
+use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+
+use super::super::generate_nld::tests::parse;
+use super::super::generate_nld::validate_generation_mode;
+use super::{mir_options_from_args, requested_mode};
+
+/// A DeepSeek-V4 checkpoint directory with no weights, which is a MIR one
+/// when its tokenizer has `[MASK]`.
+fn checkpoint(mask: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        format!(r#"{{"model_type": "deepseek_v4", "vocab_size": {VOCAB_SIZE}}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        format!(r#"{{"added_tokens": [{{"id": {MASK_TOKEN_ID}, "content": "{mask}"}}]}}"#),
+    )
+    .unwrap();
+    dir
+}
+
+fn refusal(model: &Path, flags: &[&str]) -> String {
+    validate_generation_mode(&parse(model, flags))
+        .expect_err("refused")
+        .to_string()
+}
+
+#[test]
+fn only_a_mir_checkpoint_takes_the_modes() {
+    let mir = checkpoint("[MASK]");
+    let ordinary = checkpoint("<other>");
+    for mode in ["diffusion", "linear_speculative"] {
+        let flags = ["--generation-mode", mode];
+        validate_generation_mode(&parse(mir.path(), &flags)).unwrap();
+        let err = refusal(ordinary.path(), &flags);
+        assert!(
+            err.contains(&format!("--generation-mode {mode} is only")),
+            "{err}"
+        );
+        assert!(err.contains("DeepSeek-V4"), "{err}");
+    }
+    for dir in [&mir, &ordinary] {
+        validate_generation_mode(&parse(dir.path(), &[])).unwrap();
+        validate_generation_mode(&parse(dir.path(), &["--generation-mode", "ar"])).unwrap();
+        assert!(refusal(dir.path(), &["--ar-weight", "0.5"]).contains("Nemotron-Labs-Diffusion"));
+    }
+    assert!(
+        refusal(ordinary.path(), &["--diffusion-block-length", "8"])
+            .contains("only supported for MIR")
+    );
+}
+
+#[test]
+fn flags_and_sampling_are_refused_outside_their_mode() {
+    let mir = checkpoint("[MASK]");
+    let block = ["--diffusion-block-length", "8"];
+    let edit = ["--diffusion-edit-threshold", "0.9"];
+    assert!(refusal(mir.path(), &block).contains("--diffusion-block-length only applies"));
+    let spec = ["--generation-mode", "linear_speculative"];
+    validate_generation_mode(&parse(mir.path(), &[spec, block].concat())).unwrap();
+    assert!(
+        refusal(mir.path(), &[spec, edit].concat())
+            .contains("--diffusion-edit-threshold only applies with --generation-mode diffusion")
+    );
+    for mode in ["diffusion", "linear_speculative"] {
+        let flags = ["--generation-mode", mode];
+        let err = refusal(mir.path(), &[flags, ["--temp", "0.7"]].concat());
+        assert!(err.contains("does not support temperature 0.7"), "{err}");
+        validate_generation_mode(&parse(mir.path(), &[flags, ["--temp", "0"]].concat())).unwrap();
+        let err = refusal(mir.path(), &[flags, ["--draft-model", "x"]].concat());
+        assert!(err.contains("draft model"), "{err}");
+    }
+    validate_generation_mode(&parse(mir.path(), &["--temp", "0.7"])).unwrap();
+}
+
+#[test]
+fn flags_reach_the_engine_options() {
+    let mir = checkpoint("[MASK]");
+    let args = parse(mir.path(), &["--generation-mode", "ar"]);
+    assert_eq!(requested_mode(&args).unwrap(), None);
+    let args = parse(mir.path(), &["--generation-mode", "diffusion"]);
+    assert_eq!(
+        requested_mode(&args).unwrap(),
+        Some(NldGenerationMode::Diffusion)
+    );
+    let options = mir_options_from_args(&args);
+    assert_eq!((options.block_length, options.threshold), (16, 0.9));
+    assert_eq!((options.edit_threshold, options.max_steps), (None, None));
+
+    let args = parse(
+        mir.path(),
+        &[
+            "--generation-mode",
+            "diffusion",
+            "--diffusion-block-length",
+            "32",
+            "--diffusion-edit-threshold",
+            "0.95",
+            "--diffusion-threshold",
+            "0.8",
+            "--max-denoising-steps",
+            "7",
+        ],
+    );
+    let options = mir_options_from_args(&args);
+    assert_eq!((options.block_length, options.threshold), (32, 0.8));
+    assert_eq!(
+        (options.edit_threshold, options.max_steps),
+        (Some(0.95), Some(7))
+    );
+}

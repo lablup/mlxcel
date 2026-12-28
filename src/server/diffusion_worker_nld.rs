@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
-use super::{DiffusionServeDefaults, serve_streaming_request};
+use super::{DiffusionServeDefaults, StreamRequest, serve_streaming_request};
 use crate::models::NemotronLabsDiffusionModel;
 use crate::models::nemotron_labs_diffusion::{
     NldFinishReason, NldGenerateOptions, NldGenerationMode, NldSampler,
@@ -222,6 +222,7 @@ pub(crate) fn run_nld_worker_loop(
                     mode,
                     &nld_options_from_server(&options, &request_defaults, &settings, config_eos),
                     options.sampling.seed,
+                    options.stop_sequences.as_deref().unwrap_or_default(),
                     &prompt,
                     &response_tx,
                     &cancelled,
@@ -241,6 +242,7 @@ fn handle_nld_request(
     mode: NldGenerationMode,
     options: &NldGenerateOptions,
     seed: Option<u64>,
+    stop_sequences: &[String],
     prompt: &str,
     response_tx: &mpsc::Sender<GenerateEvent>,
     cancelled: &Arc<AtomicBool>,
@@ -270,13 +272,17 @@ fn handle_nld_request(
     }
 
     serve_streaming_request(
-        tokenizer,
-        &prompt_tokens,
-        options.max_new_tokens,
-        response_tx,
-        cancelled,
-        false,
-        |on_token| {
+        &StreamRequest {
+            tokenizer,
+            engine_prompt: &prompt_tokens,
+            max_new_tokens: options.max_new_tokens,
+            context_bound: false,
+            stop_sequences,
+            preview_interval: None,
+            response_tx,
+            cancelled,
+        },
+        |on_token, _| {
             let stats = match mode {
                 NldGenerationMode::LinearSpeculative => {
                     model.generate_linear_speculative_streaming(&prompt_tokens, &options, on_token)

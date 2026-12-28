@@ -1,0 +1,140 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `mlxcel generate --generation-mode diffusion | linear_speculative` for MIR.
+//!
+//! MIR is a DeepSeek-V4 checkpoint and decodes autoregressively through the
+//! ordinary engine by default. The two other modes route the prompt to
+//! [`DeepSeekV4Model::generate_mir_streaming`].
+
+use std::io::{self, Write};
+
+use anyhow::{Result, anyhow, bail};
+use mlxcel::models::DeepSeekV4Model;
+use mlxcel::models::mir::{
+    DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, MirGenerateOptions, MirGenerationStats,
+};
+use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+use mlxcel::server::model_provider::model_worker::StreamingDecodeState;
+use mlxcel::tokenizer::MlxcelTokenizer;
+
+use super::generate::{print_generation_preamble, print_token_ids_if_requested};
+use crate::GenerateArgs;
+
+/// The non-`ar` mode the run asks for. `validate_generation_mode` already
+/// refused one the checkpoint does not have.
+pub(crate) fn requested_mode(args: &GenerateArgs) -> Result<Option<NldGenerationMode>> {
+    let mode = args
+        .generation
+        .diffusion
+        .generation_mode
+        .as_deref()
+        .map(NldGenerationMode::parse)
+        .transpose()
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(mode.filter(|&mode| mode != NldGenerationMode::Ar))
+}
+
+pub(crate) fn mir_options_from_args(args: &GenerateArgs) -> MirGenerateOptions {
+    let diffusion = &args.generation.diffusion;
+    MirGenerateOptions {
+        max_new_tokens: args.generation.max_tokens,
+        block_length: diffusion
+            .nld
+            .diffusion_block_length
+            .unwrap_or(DEFAULT_BLOCK_LENGTH),
+        threshold: diffusion.diffusion_threshold.unwrap_or(DEFAULT_THRESHOLD),
+        edit_threshold: diffusion.nld.diffusion_edit_threshold,
+        max_steps: diffusion.max_denoising_steps,
+        extra_eos_token_ids: mlxcel::read_eos_token_ids(&args.model.model),
+        ..MirGenerateOptions::default()
+    }
+}
+
+fn print_stats(stats: &MirGenerationStats, mode: NldGenerationMode, profile: bool) {
+    println!();
+    println!();
+    println!(
+        "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
+        stats.generated_tokens,
+        stats.generation_time_s,
+        stats.generation_tps()
+    );
+    if profile {
+        println!("[MIR Profile]");
+        println!(
+            "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
+            stats.prompt_tokens,
+            stats.prompt_time_s,
+            stats.prompt_tps()
+        );
+        let names = if mode == NldGenerationMode::LinearSpeculative {
+            ["Rounds", "draft passes", "verify passes"]
+        } else {
+            ["Blocks", "denoising passes", "commit passes"]
+        };
+        println!(
+            "  {}: {}, {}: {}, {}: {}",
+            names[0], stats.blocks, names[1], stats.canvas_passes, names[2], stats.causal_passes
+        );
+        println!("  Tokens per pass: {:.2}", stats.tokens_per_pass());
+        println!("  Finish reason: {:?}", stats.finish_reason);
+    }
+}
+
+/// Run one block-diffusion or self-speculative generation for
+/// `mlxcel generate`.
+pub(crate) fn run_mir_generation(
+    model: &DeepSeekV4Model,
+    mode: NldGenerationMode,
+    args: &GenerateArgs,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &[i32],
+    user_prompt: &str,
+) -> Result<()> {
+    if args.generation.audio.is_some()
+        || !args.generation.video.is_empty()
+        || !args.generation.image.is_empty()
+    {
+        bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
+    }
+    let options = mir_options_from_args(args);
+    print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
+
+    let mut decode_state = StreamingDecodeState::new(tokenizer, prompt_tokens);
+    let mut generated: Vec<i32> = Vec::new();
+    let mut stdout = io::stdout();
+    let stats = model
+        .generate_mir_streaming(prompt_tokens, mode, &options, |token_id| {
+            generated.push(token_id);
+            if let Some(text) = decode_state.on_token(token_id, tokenizer) {
+                print!("{text}");
+                let _ = stdout.flush();
+            }
+            true
+        })
+        .map_err(|e| anyhow!("{e}"))?;
+    if let Some(tail) = decode_state.flush(tokenizer) {
+        print!("{tail}");
+        let _ = io::stdout().flush();
+    }
+    print_stats(&stats, mode, args.generation.profile);
+    print_token_ids_if_requested(prompt_tokens, &generated);
+    mlxcel_core::clear_memory_cache();
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "generate_mir_tests.rs"]
+mod tests;

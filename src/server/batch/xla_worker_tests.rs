@@ -564,8 +564,8 @@ fn receive_done(rx: &mpsc::Receiver<GenerateEvent>) -> GenerationResult {
             | GenerateEvent::TokenWithLogprobs(_, _, _)
             | GenerateEvent::Prefill(_) => {}
             GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-            GenerateEvent::Admitted => {
-                panic!("unexpected Metal memory admission on the XLA worker")
+            GenerateEvent::Admitted | GenerateEvent::Preview(_) => {
+                panic!("unexpected Metal memory admission or preview on the XLA worker")
             }
             GenerateEvent::RequestMemoryRejected(error) => {
                 panic!("unexpected Metal memory rejection on the XLA worker: {error}")
@@ -611,8 +611,10 @@ fn receive_until_done(rx: &mpsc::Receiver<GenerateEvent>) -> Vec<Seen> {
                 return seen;
             }
             GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-            GenerateEvent::Admitted | GenerateEvent::RequestMemoryRejected(_) => {
-                panic!("unexpected Metal memory event on the XLA worker")
+            GenerateEvent::Admitted
+            | GenerateEvent::Preview(_)
+            | GenerateEvent::RequestMemoryRejected(_) => {
+                panic!("unexpected Metal memory or preview event on the XLA worker")
             }
         }
     }
@@ -1421,7 +1423,9 @@ fn stop_finish_without_a_token_event_returns_empty_content_and_no_completion_tok
             panic!("a second prefill report was sent: {stats:?}")
         }
         GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-        GenerateEvent::Admitted => panic!("unexpected Metal memory admission on the XLA worker"),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => {
+            panic!("unexpected Metal memory admission or preview on the XLA worker")
+        }
         GenerateEvent::RequestMemoryRejected(error) => {
             panic!("unexpected Metal memory rejection on the XLA worker: {error}")
         }

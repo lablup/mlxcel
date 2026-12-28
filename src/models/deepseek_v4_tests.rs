@@ -24,7 +24,9 @@
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::weights::WeightMap;
 
-use super::compress::{PoolingCache, overlap_compress_kv, pool_visible_counts, simple_compress_kv};
+use super::compress::{
+    OverlapRows, PoolingCache, overlap_compress_kv, pool_visible_counts, simple_compress_kv,
+};
 use super::indexer::{Indexer, use_hierarchy};
 use super::moe::{DeepseekV4MoE, LimitedMlp, MoEGate, limited_swiglu};
 use super::rope::{V4Rope, v4_rope_base_freqs, v4_rope_padded_freqs};
@@ -940,9 +942,7 @@ fn tiny_model_chunked_prefill_with_pool_remainder_matches_cpu() {
     // window across it while leaving a new remainder of 2, so the tail write
     // overlaps the rows the completed window reads. On ROCm before #2052 the
     // GPU wrote that tail into the buffer the window was still reading and
-    // the logits moved. The split also crosses a window boundary, so it is
-    // compared with the same split on the CPU stream rather than with a
-    // single pass (see `tiny_model_chunked_prefill_matches_single_pass`).
+    // the logits moved. The same split on the CPU stream is the control.
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -1018,9 +1018,149 @@ fn overlap_compress_matches_reference_math() {
     let kv = mlxcel_core::from_slice_f32(OC_KV, &[1, 2, 2, 4]);
     let gate = mlxcel_core::from_slice_f32(OC_GATE, &[1, 2, 2, 4]);
     let ape = mlxcel_core::from_slice_f32(OC_APE, &[2, 4]);
-    let out = overlap_compress_kv(&kv, &gate, &ape);
+    let out = overlap_compress_kv(&kv, &gate, &ape, None);
     assert_eq!(mlxcel_core::array_shape(&out), vec![1, 2, 2]);
     assert_close(&array_to_vec_f32(&out), OC_OUT, 2e-4, "overlap compress");
+}
+
+/// The second window on its own, given the first one's half, is the second
+/// row of the two-window call.
+#[test]
+fn overlap_compress_continues_from_the_previous_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let half = |v: &[f32]| mlxcel_core::from_slice_f32(&[v[0], v[1], v[4], v[5]], &[1, 2, 2]);
+    let previous = OverlapRows {
+        kv: half(OC_KV),
+        gate: half(OC_GATE),
+    };
+    let kv = mlxcel_core::from_slice_f32(&OC_KV[8..], &[1, 1, 2, 4]);
+    let gate = mlxcel_core::from_slice_f32(&OC_GATE[8..], &[1, 1, 2, 4]);
+    let ape = mlxcel_core::from_slice_f32(OC_APE, &[2, 4]);
+    let out = overlap_compress_kv(&kv, &gate, &ape, Some(&previous));
+    assert_close(
+        &array_to_vec_f32(&out),
+        &OC_OUT[2..],
+        2e-4,
+        "second window with its predecessor",
+    );
+}
+
+/// How the batching tests below cut a token stream into forwards.
+fn stream_cuts(len: i32) -> [(&'static str, Vec<i32>); 3] {
+    let mut chunks = vec![5, 3, 6, 1, 7];
+    chunks.push(len - chunks.iter().sum::<i32>());
+    [
+        ("one forward", vec![len]),
+        ("chunks", chunks),
+        ("single tokens", vec![1; len as usize]),
+    ]
+}
+
+/// #4601: pooled rows depend on the tokens, not on how they were batched.
+/// Without the carried window every row completed in a later call pools an
+/// empty prefix instead of its predecessor.
+#[test]
+fn pooled_rows_do_not_depend_on_batching() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let ix = Indexer::from_weights(&indexer_fixture(&args), &args, "ix", 4).expect("indexer");
+    let len = 34;
+    let x = mlxcel_core::from_slice_f32(&noise((len * 8) as usize, 21), &[1, len, 8]);
+
+    let mut whole: Option<Vec<f32>> = None;
+    for (how, cuts) in stream_cuts(len) {
+        let mut pool = PoolingCache::new(4);
+        let mut at = 0;
+        for n in cuts {
+            let part = mlxcel_core::utils::slice_axis(&x, 1, at, at + n);
+            let _ = ix.compressor.forward(&part, &mut pool, at);
+            pool.eval_state();
+            at += n;
+        }
+        assert_eq!(at, len);
+        let rows = pool.pooled().expect("pooled rows");
+        assert_eq!(mlxcel_core::array_shape(rows), vec![1, 8, 8]);
+        let rows = array_to_vec_f32(rows);
+        match &whole {
+            None => whole = Some(rows),
+            Some(whole) => assert_close(&rows, whole, 1e-5, how),
+        }
+    }
+}
+
+/// The same at model level, over scheduler-owned state: both pools of the
+/// sparse layer and the logits agree, and the carried window goes back into
+/// its slots after every forward.
+#[test]
+fn model_pooled_state_does_not_depend_on_batching() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let model = tiny_deepseek_v4_model();
+    let len = 26;
+    let tokens: Vec<i32> = (0..len).map(|v| (v * 3 + 1) % 31).collect();
+
+    let mut whole: Option<Vec<Vec<f32>>> = None;
+    for (how, cuts) in stream_cuts(len) {
+        let mut state = model.make_layer_state().expect("layer state");
+        let mut at = 0usize;
+        let mut last = Vec::new();
+        for n in cuts {
+            let ids = mlxcel_core::from_slice_i32(&tokens[at..at + n as usize], &[1, n]);
+            let logits = model
+                .forward_layer_state(&LayerStateForward::tokens(&ids), &mut [&mut state])
+                .expect("forward");
+            last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&logits, 1, n - 1, n));
+            at += n as usize;
+        }
+        let LayerState::Composite(parts) = &state[2] else {
+            panic!("the ratio-4 layer is composite");
+        };
+        assert_eq!(args.compress_ratios[2], 4);
+        let mut got = vec![last];
+        for part in &parts[1..] {
+            let pool = part.as_recurrent().expect("pool slots");
+            for slot in ["pooled", "overlap_kv", "overlap_gate"] {
+                got.push(array_to_vec_f32(pool.get(slot).expect(slot)));
+            }
+        }
+        match &whole {
+            None => whole = Some(got),
+            Some(whole) => {
+                for (got, whole) in got.iter().zip(whole) {
+                    assert_close(got, whole, 5e-3, how);
+                }
+            }
+        }
+    }
+}
+
+/// State without the carried window is refused, not continued with an empty
+/// prefix, and the refusal leaves it whole.
+#[test]
+fn pooled_state_without_its_overlap_window_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_deepseek_v4_model();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&[1, 2, 3, 4, 5, 6], &[1, 6]);
+    let request = LayerStateForward::tokens(&ids);
+    model
+        .forward_layer_state(&request, &mut [&mut state])
+        .expect("a fresh state runs");
+    if let LayerState::Composite(parts) = &mut state[2] {
+        parts[2]
+            .as_recurrent_mut()
+            .expect("indexer pool")
+            .put("overlap_kv", None);
+    }
+    let err = model
+        .forward_layer_state(&request, &mut [&mut state])
+        .err()
+        .expect("state without the overlap window must be refused");
+    assert!(
+        err.contains("layer 2") && err.contains("cannot be continued"),
+        "{err}"
+    );
+    assert!(state.iter().all(|layer| layer.offset() == 6));
 }
 
 #[test]
@@ -1676,13 +1816,7 @@ fn tiny_model_chunked_prefill_matches_single_pass() {
     // 18 tokens keep the sparse layer's Np at 4 <= index_topk, so both the
     // single pass and the chunked pass stay on the DENSE local+pooled path
     // (above index_topk the top-k indexer can legitimately tie-break exact
-    // zero ReLU scores differently between differently-shaped calls). The
-    // 16 + 2 split also keeps every completed overlap window inside one
-    // call: the reference's `_overlap_compress_kv` shifts the first feature
-    // half one window back WITHIN the ready batch, so a ratio-4 window
-    // completed at a chunk boundary sees a zero/-inf overlap prefix instead
-    // of its predecessor. That is reference behavior, not a chunking bug
-    // here; see the deepseek_v4_compress module docs.
+    // zero ReLU scores differently between differently-shaped calls).
     let prompt: Vec<i32> = (0..18).map(|v| (v * 3 + 1) % 31).collect();
 
     let input = mlxcel_core::from_slice_i32(&prompt, &[1, 18]);
@@ -1690,15 +1824,15 @@ fn tiny_model_chunked_prefill_matches_single_pass() {
     let full = model.forward_with_caches(&input, &mut caches);
     let full_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&full, 1, 17, 18));
 
-    // Same prompt in two chunks (16 + 2) through fresh caches: the pooling
+    // Same prompt in two chunks (10 + 8) through fresh caches: the pooling
     // remainder path and the rotating continuation append must reproduce the
     // single-pass last-position logits.
     let mut caches = model.make_internal_caches();
-    let chunk_a = mlxcel_core::from_slice_i32(&prompt[..16], &[1, 16]);
+    let chunk_a = mlxcel_core::from_slice_i32(&prompt[..10], &[1, 10]);
     let _ = model.forward_with_caches(&chunk_a, &mut caches);
-    let chunk_b = mlxcel_core::from_slice_i32(&prompt[16..], &[1, 2]);
+    let chunk_b = mlxcel_core::from_slice_i32(&prompt[10..], &[1, 8]);
     let chunked = model.forward_with_caches(&chunk_b, &mut caches);
-    let chunked_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&chunked, 1, 1, 2));
+    let chunked_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&chunked, 1, 7, 8));
 
     assert_close(&chunked_last, &full_last, 5e-3, "chunked prefill parity");
 }
@@ -1730,16 +1864,12 @@ fn tiny_model_cache_barrier_is_observationally_neutral() {
 
     let mut barriered = model.make_internal_caches();
     let _ = model.forward_with_caches(&input, &mut barriered);
-    for cache in &barriered {
-        cache.eval_state();
-    }
+    eval_cache_state(&barriered, false);
     let mut barriered_last = Vec::new();
     for &tok in &steps {
         let step = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
         barriered_last = array_to_vec_f32(&model.forward_with_caches(&step, &mut barriered));
-        for cache in &barriered {
-            cache.eval_state();
-        }
+        eval_cache_state(&barriered, false);
     }
 
     assert_eq!(plain_last.len(), 32);
@@ -2139,11 +2269,8 @@ fn deepseek_v4_config_rejects_an_unusable_sliding_window() {
 /// and each last-logits entry point returns the full forward's row as
 /// `[1, 1, vocab]`.
 ///
-/// This does not use the shared harness because its chunked check splits the
-/// prompt in half, and a DeepSeek-V4 chunk boundary that completes a
-/// compression window is not a single pass by reference behavior (see
-/// `tiny_model_chunked_prefill_matches_single_pass`). The chunked check here
-/// uses that test's 16 + 2 split and tolerance.
+/// The chunked check splits 16 + 2 at the tolerance of
+/// `tiny_model_chunked_prefill_matches_single_pass`.
 #[test]
 fn deepseek_v4_last_row_logits_match_the_full_forward() {
     use mlxcel_core::cache::SequenceId;
@@ -2271,7 +2398,61 @@ fn deepseek_v4_bare_wrapper_refuses_sequence_id() {
     );
 }
 
+/// What a sequence keeps alive is its state: no row, hidden state or graph node
+/// of an earlier step. The window's values are the tensor nothing else reads.
+#[test]
+fn decoding_retains_nothing_beyond_the_sequence_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_deepseek_v4_model();
+    let mut caches = model.make_internal_caches();
+    let retained = |caches: &[V4LayerCache]| {
+        let state: usize = caches
+            .iter()
+            .flat_map(V4LayerCache::state_arrays)
+            .map(mlxcel_core::array_nbytes)
+            .sum();
+        mlxcel_core::memory::active_memory() as i64 - state as i64
+    };
+    let decode = |steps: i32, caches: &mut Vec<V4LayerCache>| {
+        for token in 0..steps {
+            let step = mlxcel_core::from_slice_i32(&[token % 31], &[1, 1]);
+            mlxcel_core::eval(&model.forward_with_caches(&step, caches));
+        }
+    };
+    decode(256, &mut caches);
+    let before = retained(&caches);
+    decode(256, &mut caches);
+    let growth = retained(&caches) - before;
+    assert!(growth < 4096, "256 more steps retain {growth} bytes");
+}
+
 pub(crate) fn tiny_deepseek_v4_model() -> DeepSeekV4Model {
     let args = tiny_args();
     DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds")
+}
+
+/// `[MASK]` of [`tiny_mir_model`].
+pub(crate) const TINY_MASK: i32 = 40;
+
+/// A tiny MIR: vocabulary 80 with `[MASK]` at [`TINY_MASK`], a window of 48,
+/// and one layer per entry of `ratios`.
+pub(crate) fn tiny_mir_model(ratios: &[i64]) -> DeepSeekV4Model {
+    let mut model = tiny_mir_base(ratios, |_| {});
+    model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
+    model
+}
+
+/// The checkpoint of [`tiny_mir_model`] with its weights changed by `edit`,
+/// before MIR decoding is enabled.
+pub(crate) fn tiny_mir_base(ratios: &[i64], edit: impl FnOnce(&mut WeightMap)) -> DeepSeekV4Model {
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
+    cfg["vocab_size"] = serde_json::json!(80);
+    cfg["sliding_window"] = serde_json::json!(48);
+    cfg["num_hidden_layers"] = serde_json::json!(ratios.len());
+    cfg["compress_ratios"] = serde_json::json!(ratios);
+    let args: ModelArgs = serde_json::from_value(cfg).expect("parse");
+    let args = args.normalized().expect("validate");
+    let mut weights = tiny_weight_map(&args);
+    edit(&mut weights);
+    DeepSeekV4Model::from_weights(&weights, &args).expect("tiny MIR builds")
 }

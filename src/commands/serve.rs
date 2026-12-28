@@ -1178,6 +1178,10 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
             num_to_transfer: args.diffusion.nld.diffusion_num_to_transfer,
             max_transfer_per_step: args.diffusion.nld.diffusion_max_transfer_per_step,
             ar_weight: args.diffusion.nld.ar_weight,
+            mir: mlxcel::server::nld_serve::MirServeOptions {
+                block_length: args.diffusion.nld.diffusion_block_length,
+                edit_threshold: args.diffusion.nld.diffusion_edit_threshold,
+            },
         },
         rope: args.rope.clone(),
         cache_compat: args.cache_compat.clone(),

@@ -141,7 +141,7 @@ fn drive_one_request(
             Ok(GenerateEvent::Token(..))
             | Ok(GenerateEvent::TokenWithLogprobs(..))
             | Ok(GenerateEvent::Prefill(_))
-            | Ok(GenerateEvent::Admitted) => {}
+            | Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::Done(result)) => return result.generated_token_ids,
             Ok(GenerateEvent::RequestMemoryRejected(err)) => {
                 panic!("unexpected memory rejection: {err}")
@@ -294,7 +294,7 @@ fn drive_and_capture_snapshot(
             Ok(GenerateEvent::Token(..))
             | Ok(GenerateEvent::TokenWithLogprobs(..))
             | Ok(GenerateEvent::Prefill(_))
-            | Ok(GenerateEvent::Admitted) => {}
+            | Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::Done(result)) => break result.generated_token_ids,
             Ok(GenerateEvent::RequestMemoryRejected(err)) => {
                 panic!("unexpected memory rejection: {err}")

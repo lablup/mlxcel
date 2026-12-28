@@ -140,6 +140,14 @@
 // trait default drops sequence IDs, so its nominal B=1 batched trace can read
 // the fallback state instead of the ID-keyed state established by prefill.
 //
+// `MLXCEL_TRACE_CONTIGUOUS=1` without a Gemma 4 mode (and with no prefill or
+// start token) feeds the corpus through one sequence state in forwards of
+// `CHUNK_TOKENS`, never resetting between them. Rows are written as chunk 0 at
+// their stream position, so `1 4096`, `16 256` and `4096 1` cover the same
+// positions and compare directly. That is the control for a cache whose
+// contents must not depend on how the tokens were batched, such as the
+// DeepSeek-V4 pooled rows (#4601).
+//
 // `MLXCEL_TRACE_LAST_ROW=1` scores only each chunk's final position, through
 // `forward_last_logits` instead of the full-width forward. That is the prefill
 // shape whose Gemma 4 KV-shared tail can be trimmed to the sampled row (issue
@@ -320,8 +328,14 @@ fn main() -> Result<()> {
     );
     let contiguous = std::env::var("MLXCEL_TRACE_CONTIGUOUS").as_deref() == Ok("1");
     anyhow::ensure!(
-        !contiguous || (gemma4_mode.is_some() && prefill > 0 && start_token > 0),
-        "contiguous trace requires a Gemma 4 mode and nonzero prefill/start token"
+        !contiguous
+            || if gemma4_mode.is_some() {
+                prefill > 0 && start_token > 0
+            } else {
+                prefill == 0 && start_token == 0
+            },
+        "contiguous trace requires a nonzero prefill/start token with a Gemma 4 mode, and neither \
+         without one"
     );
     if batch_rows.is_some() {
         anyhow::ensure!(
@@ -614,6 +628,10 @@ fn main() -> Result<()> {
         println!("# gemma4_mode\t{mode}");
     }
     println!("# contiguous\t{contiguous}");
+    // Without a Gemma 4 mode the whole stream is one chunk to the reader: rows
+    // carry their stream position, so traces of different widths line up.
+    let one_stream = contiguous && gemma4_mode.is_none();
+    let mut stream_caches = one_stream.then(|| kv_arm.make_caches(&model));
     if let Some(rows) = batch_rows {
         println!("# batch_rows\t{rows}");
     }
@@ -657,7 +675,7 @@ fn main() -> Result<()> {
             // The context pass already carried the anchor and the history, so
             // the traced forward is the continuation itself.
             (seg[..(l as usize - 1)].to_vec(), 0i32)
-        } else if bos_prefix.is_empty() {
+        } else if bos_prefix.is_empty() || (one_stream && c > 0) {
             (seg[..(l as usize - 1)].to_vec(), 0i32)
         } else {
             let mut with_bos = bos_prefix.clone();
@@ -673,7 +691,9 @@ fn main() -> Result<()> {
         if !contiguous || c == 0 {
             model.reset_runtime_state();
         }
-        let mut caches = kv_arm.make_caches(&model);
+        let mut caches = stream_caches
+            .take()
+            .unwrap_or_else(|| kv_arm.make_caches(&model));
         // Optional context pass. Its rows are discarded; it exists so the
         // traced forward runs at the chunk's width against a realistic
         // context rather than against nothing. A chunk with no history (chunk
@@ -728,10 +748,18 @@ fn main() -> Result<()> {
             );
             // Row j predicts input[j + 1]; the rows that score `seg[1..]` start
             // at `target_offset`.
-            emit_rows(c, &logits, target_offset, &seg[1..], topk)?;
+            if one_stream {
+                emit_rows_at(0, start, &logits, target_offset, &seg[1..], topk)?;
+            } else {
+                emit_rows(c, &logits, target_offset, &seg[1..], topk)?;
+            }
         }
 
-        drop(caches);
+        if one_stream {
+            stream_caches = Some(caches);
+        } else {
+            drop(caches);
+        }
         mlxcel_core::clear_memory_cache();
         eprintln!(
             "  chunk {c} traced ({} positions, forward {forward_ms:.2} ms)",

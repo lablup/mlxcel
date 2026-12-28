@@ -428,6 +428,12 @@ fn deepseek_v4_renderer_not_attached_for_override_or_dsml_template() {
         dir.path(),
         ChatTemplateProcessor::with_template(dsml_template)
     ));
+    // MIR has a Qwen vocabulary and template under the same `model_type`.
+    let mir = crate::server::nld_serve::tests::mir_dir();
+    assert!(!attached(
+        mir.path(),
+        ChatTemplateProcessor::with_template(template.to_string())
+    ));
     // Another family, or no model directory, is untouched.
     let other = tempfile::tempdir().expect("tempdir");
     std::fs::write(

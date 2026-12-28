@@ -789,7 +789,7 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-/// Per-request DiffusionGemma controls. Autoregressive workers ignore these.
+/// Per-request block-diffusion controls. Autoregressive workers ignore these.
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(default)]
 pub struct DiffusionRequestOptions {
@@ -798,6 +798,11 @@ pub struct DiffusionRequestOptions {
     pub diffusion_sampler: Option<crate::models::diffusion_gemma::DiffusionSamplerKind>,
     #[serde(deserialize_with = "deserialize_diffusion_threshold")]
     pub diffusion_threshold: Option<f32>,
+    /// The request's own `temperature`, copied when the generate options are
+    /// built. A greedy-only decode mode refuses a non-zero one, and must not
+    /// mistake the server default for it.
+    #[serde(skip)]
+    pub temperature: Option<f32>,
 }
 
 fn deserialize_diffusion_threshold<'de, D: serde::Deserializer<'de>>(

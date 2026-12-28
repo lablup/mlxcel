@@ -24,16 +24,12 @@
 //!
 //! The loop reuses the CLI generation path
 //! ([`DiffusionGemmaModel::generate_diffusion_streaming`]) plus the shared
-//! image-prompt helper ([`DiffusionGemmaModel::prepare_image_prompt`]) and the
-//! server's incremental detokenizer ([`StreamingDecodeState`]) so streaming
-//! SSE output, byte-fallback handling, and usage accounting match the
-//! autoregressive serving path.
+//! image-prompt helper ([`DiffusionGemmaModel::prepare_image_prompt`]). The
+//! streaming, preview, stop-string and usage plumbing is shared with the other
+//! single-stream decode loops ([`stream`]).
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Instant;
 
 use crate::models::diffusion_gemma::{
     DiffusionFinishReason, DiffusionGenerateOptions, DiffusionSamplerKind,
@@ -41,11 +37,13 @@ use crate::models::diffusion_gemma::{
 use crate::models::llada2_moe::{Llada2FinishReason, Llada2GenerateOptions};
 use crate::models::{DiffusionGemmaModel, Llada2MoeModel};
 use crate::server::ServerGenerateOptions;
-use crate::server::model_provider::model_worker::{StreamingDecodeState, decode_request_images};
-use crate::server::model_provider::{
-    GenerateEvent, GenerationResult, ModelRequest, StopKind, TokenMeta,
-};
+use crate::server::model_provider::model_worker::decode_request_images;
+use crate::server::model_provider::{GenerateEvent, ModelRequest};
 use crate::tokenizer::MlxcelTokenizer;
+
+#[path = "diffusion_worker_stream.rs"]
+mod stream;
+use stream::{StreamRequest, serve_streaming_request};
 
 /// Serve-level diffusion knobs resolved once on the worker thread from the
 /// sampler, threshold, step-cap, and progress-interval flags. These defaults
@@ -376,162 +374,39 @@ fn handle_diffusion_request(
         mlxcel_core::random_seed(seed);
     }
 
-    let diffusing = options.diffusion.diffusing;
     serve_streaming_request(
-        tokenizer,
-        engine_prompt,
-        opts.max_new_tokens,
-        response_tx,
-        cancelled,
-        diffusing,
-        |on_token| {
-            if !diffusing {
-                return model
-                    .generate_diffusion_streaming(engine_prompt, &opts, vision_prefill, on_token)
-                    .map(|stats| diffusion_finish_reason_str(stats.finish_reason));
-            }
-
-            // Decode with prompt context so the first word retains the same
-            // leading space as a normal committed-token stream.
-            let mut ids: Vec<u32> = engine_prompt.iter().map(|&id| id as u32).collect();
-            let prompt_len = ids.len();
-            let prompt_text = tokenizer.decode(&ids, false).unwrap_or_default();
-            let mut previous = None;
-            let mut emit = |snapshot: &[i32]| {
-                ids.truncate(prompt_len);
-                ids.extend(snapshot.iter().map(|&id| id as u32));
-                let decoded = tokenizer.decode(&ids, false).unwrap_or_default();
-                let text = match decoded.strip_prefix(&prompt_text) {
-                    Some(text) => text.to_owned(),
-                    None => tokenizer
-                        .decode(&ids[prompt_len..], false)
-                        .unwrap_or_default(),
-                };
-                if previous.as_ref() != Some(&text) {
-                    let meta = TokenMeta {
-                        diffusion_snapshot: true,
-                        ..TokenMeta::default()
-                    };
-                    if response_tx
-                        .send(GenerateEvent::Token(text.clone(), meta))
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    previous = Some(text);
-                }
-                !cancelled.load(Ordering::Relaxed)
-            };
-            let interval = std::num::NonZeroUsize::new(defaults.diffusing_interval)
-                .ok_or_else(|| "diffusing interval must be positive".to_string())?;
-            let result = model
-                .generate_diffusion_with_snapshots(
+        &StreamRequest {
+            tokenizer,
+            engine_prompt,
+            max_new_tokens: opts.max_new_tokens,
+            context_bound: false,
+            stop_sequences: options.stop_sequences.as_deref().unwrap_or_default(),
+            preview_interval: options
+                .diffusion
+                .diffusing
+                .then_some(defaults.diffusing_interval),
+            response_tx,
+            cancelled,
+        },
+        |on_token, snapshots| {
+            let stats = match snapshots {
+                Some(snapshots) => model.generate_diffusion_with_snapshots(
                     engine_prompt,
                     &opts,
                     vision_prefill,
                     on_token,
-                    Some((interval, &mut emit)),
-                )
-                .map(|stats| diffusion_finish_reason_str(stats.finish_reason));
-            // Even a short generation with no interval tick must put committed
-            // text in the finish frame. Mark the mode without publishing a preview.
-            if result.is_ok() && previous.is_none() {
-                let _ = response_tx.send(GenerateEvent::Token(
-                    String::new(),
-                    TokenMeta {
-                        diffusion_snapshot: true,
-                        ..Default::default()
-                    },
-                ));
-            }
-            result
+                    Some(snapshots),
+                ),
+                None => model.generate_diffusion_streaming(
+                    engine_prompt,
+                    &opts,
+                    vision_prefill,
+                    on_token,
+                ),
+            };
+            stats.map(|stats| diffusion_finish_reason_str(stats.finish_reason))
         },
     );
-}
-
-/// Shared serving plumbing for the block-diffusion worker loops: build the
-/// incremental detokenizer, stream committed tokens (polling the cancel flag
-/// and aborting on a closed receiver), drain any byte-fallback tail, and build
-/// the usage/timing result.
-///
-/// The model-specific generation call is supplied as `generate`, which invokes
-/// `on_token(id) -> keep_going` per committed token and returns the server
-/// finish-reason string. This keeps one copy of the tokenize / stream / cancel
-/// / usage plumbing shared by DiffusionGemma and LLaDA-2 MoE.
-pub(super) fn serve_streaming_request<G>(
-    tokenizer: &MlxcelTokenizer,
-    engine_prompt: &[i32],
-    max_new_tokens: usize,
-    response_tx: &mpsc::Sender<GenerateEvent>,
-    cancelled: &Arc<AtomicBool>,
-    diffusing: bool,
-    generate: G,
-) where
-    G: FnOnce(&mut dyn FnMut(i32) -> bool) -> Result<&'static str, String>,
-{
-    let start = Instant::now();
-    let mut decode_state = StreamingDecodeState::new(tokenizer, engine_prompt);
-
-    // The on_token closure borrows `decode_state`; scope it so the borrow ends
-    // before the usage result is built from the same state below.
-    let result = {
-        let mut on_token = |token_id: i32| -> bool {
-            if let Some(text) = decode_state.on_token(token_id, tokenizer)
-                && !diffusing
-                && response_tx
-                    .send(GenerateEvent::Token(text, TokenMeta::default()))
-                    .is_err()
-            {
-                return false;
-            }
-            !cancelled.load(Ordering::Relaxed)
-        };
-        generate(&mut on_token)
-    };
-    // Read before the tail goes out: a client leaving after this point leaves
-    // a finished generation (#4307).
-    let ran_to_end = !cancelled.load(Ordering::Relaxed);
-
-    match result {
-        Ok(finish_reason) => {
-            // Forward the incremental detokenizer's held tail as one final token
-            // event before Done so streaming clients receive it (issue #633).
-            if let Some(tail) = decode_state.flush(tokenizer)
-                && !diffusing
-            {
-                let _ = response_tx.send(GenerateEvent::Token(tail, TokenMeta::default()));
-            }
-            let mut gen_result: GenerationResult = decode_state.finish_with_cache(
-                start,
-                prompt_tokens_for_usage(engine_prompt),
-                max_new_tokens.max(1),
-                0,
-            );
-            gen_result.finish_reason = finish_reason.to_string();
-            gen_result.ran_to_end = ran_to_end;
-            // Keep `stop_kind` consistent with the reason the diffusion engine
-            // actually reported (issue #1466). `finish_with_cache` derived it
-            // from the token counts, which disagrees when the engine stops on
-            // its own at exactly `max_new_tokens`. A diffusion request carries
-            // no string stop sequences, so `Word` is not reachable here.
-            gen_result.stop_kind = if gen_result.finish_reason == "length" {
-                StopKind::Limit
-            } else {
-                StopKind::Eos
-            };
-            let _ = response_tx.send(GenerateEvent::Done(gen_result));
-        }
-        Err(err) => {
-            let _ = response_tx.send(GenerateEvent::Error(err));
-        }
-    }
-
-    // Release the transient denoising allocations before the next request.
-    mlxcel_core::clear_memory_cache();
-}
-
-fn prompt_tokens_for_usage(engine_prompt: &[i32]) -> usize {
-    engine_prompt.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -701,7 +576,7 @@ fn handle_llada2_request(
     audio: &[Vec<u8>],
     videos: &[crate::server::media::ResolvedVideo],
     response_tx: &mpsc::Sender<GenerateEvent>,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     if let Some(msg) =
         reject_llada2_media(!images.is_empty(), !audio.is_empty(), !videos.is_empty())
@@ -733,13 +608,17 @@ fn handle_llada2_request(
     }
 
     serve_streaming_request(
-        tokenizer,
-        &prompt_tokens,
-        opts.max_new_tokens,
-        response_tx,
-        cancelled,
-        false,
-        |on_token| {
+        &StreamRequest {
+            tokenizer,
+            engine_prompt: &prompt_tokens,
+            max_new_tokens: opts.max_new_tokens,
+            context_bound: false,
+            stop_sequences: options.stop_sequences.as_deref().unwrap_or_default(),
+            preview_interval: None,
+            response_tx,
+            cancelled,
+        },
+        |on_token, _| {
             model
                 .generate_llada2_streaming(&prompt_tokens, &opts, on_token)
                 .map(|stats| llada2_finish_reason_str(stats.finish_reason))
@@ -752,6 +631,12 @@ fn handle_llada2_request(
 #[path = "diffusion_worker_nld.rs"]
 mod nld;
 pub(crate) use nld::{NldServeSettings, run_nld_worker_loop, validate_nld_worker_startup};
+
+// MIR block diffusion and self-speculative decoding (#4601), on the same
+// single-stream plumbing.
+#[path = "diffusion_worker_mir.rs"]
+mod mir;
+pub(crate) use mir::run_mir_worker_loop;
 
 #[cfg(test)]
 #[path = "diffusion_worker_tests.rs"]

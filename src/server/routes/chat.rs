@@ -3047,6 +3047,7 @@ pub(crate) fn build_generate_options_with_live(
     // Only the OpenAI streaming routes consume replacement snapshots.
     options.diffusion = super::super::types::request::DiffusionRequestOptions {
         diffusing: false,
+        temperature: params.temperature,
         ..params.diffusion
     };
     options

@@ -367,7 +367,7 @@ fn receive_done(rx: &mpsc::Receiver<GenerateEvent>) -> crate::server::Generation
             Ok(GenerateEvent::Token(_, _))
             | Ok(GenerateEvent::TokenWithLogprobs(_, _, _))
             | Ok(GenerateEvent::Prefill(_)) => {}
-            Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }
@@ -387,7 +387,7 @@ fn receive_error(rx: &mpsc::Receiver<GenerateEvent>) -> String {
         }
         Ok(GenerateEvent::Done(_)) => panic!("unexpected done event"),
         Ok(GenerateEvent::Prefill(_)) => panic!("unexpected prefill event"),
-        Ok(GenerateEvent::Admitted) => panic!("unexpected admission event"),
+        Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => panic!("unexpected event"),
         Ok(GenerateEvent::RequestMemoryRejected(error)) => error.to_string(),
         Err(err) => panic!("generation did not reject: {err}"),
     }

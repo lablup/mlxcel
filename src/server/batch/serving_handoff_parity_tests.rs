@@ -501,7 +501,10 @@ fn collect_text(rx: &mpsc::Receiver<GenerateEvent>) -> String {
             GenerateEvent::Token(t, _) | GenerateEvent::TokenWithLogprobs(t, _, _) => {
                 text.push_str(&t)
             }
-            GenerateEvent::Done(_) | GenerateEvent::Prefill(_) | GenerateEvent::Admitted => {}
+            GenerateEvent::Done(_)
+            | GenerateEvent::Prefill(_)
+            | GenerateEvent::Admitted
+            | GenerateEvent::Preview(_) => {}
             GenerateEvent::RequestMemoryRejected(error) => {
                 panic!("unexpected memory rejection: {error}")
             }
@@ -794,7 +797,7 @@ fn collect_text_and_done(
                 text.push_str(&t)
             }
             GenerateEvent::Done(result) => done = Some(result),
-            GenerateEvent::Prefill(_) | GenerateEvent::Admitted => {}
+            GenerateEvent::Prefill(_) | GenerateEvent::Admitted | GenerateEvent::Preview(_) => {}
             GenerateEvent::RequestMemoryRejected(error) => {
                 panic!("unexpected memory rejection: {error}")
             }

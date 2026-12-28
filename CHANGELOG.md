@@ -53,12 +53,21 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - `--cors-origins localhost` allows same-origin requests only, and `--cors-origins` with any value but `*` refuses other cross-origin requests with 403, as llama-server v1.2.0 does. List a development server's origin explicitly. The default `*` and `--allowed-origins` are unchanged (#4562).
 - Reasoning from earlier turns is kept in the prompt by default, and `--reasoning-preserve` now reaches the names templates read, such as `preserve_thinking` and `clear_thinking`. Pass `--no-reasoning-preserve` for shorter multi-turn prompts (#4562).
 
+### New Features
+
+- Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
+
 ### Changed
 
 - `--host` takes a comma-separated list and listens on every address in it (#4562).
 - The llama-server compatibility manifest is pinned to v1.2.0 (binaries `b13368`) instead of b10621. See [what changes](docs/llama-server-compat.md#moving-from-b10621-to-v120) and #4563 for the v1.2.0 features not served yet (#4562).
 - `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4562).
 - The native completion routes accept `repetition_penalty` as an alias of `repeat_penalty` (#4562).
+- DeepSeek-V4 output changes: tokens decoded one at a time, and prompts prefilled in chunks, now see the same compressed context as one full forward. On DeepSeek-V4-Flash 4-bit, single-token decode raised perplexity by 41.7% over one full forward and now stays within 0.4% (#4601).
+- DeepSeek-V4 decodes about twice as fast, because its caches are evaluated together once per token instead of one tensor at a time. On an M3 Ultra, DeepSeek-V4-Flash 4-bit went from 8.5 to 18.9 tok/s and MIR-11B from 8.4 to 14.3 tok/s (#4601).
+- MIR-11B never predicts a mask id and scores logits in f32, in `ar` too (#4601).
+- MIR-11B chat requests now render through the checkpoint's own chat template instead of the DeepSeek-V4 prompt encoder, whose role tokens are plain text to its vocabulary (#4601).
+- Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before. DiffusionGemma previews end before a stop string or an incomplete last character, and a client that reads slowly receives the newest preview instead of every one (#4601).
 
 ## [v0.10.0-rc.1] - 2026-12-25
 

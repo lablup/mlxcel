@@ -5546,6 +5546,10 @@ void async_eval_all(rust::Slice<const MlxArray* const> arrays) {
     mlx::core::async_eval(arrs);
 }
 
+void try_async_eval_all(rust::Slice<const MlxArray* const> arrays) {
+    async_eval_all(arrays);
+}
+
 void detach_all(rust::Slice<const MlxArray* const> arrays) {
     for (const auto* a : arrays) {
         const_cast<array&>(a->inner).detach();

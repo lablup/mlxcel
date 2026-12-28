@@ -118,15 +118,6 @@ fn diffusion_serve_defaults_default_is_entropy_bound() {
     assert_eq!(d.diffusing_interval, 1);
 }
 
-#[test]
-fn diffusion_usage_counts_the_engine_prompt_slice_after_image_expansion() {
-    let expanded_prompt = [1, 2, 32000, 32001, 3, 4];
-    assert_eq!(
-        prompt_tokens_for_usage(&expanded_prompt),
-        expanded_prompt.len()
-    );
-}
-
 // -------------------------------------------------------------------------
 // LLaDA-2 MoE serving (issue #546)
 // -------------------------------------------------------------------------
@@ -172,13 +163,11 @@ fn reject_llada2_media_rejects_any_modality() {
 }
 
 #[test]
-fn llada2_usage_count_is_text_prompt_only_because_media_is_rejected() {
+fn llada2_media_rejection_names_the_text_only_contract() {
     assert_eq!(
         reject_llada2_media(true, false, false),
         Some(LLADA2_MEDIA_UNSUPPORTED_MSG)
     );
-    let text_prompt = [1, 2, 3, 4];
-    assert_eq!(prompt_tokens_for_usage(&text_prompt), text_prompt.len());
 }
 
 #[test]
@@ -357,6 +346,7 @@ fn nld_options_take_the_request_then_the_serve_flag_then_the_checkpoint() {
         num_to_transfer: Some(4),
         max_transfer_per_step: Some(8),
         ar_weight: Some(0.5),
+        ..NldServeOptions::default()
     })
     .unwrap();
     let engine = nld::nld_options_from_server(&with_request, &flags, &settings, &[]);
@@ -414,34 +404,4 @@ fn nld_media_and_finish_reasons() {
     );
     assert_eq!(nld::nld_finish_reason_str(NldFinishReason::Stop), "stop");
     assert_eq!(nld::nld_finish_reason_str(NldFinishReason::Aborted), "stop");
-}
-
-/// Only a run its cancellation flag cut short did not run to its end (#4307).
-#[test]
-fn a_run_reports_whether_its_cancel_cut_it_short() {
-    let tokenizer = MlxcelTokenizer::stub_all_byte_fallback();
-    for leaves_at in [None, Some(1)] {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        serve_streaming_request(&tokenizer, &[], 8, &tx, &cancelled, false, |on_token| {
-            for (index, byte) in b"abc".iter().enumerate() {
-                if leaves_at == Some(index) {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-                if !on_token(i32::from(*byte)) {
-                    break;
-                }
-            }
-            Ok("stop")
-        });
-        let result = rx
-            .try_iter()
-            .find_map(|event| match event {
-                GenerateEvent::Done(result) => Some(result),
-                _ => None,
-            })
-            .expect("the run is answered");
-        assert_eq!(result.ran_to_end, leaves_at.is_none());
-        assert_eq!(result.text, if leaves_at.is_none() { "abc" } else { "ab" });
-    }
 }

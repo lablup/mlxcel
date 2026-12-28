@@ -1,4 +1,25 @@
-# Block-diffusion generation (DiffusionGemma)
+# Block-diffusion generation
+
+Four model families decode blocks of tokens instead of, or besides, one token
+at a time. This page starts with DiffusionGemma; see
+[Nemotron-Labs-Diffusion](#nemotron-labs-diffusion) and [MIR](#mir) for the
+families that also decode autoregressively.
+
+| Model | Modes | `"stream": true` | `"stream": true, "diffusing": true` |
+|-------|-------|------------------|-------------------------------------|
+| DiffusionGemma | block diffusion | committed blocks | previews |
+| MIR, `--generation-mode diffusion` | block diffusion | committed blocks | previews |
+| MIR, `--generation-mode linear_speculative` | self-speculation | verified tokens of each round | previews |
+| MIR, `ar` (default) | autoregressive, batched | tokens | ignored |
+| Nemotron-Labs-Diffusion, `diffusion` or `linear_speculative` | block diffusion, self-speculation | committed blocks, verified tokens | ignored |
+| Nemotron-Labs-Diffusion, `ar` (default) | autoregressive, batched | tokens | ignored |
+| LLaDA-2 MoE | block unmasking | committed blocks | ignored |
+
+Where `diffusing` is ignored the stream is the ordinary append-only one. See
+[Server mode](#server-mode) for the preview contract and
+[Streaming with `curl`](#streaming-with-curl) for both forms.
+
+## DiffusionGemma
 
 DiffusionGemma (`google/diffusiongemma-26B-A4B-it`) is a text generation model
 that uses block-diffusion rather than left-to-right autoregressive decoding. This
@@ -46,19 +67,23 @@ Two per-step acceptance samplers are available via `--diffusion-sampler`:
 ## CLI flags
 
 All diffusion flags appear in the `mlxcel generate --help` output under the
-`Diffusion Options` heading. Autoregressive models ignore them entirely.
+`Diffusion Options` heading. Autoregressive models ignore the DiffusionGemma
+flags; the flags of the [Nemotron-Labs-Diffusion](#nemotron-labs-diffusion)
+and [MIR](#mir) decode modes are refused for every other model.
 
 | Flag | Default | Notes |
 |------|---------|-------|
-| `--max-denoising-steps N` | checkpoint `generation_config` (typically 48) | Maximum denoising iterations per canvas block. Lower values trade quality for speed. |
+| `--max-denoising-steps N` | checkpoint `generation_config` (typically 48) | Maximum denoising iterations per canvas block. Lower values trade quality for speed. MIR defaults to its block length, plus 2 with editing. |
 | `--diffusion-sampler entropy-bound\|confidence-threshold` | `entropy-bound` | Per-step token acceptance strategy. See above. |
-| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. Nemotron-Labs-Diffusion takes its checkpoint's `default_diffusion_threshold` before the 0.9. |
+| `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold for `confidence-threshold` sampler. Also the threshold of MIR block diffusion. Nemotron-Labs-Diffusion takes its checkpoint's `default_diffusion_threshold` before the 0.9. |
 | `--diffusion-min-canvas-length N` | `64` | Shortest canvas for the generation tail. Prevents tiny final blocks. |
 | `--diffusion-max-canvas-length N` | model `canvas_length` (typically 256) | Cap on the per-block canvas length. |
 | `--diffusion-full-canvas` | off | Always allocate the model's full `canvas_length` per block. |
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
-| `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion only; see [below](#nemotron-labs-diffusion). Other models refuse `diffusion` and `linear_speculative`. |
+| `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion and [MIR](#mir), whose default is `ar`. Other models refuse `diffusion` and `linear_speculative`. |
 | `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
+| `--diffusion-block-length 8\|16\|32` | 16 | MIR's `diffusion` and `linear_speculative` modes only. |
+| `--diffusion-edit-threshold FLOAT` | off | MIR block diffusion only; see [MIR](#mir). |
 
 ## Throughput
 
@@ -106,6 +131,25 @@ Preprocessing reuses the Gemma 4 vision pipeline: images are resized and padded 
 
 Video and audio inputs are not supported and are rejected with a clear error message.
 
+## Usage example
+
+```
+mlxcel generate -m google/diffusiongemma-26B-A4B-it \
+  -p "Why is the sky blue?" \
+  --max-tokens 256 \
+  --seed 42
+```
+
+For a 4-bit quantized snapshot in the model store:
+
+```
+mlxcel generate -m diffusiongemma-26B-A4B-it-4bit \
+  -p "Explain TCP vs UDP in one paragraph." \
+  --max-tokens 512 \
+  --diffusion-sampler entropy-bound \
+  --max-denoising-steps 32
+```
+
 ## Server mode
 
 `mlxcel-server --model <diffusion-model>` (or `mlxcel serve -m <diffusion-model>`) loads the checkpoint and serves `/v1/chat/completions` and `/v1/completions`. Both streaming (SSE) and non-streaming responses are supported. Requests are served serially: DiffusionGemma cannot join the batch scheduler, so the server queues them in arrival order and processes one at a time. The pending request queue still honors `--max-queue-depth` and returns the same overloaded response as batched serving when full. That is the intended design, not a temporary limitation.
@@ -118,7 +162,8 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
 | `--generation-mode`, `--diffusion-transfer-sampler`, `--diffusion-min-threshold`, `--diffusion-scaling-factor`, `--diffusion-num-to-transfer`, `--diffusion-max-transfer-per-step`, `--ar-weight` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion only; see [its server section](#server). |
-| `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps (positive integers only). |
+| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16, off | MIR only; see [MIR](#mir). |
+| `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps, or every N rounds of MIR's self-speculation (positive integers only). |
 
 On both OpenAI endpoints, `max_denoising_steps` (positive integer),
 `diffusion_sampler`, and `diffusion_threshold` may override the server defaults
@@ -134,6 +179,13 @@ with a non-null `finish_reason` carries the committed result, even if no
 preview was due. Omit `diffusing` for ordinary append-only streaming;
 non-streaming requests and autoregressive models ignore it.
 
+Every preview carries the whole text so far, so the bytes sent grow with the
+square of the answer's length; raise `--diffusing-interval` to send fewer. A
+client that reads slowly receives the newest preview, not every one.
+
+A stop string ends the generation in the block that completes it. The answer
+and every preview end before the stop string.
+
 Image input follows the standard OpenAI `image_url` content part format. Requests that include video or audio are rejected with a clear error; the connection stays open and the next request is served normally.
 
 ### Operational caveats
@@ -144,6 +196,30 @@ The checkpoint is a thinking-channel model. The assistant fills a `reasoning_con
 - **Reasoning is surfaced on both paths.** Streaming responses carry it as `delta.reasoning_content` and an identical `delta.reasoning` alias; non-streaming `/v1/chat/completions` responses include both fields on the assistant message. They are omitted when the model produces no reasoning, and `--reasoning-alias-field none` suppresses only the `reasoning` duplicate.
 - **`/v1/completions` works but raw prompts degrade.** The endpoint accepts un-templated text mechanically, but the model depends on its chat structure, so output quality degrades significantly. Prefer `/v1/chat/completions`.
 - **Cancellation resolution.** A cancelled request is aborted within at most one denoising step, not instantaneously.
+
+### Streaming with `curl`
+
+The examples assume a server that previews, for instance `mlxcel serve -m models/mir-11b-preview --generation-mode diffusion`; the [table above](#block-diffusion-generation) lists which models and modes do.
+
+Append-only, committed text (`choices[0].delta.content` is added to what came
+before):
+
+```bash
+curl -N http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "mir", "stream": true, "max_tokens": 256,
+       "messages": [{"role": "user", "content": "Write a haiku about rain."}]}'
+```
+
+Replacement previews (`choices[0].delta.content` replaces what came before,
+until the chunk with a `finish_reason` carries the final text):
+
+```bash
+curl -N http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "mir", "stream": true, "diffusing": true, "max_tokens": 256,
+       "messages": [{"role": "user", "content": "Write a haiku about rain."}]}'
+```
 
 ## Remaining limitations
 
@@ -293,7 +369,7 @@ self-speculative round.
 - Per request, on both OpenAI endpoints: `max_denoising_steps` and
   `diffusion_threshold` override the serve flags, which override the
   checkpoint's defaults. `temperature`, `top_k`, `top_p`, `seed`,
-  `max_tokens` and `stop_token_ids` apply.
+  `max_tokens` and `stop` apply.
 - The six sampler flags above are serve-level and apply to every request.
 - `diffusion_sampler` names DiffusionGemma's samplers and is ignored.
   `diffusing: true` is ignored: committed tokens stream append-only.
@@ -334,21 +410,110 @@ mlxcel generate -m nvidia/Nemotron-Labs-Diffusion-3B \
 mlxcel serve -m nvidia/Nemotron-Labs-Diffusion-3B --generation-mode diffusion
 ```
 
-## Usage example
+## MIR
 
-```
-mlxcel generate -m google/diffusiongemma-26B-A4B-it \
-  -p "Why is the sky blue?" \
-  --max-tokens 256 \
-  --seed 42
+[`lablup/MIR-11B-preview`](https://huggingface.co/lablup/MIR-11B-preview) is
+one set of DeepSeek-V4 weights that decodes three ways. Its config says
+`model_type: deepseek_v4` and nothing about diffusion, so mlxcel recognizes it
+by its vocabulary: `vocab_size` 151936 and `[MASK]` at id 151669 in the
+tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
+
+| Mode | What runs |
+|------|-----------|
+| `ar` (default) | The ordinary engine, batched in the server. |
+| `diffusion` | Block diffusion. |
+| `linear_speculative` | Self-speculation: a drafted block, verified autoregressively. |
+
+Both extra modes run a block of `--diffusion-block-length` slots (16 by
+default; 8 and 32 also work) after the committed text. In a denoising pass the
+slots see each other in both directions, the committed text inside the sliding
+window, and the compressed entries that closed before the block. Such a pass
+writes nothing to the caches. A mask id is never predicted, shown or returned.
+
+**Block diffusion.** The block starts as one mask id per slot. Each pass fills
+every slot whose best token reaches `--diffusion-threshold` (0.9), and always
+the most confident one. `--diffusion-edit-threshold 0.9` also lets a pass
+replace a token it already placed when the new prediction reaches that
+confidence, and adds up to two passes once the block is full. Leaving the flag
+unset, or setting it to 0, turns editing off.
+`--max-denoising-steps` caps the passes per block; the last one fills every
+slot. A finished block is written to the caches by one causal pass.
+
+**Self-speculation.** One denoising pass drafts the 15 tokens after the last
+exact one. One causal pass reads the draft and keeps the longest prefix it
+would have produced itself, plus its own next token, so a round emits 1 to 16
+tokens. Every token is the causal argmax, so the output is that of
+`--generation-mode ar --temp 0`, except where the two best tokens are within
+floating-point rounding of each other. `--diffusion-threshold`,
+`--diffusion-edit-threshold` and `--max-denoising-steps` have no effect here.
+
+Both modes are greedy. An unset temperature decodes greedily whatever the
+server default is; an explicit non-zero one is an error, on the command line,
+at startup (`--temp`) and per request. The other sampling fields and the
+reasoning budget have no effect.
+
+```bash
+mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." \
+  --max-tokens 256 --generation-mode linear_speculative --profile
+
+mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." \
+  --max-tokens 256 --generation-mode diffusion --diffusion-edit-threshold 0.9
+
+mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 ```
 
-For a 4-bit quantized snapshot in the model store:
+`--profile` prints the passes and the tokens per pass.
 
-```
-mlxcel generate -m diffusiongemma-26B-A4B-it-4bit \
-  -p "Explain TCP vs UDP in one paragraph." \
-  --max-tokens 512 \
-  --diffusion-sampler entropy-bound \
-  --max-denoising-steps 32
-```
+### MIR in the server
+
+The mode is fixed at startup for every request. `ar` is batched like any text
+model. The rest of this section is about `diffusion` and `linear_speculative`,
+which serve one request at a time in arrival order. A cancelled request stops
+before the next forward pass. Reasoning and tool calls are parsed as in `ar`.
+
+- `diffusing: true` previews the committed text followed by the model's current
+  prediction for every slot of the block, so edits are visible. In
+  `linear_speculative` each round previews its draft and then its verified
+  text.
+- `max_denoising_steps` and `diffusion_threshold` override the serve flags for
+  one request. `max_tokens`, `stop` and `ignore_eos` apply.
+- `--ctx-size` and `--max-kv-size` bound a request as in `ar`: a prompt that
+  does not fit is refused, and an answer that reaches the bound ends with
+  `finish_reason: "length"`.
+- A request for constrained output (`response_format`, a grammar, or a forced
+  tool call) is refused; use `ar` for it.
+- Startup refuses the two modes with tensor or pipeline parallelism, a draft
+  model, `--max-batch-size` above 1, `--no-batch`, a non-hybrid `--node-role`,
+  or a non-zero `--temp`.
+
+### MIR throughput
+
+Decode speed of one greedy request on a Mac Studio (M3 Ultra, 512 GB), with
+the bf16 checkpoint loaded as f16, blocks of 16, a threshold of 0.9 and 512 new
+tokens (400 for the long prompt). Each cell is one run: tok/s, then tokens per
+forward pass.
+
+| Prompt | `ar` | `linear_speculative` | `diffusion` | `diffusion`, editing |
+|--------|------|----------------------|-------------|----------------------|
+| English chat | 14.20, 1.00 | 15.19, 2.15 | 7.84, 1.07 | 7.33, 1.00 |
+| Korean chat | 14.16, 1.00 | 10.90, 1.55 | 16.79, 2.31 (repeats) | 16.40, 2.26 (repeats) |
+| Python code | 14.18, 1.00 | 22.20, 3.16 | 7.72, 1.06 | 7.42, 1.02 |
+| 5615-token document | 13.85, 1.00 | 13.53, 2.00 | 13.95, 2.00 | 9.34, 1.34 |
+
+`linear_speculative` returns the same tokens as `ar` up to near ties, so the
+choice is about speed. It is faster above about 2.1 tokens per pass, which
+`--profile` prints: well ahead on code, level on English and the document, and
+slower on Korean. Prefer it for code, and `ar` for text it drafts badly or for
+concurrent requests.
+
+`diffusion` was not clearly faster than `ar` on any prompt it answered
+properly: the two Korean runs were fast because they fell into a repetition
+loop. It also drops and doubles words. The model card reports
+repetition loops in chat and lower quality than `ar` for this mode too, and
+says that only `ar` is validated on the bf16 weights.
+Editing does not repair this on the bf16 weights: at a slot that is already
+filled the model sometimes predicts the following word, with high confidence,
+and the edit then doubles it.
+
+The `nvfp4/` export in the MIR repository does not load yet. The upstream
+speed and quality numbers for the canvas modes use that export.

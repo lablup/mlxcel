@@ -39,12 +39,16 @@
 //! the reference exactly; the pooled-visibility mask is
 //! `pool_idx < (offset + 1 + j) / ratio` and is `None` for `L == 1`.
 //!
-//! One consequence worth knowing, faithfully ported: the overlap shift is
-//! applied WITHIN each ready batch, so the first window of any batch (every
-//! decode-completed window, and the first window a chunked-prefill
-//! continuation completes) gets the zero / `-inf` prefix instead of its real
-//! predecessor's half. Pooled rows therefore depend slightly on how the
-//! token stream was batched; that is reference behavior, not a cache bug.
+//! Pooled rows do not depend on how the token stream was batched. The overlap
+//! shift gives every window the first feature half of the window before it,
+//! and the cache carries the last completed window's half ([`OverlapRows`])
+//! from one call to the next, as DeepSeek's own `Compressor.forward` does with
+//! `kv_state[:, :ratio]`
+//! (<https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py>).
+//! Only the first window of a sequence takes the zero / `-inf` prefix. This is
+//! a deliberate difference from mlx-vlm, which applies the shift within each
+//! ready batch and so gives every decode-completed window an empty prefix
+//! (#4601).
 
 use mlxcel_core::layers::{RMSNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
@@ -54,6 +58,45 @@ use super::get_weight_copy;
 use super::rope::V4Rope;
 use super::{ModelArgs, OVERLAP_COMPRESS_RATIO};
 
+/// The first feature half of the last completed window's projections, `[B,
+/// ratio, out_dim / 2]` each and before the `ape` term: what the overlap
+/// compressor pools into the next window.
+pub(crate) struct OverlapRows {
+    pub(crate) kv: UniquePtr<MlxArray>,
+    pub(crate) gate: UniquePtr<MlxArray>,
+}
+
+impl OverlapRows {
+    /// The carried rows after `kv` / `gate` (`[B, n * ratio, out_dim]`, `n >=
+    /// 1`) completed their windows. Copied out, so the carry does not keep the
+    /// whole call's projections alive.
+    fn last_of(kv: &MlxArray, gate: &MlxArray, ratio: i32) -> Self {
+        let tail = |t: &MlxArray| {
+            let shape = mlxcel_core::array_shape(t);
+            let rows = mlxcel_core::slice(
+                t,
+                &[0, shape[1] - ratio, 0],
+                &[shape[0], shape[1], shape[2] / 2],
+            );
+            mlxcel_core::contiguous(&rows, false)
+        };
+        Self {
+            kv: tail(kv),
+            gate: tail(gate),
+        }
+    }
+}
+
+/// The tensors and count a [`PoolingCache`] is stored as between forwards.
+pub(crate) struct PoolParts {
+    pub(crate) buf_kv: Option<UniquePtr<MlxArray>>,
+    pub(crate) buf_gate: Option<UniquePtr<MlxArray>>,
+    pub(crate) pooled: Option<UniquePtr<MlxArray>>,
+    /// Present once an overlap (ratio 4) cache has completed a window.
+    pub(crate) overlap: Option<OverlapRows>,
+    pub(crate) remainder: i32,
+}
+
 /// Cache for pooled (compressed) KV rows plus a remainder buffer of tokens
 /// that have not yet formed a full `ratio`-sized window.
 pub(crate) struct PoolingCache {
@@ -62,10 +105,10 @@ pub(crate) struct PoolingCache {
     buf_gate: Option<UniquePtr<MlxArray>>,
     pub(crate) remainder: i32,
     pooled: Option<UniquePtr<MlxArray>>,
+    overlap: Option<OverlapRows>,
 }
 
 impl PoolingCache {
-    #[cfg(test)]
     pub(crate) fn new(ratio: i32) -> Self {
         Self {
             ratio,
@@ -73,38 +116,89 @@ impl PoolingCache {
             buf_gate: None,
             remainder: 0,
             pooled: None,
+            overlap: None,
         }
     }
 
-    /// Reconstruct a `PoolingCache` from its raw tensor slots and remainder
-    /// (used when borrowing scheduler-owned `RecurrentState` for a forward).
-    pub(crate) fn from_parts(
-        ratio: i32,
-        buf_kv: Option<UniquePtr<MlxArray>>,
-        buf_gate: Option<UniquePtr<MlxArray>>,
-        pooled: Option<UniquePtr<MlxArray>>,
-        remainder: i32,
-    ) -> Self {
+    /// Reconstruct a `PoolingCache` from its stored parts (used when borrowing
+    /// scheduler-owned `RecurrentState` for a forward).
+    pub(crate) fn from_parts(ratio: i32, parts: PoolParts) -> Self {
         Self {
             ratio,
-            buf_kv,
-            buf_gate,
-            remainder,
-            pooled,
+            buf_kv: parts.buf_kv,
+            buf_gate: parts.buf_gate,
+            remainder: parts.remainder,
+            pooled: parts.pooled,
+            overlap: parts.overlap,
         }
     }
 
-    /// Decompose into `(buf_kv, buf_gate, pooled, remainder)` without copying
-    /// any tensor.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Option<UniquePtr<MlxArray>>,
-        Option<UniquePtr<MlxArray>>,
-        Option<UniquePtr<MlxArray>>,
-        i32,
-    ) {
-        (self.buf_kv, self.buf_gate, self.pooled, self.remainder)
+    /// Decompose into the stored parts without copying any tensor.
+    pub(crate) fn into_parts(self) -> PoolParts {
+        PoolParts {
+            buf_kv: self.buf_kv,
+            buf_gate: self.buf_gate,
+            pooled: self.pooled,
+            overlap: self.overlap,
+            remainder: self.remainder,
+        }
+    }
+
+    /// The pooled rows so far (`[B, Np, D]`), or `None` before the first one.
+    pub(crate) fn pooled(&self) -> Option<&MlxArray> {
+        self.pooled
+            .as_deref()
+            .filter(|p| mlxcel_core::array_shape(p)[1] > 0)
+    }
+
+    /// Every stored tensor and the remainder, for tests that compare states.
+    #[cfg(test)]
+    pub(crate) fn tensors(&self) -> (i32, Vec<Vec<f32>>) {
+        let overlap = self.overlap.as_ref();
+        let tensors = [
+            self.buf_kv.as_deref(),
+            self.buf_gate.as_deref(),
+            self.pooled.as_deref(),
+            overlap.map(|o| &*o.kv),
+            overlap.map(|o| &*o.gate),
+        ];
+        let tensors = tensors
+            .iter()
+            .map(|t| t.map_or_else(Vec::new, mlxcel_core::utils::array_to_vec_f32))
+            .collect();
+        (self.remainder, tensors)
+    }
+
+    /// The windows `kv` / `gate` would complete, with the position of the
+    /// first one's first token, without touching the cache. The read-only
+    /// counterpart of [`Self::accumulate_windows`].
+    fn peek_windows(
+        &self,
+        kv: &MlxArray,
+        gate: &MlxArray,
+        offset: i32,
+    ) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>, i32)> {
+        let l = mlxcel_core::array_shape(kv)[1];
+        let usable = (l + self.remainder) / self.ratio * self.ratio;
+        if usable == 0 {
+            return None;
+        }
+        let ready = |buf: &Option<UniquePtr<MlxArray>>, new: &MlxArray| {
+            let head = mlxcel_core::utils::slice_axis(new, 1, 0, usable - self.remainder);
+            match buf {
+                Some(buf) if self.remainder > 0 => mlxcel_core::concatenate(
+                    &mlxcel_core::utils::slice_axis(buf, 1, 0, self.remainder),
+                    &head,
+                    1,
+                ),
+                _ => head,
+            }
+        };
+        Some((
+            ready(&self.buf_kv, kv),
+            ready(&self.buf_gate, gate),
+            offset - self.remainder,
+        ))
     }
 
     /// Accumulate `kv` / `gate` (`[B, L, D]`) into the remainder buffer and
@@ -270,63 +364,44 @@ impl PoolingCache {
         self.pooled.as_deref().expect("pooled buffer set above")
     }
 
-    /// Force MLX to materialise this cache's three buffers (`buf_kv`,
-    /// `buf_gate`, `pooled`), detaching the graph that built them from the
-    /// hidden states that fed it.
+    /// Every stored tensor, for the barrier at the end of a model forward
+    /// ([`super::eval_cache_state`]) that detaches them from the hidden states
+    /// that fed them.
     ///
     /// MLX is lazy, and an unevaluated array keeps its inputs alive through
     /// its primitive until `eval` detaches it. For the ATTENTION compressor's
-    /// cache that never needs saying, because `V4Attention::forward` consumes
-    /// its `pooled` buffer on every branch it can take (the dense
-    /// `concatenate(local_kv, pooled)` path, or `sparse_pooled_attention`), so
-    /// `pooled` is in the logits graph and the caller's eval of the logits
-    /// already forces it, and forcing it transitively forces the
-    /// `copy(&buf_kv)` that fed it and the bounded `slice_update` chains
-    /// behind that. Calling this on the attention cache is therefore close to
-    /// free: the work is done by the time the barrier runs.
-    ///
-    /// The INDEXER's cache is what this is for. The only consumer of the
-    /// indexer's pooled buffer is the top-k selection `Indexer::forward`
-    /// returns, and the `AttnKind::Sparse` arm of `V4Attention::forward`
-    /// discards that selection on two of its three branches: `np == 0`, and
-    /// `np <= index_topk`, the short-context branch that falls back to the
-    /// dense concat. Nothing else reads `idx_pool`. So for as long as the
-    /// sparse selection path is not being taken, the indexer cache's `pooled`
+    /// cache that mostly takes care of itself, because `V4Attention` consumes
+    /// its `pooled` buffer on every branch it can take, so the caller's eval
+    /// of the logits forces it. The INDEXER's cache is what the barrier is
+    /// for. The only consumer of the indexer's pooled buffer is the top-k
+    /// selection, which `V4Attention::attend` discards while there are at most
+    /// `index_topk` pooled rows. Without the barrier the indexer's `pooled`
     /// concat chain grows by one unevaluated node per completed window and its
-    /// `buf_kv` / `buf_gate` `slice_update` chains grow by one per DECODE
-    /// STEP, none of them ever forced, each node pinning that step's normed
-    /// hidden state plus its `wkv` / `wgate` projections. The sparse branch
-    /// only fires past `index_topk * compress_ratio` tokens (512 * 4 = 2048 on
-    /// the real config), so every sequence pays this over its first ~2048
-    /// tokens and a sequence that never gets that long pays it for its whole
-    /// life: on the order of 190 KB per decode step across the real config's
-    /// 20 sparse layers, released only when the sparse path finally fires or
-    /// the sequence state is dropped, and then forced in one burst down a
-    /// chain thousands of nodes deep.
-    ///
-    /// Modelled on [`mlxcel_core::cache::KVCache::eval_state`], which plays
-    /// the same role on the ordinary KV path (upstream mlx-lm evaluates
-    /// `[c.state for c in cache]` after each step) and which deliberately
-    /// evaluates only the cache state so the LM-head matmul and its peak
-    /// allocation are not forced with it.
-    ///
-    /// The barrier belongs at the end of the model forward, not at the
-    /// consumer. A consumer-side eval would fire inside the layer loop, once
-    /// per compressed layer, cutting the graph while the rest of the stack is
-    /// still being built; and it could not run at all on the branches that
-    /// drop the selection, which are exactly the branches that accumulate.
-    /// One barrier after the layer loop forces every layer's cache state at a
-    /// point where the whole stack is already in the graph.
+    /// `buf_kv` / `buf_gate` `slice_update` chains by one per DECODE STEP,
+    /// each node pinning that step's normed hidden state plus its `wkv` /
+    /// `wgate` projections. The sparse branch only fires past `index_topk *
+    /// compress_ratio` tokens (512 * 4 = 2048 on the real config), so every
+    /// sequence would pay this over its first ~2048 tokens and a shorter one
+    /// for its whole life: on the order of 190 KB per decode step across the
+    /// real config's 20 sparse layers, released only when the sparse path
+    /// fires or the sequence state is dropped.
+    pub(crate) fn state_arrays(&self) -> impl Iterator<Item = &MlxArray> {
+        let overlap = self.overlap.as_ref();
+        [
+            self.buf_kv.as_deref(),
+            self.buf_gate.as_deref(),
+            self.pooled.as_deref(),
+            overlap.map(|rows| &*rows.kv),
+            overlap.map(|rows| &*rows.gate),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Force this cache's tensors alone, for tests of its bookkeeping.
+    #[cfg(test)]
     pub(crate) fn eval_state(&self) {
-        if let Some(buf_kv) = self.buf_kv.as_ref() {
-            mlxcel_core::eval(buf_kv);
-        }
-        if let Some(buf_gate) = self.buf_gate.as_ref() {
-            mlxcel_core::eval(buf_gate);
-        }
-        if let Some(pooled) = self.pooled.as_ref() {
-            mlxcel_core::eval(pooled);
-        }
+        self.state_arrays().for_each(mlxcel_core::eval);
     }
 }
 
@@ -466,24 +541,25 @@ impl Compressor {
     /// [`PoolingCache::update_and_fetch`] documents: the buffer is the cache's
     /// own, and copying it out per call is `Np * D` of memcpy that grows with
     /// context.
+    #[cfg(test)]
     pub(crate) fn forward<'a>(
         &self,
         x: &MlxArray,
         pool: &'a mut PoolingCache,
         offset: i32,
     ) -> &'a MlxArray {
-        let kv = self.wkv.forward(x);
-        let gate = self.wgate.forward(x);
-        self.forward_projected(x, &kv, &gate, pool, offset)
+        let (kv, gate) = self.project(x);
+        self.forward_projected(&kv, &gate, pool, offset)
     }
 
+    /// The compressor's projections of `x`: `(kv, gate)`, `[B, L, out_dim]`.
     pub(crate) fn project(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         (self.wkv.forward(x), self.wgate.forward(x))
     }
 
+    /// [`Self::forward`] over projections made by [`Self::project`].
     pub(crate) fn forward_projected<'a>(
         &self,
-        x: &MlxArray,
         kv: &MlxArray,
         gate: &MlxArray,
         pool: &'a mut PoolingCache,
@@ -491,27 +567,63 @@ impl Compressor {
     ) -> &'a MlxArray {
         let (ready_kv, ready_gate, pool_base) = pool.accumulate_windows(kv, gate, offset);
 
-        let ready_len = mlxcel_core::array_shape(&ready_kv)[1];
-        let new_pooled = if ready_len == 0 {
-            let b = mlxcel_core::array_shape(x)[0];
-            mlxcel_core::zeros(&[b, 0, self.head_dim], mlxcel_core::array_dtype(x))
+        let new_pooled = if mlxcel_core::array_shape(&ready_kv)[1] == 0 {
+            let b = mlxcel_core::array_shape(kv)[0];
+            mlxcel_core::zeros(&[b, 0, self.head_dim], mlxcel_core::array_dtype(kv))
         } else {
-            let b = mlxcel_core::array_shape(&ready_kv)[0];
-            let nw = ready_len / self.ratio;
-            let kv4 = mlxcel_core::reshape(&ready_kv, &[b, nw, self.ratio, self.out_dim]);
-            let gate4 = mlxcel_core::reshape(&ready_gate, &[b, nw, self.ratio, self.out_dim]);
-            let pooled = if self.overlap {
-                overlap_compress_kv(&kv4, &gate4, &self.ape)
-            } else {
-                simple_compress_kv(&kv4, &gate4, &self.ape)
-            };
-            let pooled = self.norm.forward(&pooled);
-            let pooled4 = mlxcel_core::expand_dims(&pooled, 1);
-            let pooled4 = self.rope.apply(&pooled4, pool_base, false);
-            mlxcel_core::squeeze_axis(&pooled4, 1)
+            let rows = self.pool_windows(&ready_kv, &ready_gate, pool.overlap.as_ref(), pool_base);
+            if self.overlap {
+                pool.overlap = Some(OverlapRows::last_of(&ready_kv, &ready_gate, self.ratio));
+            }
+            rows
         };
 
         pool.update_and_fetch(new_pooled)
+    }
+
+    /// Every pooled row visible to a causal forward over `kv` / `gate` at
+    /// `offset`, the rows it would complete included, leaving `pool` as it is.
+    /// `None` when there is none yet.
+    pub(crate) fn preview_projected(
+        &self,
+        kv: &MlxArray,
+        gate: &MlxArray,
+        pool: &PoolingCache,
+        offset: i32,
+    ) -> Option<UniquePtr<MlxArray>> {
+        let new = pool
+            .peek_windows(kv, gate, offset)
+            .map(|(kv, gate, base)| self.pool_windows(&kv, &gate, pool.overlap.as_ref(), base));
+        match (pool.pooled(), new) {
+            (Some(prev), Some(new)) => Some(mlxcel_core::concatenate(prev, &new, 1)),
+            (Some(prev), None) => Some(mlxcel_core::copy(prev)),
+            (None, new) => new,
+        }
+    }
+
+    /// Pool the complete windows in `kv` / `gate` (`[B, n * ratio, out_dim]`)
+    /// into `[B, n, head_dim]` rows. `previous` is the window before the first
+    /// one (overlap mode) and `base` the position of the first token.
+    fn pool_windows(
+        &self,
+        kv: &MlxArray,
+        gate: &MlxArray,
+        previous: Option<&OverlapRows>,
+        base: i32,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(kv);
+        let (b, nw) = (shape[0], shape[1] / self.ratio);
+        let kv4 = mlxcel_core::reshape(kv, &[b, nw, self.ratio, self.out_dim]);
+        let gate4 = mlxcel_core::reshape(gate, &[b, nw, self.ratio, self.out_dim]);
+        let pooled = if self.overlap {
+            overlap_compress_kv(&kv4, &gate4, &self.ape, previous)
+        } else {
+            simple_compress_kv(&kv4, &gate4, &self.ape)
+        };
+        let pooled = self.norm.forward(&pooled);
+        let pooled4 = mlxcel_core::expand_dims(&pooled, 1);
+        let pooled4 = self.rope.apply(&pooled4, base, false);
+        mlxcel_core::squeeze_axis(&pooled4, 1)
     }
 }
 
@@ -534,27 +646,30 @@ pub(crate) fn simple_compress_kv(
 }
 
 /// `_overlap_compress_kv`: split kv/gate in half on the feature axis, shift
-/// the first half one window back (zero / `-inf` prefix window), concatenate
-/// on the window axis, softmax (precise) over the doubled window, weighted
-/// sum. Output feature width is `out_dim / 2 == head_dim`.
+/// the first half one window back, concatenate on the window axis, softmax
+/// (precise) over the doubled window, weighted sum. Output feature width is
+/// `out_dim / 2 == head_dim`.
+///
+/// The first window takes its shifted half from `previous`, the window this
+/// batch continues. At the start of a sequence there is none, and the prefix
+/// is zero rows with a `-inf` gate.
 pub(crate) fn overlap_compress_kv(
     kv: &MlxArray,
     gate: &MlxArray,
     ape: &MlxArray,
+    previous: Option<&OverlapRows>,
 ) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(kv);
     let (b, nw, r, d) = (shape[0], shape[1], shape[2], shape[3]);
     let half = d / 2;
     let kv_dtype = mlxcel_core::array_dtype(kv);
+    let gate_dtype = mlxcel_core::array_dtype(gate);
 
-    let gate = mlxcel_core::add(
-        gate,
-        &mlxcel_core::astype(ape, mlxcel_core::array_dtype(gate)),
-    );
+    let ape = mlxcel_core::astype(ape, gate_dtype);
+    let gate = mlxcel_core::add(gate, &ape);
 
-    let shift_back = |t: &MlxArray, fill: f32| -> UniquePtr<MlxArray> {
-        // t is [B, Nw, R, half]; prepend a fill window and drop the last.
-        let prefix = mlxcel_core::full_f32(&[b, 1, r, half], fill, kv_dtype);
+    // `t` is `[B, Nw, R, half]`; prepend `prefix` and drop the last window.
+    let shift_back = |t: &MlxArray, prefix: UniquePtr<MlxArray>| -> UniquePtr<MlxArray> {
         if nw == 1 {
             prefix
         } else {
@@ -562,17 +677,31 @@ pub(crate) fn overlap_compress_kv(
             mlxcel_core::concatenate(&prefix, &head, 1)
         }
     };
+    let window = [b, 1, r, half];
+    let (kv_prefix, gate_prefix) = match previous {
+        Some(rows) => {
+            let ape_a = mlxcel_core::utils::slice_axis(&ape, -1, 0, half);
+            let gate = mlxcel_core::add(&rows.gate, &ape_a);
+            (
+                mlxcel_core::reshape(&rows.kv, &window),
+                mlxcel_core::reshape(&gate, &window),
+            )
+        }
+        None => (
+            mlxcel_core::full_f32(&window, 0.0, kv_dtype),
+            mlxcel_core::full_f32(&window, f32::NEG_INFINITY, gate_dtype),
+        ),
+    };
 
     let kv_a = mlxcel_core::utils::slice_axis(kv, -1, 0, half);
     let kv_b = mlxcel_core::utils::slice_axis(kv, -1, half, -1);
-    let kv_a = shift_back(&kv_a, 0.0);
+    let kv_a = shift_back(&kv_a, kv_prefix);
     let kv_cat = mlxcel_core::concatenate(&kv_a, &kv_b, 2);
 
     let gate_a = mlxcel_core::utils::slice_axis(&gate, -1, 0, half);
     let gate_b = mlxcel_core::utils::slice_axis(&gate, -1, half, -1);
-    let gate_a = shift_back(&gate_a, f32::NEG_INFINITY);
-    let gate_b = mlxcel_core::astype(&gate_b, kv_dtype);
-    let gate_cat = mlxcel_core::concatenate(&gate_a, &gate_b, 2);
+    let gate_a = shift_back(&gate_a, gate_prefix);
+    let gate_cat = mlxcel_core::astype(&mlxcel_core::concatenate(&gate_a, &gate_b, 2), kv_dtype);
 
     let weights = mlxcel_core::softmax_precise(&gate_cat, -2);
     let weighted = mlxcel_core::multiply(&kv_cat, &weights);
