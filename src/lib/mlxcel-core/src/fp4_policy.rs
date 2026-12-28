@@ -21,11 +21,14 @@
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 
+use serde::{Deserialize, Serialize};
+
 /// Process-wide override for all FP4 activation paths.
 pub const FP4_MODE_ENV: &str = "MLXCEL_FP4_MODE";
 
 /// Operator-requested activation precision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Fp4Mode {
     /// Preserve the existing per-kernel behavior. Production dense layers
@@ -36,6 +39,19 @@ pub enum Fp4Mode {
     W4a4,
     /// Keep activations in their existing floating-point dtype.
     W4a16,
+}
+
+impl Fp4Mode {
+    /// The spelling [`FP4_MODE_ENV`], the execution trace and serialized
+    /// reports use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::W4a4 => "w4a4",
+            Self::W4a16 => "w4a16",
+        }
+    }
 }
 
 /// Where an [`Fp4Mode`] came from.
@@ -138,13 +154,25 @@ pub fn fp4_mode() -> Fp4ModeSetting {
 }
 
 /// Packed weight or activation format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Fp4Format {
     /// E2M1 values with one E4M3 block scale per 16 values and a tensor scale.
     NvFp4,
     /// E2M1 values with one E8M0 block scale per 32 values.
     MxFp4,
+}
+
+impl Fp4Format {
+    /// The spelling the execution trace and serialized reports use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NvFp4 => "nvfp4",
+            Self::MxFp4 => "mxfp4",
+        }
+    }
 }
 
 /// Activation quantization declared for one checkpoint projection.
@@ -170,12 +198,25 @@ pub enum Fp4ActivationKind {
 }
 
 /// Operation that consumes one FP4 projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Fp4Operation {
     Dense,
     GatedMlp,
     RoutedMoe,
+}
+
+impl Fp4Operation {
+    /// The spelling `MLXCEL_FP4_TRACE` records and serialized reports use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dense => "dense",
+            Self::GatedMlp => "gated_mlp",
+            Self::RoutedMoe => "routed_moe",
+        }
+    }
 }
 
 /// Whether checkpoint metadata excludes a projection from FP4 activations.

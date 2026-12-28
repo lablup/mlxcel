@@ -57,7 +57,7 @@ Current GitHub-facing docs:
 41. [Anthropic Messages API](anthropic-messages.md) - `/v1/messages`, `/v1/messages/count_tokens`, `/api/hello`, content blocks, extended thinking, billing-stamp pinning and history compaction.
 42. [Prompt cache: design and operator guide](prompt-cache.md) - prefix KV cache architecture, cache keys, Automatic Prefix Caching (APC), session snapshots, reproducibility, metrics and troubleshooting.
 43. [Vision-language models](vision-language-models.md) - VLM pipeline, OCR/encoder-decoder families (Florence-2, Falcon-OCR, GOT-OCR 2.0, Nemotron-Parse), CLI/API image/video/audio inputs and the vision feature cache.
-44. [Tuning profiles](tuning-profiles.md) - process-wide serving knobs and per-row-bucket kernel tactics (`mlxcel tune --serving`, `mlxcel tune --kernels`, ROCm QMM profiles).
+44. [Tuning profiles](tuning-profiles.md) - process-wide serving knobs and per-row-bucket kernel tactics (`mlxcel tune --serving`, `mlxcel tune --kernels`, ROCm QMM profiles) and the FP4 precision search plan (`mlxcel tune --precision --dry-run`).
 45. [Sharing prompt prefixes with Mooncake Store](mooncake-store.md) - optional ADR 0011 external prefix adapter for sharing immutable KV chunks across local server processes.
 46. [Nemotron-H request memory admission](request-memory-admission.md) - Metal text-only Nemotron-H memory admission checks and single-row clamp behavior.
 47. [Model catalog](model-catalog.md) (`model-catalog.tsv`) - inventory of checkpoints in the benchmark store and their verification evidence.
