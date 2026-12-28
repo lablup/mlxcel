@@ -153,7 +153,7 @@ impl QualityMeasurement {
             && self.context_tokens == reference.context_tokens
             && self.forward_tokens == reference.forward_tokens
             && self.scored_tokens == reference.scored_tokens;
-        if !paired || self.scored_tokens == 0 || self.non_finite + reference.non_finite > 0 {
+        if !paired || self.scored_tokens == 0 || self.non_finite > 0 || reference.non_finite > 0 {
             return None;
         }
         let delta = (self.nll_sum - reference.nll_sum) / self.scored_tokens as f64;

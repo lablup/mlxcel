@@ -42,7 +42,7 @@ fn candidate() -> PrecisionCandidate {
     PrecisionCandidate::new(
         Fp4Format::MxFp4,
         PhaseModes::prefill_only(),
-        vec![RowRange::ALL],
+        RowRules::all(),
         vec![protect(0, 3, None), protect(20, 23, None)],
     )
     .unwrap()
@@ -51,9 +51,10 @@ fn candidate() -> PrecisionCandidate {
 fn query(phase: InferencePhase, rows: u32, layer: u32) -> PrecisionQuery {
     PrecisionQuery {
         format: Fp4Format::MxFp4,
+        operation: Fp4Operation::RoutedMoe,
         phase,
         rows,
-        layer: Some(layer),
+        layer: LayerPosition::Decoder(layer),
         projection: Some(ProjectionGroup::Gate),
     }
 }
@@ -107,7 +108,10 @@ fn report() -> PrecisionReport {
         Trial {
             arm: TrialArm::ForcedW4a16,
             outcome: TrialOutcome::Control,
-            quality: vec![quality(EvaluationSplit::Tuning, 2000.0)],
+            quality: vec![
+                quality(EvaluationSplit::Tuning, 2000.0),
+                quality(EvaluationSplit::HeldOut, 2000.0),
+            ],
             timing: vec![timing(1349.0)],
             dispatch: vec![],
         },
@@ -134,7 +138,7 @@ fn report() -> PrecisionReport {
                 PrecisionCandidate::new(
                     Fp4Format::MxFp4,
                     PhaseModes::uniform(Fp4Mode::W4a4),
-                    vec![RowRange::ALL],
+                    RowRules::all(),
                     vec![],
                 )
                 .unwrap(),
@@ -183,12 +187,20 @@ fn a_candidate_asks_for_w4a4_only_where_every_condition_holds() {
             ..base
         },
         PrecisionQuery {
-            layer: None,
+            layer: LayerPosition::Unknown,
             ..base
         },
     ] {
         assert_eq!(c.requested_mode(&declined), Fp4Mode::W4a16, "{declined:?}");
     }
+    // Protected layers are decoder layers, so the output head is not one.
+    let head = PrecisionQuery {
+        operation: Fp4Operation::Dense,
+        layer: LayerPosition::Outside,
+        projection: None,
+        ..base
+    };
+    assert_eq!(c.requested_mode(&head), Fp4Mode::W4a4);
 }
 
 #[test]
@@ -196,7 +208,7 @@ fn the_unknown_phase_stays_on_w4a16_even_for_full_w4a4() {
     let full = PrecisionCandidate::new(
         Fp4Format::MxFp4,
         PhaseModes::uniform(Fp4Mode::W4a4),
-        vec![RowRange::ALL],
+        RowRules::all(),
         vec![],
     )
     .unwrap();
@@ -206,7 +218,7 @@ fn the_unknown_phase_stays_on_w4a16_even_for_full_w4a4() {
     );
     // Without protection, an unidentified layer is not a reason to decline.
     let no_layer = PrecisionQuery {
-        layer: None,
+        layer: LayerPosition::Unknown,
         ..query(InferencePhase::Decode, 1, 0)
     };
     assert_eq!(full.requested_mode(&no_layer), Fp4Mode::W4a4);
@@ -217,7 +229,7 @@ fn row_ranges_may_leave_a_gap() {
     let c = PrecisionCandidate::new(
         Fp4Format::MxFp4,
         PhaseModes::uniform(Fp4Mode::W4a4),
-        vec![rows(128, None), rows(1, 4)],
+        RowRules::uniform(vec![rows(128, None), rows(1, 4)]),
         vec![],
     )
     .unwrap();
@@ -238,24 +250,59 @@ fn row_ranges_may_leave_a_gap() {
 }
 
 #[test]
+fn each_operation_has_its_own_rows() {
+    let c = PrecisionCandidate::new(
+        Fp4Format::NvFp4,
+        PhaseModes::uniform(Fp4Mode::W4a4),
+        RowRules {
+            dense: vec![rows(33, None)],
+            gated_mlp: vec![],
+            routed_moe: vec![rows(128, None)],
+        },
+        vec![],
+    )
+    .unwrap();
+    let mode = |operation, rows| {
+        c.requested_mode(&PrecisionQuery {
+            format: Fp4Format::NvFp4,
+            operation,
+            ..query(InferencePhase::Prefill, rows, 0)
+        })
+    };
+    assert_eq!(mode(Fp4Operation::Dense, 64), Fp4Mode::W4a4);
+    assert_eq!(mode(Fp4Operation::RoutedMoe, 64), Fp4Mode::W4a16);
+    assert_eq!(mode(Fp4Operation::RoutedMoe, 128), Fp4Mode::W4a4);
+    assert_eq!(mode(Fp4Operation::GatedMlp, 4096), Fp4Mode::W4a16);
+    assert!(
+        c.to_string()
+            .ends_with("; dense rows 33+; gated_mlp rows none; routed_moe rows 128+"),
+        "{c}"
+    );
+}
+
+#[test]
 fn a_protected_group_also_stops_a_launch_that_may_contain_it() {
     let c = PrecisionCandidate::new(
         Fp4Format::MxFp4,
         PhaseModes::uniform(Fp4Mode::W4a4),
-        vec![RowRange::ALL],
+        RowRules::all(),
         vec![protect(2, 2, ProjectionGroup::Down)],
     )
     .unwrap();
-    assert!(c.protects(Some(2), Some(ProjectionGroup::Down)));
-    assert!(!c.protects(Some(2), Some(ProjectionGroup::Gate)));
-    assert!(c.protects(Some(2), None), "a fused launch");
-    assert!(!c.protects(Some(1), None));
-    assert!(c.protects(None, Some(ProjectionGroup::Down)));
+    assert!(c.protects(LayerPosition::Decoder(2), Some(ProjectionGroup::Down)));
+    assert!(!c.protects(LayerPosition::Decoder(2), Some(ProjectionGroup::Gate)));
+    assert!(
+        c.protects(LayerPosition::Decoder(2), None),
+        "a fused launch"
+    );
+    assert!(!c.protects(LayerPosition::Decoder(1), None));
+    assert!(c.protects(LayerPosition::Unknown, Some(ProjectionGroup::Down)));
 }
 
 #[test]
 fn equal_assignments_have_one_spelling() {
     let build = |r: Vec<RowRange>, p: Vec<ProtectedRange>| {
+        let r = RowRules::uniform(r);
         PrecisionCandidate::new(Fp4Format::NvFp4, PhaseModes::prefill_only(), r, p).unwrap()
     };
     let split = build(
@@ -283,15 +330,44 @@ fn equal_assignments_have_one_spelling() {
         joined.to_string(),
         "nvfp4 w4a4 in prefill, chunked_prefill; rows 1-16, 32+; w4a16 on layers 0-9"
     );
-    // Row and layer ranges mean nothing without a W4A4 phase.
+    // The largest count and no bound are the same, and a group adds nothing
+    // to layers that are protected whole.
+    let group = |first, last| protect(first, last, ProjectionGroup::Gate);
+    assert_eq!(
+        build(
+            vec![rows(1, u32::MAX)],
+            vec![protect(2, 5, None), protect(8, 8, None), group(0, 9)],
+        ),
+        build(
+            vec![RowRange::ALL],
+            vec![
+                group(9, 9),
+                group(6, 7),
+                group(0, 1),
+                protect(8, 8, None),
+                protect(2, 5, None),
+            ],
+        )
+    );
+    assert_eq!(
+        build(
+            vec![RowRange::ALL],
+            vec![protect(3, u32::MAX, None), group(3, u32::MAX)]
+        )
+        .protected(),
+        [protect(3, u32::MAX, None)]
+    );
+    // Row and layer ranges mean nothing without a W4A4 phase, nor a phase
+    // without rows.
     let control = PrecisionCandidate::new(
         Fp4Format::NvFp4,
         PhaseModes::uniform(Fp4Mode::W4a16),
-        vec![rows(1, 4)],
+        RowRules::uniform(vec![rows(1, 4)]),
         vec![protect(0, 1, None)],
     )
     .unwrap();
     assert_eq!(control, PrecisionCandidate::w4a16(Fp4Format::NvFp4));
+    assert!(build(vec![], vec![protect(0, 1, None)]).is_w4a16());
 }
 
 #[test]
@@ -302,12 +378,16 @@ fn invalid_candidates_are_refused_when_built_and_when_read() {
         decode: Fp4Mode::Auto,
         ..w4a4
     };
-    assert!(build(auto_decode, vec![RowRange::ALL], vec![]).is_err());
-    assert!(build(w4a4, vec![], vec![]).is_err());
-    assert!(build(w4a4, vec![rows(0, 4)], vec![]).is_err());
-    assert!(build(w4a4, vec![rows(5, 4)], vec![]).is_err());
-    assert!(build(w4a4, vec![RowRange::ALL], vec![protect(3, 2, None)]).is_err());
-    assert!(build(w4a4, vec![rows(1, 1); MAX_CANDIDATE_RANGES + 1], vec![]).is_err());
+    assert!(build(auto_decode, RowRules::all(), vec![]).is_err());
+    assert!(build(w4a4, RowRules::uniform(vec![rows(0, 4)]), vec![]).is_err());
+    assert!(build(w4a4, RowRules::uniform(vec![rows(5, 4)]), vec![]).is_err());
+    assert!(build(w4a4, RowRules::all(), vec![protect(3, 2, None)]).is_err());
+    let too_many = RowRules::uniform(vec![rows(1, 1); MAX_CANDIDATE_RANGES + 1]);
+    assert!(build(w4a4, too_many, vec![]).is_err());
+    // Cutting must not produce a candidate that is refused when read back.
+    let mut cut: Vec<_> = (0..1000u32).map(|i| protect(2 * i, 2 * i, None)).collect();
+    cut.push(protect(0, 2000, ProjectionGroup::Gate));
+    assert!(build(w4a4, RowRules::all(), cut).is_err());
 
     let good = serde_json::to_value(candidate()).unwrap();
     assert_eq!(
@@ -332,8 +412,10 @@ fn invalid_candidates_are_refused_when_built_and_when_read() {
         ("/phases/warmup", Some(json!("w4a4"))),
         ("/w4a4_rows", None),
         ("/w4a4_rows", Some(json!([]))),
-        ("/w4a4_rows/0/max", None),
-        ("/w4a4_rows/0/min", Some(json!(0))),
+        ("/w4a4_rows/routed_moe", None),
+        ("/w4a4_rows/convolution", Some(json!([]))),
+        ("/w4a4_rows/dense/0/max", None),
+        ("/w4a4_rows/dense/0/min", Some(json!(0))),
         ("/protected", None),
         ("/protected/0/projection", Some(json!("router"))),
         ("/protected/0/layers/last", None),
@@ -386,7 +468,7 @@ fn ppl_increase_needs_paired_finite_measurements() {
             ..worse
         },
         QualityMeasurement {
-            non_finite: 1,
+            non_finite: u64::MAX,
             ..worse
         },
         QualityMeasurement {
@@ -502,6 +584,7 @@ fn unknown_or_missing_report_values_are_refused() {
         ("/search/max_trials", json!(1)),
         ("/trials/0/arm", json!("forced_w4a8")),
         ("/trials/1/dispatch/0/phase", json!("warmup")),
+        ("/trials/1/dispatch/0/effective", json!("auto")),
         ("/trials/1/quality/0/nll_sum", json!(null)),
         ("/trials/1/quality/0/non_finite", json!(1)),
         ("/trials/1/quality/0/decided_flips", json!(601)),
@@ -530,6 +613,19 @@ fn only_an_accepted_trial_with_held_out_quality_can_be_selected() {
     assert!(r.to_json().is_err(), "no held-out measurement");
     r.selected = None;
     assert!(r.to_json().is_ok(), "keeping the default is always valid");
+
+    let mut r = report();
+    r.trials.remove(0);
+    assert!(r.to_json().is_err(), "no W4A16 reference");
+    let mut r = report();
+    r.trials[0].quality.pop();
+    assert!(r.to_json().is_err(), "no held-out reference");
+    let mut r = report();
+    r.search.workloads.push(PrecisionWorkload {
+        concurrency: 8,
+        ..WORKLOAD
+    });
+    assert!(r.to_json().is_err(), "a workload without a timing");
 
     let mut r = report();
     let TrialArm::Candidate(rejected) = r.trials[2].arm.clone() else {

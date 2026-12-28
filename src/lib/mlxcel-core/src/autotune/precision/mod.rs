@@ -45,8 +45,8 @@ mod quality;
 mod report;
 
 pub use candidate::{
-    InferencePhase, LayerRange, MAX_CANDIDATE_RANGES, PhaseModes, PrecisionCandidate,
-    PrecisionQuery, ProjectionGroup, ProtectedRange, RowRange,
+    InferencePhase, LayerPosition, LayerRange, MAX_CANDIDATE_RANGES, PhaseModes,
+    PrecisionCandidate, PrecisionQuery, ProjectionGroup, ProtectedRange, RowRange, RowRules,
 };
 pub use quality::{CorpusFingerprint, EvaluationSplit, QualityBudget, QualityMeasurement};
 pub use report::{

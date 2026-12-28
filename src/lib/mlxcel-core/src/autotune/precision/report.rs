@@ -57,8 +57,10 @@ impl PrecisionWorkload {
     }
 }
 
-/// The inputs of one search. Two reports with equal searches are comparable,
-/// and a stopped search may resume only from an equal one (#4592).
+/// The inputs of one search. Equal searches are necessary, and not sufficient,
+/// to compare two reports or to resume a stopped one (#4592): neither the
+/// checkpoint nor the device and build is named here, so the caller must also
+/// match the identity stored next to the report (#4588).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrecisionSearch {
@@ -185,7 +187,8 @@ pub struct PrecisionReport {
     pub search: PrecisionSearch,
     pub trials: Vec<Trial>,
     /// The winner, always an accepted trial that was also measured on the
-    /// held-out split. `null` keeps the unchanged default.
+    /// held-out split, with a forced-W4A16 measurement to compare each of its
+    /// own with. `null` keeps the unchanged default.
     #[serde(deserialize_with = "Option::deserialize")]
     pub selected: Option<PrecisionCandidate>,
 }
@@ -229,19 +232,14 @@ impl PrecisionReport {
         }
         self.search.validate()?;
         let mut seen = HashSet::new();
-        let mut electable = HashSet::new();
         let mut candidates = 0u32;
         for trial in &self.trials {
             if !seen.insert(&trial.arm) {
                 return invalid("the same arm appears twice");
             }
             trial.validate(&self.search)?;
-            if let TrialArm::Candidate(candidate) = &trial.arm {
+            if matches!(trial.arm, TrialArm::Candidate(_)) {
                 candidates += 1;
-                let held_out = |q: &QualityMeasurement| q.split == EvaluationSplit::HeldOut;
-                if trial.outcome == TrialOutcome::Accepted && trial.quality.iter().any(held_out) {
-                    electable.insert(candidate);
-                }
             }
         }
         if candidates > self.search.max_trials {
@@ -250,16 +248,36 @@ impl PrecisionReport {
                 self.search.max_trials
             ));
         }
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|s| !electable.contains(s))
+        if let Some(selected) = &self.selected
+            && !self.supports(selected)
         {
             return invalid(
-                "the selected candidate is not an accepted trial with a held-out measurement",
+                "the selected candidate is not an accepted trial with a held-out measurement and a forced W4A16 reference for each measurement",
             );
         }
         Ok(())
+    }
+
+    /// Whether the trials hold the evidence that a selection needs.
+    fn supports(&self, selected: &PrecisionCandidate) -> bool {
+        let arm = |wanted: &TrialArm| self.trials.iter().find(|t| t.arm == *wanted);
+        let (Some(winner), Some(reference)) = (
+            arm(&TrialArm::Candidate(selected.clone())),
+            arm(&TrialArm::ForcedW4a16),
+        ) else {
+            return false;
+        };
+        winner.outcome == TrialOutcome::Accepted
+            && winner
+                .quality
+                .iter()
+                .any(|q| q.split == EvaluationSplit::HeldOut)
+            && winner.quality.iter().all(|q| {
+                reference
+                    .quality
+                    .iter()
+                    .any(|r| q.ppl_increase_over(r).is_some())
+            })
     }
 }
 
@@ -283,9 +301,21 @@ impl Trial {
                 .iter()
                 .any(|q| q.split == EvaluationSplit::Tuning)
                 || self.quality.iter().any(|q| q.non_finite > 0)
-                || self.timing.is_empty())
+                || !search
+                    .workloads
+                    .iter()
+                    .all(|w| self.timing.iter().any(|t| t.workload == *w)))
         {
-            return invalid("an accepted trial needs finite tuning quality and timing");
+            return invalid(
+                "an accepted trial needs finite tuning quality and a timing for every workload",
+            );
+        }
+        if self
+            .dispatch
+            .iter()
+            .any(|d| d.requested == Fp4Mode::Auto || d.effective == Fp4Mode::Auto)
+        {
+            return invalid("a dispatch record must name w4a4 or w4a16, not auto");
         }
         for t in &self.timing {
             let values = [
