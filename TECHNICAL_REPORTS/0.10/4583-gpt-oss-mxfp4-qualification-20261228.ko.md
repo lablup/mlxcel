@@ -25,7 +25,7 @@ GPT-OSS expert weight는 MXFP4이지만 체크포인트 메타데이터는 weigh
 | 영역 | 변경 |
 |---|---|
 | 결정 | 20B와 120B 각각에 대해 `auto`를 W4A16으로 유지한다. 명시적 W4A4는 지원 하드웨어와 shape에서 실험 모드로 남는다. |
-| 출처 | 두 Hugging Face 체크포인트 리비전, 로컬 메타데이터 hash, W4A16 baseline commit, 최종 adapter commit, 120B 후보 commit, corpus hash, TF32 설정, trace shape를 고정한다. |
+| 출처 | 두 Hugging Face 체크포인트 리비전, 로컬 메타데이터 hash, W4A16 baseline commit, 최종 adapter commit, commit 직전의 120B padding-clear working tree, corpus hash, TF32 설정, trace shape를 고정한다. |
 | 품질 | top-1 및 decided-position flip, 최대 flip gap, 기준 선택 logit error 분위수, perplexity 변화, non-finite 개수, effective path, kernel을 기록한다. |
 | 성능 | 1회성 trace wall time을 해석하지 않고 모든 c=1/8/32 latency, throughput, memory 셀을 미실행으로 표시한다. |
 | 재현 | 기존 셀의 정확한 재실행, 512/4096-token chunked context 뒤의 width 1/4/32, serving 반복, B=1 prefill/decode와 peak-memory 수집 명령을 제공한다. |
@@ -57,10 +57,10 @@ GPT-OSS expert weight는 MXFP4이지만 체크포인트 메타데이터는 weigh
 |---|---|---|---:|---:|---:|---|---:|---:|
 | 20B | 최종 공유 adapter `3c1e3ac7b` | auto, W4A16 `dequant_grouped_gemm` | 0 / 1,024 | 0 / 439 | 없음 | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
 | 20B | 최종 공유 adapter `3c1e3ac7b` | 명시적 W4A4 `mxfp4_cutlass_grouped_gemm` | 134 / 1,024 | 1 / 439 | 2.312 | 0.500 / 2.250 / 4.875 / 9.250 | +16.379% | 0 / 0 |
-| 120B | padding 보강 grouped 구현 `09104bc30` | auto, W4A16 `fp_gather_qmv` | 0 / 1,024 | 0 / 474 | 없음 | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
-| 120B | padding 보강 grouped 구현 `09104bc30` | 명시적 W4A4 `mxfp4_cutlass_grouped_gemm` | 64 / 1,024 | 1 / 474 | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | +0.628% | 0 / 0 |
+| 120B | commit 직전 padding-clear `mxr-cleared` working tree | auto, W4A16 `fp_gather_qmv` | 0 / 1,024 | 0 / 474 | 없음 | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
+| 120B | commit 직전 padding-clear `mxr-cleared` working tree | 명시적 W4A4 `mxfp4_cutlass_grouped_gemm` | 64 / 1,024 | 1 / 474 | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | +0.628% | 0 / 0 |
 
-연산 수준 arithmetic tolerance는 독립적으로 정의된 `gamma(K) * sum(abs(a_i * w_i))`에 출력 dtype의 1 ULP를 더한 값이다. PR #4573과 #4581은 expert별 arithmetic oracle, scale 교환 negative control, route validation, bias 순서, SwiGLU 경계 test를 기록했다. 이번 문서 작업에서는 이를 build하거나 재실행하지 않았다.
+120B binary는 07:27 KST에 full-plane-clear working tree에서 build되었고 해당 변경은 07:34 KST에 `09104bc30`으로 commit되었다. 따라서 이 보고서는 이를 clean commit build라고 주장하지 않는다. 연산 수준 arithmetic tolerance는 독립적으로 정의된 `gamma(K) * sum(abs(a_i * w_i))`에 출력 dtype의 1 ULP를 더한 값이다. PR #4573과 #4581은 expert별 arithmetic oracle, scale 교환 negative control, route validation, bias 순서, SwiGLU 경계 test를 기록했다. 이번 문서 작업에서는 이를 build하거나 재실행하지 않았다.
 
 ## 5. 성능 및 호환성
 

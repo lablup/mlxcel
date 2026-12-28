@@ -25,7 +25,7 @@ The implementation PRs proved that explicit W4A4 can reach the grouped MXFP4 ker
 | Area | Change |
 |---|---|
 | Decision | Keeps `auto` on W4A16 separately for 20B and 120B; explicit W4A4 remains an experiment on supported hardware and shapes. |
-| Provenance | Pins both Hugging Face checkpoint revisions, local metadata hashes, the W4A16 baseline commit, final adapter commit, 120B candidate commit, corpus hash, TF32 setting, and trace shape. |
+| Provenance | Pins both Hugging Face checkpoint revisions, local metadata hashes, the W4A16 baseline commit, final adapter commit, pre-commit 120B padding-clear working tree, corpus hash, TF32 setting, and trace shape. |
 | Quality | Records top-1 and decided-position flips, largest flipped gap, reference-choice logit error quantiles, perplexity change, non-finite counts, effective path, and kernel. |
 | Performance | Marks every c=1/8/32 latency, throughput, and memory cell as not run rather than interpreting one-shot trace wall times. |
 | Reproduction | Provides commands for exact retained-cell replay, widths 1/4/32 behind 512/4096-token chunked contexts, serving repetitions, and B=1 prefill/decode plus peak-memory capture. |
@@ -57,10 +57,10 @@ All rows use 1,024 teacher-forced positions from the same 6,262-token corpus, to
 |---|---|---|---:|---:|---:|---|---:|---:|
 | 20B | final shared adapter `3c1e3ac7b` | auto, W4A16 `dequant_grouped_gemm` | 0 / 1,024 | 0 / 439 | none | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
 | 20B | final shared adapter `3c1e3ac7b` | explicit W4A4 `mxfp4_cutlass_grouped_gemm` | 134 / 1,024 | 1 / 439 | 2.312 | 0.500 / 2.250 / 4.875 / 9.250 | +16.379% | 0 / 0 |
-| 120B | padding-hardened grouped implementation `09104bc30` | auto, W4A16 `fp_gather_qmv` | 0 / 1,024 | 0 / 474 | none | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
-| 120B | padding-hardened grouped implementation `09104bc30` | explicit W4A4 `mxfp4_cutlass_grouped_gemm` | 64 / 1,024 | 1 / 474 | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | +0.628% | 0 / 0 |
+| 120B | pre-commit padding-clear `mxr-cleared` working tree | auto, W4A16 `fp_gather_qmv` | 0 / 1,024 | 0 / 474 | none | 0 / 0 / 0 / 0 | +0.000% | 0 / 0 |
+| 120B | pre-commit padding-clear `mxr-cleared` working tree | explicit W4A4 `mxfp4_cutlass_grouped_gemm` | 64 / 1,024 | 1 / 474 | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | +0.628% | 0 / 0 |
 
-The operation-level arithmetic tolerance remains the independently defined `gamma(K) * sum(abs(a_i * w_i))` plus one ULP of the output dtype. PRs #4573 and #4581 recorded the per-expert arithmetic oracle, swapped-scale negative control, route validation, bias order, and SwiGLU boundary tests. This documentation pass did not rebuild or rerun them.
+The 120B binary was built at 07:27 KST from the full-plane-clear working tree immediately before that change was committed as `09104bc30` at 07:34 KST; the report therefore does not assert that it is a clean commit build. The operation-level arithmetic tolerance remains the independently defined `gamma(K) * sum(abs(a_i * w_i))` plus one ULP of the output dtype. PRs #4573 and #4581 recorded the per-expert arithmetic oracle, swapped-scale negative control, route validation, bias order, and SwiGLU boundary tests. This documentation pass did not rebuild or rerun them.
 
 ## 5. Performance and Compatibility
 

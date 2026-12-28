@@ -16,7 +16,7 @@ This is a conservative default decision, not a rejection of the explicit experim
 | Hardware used by the retained traces | NVIDIA GB10, compute capability 12.1 |
 | W4A16 baseline source | `e8b07ca23` (`test(fp4): add independent arithmetic and execution evidence`) |
 | Final shared-adapter implementation source | `3c1e3ac7b` (`refactor(fp4): share routed expert adapters`), merged unchanged as `256bdb5c3` |
-| Padding-hardened grouped implementation used for the retained 120B candidate | `09104bc30` (`fix(cuda): initialize grouped MXFP4 scale padding`) |
+| Padding-hardened grouped implementation used for the retained 120B candidate | `/tmp/mlx-fp4-plan-4525/mxr-cleared`, built from the full-plane-clear working tree immediately before that change was committed as `09104bc30` (`fix(cuda): initialize grouped MXFP4 scale padding`) |
 | 20B checkpoint | `mlx-community/gpt-oss-20b-MXFP4-Q4@f356f2747216d7e98fee755df25987459fc19089` |
 | 120B checkpoint | `mlx-community/gpt-oss-120b-MXFP4-Q4@bce781bef0f2fc85ed4e575af74054f5aad73ddd` |
 | Checkpoint conversion | mlx-lm 0.27.0, weight-only MXFP4 experts; affine attention; 8-bit routers |
@@ -34,10 +34,10 @@ The W4A16 artifact is the unchanged base. `auto` is the weight-only control and 
 |---|---|---|---|---|---:|---:|---:|---:|---|---|---:|
 | GPT-OSS 20B | `3c1e3ac7b`, shared adapter | `auto` | auto → W4A16 | `dequant_grouped_gemm` | 1,024 | 0 (0.000%) | 0 / 439 (0.000%) | none | 0 / 0 / 0 / 0 | 9.3207 → 9.3207 (+0.000%) | 0 / 0 |
 | GPT-OSS 20B | `3c1e3ac7b`, shared adapter | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 134 (13.086%) | 1 / 439 (0.228%) | 2.312 | 0.500 / 2.250 / 4.875 / 9.250 | 9.3207 → 10.8473 (+16.379%) | 0 / 0 |
-| GPT-OSS 120B | `09104bc30`, grouped implementation | `auto` | auto → W4A16 | `fp_gather_qmv` | 1,024 | 0 (0.000%) | 0 / 474 (0.000%) | none | 0 / 0 / 0 / 0 | 6.5153 → 6.5153 (+0.000%) | 0 / 0 |
-| GPT-OSS 120B | `09104bc30`, grouped implementation | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 64 (6.250%) | 1 / 474 (0.211%) | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | 6.5153 → 6.5563 (+0.628%) | 0 / 0 |
+| GPT-OSS 120B | `mxr-cleared`, pre-commit padding-clear working tree | `auto` | auto → W4A16 | `fp_gather_qmv` | 1,024 | 0 (0.000%) | 0 / 474 (0.000%) | none | 0 / 0 / 0 / 0 | 6.5153 → 6.5153 (+0.000%) | 0 / 0 |
+| GPT-OSS 120B | `mxr-cleared`, pre-commit padding-clear working tree | `w4a4` | W4A4 → W4A4 | `mxfp4_cutlass_grouped_gemm` | 1,024 | 64 (6.250%) | 1 / 474 (0.211%) | 2.625 | 0.250 / 0.875 / 2.875 / 6.250 | 6.5153 → 6.5563 (+0.628%) | 0 / 0 |
 
-The 20B `auto` TSV is byte-identical to the W4A16 baseline. Its W4A4 TSV is also byte-identical between the padding-hardened grouped implementation and the final shared-adapter implementation, so the adapter refactor did not move this retained 512-row result. The 120B `auto` TSV is byte-identical to its W4A16 baseline. The final shared-adapter revision was not rerun on 120B, so that integrated cell remains open even though the shared adapter calls the same grouped projection.
+The 20B `auto` TSV is byte-identical to the W4A16 baseline. Its W4A4 TSV is also byte-identical between the padding-hardened grouped implementation and the final shared-adapter implementation, so the adapter refactor did not move this retained 512-row result. The 120B `auto` TSV is byte-identical to its W4A16 baseline. Its `mxr-cleared` binary was built at 07:27 KST and the full-plane-clear change was committed as `09104bc30` at 07:34 KST, so the artifact is attributed to the pre-commit working tree rather than asserted to be a clean commit build. The final shared-adapter revision was not rerun on 120B, so that integrated cell remains open even though the shared adapter calls the same grouped projection.
 
 The arithmetic tolerance is defined independently in [`docs/fp4-execution.md`](../fp4-execution.md): `gamma(K) * sum(abs(a_i * w_i))` plus one ULP of the declared output dtype. The grouped implementation's independent per-expert oracle, swapped-scale negative control, route validation, affine-attention boundary, per-expert bias order, and clamped/alpha-scaled SwiGLU tests were recorded by PR #4573 and PR #4581. This qualification did not rebuild or rerun them.
 
