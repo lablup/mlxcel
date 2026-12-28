@@ -37,10 +37,12 @@ use super::digest_cache::{DigestCache, FileStamp, hash_file};
 use super::{PrecisionError, invalid};
 use crate::autotune::catalog::DeviceSignature;
 use crate::autotune::profile_file::printable;
-use crate::cache::KVCacheMode;
+use crate::cache::turbo::{BOUNDARY_V_ENV, BOUNDARY_V_ENV_ALT, DELEGATED_FP16_FAST_PATH_ENV};
+use crate::cache::{BatchKvQuantConfig, KVCacheMode};
 use crate::content_digest::{files_with_extensions, hex};
 use crate::fp4_policy::{FP4_MODE_ENV, Fp4Mode, parse_fp4_mode};
 use crate::hardware::{GpuBackendKind, gpu_backend_kind};
+use crate::mla::{MLA_LATENT_QUANT_ENV, mla_latent_quant};
 use crate::weights::{
     MAX_CONFIG_JSON_BYTES, MAX_SHARD_INDEX_BYTES, extract_shards_and_total_size,
     optiq_vision_sidecar_path, read_regular_file_bounded,
@@ -66,8 +68,9 @@ const EXTERNAL_TABLE_FILE: &str = "ple-store.json";
 const MAX_WEIGHT_FILES: usize = 4096;
 
 /// Variables that decide which FP4 arithmetic runs, how FP4 weights are laid
-/// out at load, or the dtype around them. An entry holds the ones that were
-/// set, and a start with any other combination does not match.
+/// out at load, the dtype around them, or how much precision activations and
+/// KV lose elsewhere. An entry holds the ones that were set, and a start with
+/// any other combination does not match.
 pub const PRECISION_SETTINGS: &[&str] = &[
     FP4_MODE_ENV,
     "MLXCEL_NVFP4_W4A4_PREFILL",
@@ -87,6 +90,15 @@ pub const PRECISION_SETTINGS: &[&str] = &[
     "MLXCEL_CUDA_F16_NORMALIZE",
     "MLXCEL_CUDA_F16_FRAGILE",
     "MLX_ENABLE_TF32",
+    "MLX_ENABLE_INT8_QMM",
+    "MLXCEL_QWEN4_SKIP_NGRAM_SCALE",
+    MLA_LATENT_QUANT_ENV,
+    BOUNDARY_V_ENV,
+    BOUNDARY_V_ENV_ALT,
+    DELEGATED_FP16_FAST_PATH_ENV,
+    "MLXCEL_TURBO4_DEQUANT_SDPA",
+    "MLXCEL_TURBO4_ASYM_DEQUANT_SDPA",
+    "MLXCEL_TURBO4_DELEGATED_DEQUANT_SDPA",
 ];
 
 /// Longest setting value recorded.
@@ -202,6 +214,43 @@ pub struct BuildIdentity {
     pub fp4_kernels: Vec<String>,
 }
 
+/// How the process stores KV. Lossy KV changes the activations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvStorage {
+    /// The mode the caches really use, not the one that was asked for.
+    pub mode: KVCacheMode,
+    /// Whether the last layer stays at fp16 (`--kv-skip-last-layer`).
+    pub fp16_last_layer: bool,
+}
+
+impl From<KVCacheMode> for KvStorage {
+    fn from(mode: KVCacheMode) -> Self {
+        Self {
+            mode,
+            fp16_last_layer: false,
+        }
+    }
+}
+
+impl From<&BatchKvQuantConfig> for KvStorage {
+    fn from(config: &BatchKvQuantConfig) -> Self {
+        Self {
+            mode: config.base_mode(),
+            fp16_last_layer: config.skip_last_layer,
+        }
+    }
+}
+
+impl fmt::Display for KvStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.mode)?;
+        if self.fp16_last_layer && self.mode != KVCacheMode::Fp16 {
+            f.write_str(", last layer fp16")?;
+        }
+        Ok(())
+    }
+}
+
 /// Where and how the process runs FP4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,7 +259,7 @@ pub struct ExecutionIdentity {
     pub backend: String,
     #[serde(deserialize_with = "strict_device")]
     pub device: DeviceSignature,
-    /// The KV cache format, in the spelling of `--kv-cache-mode`.
+    /// [`KvStorage`] as text.
     pub kv_cache: String,
     /// The members of [`PRECISION_SETTINGS`] that are set.
     pub settings: BTreeMap<String, String>,
@@ -276,9 +325,8 @@ impl BuildIdentity {
 
 impl ExecutionIdentity {
     /// This process, storing KV as `kv_cache`. Call it after everything that
-    /// sets environment variables at startup, and with the mode the caches
-    /// really use rather than the one that was asked for.
-    pub fn current(kv_cache: KVCacheMode) -> Result<Self, IdentityError> {
+    /// sets environment variables or the MLA latent option at startup.
+    pub fn current(kv_cache: impl Into<KvStorage>) -> Result<Self, IdentityError> {
         let backend = match gpu_backend_kind() {
             GpuBackendKind::Cuda => "cuda",
             GpuBackendKind::Rocm => "rocm",
@@ -294,8 +342,15 @@ impl ExecutionIdentity {
         Ok(Self {
             backend: backend.to_string(),
             device,
-            kv_cache: kv_cache.to_string(),
-            settings: settings_from(|name| std::env::var_os(name))?,
+            kv_cache: kv_cache.into().to_string(),
+            settings: settings_from(|name| {
+                if name == MLA_LATENT_QUANT_ENV {
+                    // A flag can set it too, so record what is in force.
+                    let option = mla_latent_quant();
+                    return option.is_explicit().then(|| option.as_str().into());
+                }
+                std::env::var_os(name)
+            })?,
             build: BuildIdentity {
                 mlxcel_version: crate::autotune::store::mlxcel_version().to_string(),
                 mlx_commit: crate::autotune::store::mlx_commit().to_string(),
@@ -309,10 +364,23 @@ impl ExecutionIdentity {
         })
     }
 
-    /// The fields other than the build that differ from `other`.
+    /// The fields other than the build that differ from `other`, with each
+    /// differing setting by its own name.
     #[must_use]
     pub fn differences(&self, other: &Self) -> Vec<&'static str> {
-        differing!(self, other, backend, device, kv_cache, settings)
+        let mut fields = differing!(self, other, backend, device, kv_cache);
+        if self.settings != other.settings {
+            let known = fields.len();
+            fields.extend(
+                PRECISION_SETTINGS
+                    .iter()
+                    .filter(|&&name| self.settings.get(name) != other.settings.get(name)),
+            );
+            if fields.len() == known {
+                fields.push("settings");
+            }
+        }
+        fields
     }
 }
 
@@ -345,7 +413,7 @@ impl PrecisionIdentity {
     pub fn read(
         model_dir: &Path,
         adapters: &[AdapterFiles],
-        kv_cache: KVCacheMode,
+        kv_cache: impl Into<KvStorage>,
         cache: &DigestCache,
     ) -> Result<Self, IdentityError> {
         Ok(Self {

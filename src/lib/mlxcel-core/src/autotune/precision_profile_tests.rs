@@ -953,7 +953,7 @@ fn every_difference_has_its_own_reason() {
                 let settings = &mut e.identity.execution.settings;
                 settings.insert(FP4_MODE_ENV.into(), "w4a16".into());
             },
-            RefusalReason::IncompatibleExecution(vec!["settings"]),
+            RefusalReason::IncompatibleExecution(vec![FP4_MODE_ENV]),
         ),
         (
             |e| e.identity.execution.build.mlxcel_version = "0.9.0".into(),
@@ -1225,10 +1225,11 @@ fn a_real_checkpoint_is_identified_cheaply_once_it_was_hashed() {
 
     let entry = PrecisionEntry::from_report(identity, &report(), "2026-12-29").unwrap();
     let device = DeviceSignature::current();
+    let model = signature(&model_dir);
     let path = crate::autotune::catalog::user_profile_dir()
         .unwrap()
-        .join("fixture.json");
-    store_precision_entry(&path, &device, &signature(&model_dir), &entry).unwrap();
+        .join(format!("fixture-{}.json", model.model_type));
+    store_precision_entry(&path, &device, &model, &entry).unwrap();
     let execution = ExecutionIdentity::current(kv).unwrap();
     let lookup = PrecisionLookup {
         model_dir: &model_dir,
@@ -1243,4 +1244,46 @@ fn a_real_checkpoint_is_identified_cheaply_once_it_was_hashed() {
         println!("cached start lookup: {:?}", started.elapsed());
         assert_eq!(found.entry.identity, entry.identity);
     }
+}
+
+/// Otherwise the ordinary profile would change the identity between a tuner,
+/// which applies none, and a start, which does.
+#[test]
+fn no_ordinary_knob_is_part_of_the_identity() {
+    for knob in crate::autotune::catalog::KNOBS {
+        assert!(!PRECISION_SETTINGS.contains(&knob.name), "{}", knob.name);
+    }
+}
+
+#[test]
+fn the_kv_text_names_what_is_lossy() {
+    use crate::cache::{BatchKvQuantConfig, KVCacheMode, KvQuantScheme};
+    let text = |kv: KvStorage| kv.to_string();
+    let batch = |bits, skip| {
+        let config = BatchKvQuantConfig::new(KvQuantScheme::Uniform, bits, 64, skip).unwrap();
+        KvStorage::from(&config).to_string()
+    };
+    assert_eq!(text(KVCacheMode::Int8.into()), "int8");
+    assert_eq!(batch(8, false), "int8");
+    assert_eq!(batch(8, true), "int8, last layer fp16");
+    // Without quantization the policy has nothing to skip.
+    assert_eq!(batch(0, true), text(KVCacheMode::Fp16.into()));
+}
+
+/// The MLA latent precision has a flag, which no environment variable shows.
+#[test]
+fn the_latent_option_in_force_is_recorded() {
+    use crate::mla::{MLA_LATENT_QUANT_ENV, MlaLatentQuant, with_mla_latent_quant};
+    let get = |option| {
+        with_mla_latent_quant(option, || {
+            ExecutionIdentity::current(crate::cache::KVCacheMode::Fp16)
+        })
+    };
+    let Ok(auto) = get(MlaLatentQuant::Auto) else {
+        return; // No GPU: covered by this_process_has_a_stable_identity.
+    };
+    assert!(!auto.settings.contains_key(MLA_LATENT_QUANT_ENV));
+    let int4 = get(MlaLatentQuant::Int4).unwrap();
+    assert_eq!(int4.settings[MLA_LATENT_QUANT_ENV], "int4");
+    assert_eq!(auto.differences(&int4), [MLA_LATENT_QUANT_ENV]);
 }
