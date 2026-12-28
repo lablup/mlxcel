@@ -332,6 +332,9 @@ pub fn set_prefill_chunk_for_thread(chunk: Option<usize>) {
 /// Test support only (issue #2961): resident-weight upload instrumentation.
 #[cfg(feature = "test-support")]
 pub use iree::{reset_weight_upload_counters, weight_upload_counters};
+/// Test support only (issue #4574): a device open that fails late.
+#[cfg(feature = "test-support")]
+pub use local_task::open_device_failing_late;
 pub use local_task::{
     LOCAL_TASK_WORKERS_ENV, is_local_task_device, local_task_workers_for, parse_local_task_workers,
 };
