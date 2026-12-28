@@ -3845,8 +3845,8 @@ impl KVCache {
     /// block decode (`src/models/llada2_moe/generate.rs`), Nemotron-Labs-Diffusion prefill and
     /// block commit (`src/models/nemotron_labs_diffusion/generate.rs`), and the LFM2 attention
     /// layers of the LFM2 media prefix (`src/models/lfm2_media_prefix.rs`) and the D1 decision
-    /// model (`src/decision/d1.rs`). DeepSeek V4's `eval_state` calls
-    /// (`src/models/deepseek_v4.rs`) act on `V4LayerCache` and `PoolingCache`, not `KVCache`.
+    /// model (`src/decision/d1.rs`). DeepSeek V4 has its own barrier over `V4LayerCache`
+    /// (`eval_cache_state` in `src/models/deepseek_v4.rs`).
     pub fn eval_state(&self) {
         for array in self.state_arrays() {
             ffi::eval(array);

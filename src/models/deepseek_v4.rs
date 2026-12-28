@@ -668,26 +668,51 @@ pub(crate) struct V4LayerCache {
 }
 
 impl V4LayerCache {
-    /// Force this layer's pooling caches to materialise, so the graph that
-    /// produced them stops pinning the hidden states that fed it.
+    /// Every tensor this layer's state holds.
     ///
-    /// See [`PoolingCache::eval_state`] for the whole story: the indexer
-    /// cache is the one that accumulates, because the `AttnKind::Sparse` arm
-    /// of `V4Attention::forward` drops the top-k selection (the indexer
-    /// pooled buffer's only consumer) on both of its non-sparse branches,
-    /// while the attention cache is already in the logits graph on every
-    /// branch and so is forced by the caller's eval anyway.
-    ///
-    /// `local` is deliberately absent. The rotating window is concatenated
-    /// into the SDPA input on every layer of every step, so it is in the
-    /// logits graph already and a barrier on it would buy nothing.
-    pub(crate) fn eval_state(&self) {
-        if let Some(pool) = self.pool.as_ref() {
-            pool.eval_state();
-        }
-        if let Some(idx_pool) = self.idx_pool.as_ref() {
-            idx_pool.eval_state();
-        }
+    /// The window's keys are in the logits graph anyway, but its values are
+    /// not: the one shared KV head is stored as both, and attention reads the
+    /// keys only. Left out of the barrier, the values would grow by one
+    /// unevaluated write per decode step, each pinning that step's row, for as
+    /// long as the sequence lives (#4601).
+    fn state_arrays(&self) -> impl Iterator<Item = &MlxArray> {
+        let window = [self.local.keys.as_deref(), self.local.values.as_deref()];
+        let pools = [self.pool.as_ref(), self.idx_pool.as_ref()];
+        window.into_iter().flatten().chain(
+            pools
+                .into_iter()
+                .flatten()
+                .flat_map(PoolingCache::state_arrays),
+        )
+    }
+}
+
+/// Cache-state barrier: the DeepSeek-V4 equivalent of the
+/// `[c.state for c in cache]` eval upstream mlx-lm runs after every step, and
+/// of `KVCache::eval_state` on the ordinary KV path. It materialises the
+/// states so the graph that produced them stops pinning the hidden states that
+/// fed it (see [`V4LayerCache::state_arrays`] and
+/// [`PoolingCache::state_arrays`]).
+///
+/// Callers run it AFTER the layer loop and BEFORE `hc_head`. The states depend
+/// only on the layer stack, so forcing them there leaves the `hc_head` /
+/// `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]` logits
+/// tensor and its peak allocation are NOT forced by this.
+///
+/// All layers go into ONE evaluation: one per tensor submits to the GPU and
+/// waits for it about a hundred times per decoded token, which halved the
+/// decode speed. A single-token step (`step`) does not wait at all, so the CPU
+/// prepares the next one meanwhile. Longer inputs wait: the chunks of a long
+/// prefill would otherwise hold their intermediates at the same time.
+fn eval_cache_state<'a>(caches: impl IntoIterator<Item = &'a V4LayerCache>, step: bool) {
+    let arrays: Vec<&MlxArray> = caches
+        .into_iter()
+        .flat_map(V4LayerCache::state_arrays)
+        .collect();
+    if step {
+        mlxcel_core::async_eval_all_or_defer(&arrays);
+    } else {
+        mlxcel_core::eval_all_or_defer(&arrays);
     }
 }
 
@@ -938,23 +963,7 @@ impl DeepSeekV4Model {
             h = layer.forward(&h, mask.as_deref(), cache, input_ids);
         }
 
-        // Cache-state barrier: the DeepSeek-V4 equivalent of the
-        // `[c.state for c in cache]` eval upstream mlx-lm runs after every
-        // step, and the reason `KVCache::eval_state` exists on the ordinary
-        // KV path. It sits AFTER the layer loop and BEFORE `hc_head` on
-        // purpose. The pooled buffers depend only on the layer stack, so
-        // forcing them here forces the stack while leaving the `hc_head` /
-        // `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]`
-        // logits tensor and its peak allocation are NOT forced by this, which
-        // is the same trade `KVCache::eval_state` documents. Without the
-        // barrier a sparse layer's indexer cache accumulates one unevaluated
-        // `slice_update` node per decode step, pinning that step's hidden
-        // state, for as long as the sparse selection path is not being taken
-        // (see `PoolingCache::eval_state`).
-        for cache in caches.iter() {
-            cache.eval_state();
-        }
-
+        eval_cache_state(caches.iter(), l == 1);
         self.project_logits(&h, row)
     }
 
@@ -1003,23 +1012,8 @@ impl DeepSeekV4Model {
             });
         }
 
-        // Cache-state barrier: the DeepSeek-V4 equivalent of the
-        // `[c.state for c in cache]` eval upstream mlx-lm runs after every
-        // step, and the reason `KVCache::eval_state` exists on the ordinary
-        // KV path. It sits AFTER the layer loop and BEFORE `hc_head` on
-        // purpose. The pooled buffers depend only on the layer stack, so
-        // forcing them here forces the stack while leaving the `hc_head` /
-        // `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]`
-        // logits tensor and its peak allocation are NOT forced by this, which
-        // is the same trade `KVCache::eval_state` documents. Without the
-        // barrier a sparse layer's indexer cache accumulates one unevaluated
-        // `slice_update` node per decode step, pinning that step's hidden
-        // state, for as long as the sparse selection path is not being taken
-        // (see `PoolingCache::eval_state`).
-        for cache in caches.iter().flatten() {
-            cache.eval_state();
-        }
-
+        let step = mlxcel_core::array_shape(input_ids)[1] == 1;
+        eval_cache_state(caches.iter().flatten(), step);
         self.project_logits(&h, None)
     }
 

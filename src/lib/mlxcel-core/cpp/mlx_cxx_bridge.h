@@ -1677,6 +1677,7 @@ void async_eval(const MlxArray& arr);
 // aborting. Body is identical to `async_eval`.
 void try_async_eval(const MlxArray& arr);
 void async_eval_all(rust::Slice<const MlxArray* const> arrays);
+void try_async_eval_all(rust::Slice<const MlxArray* const> arrays);
 void detach_all(rust::Slice<const MlxArray* const> arrays);
 
 // Synchronize stream

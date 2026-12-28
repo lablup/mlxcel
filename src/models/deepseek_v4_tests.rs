@@ -1864,16 +1864,12 @@ fn tiny_model_cache_barrier_is_observationally_neutral() {
 
     let mut barriered = model.make_internal_caches();
     let _ = model.forward_with_caches(&input, &mut barriered);
-    for cache in &barriered {
-        cache.eval_state();
-    }
+    eval_cache_state(&barriered, false);
     let mut barriered_last = Vec::new();
     for &tok in &steps {
         let step = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
         barriered_last = array_to_vec_f32(&model.forward_with_caches(&step, &mut barriered));
-        for cache in &barriered {
-            cache.eval_state();
-        }
+        eval_cache_state(&barriered, false);
     }
 
     assert_eq!(plain_last.len(), 32);
@@ -2402,6 +2398,34 @@ fn deepseek_v4_bare_wrapper_refuses_sequence_id() {
     );
 }
 
+/// What a sequence keeps alive is its state: no row, hidden state or graph node
+/// of an earlier step. The window's values are the tensor nothing else reads.
+#[test]
+fn decoding_retains_nothing_beyond_the_sequence_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_deepseek_v4_model();
+    let mut caches = model.make_internal_caches();
+    let retained = |caches: &[V4LayerCache]| {
+        let state: usize = caches
+            .iter()
+            .flat_map(V4LayerCache::state_arrays)
+            .map(mlxcel_core::array_nbytes)
+            .sum();
+        mlxcel_core::memory::active_memory() as i64 - state as i64
+    };
+    let decode = |steps: i32, caches: &mut Vec<V4LayerCache>| {
+        for token in 0..steps {
+            let step = mlxcel_core::from_slice_i32(&[token % 31], &[1, 1]);
+            mlxcel_core::eval(&model.forward_with_caches(&step, caches));
+        }
+    };
+    decode(256, &mut caches);
+    let before = retained(&caches);
+    decode(256, &mut caches);
+    let growth = retained(&caches) - before;
+    assert!(growth < 4096, "256 more steps retain {growth} bytes");
+}
+
 pub(crate) fn tiny_deepseek_v4_model() -> DeepSeekV4Model {
     let args = tiny_args();
     DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds")
@@ -2413,6 +2437,14 @@ pub(crate) const TINY_MASK: i32 = 40;
 /// A tiny MIR: vocabulary 80 with `[MASK]` at [`TINY_MASK`], a window of 48,
 /// and one layer per entry of `ratios`.
 pub(crate) fn tiny_mir_model(ratios: &[i64]) -> DeepSeekV4Model {
+    let mut model = tiny_mir_base(ratios, |_| {});
+    model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
+    model
+}
+
+/// The checkpoint of [`tiny_mir_model`] with its weights changed by `edit`,
+/// before MIR decoding is enabled.
+pub(crate) fn tiny_mir_base(ratios: &[i64], edit: impl FnOnce(&mut WeightMap)) -> DeepSeekV4Model {
     let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
     cfg["vocab_size"] = serde_json::json!(80);
     cfg["sliding_window"] = serde_json::json!(48);
@@ -2420,8 +2452,7 @@ pub(crate) fn tiny_mir_model(ratios: &[i64]) -> DeepSeekV4Model {
     cfg["compress_ratios"] = serde_json::json!(ratios);
     let args: ModelArgs = serde_json::from_value(cfg).expect("parse");
     let args = args.normalized().expect("validate");
-    let mut model =
-        DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny MIR builds");
-    model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
-    model
+    let mut weights = tiny_weight_map(&args);
+    edit(&mut weights);
+    DeepSeekV4Model::from_weights(&weights, &args).expect("tiny MIR builds")
 }

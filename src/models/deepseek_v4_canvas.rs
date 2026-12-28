@@ -33,7 +33,7 @@ use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 use super::attention::{ReadPass, StagedLayer};
 use super::compress::PoolingCache;
-use super::{DeepSeekV4Model, OVERLAP_COMPRESS_RATIO, V4LayerCache};
+use super::{DeepSeekV4Model, OVERLAP_COMPRESS_RATIO, V4LayerCache, eval_cache_state};
 use crate::models::mir;
 
 /// Token ids a head must never predict, as a `[vocab]` additive bias.
@@ -227,7 +227,7 @@ impl DeepSeekV4Model {
             .zip(sequence.caches.iter_mut())
         {
             layer.attn.commit(staged, n as i32, cache);
-            cache.eval_state();
         }
+        eval_cache_state(&sequence.caches, false);
     }
 }

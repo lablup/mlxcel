@@ -3400,6 +3400,9 @@ mod raw_ffi {
 
         /// Async eval multiple arrays at once
         unsafe fn async_eval_all(arrays: &[*const MlxArray]);
+        /// Fallible counterpart of [`async_eval_all`]; use
+        /// [`crate::async_eval_all_or_defer`].
+        unsafe fn try_async_eval_all(arrays: &[*const MlxArray]) -> Result<()>;
 
         /// Detach evaluated arrays from their construction graphs.
         unsafe fn detach_all(arrays: &[*const MlxArray]);
@@ -4774,7 +4777,10 @@ pub use ffi::*;
 
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
-pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};
+pub use deferred_eval::{
+    EvalError, async_eval_all_or_defer, eval_all_or_defer, take_deferred_eval_error, try_eval,
+    try_eval_all,
+};
 
 /// The sorted flags of one `GatherMM` or `GatherQMM` node, as the primitive
 /// carries them (issue #2241).
