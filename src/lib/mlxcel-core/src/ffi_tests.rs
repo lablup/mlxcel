@@ -5649,6 +5649,41 @@ fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
     );
 }
 
+/// Two contiguous slices share one MLX allocation. Reusing the first tiled
+/// plane for the second view silently applies the wrong exponent to every row.
+#[test]
+fn grouped_mxfp4_distinguishes_same_shape_scale_views_on_replay() {
+    if !grouped_mxfp4_qmm_available() {
+        eprintln!("skipping scale view replay without a grouped MXFP4 kernel");
+        return;
+    }
+    let (n, k) = (160, 288);
+    let dense = ones(&[n, k], dtype::FLOAT32);
+    let quant = quantize_weights_with_mode(&dense, 32, 4, "mxfp4");
+    let doubled = quantize_weights_with_mode(&multiply_scalar(&dense, 2.0), 32, 4, "mxfp4");
+    let weight = quantized_weights_w(&quant);
+    let packed = stack_owned(&[copy(&weight), weight], 0);
+    let low = quantized_weights_scales(&quant);
+    let high = quantized_weights_scales(&doubled);
+    let bank = stack_owned(&[copy(&low), low, copy(&high), high], 0);
+    eval(&bank);
+    let first = slice(&bank, &[0, 0, 0], &[2, n, k / 32]);
+    let second = slice(&bank, &[2, 0, 0], &[4, n, k / 32]);
+    let x = astype(&ones(&[2, k], dtype::FLOAT32), dtype::BFLOAT16);
+    let ids = from_slice_u32(&[0, 1], &[2]);
+    let project = |scales| {
+        let out = grouped_mxfp4_qmm(&x, &ids, &packed, scales).expect("valid scale view");
+        eval(&out);
+        item_f32(&sum_all(&abs(&astype(&out, dtype::FLOAT32))))
+    };
+    let baseline = project(&first);
+    assert!(baseline.is_finite() && baseline > 0.0);
+    for _ in 0..3 {
+        assert_eq!(project(&second), 2.0 * baseline);
+        assert_eq!(project(&first), baseline);
+    }
+}
+
 /// The public primitive must not expose uninitialized cudaMallocAsync memory
 /// when an internal caller violates its sorted-id contract. Validation remains
 /// entirely device-side: malformed routes zero every group, setup clears the

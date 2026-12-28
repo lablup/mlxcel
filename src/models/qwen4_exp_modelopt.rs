@@ -328,15 +328,9 @@ fn require_native_route(targets_affine: bool, first_module: &str) -> Result<(), 
     Ok(())
 }
 
-/// Refuse an expert triplet whose source layout the shared repack would
-/// misread. On the native routes the repack keeps its historical, looser
-/// checks: a block-scale tensor with the right element count but the wrong
-/// shape (transposed, say) misses the device transcode, and the host
-/// transcode then reads it row-major into planes of the right shape. The
-/// stacked experts would load with wrong weights and pass every later check,
-/// so the layout is checked here first. A triplet missing its packed weight
-/// or its block scales is left to the repack, which skips it, and to the
-/// "not repacked" refusal after it.
+/// Give a Qwen4-specific diagnostic for malformed expert layouts before the
+/// shared repack. Shared validation names missing block scales. An orphaned
+/// tensor scale without a packed weight reaches the post-repack check.
 fn check_triplet_layout(text: &WeightMap, module: &str) -> Result<(), String> {
     let (Some(weight), Some(scale), Some(scale2)) = (
         text.get(&format!("{module}.weight")),
