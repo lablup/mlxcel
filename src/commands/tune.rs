@@ -35,6 +35,7 @@ use mlxcel_core::autotune::ops::cuda_kernel_knobs::{
     QmmShape, QmmTileOp, QmvMultirowOp, QmvShape, TILE_M_CAP_BLACKWELL,
 };
 use mlxcel_core::autotune::ops::paged_decode_splits::{DecodeShape, PagedDecodeSplitsOp};
+use mlxcel_core::autotune::precision::QualityBudget;
 use mlxcel_core::autotune::profile::{
     DEFAULT_MAX_REPS, DEFAULT_MIN_IMPROVEMENT, DEFAULT_REPS, DEFAULT_SAMPLE_BUDGET_US,
     DEFAULT_WARMUP, DEFAULT_WARMUP_BUDGET_US,
@@ -71,6 +72,22 @@ impl TuneOp {
     }
 }
 
+/// Flags that select what `--precision` excludes. The flags that belong to
+/// `--precision` name them too, because clap drops a `requires` whose target
+/// conflicts with a flag that is present.
+const OTHER_MODES: [&str; 10] = [
+    "serving",
+    "kernels",
+    "ops",
+    "rocm_qmm",
+    "rocm_qmm_exact",
+    "show_profile",
+    "knobs",
+    "serve_args",
+    "quick",
+    "context",
+];
+
 #[derive(Args, Debug)]
 pub(crate) struct TuneArgs {
     /// Ops to tune. Repeat the flag for several; omit to tune every op that
@@ -78,7 +95,8 @@ pub(crate) struct TuneArgs {
     #[arg(long = "op", value_enum)]
     pub(crate) ops: Vec<TuneOp>,
 
-    /// Print the tuning matrix and exit without profiling.
+    /// Print the tuning matrix, or the `--precision` plan, and exit without
+    /// profiling.
     #[arg(long)]
     pub(crate) dry_run: bool,
 
@@ -187,6 +205,60 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) quick: bool,
 
+    /// Search FP4 activation precision for `-m` within a quality budget. The
+    /// flag itself is the consent to change arithmetic, so `--include-numeric`
+    /// is not needed. This build plans the search (`--dry-run`) but cannot run
+    /// it yet.
+    #[arg(
+        long,
+        requires = "model",
+        conflicts_with_all = OTHER_MODES
+    )]
+    pub(crate) precision: bool,
+
+    /// `--precision`: largest perplexity increase over W4A16 to accept, as a
+    /// percentage with its sign, e.g. `2%`. There is no default.
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        requires = "precision",
+        conflicts_with_all = OTHER_MODES,
+        allow_hyphen_values = true,
+        value_parser = super::tune_precision::parse_ppl_budget
+    )]
+    pub(crate) max_ppl_increase: Option<QualityBudget>,
+
+    /// `--precision`: local UTF-8 text the quality of every candidate is
+    /// measured on. There is no default; profiles record only its hash.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "precision",
+        conflicts_with_all = OTHER_MODES
+    )]
+    pub(crate) eval_corpus: Option<PathBuf>,
+
+    /// `--precision`: most candidates to measure, 1 to 256 (default 16). The
+    /// two baseline runs are not counted.
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "precision",
+        conflicts_with_all = OTHER_MODES,
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub(crate) max_trials: Option<u32>,
+
+    /// `--precision`: what to improve (default: latency with one client,
+    /// throughput with more).
+    #[arg(
+        long,
+        value_enum,
+        requires = "precision",
+        conflicts_with_all = OTHER_MODES
+    )]
+    pub(crate) objective: Option<super::tune_precision::ObjectiveArg>,
+
     /// Print the tuning profile a start with `-m` would apply on this device
     /// (and the candidates it was chosen from), then exit.
     #[arg(long)]
@@ -200,19 +272,20 @@ pub(crate) struct TuneArgs {
     #[arg(long, default_value_t = 32768)]
     pub(crate) ctx_size: u32,
 
-    /// `--serving`: concurrent clients (default: `--parallel`).
+    /// `--serving` / `--precision`: concurrent clients (default: `--parallel`).
     #[arg(long)]
     pub(crate) clients: Option<u32>,
 
-    /// `--serving`: measured requests per candidate (default: 2 x clients).
+    /// `--serving` / `--precision`: measured requests per candidate (default:
+    /// 2 x clients).
     #[arg(long)]
     pub(crate) prompts: Option<u32>,
 
-    /// `--serving`: approximate prompt length in tokens.
+    /// `--serving` / `--precision`: approximate prompt length in tokens.
     #[arg(long, default_value_t = 512)]
     pub(crate) input_len: u32,
 
-    /// `--serving`: generated tokens per request.
+    /// `--serving` / `--precision`: generated tokens per request.
     #[arg(long, default_value_t = 128)]
     pub(crate) output_len: u32,
 
@@ -230,7 +303,7 @@ pub(crate) struct TuneArgs {
     #[arg(long, default_value_t = 0.015)]
     pub(crate) min_gain: f64,
 
-    /// `--serving` / `--kernels`: where to write the profile (default: the user tuning
+    /// `--serving` / `--kernels` / `--precision`: where to write the profile (default: the user tuning
     /// directory under the cache root).
     #[arg(long, value_name = "PATH")]
     pub(crate) output: Option<PathBuf>,
@@ -558,6 +631,9 @@ fn report(
 pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
     if args.show_profile {
         return show_profile(args.model.as_deref());
+    }
+    if args.precision {
+        return super::tune_precision::run_precision_tune(&args);
     }
     if args.serving {
         return super::tune_serving::run_serving_tune(&args);

@@ -133,6 +133,9 @@ pub mod fp8_tensor;
 // by the shared FP4 execution policy. It carries checkpoint facts only; kernel
 // and device selection stay in mlxcel-core and the CUDA dispatch layer.
 pub(crate) mod fp4_metadata;
+// `fp4_inventory` joins those facts with the safetensors headers and the FP4
+// kernel registry to say, without loading weights, what may run as W4A4.
+pub mod fp4_inventory;
 pub mod gated_delta;
 // `ssd_scan` is the float32-hardened chunked Mamba2 SSD scan shared by the
 // hybrid families, so its working set is bounded by a chunk, not the prefill

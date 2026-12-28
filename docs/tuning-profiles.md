@@ -101,6 +101,31 @@ mlxcel tune --kernels -m models/<model> --parallel 64
 
 measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), the Gemma norms at the hidden width, and, for an affine 4-bit checkpoint, the affine tensor-core kernel at each dense projection shape (q, k/v, o, gate/up, down, vocabulary), for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The affine layout is the exception: every layout sums the same products in fp32 in another order, so none is bit-identical to another, and a layout is admitted when each output is within one bf16 rounding step (2^-7 relative, plus 1e-4 of the largest output) of the rule's. One layout serves all row counts, so a candidate is timed over the whole decode bucket set at once, one launch of each row count per sample. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.
 
+## Planning a precision search
+
+An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. This build plans the search and does not run it yet: without `--dry-run` it checks its inputs, reports what is missing and stops with an error. Neither form loads weights, starts a worker or writes a profile. Progress is tracked in [#4586](https://github.com/lablup/mlxcel/issues/4586).
+
+```bash
+mlxcel tune --precision --dry-run -m models/gpt-oss-20b-mxfp4-q4 \
+  --max-ppl-increase 2% --eval-corpus corpus.txt --clients 1
+```
+
+The plan names the formats and kernels that are eligible on this device and build, the baselines and starting candidates, the workload, the largest number of trials, the output file, and every group of projections that is excluded with the reason. It reads the checkpoint's JSON configuration and index, the safetensors headers and the evaluation text. On a CUDA build it also identifies the device, as every `mlxcel` command does when it starts, but allocates no GPU buffer. Eligibility uses the same checkpoint declarations, activation policy and kernel registry as the runtime, but some architectures bypass the shared FP4 paths, so only an [execution trace](fp4-execution.md#execution-evidence) proves that W4A4 ran.
+
+| Option | Meaning |
+|---|---|
+| `--precision` | Selects this search. It is the consent to change arithmetic, so `--include-numeric` is not needed. It cannot be combined with `--serving`, `--kernels`, `--op`, `--rocm-qmm`, `--show-profile`, `--knob`, `--serve-arg`, `--quick` or `--context`. |
+| `--max-ppl-increase PERCENT` | Largest accepted perplexity increase over forced W4A16, from `0%` to `100%` with at most four decimals. |
+| `--eval-corpus FILE` | UTF-8 text file, at most 64 MiB, that quality is measured on. |
+| `--max-trials N` | Most candidates to measure, 1 to 256, 16 by default. The two baselines (forced W4A16 and the unchanged default) are not counted. |
+| `--objective latency\|throughput` | What to improve. By default latency with one client and throughput with more. |
+| `--input-len`, `--output-len`, `--clients`, `--parallel`, `--prompts` | The workload, with the meaning and defaults they have for `--serving`. |
+| `--output FILE` | The profile the search would write, by default the one `--serving` and `--kernels` use for this device and checkpoint. |
+
+The percent sign is required. `2` and `0.02` are both rejected, because each could be read as 2% or as something a hundred times larger or smaller. Negative, infinite and NaN budgets are rejected too.
+
+There is no default budget. In a screening run on GPT-OSS 20B, two W4A4 assignments of one checkpoint raised perplexity by 8.45% and 1.80% on the same text. That does not support one number for every checkpoint, so the amount of quality to give up is yours to state. There is no default corpus either: mlxcel ships no evaluation text, and a result on an unnamed text could not be reproduced. A run without both inputs is refused before anything is measured. A dry run accepts their absence and lists them as missing. Reports record the text's SHA-256 and size, never the text or its path.
+
 ## ROCm quantized matmul profiles
 
 Use the offline HIP search for the exact BF16 projection shapes of a local

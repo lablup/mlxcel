@@ -370,6 +370,7 @@ enum Commands {
     ///     mlxcel tune --op paged-decode-splits               # one op
     ///     mlxcel tune -m models/llama-3.2-1b-instruct-4bit   # head geometry from a checkpoint
     ///     mlxcel tune --dry-run                              # print the matrix, profile nothing
+    ///     mlxcel tune --precision --dry-run -m models/gpt-oss-20b-mxfp4-q4  # plan an FP4 precision search
     ///
     /// Then run with `MLXCEL_AUTOTUNE=cache` to consume the tuned tactics, or
     /// `MLXCEL_AUTOTUNE=1` to additionally tune unseen shapes on first use.

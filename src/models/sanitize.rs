@@ -1869,6 +1869,36 @@ impl DenseFp4ExecutionSummary {
     }
 }
 
+/// The FP4 declarations a load executes under: `config.json`, completed by the
+/// checkpoint's separate ModelOpt file when the config carries none.
+///
+/// Used by: [`annotate_dense_fp4_execution`] and `fp4_inventory`.
+pub(crate) fn fp4_execution_metadata(
+    config: Option<&Value>,
+    model_dir: Option<&Path>,
+) -> Result<crate::models::fp4_metadata::Fp4CheckpointMetadata, String> {
+    let mut effective = config.cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(model_dir) = model_dir
+        && let Some(modelopt) = modelopt_quantization_config(config, model_dir)
+        && let Some(root) = effective.as_object_mut()
+    {
+        root.entry("quantization_config".to_string())
+            .or_insert(modelopt);
+    }
+    crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(Some(&effective))
+}
+
+/// Whether `prefix` names a routed expert's projection, numbered or stacked,
+/// which routed execution owns rather than the dense path.
+///
+/// Used by: [`annotate_dense_fp4_execution`] and `fp4_inventory`.
+pub(crate) fn is_routed_expert_plane(prefix: &str) -> bool {
+    is_numbered_expert_projection(prefix)
+        || prefix.contains(".experts.")
+        || prefix.contains(".switch_glu.")
+        || prefix.contains(".switch_mlp.")
+}
+
 /// Attach the normalized dense FP4 contract to every final packed projection.
 ///
 /// The value is a unit f32 scalar because a `WeightMap` stores arrays, while
@@ -1893,16 +1923,7 @@ pub(crate) fn annotate_dense_fp4_execution(
         DENSE_FP4_STATIC_MARKER, DENSE_FP4_WEIGHT_ONLY_MARKER,
     };
 
-    let mut effective = config.cloned().unwrap_or_else(|| serde_json::json!({}));
-    if let Some(model_dir) = model_dir
-        && let Some(modelopt) = modelopt_quantization_config(config, model_dir)
-        && let Some(root) = effective.as_object_mut()
-    {
-        root.entry("quantization_config".to_string())
-            .or_insert(modelopt);
-    }
-    let metadata =
-        crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(Some(&effective))?;
+    let metadata = fp4_execution_metadata(config, model_dir)?;
     if metadata.is_empty() {
         return Ok(DenseFp4ExecutionSummary::default());
     }
@@ -1917,11 +1938,7 @@ pub(crate) fn annotate_dense_fp4_execution(
     let mut planes = Vec::new();
     for key in weights.keys().filter(|key| key.ends_with(".scales")) {
         let prefix = key.trim_end_matches(".scales");
-        if is_numbered_expert_projection(prefix)
-            || prefix.contains(".experts.")
-            || prefix.contains(".switch_glu.")
-            || prefix.contains(".switch_mlp.")
-        {
+        if is_routed_expert_plane(prefix) {
             continue;
         }
         let (Some(weight), Some(scales)) =
@@ -2003,8 +2020,8 @@ pub(crate) fn annotate_dense_fp4_execution(
 /// leaving those on W4A16 is safe, while quantizing an unrecognized router can
 /// change expert selection before any routed-kernel policy is consulted.
 ///
-/// Used by: [`annotate_dense_fp4_execution`].
-fn is_moe_routing_score_projection(prefix: &str) -> bool {
+/// Used by: [`annotate_dense_fp4_execution`] and `fp4_inventory`.
+pub(crate) fn is_moe_routing_score_projection(prefix: &str) -> bool {
     let leaf = prefix.rsplit('.').next().unwrap_or(prefix);
     matches!(
         leaf,
@@ -2327,7 +2344,11 @@ fn modelopt_quantization_config(
             }
         }
     }
-    let raw = std::fs::read_to_string(model_dir.join("hf_quant_config.json")).ok()?;
+    let raw = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("hf_quant_config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()?;
     let file: Value = serde_json::from_str(&raw).ok()?;
     let producer = file.pointer("/producer/name").and_then(Value::as_str);
     if !producer.is_some_and(|p| p.trim().eq_ignore_ascii_case("modelopt")) {
