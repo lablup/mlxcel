@@ -455,7 +455,7 @@ pass. Reasoning and tool calls are parsed as in `ar`.
   one request. `max_tokens`, `stop` and `ignore_eos` apply.
 - `--ctx-size` and `--max-kv-size` bound a request as in `ar`: a prompt that
   does not fit is refused, and an answer that reaches the bound ends with
-  `finish_reason: "length"`. One request has the whole `--ctx-size`.
+  `finish_reason: "length"`.
 - A request for constrained output (`response_format`, a grammar, or a forced
   tool call) is refused; use `ar` for it.
 - Startup refuses the two modes with tensor or pipeline parallelism, a draft
@@ -471,15 +471,20 @@ forward pass.
 
 | Prompt | `ar` | `linear_speculative` | `diffusion` | `diffusion`, editing |
 |--------|------|----------------------|-------------|----------------------|
-| English chat | 7.97, 1.00 | 13.50, 2.15 | 7.61, 1.07 | 7.14, 1.00 |
-| Korean chat | 7.97, 1.00 | 9.78, 1.55 | 15.79, 2.31 (repeats) | 15.39, 2.26 (repeats) |
-| Python code | 7.96, 1.00 | 19.61, 3.16 | 7.43, 1.06 | 7.21, 1.02 |
-| 5615-token document | 7.73, 1.00 | 12.22, 2.00 | 13.34, 2.00 | 9.07, 1.34 |
+| English chat | 14.20, 1.00 | 15.19, 2.15 | 7.84, 1.07 | 7.33, 1.00 |
+| Korean chat | 14.16, 1.00 | 10.90, 1.55 | 16.79, 2.31 (repeats) | 16.40, 2.26 (repeats) |
+| Python code | 14.18, 1.00 | 22.20, 3.16 | 7.72, 1.06 | 7.42, 1.02 |
+| 5615-token document | 13.85, 1.00 | 13.53, 2.00 | 13.95, 2.00 | 9.34, 1.34 |
 
-Prefer `linear_speculative`: it is faster than `ar` on all four prompts and
-returns the same tokens up to near ties. `diffusion` is only faster where the
-text is very predictable, and the two Korean runs were fast because they fell
-into a repetition loop. It also drops and doubles words. The model card reports
+`linear_speculative` returns the same tokens as `ar` up to near ties, so the
+choice is about speed. It is faster above about 2.1 tokens per pass, which
+`--profile` prints: well ahead on code, level on English and the document, and
+slower on Korean. Prefer it for code, and `ar` for text it drafts badly or for
+concurrent requests.
+
+`diffusion` was not clearly faster than `ar` on any prompt it answered
+properly: the two Korean runs were fast because they fell into a repetition
+loop. It also drops and doubles words. The model card reports
 repetition loops in chat and lower quality than `ar` for this mode too, and
 says that only `ar` is validated on the bf16 weights.
 Editing does not repair this on the bf16 weights: at a slot that is already

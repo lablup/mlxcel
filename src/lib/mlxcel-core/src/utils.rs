@@ -777,7 +777,8 @@ pub fn array_to_vec_f32(arr: &MlxArray) -> Vec<f32> {
 ///
 /// Used by: Kokoro (`src/models/kokoro/ops.rs`), Qwen3-Omni code2wav
 /// (`src/audio/qwen3_omni_moe/code2wav_blocks.rs`), ACE-Music decoder
-/// (`src/musicgen/ace_music/decoder/mod.rs`).
+/// (`src/musicgen/ace_music/decoder/mod.rs`), MIR block decoding
+/// (`src/models/mir/generate.rs`).
 pub fn try_array_to_vec_f32(arr: &MlxArray) -> Result<Vec<f32>, String> {
     let bytes = ffi::try_array_to_raw_bytes(&ffi::astype(arr, dtype::FLOAT32))
         .map_err(|e| e.to_string())?;
