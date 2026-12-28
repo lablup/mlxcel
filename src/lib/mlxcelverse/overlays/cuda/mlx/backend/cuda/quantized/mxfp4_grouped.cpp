@@ -19,6 +19,7 @@
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/quantized/fp4_capability.h"
+#include "mlx/backend/cuda/quantized/fp4_scale_cache.h"
 #include "mlx/backend/cuda/quantized/fp4_trace.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/backend/gpu/copy.h"
@@ -29,10 +30,8 @@
 
 #include <climits>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace mlx::core {
 
@@ -124,35 +123,10 @@ array cached_tiled_scales(
     const array& scales,
     cu::CommandEncoder& encoder,
     const Stream& stream) {
-  struct Key {
-    int device;
-    const void* buffer;
-    bool operator==(const Key& other) const {
-      return device == other.device && buffer == other.buffer;
-    }
-  };
-  struct Hash {
-    size_t operator()(const Key& key) const noexcept {
-      size_t hash = std::hash<int>{}(key.device);
-      hash ^= std::hash<const void*>{}(key.buffer) + 0x9e3779b9 +
-          (hash << 6) + (hash >> 2);
-      return hash;
-    }
-  };
-  static std::mutex mutex;
-  static std::unordered_map<Key, std::pair<array, array>, Hash> cache;
-  const Key key{encoder.device().cuda_device(), scales.buffer().ptr()};
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    auto entry = cache.find(key);
-    if (entry != cache.end() && entry->second.first.shape() == scales.shape()) {
-      return entry->second.second;
-    }
-  }
-  array tiled = mlxcel_mxfp4_grouped_tile_weight_scales(scales, encoder, stream);
-  std::lock_guard<std::mutex> lock(mutex);
-  cache.insert_or_assign(key, std::make_pair(scales, tiled));
-  return tiled;
+  return cu::cached_fp4_scales(
+      scales, encoder, stream, cu::Fp4KernelVariant::MxDense, [&] {
+        return mlxcel_mxfp4_grouped_tile_weight_scales(scales, encoder, stream);
+      });
 }
 
 class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {

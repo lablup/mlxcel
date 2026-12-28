@@ -8,6 +8,21 @@ Dense MXFP4 uses a separate CUTLASS translation unit and native `mx_float4_t` bl
 
 The current capability descriptors publish the activation scheme, operation, input dtype, weight layout, dimension alignment, device-workspace requirement and graph-capture support. Builds without a target image or optional entry point report `kernel not compiled` or `missing symbol` separately; neither path launches. CUDA weight-scale and tactic caches include the physical device and kernel variant so mixed-device serving cannot reuse another adapter's state.
 
+### Scale reuse and serving checks
+
+CUDA reuses tiled weight scales separately for dense, routed NVFP4 and routed MXFP4 layouts. Each cache checks the device, stream, kernel variant, source storage, byte offset and shape. Contiguous slices of one bank can carry different exponents. A cache miss drops entries whose only remaining storage owner is the cache, and each layout keeps at most 512 entries. The encoder retains each tile through its asynchronous use. Activation scales and workspaces belong to individual operations.
+
+Run the following commands in separate terminals on a CUDA host with a local checkpoint. On GB10, run the server under `gpu-lock run --tag fp4-serving --` with the environment set before the lock command.
+
+```sh
+MLXCEL_FP4_MODE=w4a4 MLXCEL_FP4_TRACE=1 MLX_ENABLE_TF32=0 MLXCEL_DECODE_GRAPHS=verify \
+  target/test-fast/mlxcel-server -m models/gpt-oss-20b-mxfp4 --metrics \
+  --parallel 2 --ctx-size 4096 --prefill-chunk-size 64 --port 19454
+python3 scripts/check_fp4_serving.py --port 19454
+```
+
+Repeat with `MLXCEL_DECODE_GRAPHS=0` and `MLXCEL_FP4_MODE=w4a16` as controls. Inspect the server trace for the effective kernel. The probe compares isolated greedy token IDs with concurrent requests of unequal lengths in both orders and prints prefill and graph counters. Use `--require-replay` on eligible paths. A zero replay count leaves graph execution unverified.
+
 ## Checkpoint metadata and calibration
 
 The shared loader normalizes FP4 declarations from the root and `text_config`, including vendor `config_groups`, per-module `quantized_layers`, MLX quantization maps, and `ignore` / `exclude_modules`. Matching is performed against both the checkpoint path and the normalized text/VLM path. The most specific per-module declaration wins; conflicting weight formats are load errors, while conflicting activation declarations fall back to W4A16. A dynamic declaration remains dynamic, and an MXFP4 weight-only declaration such as GPT-OSS does not imply FP4 activations.

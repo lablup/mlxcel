@@ -1193,7 +1193,7 @@ fn repack_nvfp4_weights_with_route(
     route: &Nvfp4LoadRoute,
 ) -> Result<(), String> {
     // Collect prefixes first to avoid borrowing conflicts during mutation.
-    let fp4_prefixes: Vec<String> = weights
+    let mut fp4_prefixes: Vec<String> = weights
         .keys()
         .filter(|k| k.ends_with(".weight_scale_2"))
         .map(|k| k.strip_suffix(".weight_scale_2").unwrap().to_string())
@@ -1202,6 +1202,9 @@ fn repack_nvfp4_weights_with_route(
     if fp4_prefixes.is_empty() {
         return Ok(());
     }
+    // Report the same invalid tensor across processes even when several
+    // experts are malformed and the weight map has a different hash seed.
+    fp4_prefixes.sort_unstable();
     validate_nvfp4_triplets(weights, &fp4_prefixes)?;
     let metadata = crate::models::fp4_metadata::Fp4CheckpointMetadata::from_config(config)?;
 
