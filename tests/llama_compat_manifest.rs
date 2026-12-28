@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conformance between the checked-in llama-server b10621 compatibility
-//! manifest (`compat/llama-server/b10621/`, issue #1443) and the two server
+//! Conformance between the checked-in llama-server compatibility
+//! manifest (`compat/llama-server/b13368/`, issue #1443) and the two server
 //! binaries.
 //!
 //! This is the binary-facing half of the manifest gate. The structural half
@@ -28,11 +28,11 @@
 //!    `mlxcel-server`, hidden compatibility arguments included. The surface comes from the hidden
 //!    `--dump-flag-surface` machine interface (`src/cli/flag_surface.rs`),
 //!    not from `--help`, precisely so hidden arguments are visible.
-//! 2. When the official b10621 archive is available locally, the manifest's
+//! 2. When the official archive is available locally, the manifest's
 //!    option inventory (entries, spelling grouping, environment variables)
 //!    is re-derived from the real `llama-server --help` and compared
 //!    exactly. CI does not download the archive; the test skips with a
-//!    message unless `MLXCEL_LLAMA_B10621_DIR` points at the extracted
+//!    message unless `MLXCEL_LLAMA_SERVER_DIR` points at the extracted
 //!    archive directory.
 //!
 //! Complements `tests/cli_help_consistency.rs`, which pins the two mlxcel
@@ -46,11 +46,11 @@ use std::process::Command;
 mod common;
 use common::resolve_repo_binary;
 
-const MANIFEST_REL: &str = "compat/llama-server/b10621";
+const MANIFEST_REL: &str = "compat/llama-server/b13368";
 
 /// Manifest document schema, independent of the pinned llama.cpp release.
 /// Kept in lockstep with `scripts/ci/check_llama_compat_manifest.py` and
-/// `scripts/compat/extract_b10621_manifest.py`; bump all three together.
+/// `scripts/compat/extract_llama_server_manifest.py`; bump all three together.
 /// Issue #1443 follow-ups: 2 when pin.json's `shards` field changed from a
 /// bare name list to a mapping of shard name to its owning-issue set, 3 when
 /// every entry gained the structured `divergence` list; 4 when every entry
@@ -59,14 +59,14 @@ const MANIFEST_REL: &str = "compat/llama-server/b10621";
 /// asserted further down is the unrelated `--dump-flag-surface` dump format.
 const MANIFEST_SCHEMA_VERSION: i64 = 4;
 
-/// b10621's help-entry count, frozen by the pin and re-asserted by
+/// The help-entry count of llama-server v1.2.0, frozen by the pin and re-asserted by
 /// `scripts/ci/check_llama_compat_manifest.py`. Every option entry is either
 /// claimed (mlxcel accepts something for it) or unclaimed, so the two census
 /// tests below must always partition exactly this many entries. That is the
 /// invariant a floor on either half only approximated: epic #1431 converts
 /// unclaimed entries into claims by design, so any fixed floor on the
 /// unclaimed half goes stale, while the sum cannot.
-const EXPECTED_OPTION_ENTRIES: usize = 249;
+const EXPECTED_OPTION_ENTRIES: usize = 270;
 
 fn manifest_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(MANIFEST_REL)
@@ -411,17 +411,17 @@ fn parse_llama_help(text: &str) -> BTreeMap<String, (BTreeSet<String>, Option<St
     result
 }
 
-/// Full-inventory conformance against the OFFICIAL b10621 archive. Skipped
-/// (with a message) unless `MLXCEL_LLAMA_B10621_DIR` names the directory
-/// extracted from `llama-b10621-bin-macos-arm64.tar.gz` (SHA-256
-/// 429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf);
+/// Full-inventory conformance against the OFFICIAL archive. Skipped
+/// (with a message) unless `MLXCEL_LLAMA_SERVER_DIR` names the directory
+/// extracted from `llama-b13368-bin-macos-arm64.tar.gz` (SHA-256
+/// 615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c);
 /// CI runs offline against the checked-in manifest only.
 #[test]
-fn manifest_matches_official_b10621_archive_when_available() {
-    let Some(dir) = std::env::var_os("MLXCEL_LLAMA_B10621_DIR") else {
+fn manifest_matches_the_official_archive_when_available() {
+    let Some(dir) = std::env::var_os("MLXCEL_LLAMA_SERVER_DIR") else {
         eprintln!(
-            "skipping: set MLXCEL_LLAMA_B10621_DIR to the extracted \
-             llama-b10621-bin-macos-arm64 directory to run the archive \
+            "skipping: set MLXCEL_LLAMA_SERVER_DIR to the extracted \
+             llama-b13368-bin-macos-arm64 directory to run the archive \
              conformance test"
         );
         return;
@@ -481,7 +481,7 @@ fn manifest_matches_official_b10621_archive_when_available() {
     }
     assert_eq!(
         reference.len(),
-        249,
-        "the official b10621 binary must expose exactly 249 help entries"
+        EXPECTED_OPTION_ENTRIES,
+        "the official binary must expose exactly {EXPECTED_OPTION_ENTRIES} help entries"
     );
 }

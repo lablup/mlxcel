@@ -79,7 +79,7 @@ async fn realtime_ws(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let origin = headers.get(header::ORIGIN);
-    if !state.cors.permits_websocket_origin(origin) {
+    if !state.cors.permits_websocket_origin(&headers) {
         let shown = origin.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
         tracing::warn!("rejected /v1/realtime upgrade from origin {shown:?}");
         let body = json!({

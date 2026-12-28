@@ -266,6 +266,41 @@
     },
     {
       "kind": "option",
+      "id": "--ple",
+      "section": "common params",
+      "spellings": [
+        "--ple",
+        "--shard"
+      ],
+      "long_spellings": [
+        "--ple",
+        "--shard"
+      ],
+      "value_hint": "FNAME,...",
+      "env": "LLAMA_ARG_SHARD",
+      "default": null,
+      "description": "extra GGUF shards for the model, comma separated; may be given more than once paths may live anywhere, including on different drives; --ple is an alias for --shard (env: LLAMA_ARG_SHARD)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Names extra GGUF shards. mlxcel loads a SafeTensors directory whose index names its shards, so any value is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup; mlxcel reads no GGUF file."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ple",
+          "--shard"
+        ],
+        "env": "LLAMA_ARG_SHARD",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
       "id": "--warmup",
       "section": "example-specific params",
       "spellings": [

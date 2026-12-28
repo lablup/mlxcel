@@ -16,7 +16,7 @@
 //!
 //! This module owns the value resolution for the transport-layer options in
 //! the pinned compatibility manifest shard
-//! `compat/llama-server/b10621/transport-tls-cors.json`: the listen target,
+//! `compat/llama-server/b13368/transport-tls-cors.json`: the listen target,
 //! the socket read/write timeout, the API path prefix, the SSE ping interval
 //! and the HTTP worker-thread count. The bind/accept side lives in
 //! [`crate::server::listen`], the TLS material in [`crate::server::tls`] and
@@ -154,6 +154,34 @@ pub fn resolve_listen_target(host: &str, port: u16) -> Result<ListenResolution> 
         },
         legacy_socket_warning: None,
     })
+}
+
+/// Resolve every listen target `--host` names, as llama-server v1.2.0 does.
+///
+/// The value is a comma-separated list; an entry holding a comma is quoted.
+/// Blank entries are skipped, and each other entry follows
+/// [`resolve_listen_target`]. `--port 0` is refused with several TCP
+/// addresses, because each would get a port of its own.
+pub fn resolve_listen_targets(hosts: &str, port: u16) -> Result<Vec<ListenResolution>> {
+    let resolved = super::auth::parse_csv_row(hosts)
+        .iter()
+        .map(|host| host.trim())
+        .filter(|host| !host.is_empty())
+        .map(|host| resolve_listen_target(host, port))
+        .collect::<Result<Vec<_>>>()?;
+    if resolved.is_empty() {
+        bail!(
+            "--host must not be empty; pass an IP address, a hostname, or a path ending in .sock"
+        );
+    }
+    let tcp = resolved
+        .iter()
+        .filter(|entry| matches!(entry.target, ListenTarget::Tcp { .. }))
+        .count();
+    if port == 0 && tcp > 1 {
+        bail!("--port 0 is not supported with multiple TCP addresses in --host {hosts}");
+    }
+    Ok(resolved)
 }
 
 /// Socket read/write timeouts applied to every accepted connection.

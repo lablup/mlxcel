@@ -105,7 +105,7 @@ the requested and allowed bytes, the frame count, the decoded resolution and
 the flag. See [`environment-variables.md`](environment-variables.md) for the
 other video limits.
 
-The checked-in b10621 manifest under `compat/llama-server/b10621/` is the
+The checked-in llama-server v1.2.0 manifest under `compat/llama-server/b13368/` is the
 authoritative compatibility inventory. It classifies every pinned option,
 route, and native completion field as supported, aliased, not applicable, or
 different by design; no entry is deferred. See
@@ -820,5 +820,5 @@ unavailable in router mode and on distributed launches (tensor-parallel, pipelin
 fail startup. See
 [`responses-api.md`](responses-api.md#mcp-tools-server-side-tool-loop).
 
-For every b10621 option and native field, including intentional differences
+For every llama-server option and native field, including intentional differences
 not repeated here, consult [`llama-server-compat.md`](llama-server-compat.md).

@@ -1,18 +1,21 @@
-# llama-server compatibility boundary (b10621)
+# llama-server compatibility boundary (v1.2.0)
 
 `mlxcel-server` accepts many `llama-server` flags, `LLAMA_ARG_*` / `LLAMA_API_KEY` environment variables, routes, and native request fields, but "accepted" is not "identical behavior". The verified compatibility boundary against one frozen upstream reference is maintained as a machine-readable manifest in this repository:
 
 ```
-compat/llama-server/b10621/
+compat/llama-server/b13368/
 ```
 
-The manifest is the authority. This page explains how to read it, how it is enforced, and how to regenerate it. Epic #1431 tracks the work of widening the boundary; issue #1443 introduced the manifest.
+The manifest is the authority. This page explains how to read it, how it is enforced, and how to regenerate it. Epic #1431 tracks the work of widening the boundary; issue #1443 introduced the manifest. The pin moved from b10621 to v1.2.0 in #4562; #4563 tracks what v1.2.0 added and mlxcel does not serve yet.
+
+Most of this page was written against b10621, and "b10621" in it names the version a behavior was measured on. Where v1.2.0 differs, [Moving from b10621 to v1.2.0](#moving-from-b10621-to-v120) says so.
 
 ## Contents
 
 - [Frozen reference](#frozen-reference)
 - [Reading the manifest](#reading-the-manifest)
 - [Migrating: what changed to reach b10621](#migrating-what-changed-to-reach-b10621)
+- [Moving from b10621 to v1.2.0](#moving-from-b10621-to-v120)
 - [Sharding](#sharding)
 - [Enforcement](#enforcement)
 - [Model sources](#model-sources)
@@ -29,12 +32,13 @@ The manifest is the authority. This page explains how to read it, how it is enfo
 
 | Item | Value |
 |---|---|
-| Release | [`b10621`](https://github.com/ggml-org/llama.cpp/releases/tag/b10621) (published 2026-08-25) |
-| Commit | [`c1d0e7a004015f23bc0233470b747b596f29b264`](https://github.com/ggml-org/llama.cpp/tree/c1d0e7a004015f23bc0233470b747b596f29b264) |
-| Archive | `llama-b10621-bin-macos-arm64.tar.gz` |
-| SHA-256 | `429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf` |
+| Release | [`v1.2.0`](https://github.com/ggml-org/llama.cpp/releases/tag/v1.2.0) (published 2026-12-16) |
+| Binaries | [`b13368`](https://github.com/ggml-org/llama.cpp/releases/tag/b13368), the nightly at the same commit; a stable tag carries none |
+| Commit | [`7b923e60af99239b876f33c192b736623ab573cf`](https://github.com/ggml-org/llama.cpp/tree/7b923e60af99239b876f33c192b736623ab573cf) |
+| Archive | `llama-b13368-bin-macos-arm64.tar.gz` |
+| SHA-256 | `615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c` |
 
-The distributed binary exposes 249 help entries carrying 323 distinct long-option spellings and 134 `LLAMA_*` environment variables (plus `HF_TOKEN` and `MTMD_BACKEND_DEVICE`), 53 registered HTTP method/path pairs, and 74 native `/completion` request fields. Those counts are pinned in `pin.json` and re-verified by CI on every change.
+The distributed binary exposes 270 help entries carrying 345 distinct long-option spellings and 160 `LLAMA_*` environment variables (plus `HF_TOKEN` and `MTMD_BACKEND_DEVICE`), 66 registered HTTP method/path pairs, and 70 native `/completion` request fields. Those counts are pinned in `pin.json` and re-verified by CI on every change.
 
 ## Reading the manifest
 
@@ -351,29 +355,50 @@ Three things differ from b10621 on purpose. The GBNF source is capped at 256 KiB
 
 Precedence follows b10621's code rather than its own field description: the schema branch is taken only when `json_schema` is present **and** `grammar` is absent, so `{"grammar": "", "json_schema": {...}}` runs with no request grammar at all and leaves any `--grammar` default in place. A non-string `grammar` is ignored the same way upstream's `json_value` falls back to its empty default. Startup failure follows upstream's split as well: a malformed `--json-schema` aborts before the server listens, because upstream converts it inside the argument handler, while a malformed `--grammar` logs a startup error and then refuses each constrained request, because upstream does not parse GBNF until a request builds its sampler.
 
+## Moving from b10621 to v1.2.0
+
+What changes in mlxcel:
+
+- `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options. **A deployment that already exports one of them sees it take effect on upgrade.** The command line wins, and a variable counts as an explicit setting, so it also replaces the checkpoint's `generation_config.json` value.
+- `/completion` and `/completions` accept `repetition_penalty` for `repeat_penalty`. Before, the field was ignored.
+- New options with no mlxcel counterpart, such as `--moe-cache-mib`, `--shard`, `--connect` and `--service-sock`, stop startup with a diagnostic unless the value asks for nothing.
+- The `/tools/tasks` routes answer the same 403 `feature_disabled` as `/tools`.
+- **`--cors-origins localhost` allows same-origin requests only.** It used to accept a page on any localhost port. For a development server, list its origin: `--cors-origins http://localhost:5173`.
+- **`--cors-origins` takes a comma-separated list, and any value but `*` refuses other cross-origin requests with 403.** Before, the value was sent back unchanged and the request was served. A request over loopback must also name `localhost`, a loopback address or a listed origin in `Host`, so a reverse proxy on the same machine that forwards its public `Host` needs that origin on the list. The default `*` and the mlxcel-native `--allowed-origins` behave as before.
+- **Earlier reasoning is kept in the prompt by default.** `--reasoning-preserve` is on unless `--no-reasoning-preserve` is given, and it now reaches the names templates read (`preserve_thinking`, `clear_thinking`, `truncate_history_thinking`, `drop_thinking`); it used to set only `preserve_reasoning`, which few templates read. Multi-turn prompts of reasoning models can get longer.
+- `--host` takes a comma-separated list and listens on every address in it. A socket path that contains a comma has to be quoted.
+
+What stays different from v1.2.0:
+
+- The default port is still 8080. Upstream moved to 9931; pass `--port 9931` or `LLAMA_ARG_PORT=9931` for clients that rely on it.
+- `--mmap`, `--mlock`, `--direct-io` and `--defrag-thold` are gone upstream. mlxcel still accepts and classifies them as before, so existing command lines keep their behavior.
+- The v1.2.0 features mlxcel does not serve yet are `deferred` to #4563.
+
+The manifest tracks options, routes and native request fields. It does not track response bodies, so changes there, such as `/v1/responses` reporting a limit stop as `incomplete`, are listed in #4563 to be compared.
+
 ## Sharding
 
 The manifest is sharded by area so that the concurrent implementation chains of epic #1431 edit disjoint files. Ownership is machine-readable, not prose: `pin.json`'s `shards` map records, per shard, the set of implementation issue numbers allowed to own entries in it (`shards["authentication"].owners == [1437]`, for example), and `scripts/ci/check_llama_compat_manifest.py` fails an entry whose `issue` is not a member of its own shard's owner set. That is what stops two concurrent chains from editing the same file: the file, not just the reviewer, rejects the second chain's entry.
 
 | Shard | Chain | Owning issues |
 |---|---|---|
-| `transport-tls-cors.json` | A | #1432 |
+| `transport-tls-cors.json` | A | #1432, #4562 |
 | `authentication.json` | A | #1437 |
-| `routes.json` | A | #1438, #1440, #1441, #1442, #1452, #1466, #1477 |
+| `routes.json` | A | #1438, #1440, #1441, #1442, #1452, #1466, #1477, #4563 |
 | `embeddings-and-rerank.json` | A | #1452 |
 | `observability-and-slots.json` | A | #1440 |
-| `router-models.json` | A | #1438 |
+| `router-models.json` | A | #1438, #4562, #4563 |
 | `lora-adapters.json` | A | #1439 |
-| `model-source.json` | B | #1434, #1438 |
-| `ggml-runtime.json` | B | #1445 |
-| `chat-templates.json` | B | #1447, #1470 |
-| `multimodal-and-audio.json` | B | #1451, #1446 |
-| `ui-tools-mcp-gcp.json` | B | #1435, #1456, #1457 |
-| `streams-and-realtime.json` | B | #1444 |
-| `runtime-and-context.json` | C | #1449, #1450, #1453, #1472, #1473 |
+| `model-source.json` | B | #1434, #1438, #4562 |
+| `ggml-runtime.json` | B | #1445, #4562 |
+| `chat-templates.json` | B | #1447, #1470, #4563 |
+| `multimodal-and-audio.json` | B | #1451, #1446, #4563 |
+| `ui-tools-mcp-gcp.json` | B | #1435, #1456, #1457, #4562, #4563 |
+| `streams-and-realtime.json` | B | #1444, #4563 |
+| `runtime-and-context.json` | C | #1449, #1450, #1453, #1472, #1473, #4563 |
 | `sampling-and-grammar.json` | C | #1436, #1377, #1466, #1485 |
-| `speculative.json` | C | #1433 |
-| `logging-and-presets.json` | C | #1448 |
+| `speculative.json` | C | #1433, #4562, #4563 |
+| `logging-and-presets.json` | C | #1448, #4563 |
 
 Routes and native request fields live in the shard of the issue that owns them (for example the audio-transcription routes sit in `multimodal-and-audio.json` and the native sampling fields in `sampling-and-grammar.json`), so a chain never has to edit another chain's file.
 
@@ -382,7 +407,7 @@ Routes and native request fields live in the shard of the issue that owns them (
 Three gates hold the manifest and the binaries together; all three run in CI and in `make verify`:
 
 1. `scripts/ci/check_llama_compat_manifest.py` (the `llama-compat manifest` CI job, `make verify-llama-compat`): offline structural validation of counts, states, issue links, shard ownership, the entry key allowlist, the `mlxcel` claim-key allowlist, the `divergence` rule, test ids, and canonical serialization. Every entry's `issue` must belong to its own shard's `pin.json` owner set, an `mlxcel` block may only use its nine recognized keys, a `supported` entry may not record a divergence, and a `by_design` entry must carry a non-empty `divergence`, `notes`, a resolving `test` pointer and a well-formed `rationale` (with `rationale` null on every other state). The CI job adds `--check-issues-open`, so a `deferred` entry pointing at a closed issue fails; `by_design` entries never feed that check, which is what lets an issue close once its only remaining divergences are recorded as permanent. `scripts/ci/check_llama_compat_manifest_test.sh` is that validator's own negative coverage: it mutates a throwaway copy of the manifest (passed via `--manifest-dir`) and asserts each rule actually rejects it, so a rule cannot degrade into one that only ever passes.
-2. `tests/llama_compat_manifest.rs`: verifies every option claim against the real clap surfaces of both `mlxcel serve` and `mlxcel-server`, hidden compatibility arguments included, via the hidden `--dump-flag-surface` machine interface, and the other direction too: an option entry carrying no claim must be accepted by neither binary, so adding a b10621 flag without flipping its entry fails. It also asserts that the sentinel itself never renders in `--help`. It contains an archive-gated full-inventory conformance test as well: set `MLXCEL_LLAMA_B10621_DIR` to the extracted official archive directory to re-derive the option inventory from the real `llama-server --help` and compare it exactly (CI skips this; it never downloads the archive).
+2. `tests/llama_compat_manifest.rs`: verifies every option claim against the real clap surfaces of both `mlxcel serve` and `mlxcel-server`, hidden compatibility arguments included, via the hidden `--dump-flag-surface` machine interface, and the other direction too: an option entry carrying no claim must be accepted by neither binary, so adding a b10621 flag without flipping its entry fails. It also asserts that the sentinel itself never renders in `--help`. It contains an archive-gated full-inventory conformance test as well: set `MLXCEL_LLAMA_SERVER_DIR` to the extracted official archive directory to re-derive the option inventory from the real `llama-server --help` and compare it exactly (CI skips this; it never downloads the archive).
 3. `src/server/llama_compat_tests.rs`: verifies route claims against the real router and native-field claims against `NativeCompletionRequest`, in both directions, and restates the `divergence` rule so a `cargo test` run cannot pass a manifest `make verify` would reject. Mounting a b10621 route or accepting a b10621 field without flipping its manifest entry fails, which is what turns silent drift into a reviewable diff. An `aliased` claim is checked both ways as well: the mlxcel identity must resolve and the b10621 identity must not, so an alias cannot be mislabelled as full support.
 
 ## Model sources
@@ -469,7 +494,7 @@ The thoughts-preserving content form is rebuilt from the parser's own content pl
 
 ### The flags that are template kwargs
 
-`--reasoning`, `--reasoning-effort` and `--reasoning-preserve` are not response shaping upstream: b10621 implements all three by writing `enable_thinking`, `reasoning_effort` and `preserve_reasoning` into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills. mlxcel writes the same keys into the same place, so the merge rule, the per-request override, and the template's freedom to ignore a key are shared with upstream rather than reimplemented.
+`--reasoning`, `--reasoning-effort` and `--reasoning-preserve` are not response shaping upstream: b10621 implements all three by writing `enable_thinking`, `reasoning_effort` and `preserve_reasoning` into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills. mlxcel writes the same keys into the same place and, like v1.2.0, passes `preserve_reasoning` on under the names templates read, so the merge rule, the per-request override, and the template's freedom to ignore a key are shared with upstream rather than reimplemented.
 
 clap gives no command-line order, so when `--chat-template-kwargs` names one of those keys too, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last. Same shape for `--chat-template` and `--chat-template-file`, which write one field upstream: the inline template wins here.
 
@@ -672,13 +697,15 @@ still depends on the loaded family as described above.
 ## Regeneration
 
 ```bash
-python3 scripts/compat/extract_b10621_manifest.py \
-    --llama-server /path/to/llama-b10621/llama-server \
-    --source-dir /path/to/llama.cpp-c1d0e7a \
-    --archive /path/to/llama-b10621-bin-macos-arm64.tar.gz
+python3 scripts/compat/extract_llama_server_manifest.py \
+    --llama-server /path/to/llama-b13368/llama-server \
+    --source-dir /path/to/llama.cpp-7b923e6 \
+    --archive /path/to/llama-b13368-bin-macos-arm64.tar.gz
 ```
 
-The extractor consumes the official binary (`--help` is the authority for options) and the pinned sources (`server.cpp`, `server-http.cpp`, `server-schema.cpp` for routes and native fields). `--archive` verifies the download against the pinned SHA-256 and then requires the `--llama-server` binary to be byte-identical to a member of that verified archive, both before the binary is executed. That second half matters because the extractor runs the binary with `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` pointed at its own directory: hashing the tarball while executing an unrelated path would be assurance about a file that is never used. The archive is compared through `tarfile` in read mode and is never extracted. Omitting `--archive` runs the binary unverified and the extractor warns on stderr. Regeneration is deterministic: facts are rewritten wholesale, policy fields (`state`, `issue`, `test`, `notes`, `divergence`, `rationale`, `mlxcel`) are preserved by entry id and re-emitted in that canonical key order (a policy key an older schema never wrote is backfilled from the skeleton), `pin.json`'s `shards[name].owners` map is preserved by shard name exactly like `mlxcel_baseline` (a brand-new shard starts with an empty owner set, which needs a human before CI accepts entries in it), and running the extractor twice leaves the worktree clean. Entries that are new upstream land in `_unclassified.json`, which the validator rejects until a human classifies them, so bumping the pin to a newer nightly produces a merge-blocking, reviewable diff instead of silent drift.
+To move the pin, change the `PINNED_*` constants in the extractor, rename the manifest directory to the new binary tag, run the command, classify `_unclassified.json`, and update the frozen counts in `scripts/ci/check_llama_compat_manifest.py` and `tests/llama_compat_manifest.rs`. Then compare the entries whose facts changed: the extractor keeps their state, and a changed description or default can make `supported` untrue.
+
+The extractor consumes the official binary (`--help` is the authority for options) and the pinned sources (`server.cpp`, `server-service.cpp`, `server-http.cpp`, `server-schema.cpp` for routes and native fields). `--archive` verifies the download against the pinned SHA-256 and then requires the `--llama-server` binary to be byte-identical to a member of that verified archive, both before the binary is executed. That second half matters because the extractor runs the binary with `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` pointed at its own directory: hashing the tarball while executing an unrelated path would be assurance about a file that is never used. The archive is compared through `tarfile` in read mode and is never extracted. Omitting `--archive` runs the binary unverified and the extractor warns on stderr. Regeneration is deterministic: facts are rewritten wholesale, policy fields (`state`, `issue`, `test`, `notes`, `divergence`, `rationale`, `mlxcel`) are preserved by entry id and re-emitted in that canonical key order (a policy key an older schema never wrote is backfilled from the skeleton), `pin.json`'s `shards[name].owners` map is preserved by shard name exactly like `mlxcel_baseline` (a brand-new shard starts with an empty owner set, which needs a human before CI accepts entries in it), and running the extractor twice leaves the worktree clean. Entries that are new upstream land in `_unclassified.json`, which the validator rejects until a human classifies them, so bumping the pin to a newer nightly produces a merge-blocking, reviewable diff instead of silent drift.
 
 ## RoPE and YaRN runtime overrides
 

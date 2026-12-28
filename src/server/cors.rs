@@ -12,42 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CORS policy for the HTTP server (#244, realigned onto b10621 in #1432).
+//! CORS policy for the HTTP server (#244, aligned with llama-server in #1432
+//! and with v1.2.0 in #4562).
 //!
-//! `llama-server` b10621 implements CORS in one pre-routing handler
-//! (upstream `tools/server/server-http.cpp`, `set_pre_routing_handler`):
+//! `llama-server` implements CORS in one pre-routing handler (upstream
+//! `tools/server/server-http.cpp`, `set_pre_routing_handler`):
 //!
-//! - `Access-Control-Allow-Origin` is set on **every** response. With
-//!   `--cors-origins *` (the default) and credentials enabled it echoes the
-//!   request `Origin`; with the special value `localhost` it echoes the
-//!   `Origin` only when its host is `localhost`, `127.0.0.1` or `::1`;
-//!   otherwise it emits the configured string verbatim.
+//! - With `--cors-origins *` (the default) every response carries
+//!   `Access-Control-Allow-Origin`, echoing the request `Origin` while
+//!   credentials are enabled. With `localhost` the header is never sent, so a
+//!   browser allows same-origin pages only. Any other value is a
+//!   comma-separated list, and the `Origin` is echoed when it is on it.
 //! - `OPTIONS` is answered by the middleware itself, before authentication and
 //!   before routing, with `Access-Control-Allow-Credentials`,
 //!   `-Allow-Methods` and `-Allow-Headers` and an empty `text/html` body.
-//! - No other CORS response header is emitted, in particular no
-//!   `Access-Control-Expose-Headers`.
+//! - Unless the policy is `*`, a cross-origin request is refused with 403.
+//!   Leaving the header out only hides the response: a browser still sends a
+//!   simple cross-origin `POST`. See [`CorsPolicy::permits_request`].
 //!
 //! [`CorsPolicy`] reproduces that, and adds one mlxcel-native origin mode:
 //! [`OriginPolicy::AllowList`], reached through `--allowed-origins`
-//! (`MLXCEL_ALLOWED_ORIGINS`, #244). b10621's `--cors-origins` echoes its
-//! configured string unchanged, so a comma-separated list there produces an
-//! `Access-Control-Allow-Origin` no browser accepts; `--allowed-origins`
-//! instead reflects the request `Origin` when it matches one of a validated
-//! set. The two spellings are mutually exclusive at the CLI, so exactly one
-//! origin rule is ever in force.
+//! (`MLXCEL_ALLOWED_ORIGINS`, #244). It validates its entries at startup and
+//! only decides the response header; it refuses no HTTP request. The two
+//! spellings are mutually exclusive at the CLI, so exactly one origin rule is
+//! ever in force.
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use super::AppState;
+use super::listen::LocalAddr;
 use super::transport::{DEFAULT_CORS_HEADERS, DEFAULT_CORS_METHODS, DEFAULT_CORS_ORIGINS};
 
-/// b10621's special `--cors-origins` value that reflects only localhost
-/// origins.
+/// The special `--cors-origins` value that allows same-origin requests only.
 pub(crate) const CORS_ORIGINS_LOCALHOST: &str = "localhost";
 
 /// How the `Access-Control-Allow-Origin` value is decided.
@@ -57,12 +57,11 @@ pub enum OriginPolicy {
     /// `Origin` is echoed back; with credentials disabled the literal `*` is
     /// emitted, which is what upstream's `else` branch produces.
     Wildcard,
-    /// b10621 `--cors-origins localhost`: reflect the request `Origin` only
-    /// when its host is `localhost`, `127.0.0.1` or `::1`, at any port.
+    /// `--cors-origins localhost`: same-origin requests only. Another port on
+    /// localhost is another origin and may be an untrusted app.
     Localhost,
-    /// b10621 `--cors-origins <anything else>`: emit the configured string
-    /// verbatim, whatever the request `Origin` is.
-    Literal(HeaderValue),
+    /// `--cors-origins <list>`: same-origin requests and these origins.
+    List(Vec<HeaderValue>),
     /// mlxcel `--allowed-origins` (#244): reflect the request `Origin` only
     /// when it is one of these validated origins, and emit nothing otherwise.
     AllowList(Vec<HeaderValue>),
@@ -119,7 +118,13 @@ impl CorsPolicy {
             _ => match cors_origins.trim() {
                 DEFAULT_CORS_ORIGINS => OriginPolicy::Wildcard,
                 CORS_ORIGINS_LOCALHOST => OriginPolicy::Localhost,
-                other => OriginPolicy::Literal(header_value("--cors-origins", other)?),
+                list => OriginPolicy::List(
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .map(|entry| header_value("--cors-origins", entry))
+                        .collect::<anyhow::Result<_>>()?,
+                ),
             },
         };
 
@@ -146,43 +151,94 @@ impl CorsPolicy {
                 Some(origin.cloned().unwrap_or_else(empty_header_value))
             }
             OriginPolicy::Wildcard => Some(HeaderValue::from_static(DEFAULT_CORS_ORIGINS)),
-            OriginPolicy::Localhost => match origin {
-                Some(value) if origin_is_localhost(value) => Some(value.clone()),
-                Some(value) => {
-                    tracing::warn!(
-                        "(CORS) skip non-localhost origin: {}",
-                        value.to_str().unwrap_or("<non-utf8>")
-                    );
-                    None
-                }
-                None => None,
-            },
-            OriginPolicy::Literal(value) => Some(value.clone()),
-            OriginPolicy::AllowList(list) => match origin {
+            OriginPolicy::Localhost => None,
+            OriginPolicy::List(list) | OriginPolicy::AllowList(list) => match origin {
                 Some(value) if list.contains(value) => Some(value.clone()),
                 _ => None,
             },
         }
     }
 
-    /// Whether a WebSocket upgrade carrying `origin` may proceed (#2042).
+    /// Whether a WebSocket upgrade may proceed (#2042).
     ///
     /// Browsers do not apply CORS to WebSocket upgrades, so the server has to
     /// check `Origin` itself. An absent `Origin` is accepted: browsers always
     /// send one on an upgrade, and non-browser clients do not. A present value
-    /// (including `null`) must satisfy the same origin rule the HTTP routes
-    /// reflect: any value under `Wildcard`, a localhost host under
-    /// `Localhost`, byte equality under `Literal`, membership under
-    /// `AllowList`. `credentials` plays no part.
-    pub(crate) fn permits_websocket_origin(&self, origin: Option<&HeaderValue>) -> bool {
-        let Some(value) = origin else {
+    /// (including `null`) must satisfy the rule of the policy. `credentials`
+    /// plays no part.
+    pub(crate) fn permits_websocket_origin(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = headers.get(header::ORIGIN) else {
             return true;
         };
         match &self.origins {
             OriginPolicy::Wildcard => true,
-            OriginPolicy::Localhost => origin_is_localhost(value),
-            OriginPolicy::Literal(literal) => literal.as_bytes() == value.as_bytes(),
-            OriginPolicy::AllowList(list) => list.contains(value),
+            OriginPolicy::Localhost => is_same_origin(origin, header_text(headers, header::HOST)),
+            OriginPolicy::List(list) => {
+                list.contains(origin) || is_same_origin(origin, header_text(headers, header::HOST))
+            }
+            OriginPolicy::AllowList(list) => list.contains(origin),
+        }
+    }
+
+    /// llama-server's cross-origin guard: whether the request may reach a
+    /// route at all.
+    ///
+    /// Only `--cors-origins` values other than `*` refuse anything. A request
+    /// with an `Origin` must be same-origin or on the list. One without is a
+    /// non-browser client, or a browser `GET` that `Sec-Fetch-Site` gives
+    /// away; a cross-site one is let through only when it opens the UI.
+    ///
+    /// On a loopback connection the `Host` must also name loopback or a listed
+    /// origin. Otherwise a page whose own name resolves to 127.0.0.1 (DNS
+    /// rebinding) would count as same-origin.
+    fn permits_request(&self, request: &Request<Body>, api_prefix: &str) -> bool {
+        let list: &[HeaderValue] = match &self.origins {
+            OriginPolicy::Wildcard | OriginPolicy::AllowList(_) => return true,
+            OriginPolicy::Localhost => &[],
+            OriginPolicy::List(list) => list,
+        };
+        let headers = request.headers();
+        // HTTP/2 carries the host in the request target instead of the header.
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| request.uri().authority().map(|value| value.as_str()))
+            .unwrap_or("");
+        let on_loopback = request
+            .extensions()
+            .get::<LocalAddr>()
+            .is_some_and(|local| local.0.ip().to_canonical().is_loopback());
+        if on_loopback
+            && !host_names_this_machine(host)
+            && !list.iter().any(|allowed| is_same_origin(allowed, host))
+        {
+            return false;
+        }
+        if let Some(origin) = headers
+            .get(header::ORIGIN)
+            .filter(|value| !value.is_empty())
+        {
+            return is_same_origin(origin, host) || list.contains(origin);
+        }
+        if matches!(
+            header_text(headers, "sec-fetch-site"),
+            "cross-site" | "same-site"
+        ) {
+            return request.method() == Method::GET
+                && header_text(headers, "sec-fetch-mode") == "navigate"
+                && is_ui_path(request.uri().path(), api_prefix);
+        }
+        true
+    }
+
+    /// Add the header [`Self::allow_origin`] decided on. A list answers
+    /// differently per origin, so caches are told with `Vary`.
+    fn insert_allow_origin(&self, response: &mut Response, value: Option<HeaderValue>) {
+        let Some(value) = value else { return };
+        let headers = response.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        if matches!(self.origins, OriginPolicy::List(_)) {
+            headers.append(header::VARY, HeaderValue::from_static("Origin"));
         }
     }
 
@@ -203,32 +259,59 @@ fn empty_header_value() -> HeaderValue {
     HeaderValue::from_static("")
 }
 
-/// True when `origin`'s host is `localhost`, `127.0.0.1` or `::1`, at any
-/// port, matching upstream `origin_is_localhost`.
-///
-/// Upstream parses the origin as a URL and compares the host component, so a
-/// value such as `https://localhost.evil.com` does not match and neither does
-/// a bare `localhost` with no scheme.
-fn origin_is_localhost(origin: &HeaderValue) -> bool {
-    let Ok(text) = origin.to_str() else {
-        return false;
+/// A header as text, empty when it is absent or not visible ASCII.
+fn header_text(headers: &HeaderMap, name: impl header::AsHeaderName) -> &str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+/// Whether `origin` is `scheme://` followed by exactly `host` (a `Host` value,
+/// port included). The scheme is not compared, because behind a TLS proxy the
+/// server does not know the one the browser used.
+fn is_same_origin(origin: &HeaderValue, host: &str) -> bool {
+    !host.is_empty()
+        && origin
+            .to_str()
+            .ok()
+            .and_then(|text| text.split_once("://"))
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host))
+}
+
+/// Whether a `Host` value names loopback or the unspecified address, which
+/// also reaches only this machine. The port is ignored.
+fn host_names_this_machine(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or("", |(name, _)| name),
+        None => host.split(':').next().unwrap_or(""),
     };
-    let Some((_scheme, rest)) = text.split_once("://") else {
-        return false;
-    };
-    // Strip userinfo, then any path/query/fragment, then the port. An IPv6
-    // literal is bracketed, so the port split has to happen after the bracket.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(end) = host_port.find(']') {
-        host_port
-            .get(1..end)
-            .filter(|_| host_port.starts_with('['))
-            .unwrap_or("")
-    } else {
-        host_port.split_once(':').map_or(host_port, |(h, _)| h)
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok_and(|address| {
+            let address = address.to_canonical();
+            address.is_loopback() || address.is_unspecified()
+        })
+}
+
+/// Paths a link on another site may open: `/`, as upstream, and the bundled
+/// WebUI.
+fn is_ui_path(path: &str, api_prefix: &str) -> bool {
+    path.strip_prefix(api_prefix)
+        .is_some_and(|rest| matches!(rest, "" | "/" | "/webui") || rest.starts_with("/webui/"))
+}
+
+fn cross_origin_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": {
+                "message": "Cross-origin request not allowed (see --cors-origins)",
+                "type": "permission_error",
+                "code": 403,
+            }
+        })),
+    )
+        .into_response()
 }
 
 /// Axum middleware implementing the b10621 pre-routing CORS handler.
@@ -247,13 +330,15 @@ pub(crate) async fn cors_middleware(
 ) -> Response {
     // The policy itself stays behind the shared `Arc<ServerConfig>`; only the
     // handful of header values a response actually carries is cloned.
-    apply_cors_policy(&state.config.cors_policy, request, next).await
+    let config = &state.config;
+    apply_cors_policy(&config.cors_policy, &config.api_prefix, request, next).await
 }
 
 /// The policy application shared by the single-model middleware above and the
 /// router-mode top level (issue #1438), which carries its own state type.
 pub(crate) async fn apply_cors_policy(
     policy: &CorsPolicy,
+    api_prefix: &str,
     request: Request<Body>,
     next: Next,
 ) -> Response {
@@ -270,20 +355,23 @@ pub(crate) async fn apply_cors_policy(
         for (name, value) in preflight {
             response.headers_mut().insert(name, value);
         }
-        if let Some(value) = allow_origin {
-            response
-                .headers_mut()
-                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-        }
+        policy.insert_allow_origin(&mut response, allow_origin);
         return response;
     }
 
-    let mut response = next.run(request).await;
-    if let Some(value) = allow_origin {
-        response
-            .headers_mut()
-            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-    }
+    let mut response = if policy.permits_request(&request, api_prefix) {
+        next.run(request).await
+    } else {
+        tracing::warn!(
+            "(CORS) rejected cross-origin request: {} {}, host = {:?}, origin = {:?}",
+            request.method(),
+            request.uri().path(),
+            request.headers().get(header::HOST),
+            request.headers().get(header::ORIGIN),
+        );
+        cross_origin_response()
+    };
+    policy.insert_allow_origin(&mut response, allow_origin);
     response
 }
 

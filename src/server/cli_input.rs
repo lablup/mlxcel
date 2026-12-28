@@ -1038,6 +1038,12 @@ impl ServerStartupInput {
             &self.chat_compat.template_kwargs,
             &mut startup_notices,
         );
+        // llama-server v1.2.0 preserves earlier reasoning unless told not to.
+        let mut chat_template_kwargs = chat_template_kwargs.unwrap_or_default();
+        if chat_template_kwargs.get("preserve_reasoning").is_none() {
+            chat_template_kwargs.set("preserve_reasoning", serde_json::Value::Bool(true));
+        }
+        let chat_template_kwargs = Some(chat_template_kwargs);
         // build PromptCacheConfig from raw CLI/env-resolved values.
         // Any field left at `None` picks up the compiled-in default.
         // layer APC config on top.
@@ -2582,7 +2588,7 @@ pub fn resolve_compat_toggle(enabled: bool, disabled: bool) -> bool {
 /// itself warns that setting `enable_thinking` through the kwargs is
 /// deprecated in favour of `--reasoning`. A collision is logged rather than
 /// resolved in silence, and the ordering difference is recorded in
-/// `compat/llama-server/b10621/chat-templates.json`.
+/// `compat/llama-server/b13368/chat-templates.json`.
 ///
 /// Returns `None` only when both sides are empty, matching
 /// [`resolve_server_default_kwargs`]'s "no server-default kwargs" case.

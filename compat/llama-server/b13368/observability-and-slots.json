@@ -118,14 +118,14 @@
         "--slot-save-path"
       ],
       "value_hint": "PATH",
-      "env": null,
+      "env": "LLAMA_ARG_SLOT_SAVE_PATH",
       "default": "disabled",
-      "description": "path to save slot kv cache (default: disabled)",
+      "description": "path to save slot kv cache (default: disabled) (env: LLAMA_ARG_SLOT_SAVE_PATH)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 1440,
       "test": "src/server/routes/slots_tests.rs",
-      "notes": "Accepted on both binaries and gating POST /slots/:id_slot exactly as b10621 does (#1440). Deferred, not supported, because the persisted state is the slot's token stream plus model/tokenizer identity rather than the KV cache the flag's help text names; see the POST /slots/:id_slot entry for the recorded divergence.",
+      "notes": "Accepted on both binaries and gating POST /slots/:id_slot exactly as b10621 does (#1440). Deferred, not supported, because the persisted state is the slot's token stream plus model/tokenizer identity rather than the KV cache the flag's help text names; see the POST /slots/:id_slot entry for the recorded divergence. LLAMA_ARG_SLOT_SAVE_PATH is bound since the v1.2.0 pin (#4562).",
       "divergence": [
         "The save file carries the slot's token stream and identity, not its KV cache; a restore therefore re-prefills (or adopts from the server's own prompt cache) on the next request instead of reading KV state from disk (#1440)."
       ],
@@ -137,7 +137,9 @@
       "mlxcel": {
         "accepted_spellings": [
           "--slot-save-path"
-        ]
+        ],
+        "env": "LLAMA_ARG_SLOT_SAVE_PATH",
+        "env_binding": "clap"
       }
     },
     {

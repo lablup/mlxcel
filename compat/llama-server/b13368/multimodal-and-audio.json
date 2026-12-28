@@ -68,6 +68,31 @@
     },
     {
       "kind": "option",
+      "id": "--media-allow-private-urls",
+      "section": "example-specific params",
+      "spellings": [
+        "--media-allow-private-urls"
+      ],
+      "long_spellings": [
+        "--media-allow-private-urls"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS",
+      "default": "disabled, only public addresses",
+      "description": "allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses) (env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Allows http(s) media URLs on local and private addresses, which both servers refuse by default. mlxcel has the same switch as MLXCEL_ALLOW_PRIVATE_MEDIA_URLS.",
+      "divergence": [
+        "Not accepted; MLXCEL_ALLOW_PRIVATE_MEDIA_URLS=1 does the same."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--media-path",
       "section": "example-specific params",
       "spellings": [
@@ -189,7 +214,7 @@
       "value_hint": "DEVICE",
       "env": "MTMD_BACKEND_DEVICE",
       "default": null,
-      "description": "device to use for multimodal projector (none = don't offload, default: auto) use --list-devices to see a list of available devices (env: MTMD_BACKEND_DEVICE)",
+      "description": "device to use for multimodal projector (none = don't offload, default: follows --device) use --list-devices to see a list of available devices (env: MTMD_BACKEND_DEVICE)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
       "issue": 1451,
@@ -313,6 +338,157 @@
       }
     },
     {
+      "kind": "option",
+      "id": "--tts-lang",
+      "section": "example-specific params",
+      "spellings": [
+        "--tts-lang"
+      ],
+      "long_spellings": [
+        "--tts-lang"
+      ],
+      "value_hint": "FNAME",
+      "env": null,
+      "default": null,
+      "description": "language (ISO 639-1) for audio generation see docs/multimodal/tts.md for per-model usage notes",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Server-wide default for speech generation. mlxcel takes the voice from the request.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--tts-voice",
+      "section": "example-specific params",
+      "spellings": [
+        "--tts-voice"
+      ],
+      "long_spellings": [
+        "--tts-voice"
+      ],
+      "value_hint": "VOICE",
+      "env": null,
+      "default": null,
+      "description": "voice for audio generation (model-dependent) see docs/multimodal/tts.md for per-model usage notes",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Server-wide default for speech generation. mlxcel takes the voice from the request.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--video-ffmpeg-dir",
+      "section": "example-specific params",
+      "spellings": [
+        "--video-ffmpeg-dir"
+      ],
+      "long_spellings": [
+        "--video-ffmpeg-dir"
+      ],
+      "value_hint": "DIR",
+      "env": "LLAMA_ARG_VIDEO_FFMPEG_DIR",
+      "default": "search in PATH",
+      "description": "path to the directory containing ffmpeg and ffprobe (default: search in PATH) (env: LLAMA_ARG_VIDEO_FFMPEG_DIR)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Directory holding ffmpeg and ffprobe. mlxcel looks them up on PATH.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--video-fps",
+      "section": "example-specific params",
+      "spellings": [
+        "--video-fps"
+      ],
+      "long_spellings": [
+        "--video-fps"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_VIDEO_FPS",
+      "default": "4.0",
+      "description": "target video frame rate (default: 4.0) (env: LLAMA_ARG_VIDEO_FPS)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Target frame rate for video input. mlxcel already had this option, bound to MLXCEL_VIDEO_FPS. Its default and rounding have not been compared with upstream yet.",
+      "divergence": [
+        "LLAMA_ARG_VIDEO_FPS is not read; the variable is MLXCEL_VIDEO_FPS."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--video-fps"
+        ],
+        "env": "MLXCEL_VIDEO_FPS",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--video-timestamp-interval",
+      "section": "example-specific params",
+      "spellings": [
+        "--video-timestamp-interval"
+      ],
+      "long_spellings": [
+        "--video-timestamp-interval"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL",
+      "default": "5000",
+      "description": "interval in milliseconds between text timestamps (default: 5000) (env: LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Interval between the text timestamps inserted into a video prompt.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
+      "id": "POST /audio/speech",
+      "method": "POST",
+      "path": "/audio/speech",
+      "source": "tools/server/server.cpp",
+      "condition": null,
+      "discovery": "source-route-registration",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "mlxcel already mounted this path with the OpenAI request schema. The llama-server fields and response have not been compared yet.",
+      "divergence": [
+        "Request fields such as `flow_steps`, `loudness` and `cfg_scale` are not implemented."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /audio/speech"
+      }
+    },
+    {
       "kind": "route",
       "id": "POST /audio/transcriptions",
       "method": "POST",
@@ -328,6 +504,44 @@
       "rationale": null,
       "mlxcel": {
         "route": "POST /audio/transcriptions"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST /tts",
+      "method": "POST",
+      "path": "/tts",
+      "source": "tools/server/server.cpp",
+      "condition": null,
+      "discovery": "source-route-registration",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "The native speech route. mlxcel serves speech on the two OpenAI paths only.",
+      "divergence": [
+        "Not mounted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
+      "id": "POST /v1/audio/speech",
+      "method": "POST",
+      "path": "/v1/audio/speech",
+      "source": "tools/server/server.cpp",
+      "condition": null,
+      "discovery": "source-route-registration",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "mlxcel already mounted this path with the OpenAI request schema. The llama-server fields and response have not been compared yet.",
+      "divergence": [
+        "Request fields such as `flow_steps`, `loudness` and `cfg_scale` are not implemented."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /v1/audio/speech"
       }
     },
     {

@@ -108,6 +108,31 @@
     },
     {
       "kind": "option",
+      "id": "--models-memory-margin",
+      "section": "example-specific params",
+      "spellings": [
+        "--models-memory-margin"
+      ],
+      "long_spellings": [
+        "--models-memory-margin"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_MODELS_MEMORY_MARGIN",
+      "default": "0, 0 = disabled",
+      "description": "for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled) (env: LLAMA_ARG_MODELS_MEMORY_MARGIN)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Unloads the least recently used router models until this much device memory is free. mlxcel bounds the resident set by count with `--models-max`.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--models-preset",
       "section": "example-specific params",
       "spellings": [
@@ -136,6 +161,38 @@
         ],
         "env": "LLAMA_ARG_MODELS_PRESET",
         "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--service-sock",
+      "section": "example-specific params",
+      "spellings": [
+        "--service-sock"
+      ],
+      "long_spellings": [
+        "--service-sock"
+      ],
+      "value_hint": "PATH",
+      "env": "LLAMA_ARG_SERVICE_SOCK",
+      "default": "disabled",
+      "description": "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled) (env: LLAMA_ARG_SERVICE_SOCK)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Opens the control socket of the `llama service` command. mlxcel has no such command, so any path is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--service-sock"
+        ],
+        "env": "LLAMA_ARG_SERVICE_SOCK",
+        "env_binding": "clap",
+        "hidden": true
       }
     },
     {
@@ -211,6 +268,42 @@
     },
     {
       "kind": "route",
+      "id": "GET /service/logs",
+      "method": "GET",
+      "path": "/service/logs",
+      "source": "tools/server/server-service.cpp",
+      "condition": "service socket (--service-sock)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Served only on the `--service-sock` control socket, for the `llama service` command. mlxcel rejects that option, so the route has nothing to serve.",
+      "divergence": [
+        "Not mounted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
+      "id": "GET /service/status",
+      "method": "GET",
+      "path": "/service/status",
+      "source": "tools/server/server-service.cpp",
+      "condition": "service socket (--service-sock)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Served only on the `--service-sock` control socket, for the `llama service` command. mlxcel rejects that option, so the route has nothing to serve.",
+      "divergence": [
+        "Not mounted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
       "id": "POST /models",
       "method": "POST",
       "path": "/models",
@@ -268,6 +361,42 @@
       "mlxcel": {
         "route": "POST /models/unload"
       }
+    },
+    {
+      "kind": "route",
+      "id": "POST /service/spawn",
+      "method": "POST",
+      "path": "/service/spawn",
+      "source": "tools/server/server-service.cpp",
+      "condition": "service socket (--service-sock)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Served only on the `--service-sock` control socket, for the `llama service` command. mlxcel rejects that option, so the route has nothing to serve.",
+      "divergence": [
+        "Not mounted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
+      "id": "POST /service/stop",
+      "method": "POST",
+      "path": "/service/stop",
+      "source": "tools/server/server-service.cpp",
+      "condition": "service socket (--service-sock)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Served only on the `--service-sock` control socket, for the `llama service` command. mlxcel rejects that option, so the route has nothing to serve.",
+      "divergence": [
+        "Not mounted."
+      ],
+      "rationale": null,
+      "mlxcel": null
     }
   ]
 }

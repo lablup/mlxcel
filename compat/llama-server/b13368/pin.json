@@ -2,31 +2,33 @@
   "schema_version": 4,
   "reference": {
     "project": "llama.cpp",
-    "release_tag": "b10621",
-    "build": 10621,
-    "commit": "c1d0e7a004015f23bc0233470b747b596f29b264",
-    "published": "2026-08-25",
-    "archive": "llama-b10621-bin-macos-arm64.tar.gz",
-    "archive_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10621/llama-b10621-bin-macos-arm64.tar.gz",
-    "archive_sha256": "429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf",
+    "release_tag": "b13368",
+    "stable_release": "v1.2.0",
+    "build": 13368,
+    "commit": "7b923e60af99239b876f33c192b736623ab573cf",
+    "published": "2026-12-16",
+    "archive": "llama-b13368-bin-macos-arm64.tar.gz",
+    "archive_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz",
+    "archive_sha256": "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c",
     "sources": {
-      "arguments": "https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/common/arg.cpp",
-      "routes": "https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/tools/server/server.cpp",
-      "http": "https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/tools/server/server-http.cpp",
-      "schema": "https://github.com/ggml-org/llama.cpp/blob/c1d0e7a004015f23bc0233470b747b596f29b264/tools/server/server-schema.cpp"
+      "arguments": "https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/common/arg.cpp",
+      "routes": "https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/tools/server/server.cpp",
+      "http": "https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/tools/server/server-http.cpp",
+      "service": "https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/tools/server/server-service.cpp",
+      "schema": "https://github.com/ggml-org/llama.cpp/blob/7b923e60af99239b876f33c192b736623ab573cf/tools/server/server-schema.cpp"
     }
   },
   "counts": {
-    "help_entries": 249,
-    "long_option_spellings": 323,
-    "environment_variables": 136,
-    "llama_environment_variables": 134,
+    "help_entries": 270,
+    "long_option_spellings": 345,
+    "environment_variables": 162,
+    "llama_environment_variables": 160,
     "other_environment_variables": [
       "HF_TOKEN",
       "MTMD_BACKEND_DEVICE"
     ],
-    "routes": 53,
-    "native_request_fields": 74,
+    "routes": 66,
+    "native_request_fields": 70,
     "help_sections": [
       "common params",
       "example-specific params",
@@ -43,7 +45,8 @@
     "chat-templates": {
       "owners": [
         1447,
-        1470
+        1470,
+        4563
       ]
     },
     "embeddings-and-rerank": {
@@ -53,12 +56,14 @@
     },
     "ggml-runtime": {
       "owners": [
-        1445
+        1445,
+        4562
       ]
     },
     "logging-and-presets": {
       "owners": [
-        1448
+        1448,
+        4563
       ]
     },
     "lora-adapters": {
@@ -69,13 +74,15 @@
     "model-source": {
       "owners": [
         1434,
-        1438
+        1438,
+        4562
       ]
     },
     "multimodal-and-audio": {
       "owners": [
         1446,
-        1451
+        1451,
+        4563
       ]
     },
     "observability-and-slots": {
@@ -85,7 +92,9 @@
     },
     "router-models": {
       "owners": [
-        1438
+        1438,
+        4562,
+        4563
       ]
     },
     "routes": {
@@ -97,7 +106,8 @@
         1442,
         1452,
         1466,
-        1477
+        1477,
+        4563
       ]
     },
     "runtime-and-context": {
@@ -109,7 +119,8 @@
         1473,
         1815,
         3255,
-        3257
+        3257,
+        4563
       ]
     },
     "sampling-and-grammar": {
@@ -123,17 +134,21 @@
     },
     "speculative": {
       "owners": [
-        1433
+        1433,
+        4562,
+        4563
       ]
     },
     "streams-and-realtime": {
       "owners": [
-        1444
+        1444,
+        4563
       ]
     },
     "transport-tls-cors": {
       "owners": [
-        1432
+        1432,
+        4562
       ]
     },
     "ui-tools-mcp-gcp": {
@@ -141,7 +156,9 @@
         1435,
         1456,
         1457,
-        1838
+        1838,
+        4562,
+        4563
       ]
     }
   },

@@ -12,10 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regenerate the llama-server b10621 compatibility manifest (issue #1443).
+"""Regenerate the llama-server compatibility manifest (issue #1443).
 
-The manifest under ``compat/llama-server/b10621/`` is the checked-in,
-machine-readable inventory of the frozen llama-server ``b10621`` surface:
+The pin is the stable release v1.2.0. llama.cpp publishes no binaries on a
+stable tag: v1.2.0 names the nightly ``b13368`` at the same commit, so the
+archive and the manifest directory carry the nightly name.
+
+The manifest under ``compat/llama-server/b13368/`` is the checked-in,
+machine-readable inventory of the frozen llama-server ``b13368`` surface:
 every ``--help`` entry, long-option spelling, environment variable, registered
 HTTP route, and native ``/completion`` request field, each carrying one
 compatibility-policy state (``supported`` / ``aliased`` / ``not_applicable``
@@ -25,14 +29,16 @@ This script is the out-of-band regeneration tool. It is NOT run in CI (CI
 validates the checked-in manifest offline via
 ``scripts/ci/check_llama_compat_manifest.py`` and the Rust conformance
 tests); run it by hand when re-auditing against the pinned reference or when
-bumping the pin to a newer nightly.
+bumping the pin to a newer release. To bump it, change the ``PINNED_*``
+constants, rename the manifest directory, and run this script: existing policy
+is carried over by entry id.
 
 Inputs
 ------
 - The official release binary, from the archive published at
-  https://github.com/ggml-org/llama.cpp/releases/tag/b10621
-  (``llama-b10621-bin-macos-arm64.tar.gz``, SHA-256
-  ``429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf``).
+  https://github.com/ggml-org/llama.cpp/releases/tag/b13368
+  (``llama-b13368-bin-macos-arm64.tar.gz``, SHA-256
+  ``615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c``).
   Pass the extracted ``llama-server`` binary via ``--llama-server``; its
   ``--help`` output is the authority for options, spellings, defaults, and
   environment variables. Pass the archive itself via ``--archive`` to have
@@ -43,9 +49,10 @@ Inputs
   would be assurance about a file that is never run. Without ``--archive``
   the binary is executed unverified and the script says so on stderr.
 - A pinned llama.cpp source checkout (or a flat directory) providing
-  ``tools/server/server.cpp``, ``tools/server/server-http.cpp``, and
+  ``tools/server/server.cpp``, ``tools/server/server-http.cpp``,
+  ``tools/server/server-service.cpp``, and
   ``tools/server/server-schema.cpp`` at commit
-  ``c1d0e7a004015f23bc0233470b747b596f29b264``, via ``--source-dir``.
+  ``7b923e60af99239b876f33c192b736623ab573cf``, via ``--source-dir``.
   Routes and native request fields are extracted from these files.
 
 Behavior
@@ -98,16 +105,17 @@ from typing import BinaryIO
 # vocabulary (#1499).
 MANIFEST_SCHEMA_VERSION = 4
 
-PINNED_TAG = "b10621"
-PINNED_BUILD = 10621
-PINNED_COMMIT = "c1d0e7a004015f23bc0233470b747b596f29b264"
-PINNED_ARCHIVE = "llama-b10621-bin-macos-arm64.tar.gz"
-PINNED_ARCHIVE_SHA256 = "429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf"
+PINNED_TAG = "b13368"
+PINNED_STABLE_RELEASE = "v1.2.0"
+PINNED_BUILD = 13368
+PINNED_COMMIT = "7b923e60af99239b876f33c192b736623ab573cf"
+PINNED_ARCHIVE = "llama-b13368-bin-macos-arm64.tar.gz"
+PINNED_ARCHIVE_SHA256 = "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c"
 PINNED_ARCHIVE_URL = (
-    "https://github.com/ggml-org/llama.cpp/releases/download/b10621/"
-    "llama-b10621-bin-macos-arm64.tar.gz"
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13368/"
+    "llama-b13368-bin-macos-arm64.tar.gz"
 )
-PINNED_PUBLISHED = "2026-08-25"
+PINNED_PUBLISHED = "2026-12-16"
 
 # Fact keys owned by this extractor, per entry kind. Every other key on an
 # entry is policy and survives regeneration untouched.
@@ -148,7 +156,7 @@ NEW_POLICY = {
     "test": None,
     "notes": None,
     # A list of short strings, each naming one externally observable way
-    # mlxcel differs from b10621 for this entry. Non-empty forbids
+    # mlxcel differs from llama-server for this entry. Non-empty forbids
     # `state: "supported"`; see the validator.
     "divergence": [],
     # The permanence argument of a `by_design` entry ({kind, reason,
@@ -176,6 +184,15 @@ ROUTE_CONDITIONS = {
     ("POST", "/cors-proxy"): "webui-mcp-proxy (403 handler when disabled)",
     ("GET", "/tools"): "server tools or MCP configured (403 handler when disabled)",
     ("POST", "/tools"): "server tools or MCP configured (403 handler when disabled)",
+    ("POST", "/tools/tasks"): "server tools or MCP configured (403 handler when disabled)",
+    ("DELETE", "/tools/tasks"): "server tools or MCP configured (403 handler when disabled)",
+    ("GET", "/tools/tasks/events"): "server tools or MCP configured (403 handler when disabled)",
+    ("GET", "/tools/tasks/output"): "server tools or MCP configured (403 handler when disabled)",
+    ("GET", "/v1/realtime"): "WebSocket upgrade",
+    ("GET", "/service/status"): "service socket (--service-sock)",
+    ("POST", "/service/spawn"): "service socket (--service-sock)",
+    ("POST", "/service/stop"): "service socket (--service-sock)",
+    ("GET", "/service/logs"): "service socket (--service-sock)",
 }
 
 
@@ -184,7 +201,7 @@ def parse_help(text: str) -> list[dict]:
 
     An entry head is a line starting at column 0 with ``-``; its argument
     field is the leading comma-separated run of dash tokens, which handles
-    every b10621 shape including mixed short/long orders such as
+    every shape including mixed short/long orders such as
     ``--spec-draft-threads-batch, -tbd, --threads-batch-draft N`` and
     negation pairs such as ``--perf, --no-perf``. Parsing the full
     comma list is what keeps spellings like ``--no-cont-batching`` or
@@ -258,7 +275,7 @@ def parse_help(text: str) -> list[dict]:
                 "env": env,
                 "default": extract_default(text_all),
                 "description": text_all,
-                # Every b10621 spelling is declared in an entry head once the
+                # Every spelling is declared in an entry head once the
                 # full comma list of the head line is parsed; the value
                 # records how the extractor discovered the spelling so a
                 # future help format that documents options only inside
@@ -286,31 +303,54 @@ def extract_default(text: str) -> str | None:
     return text[start + len(marker) :].strip()
 
 
-def parse_routes(server_cpp: str, server_http_cpp: str) -> list[dict]:
-    """Extract registered HTTP method/path pairs from the pinned sources."""
+# A route registration: any server_http_context (`ctx_http`, or the `ctx` of a
+# registration helper or of the service socket) calling get / post / del / ws
+# with a literal path. The receiver is not pinned to one variable name, because
+# upstream moved the router routes behind a lambda parameter once already.
+ROUTE_REGISTRATION = re.compile(r'\b\w+(?:\.|->)(get|post|del|ws)\s*\(\s*"(/[^"]*)"')
+ROUTE_METHODS = {"get": "GET", "post": "POST", "del": "DELETE", "ws": "GET"}
+
+# Sources that register routes. A file that stops registering any is an error:
+# that is how a moved registration shows up, instead of as a shorter manifest.
+ROUTE_SOURCES = ("server.cpp", "server-service.cpp")
+
+
+def parse_routes(sources: dict[str, str], server_http_cpp: str) -> list[dict]:
+    """Extract registered HTTP method/path pairs from the pinned sources.
+
+    ``sources`` maps each ``ROUTE_SOURCES`` file name to its text. A WebSocket
+    route is recorded as the ``GET`` that carries its upgrade.
+    """
     routes: list[dict] = []
     seen: set[tuple[str, str]] = set()
-    method_map = {"get": "GET", "post": "POST", "del": "DELETE"}
-    for m in re.finditer(r'ctx_http\.(get|post|del)\s*\(\s*"([^"]+)"', server_cpp):
-        method = method_map[m.group(1)]
-        path = m.group(2)
-        key = (method, path)
-        if key in seen:
-            # The 403-fallback pairs register the same path in both branches
-            # of the feature conditional; one manifest entry covers both.
-            continue
-        seen.add(key)
-        routes.append(
-            {
-                "kind": "route",
-                "id": f"{method} {path}",
-                "method": method,
-                "path": path,
-                "source": "tools/server/server.cpp",
-                "condition": ROUTE_CONDITIONS.get(key),
-                "discovery": "source-route-registration",
-            }
-        )
+    for name in ROUTE_SOURCES:
+        matches = list(ROUTE_REGISTRATION.finditer(sources[name]))
+        if not matches:
+            raise SystemExit(f"{name} no longer registers any route")
+        for m in matches:
+            method = ROUTE_METHODS[m.group(1)]
+            path = m.group(2)
+            key = (method, path)
+            if key in seen:
+                # The 403-fallback pairs register the same path in both branches
+                # of the feature conditional; one manifest entry covers both.
+                continue
+            seen.add(key)
+            routes.append(
+                {
+                    "kind": "route",
+                    "id": f"{method} {path}",
+                    "method": method,
+                    "path": path,
+                    "source": f"tools/server/{name}",
+                    "condition": ROUTE_CONDITIONS.get(key),
+                    "discovery": "source-route-registration",
+                }
+            )
+    # A condition for a route that is gone would otherwise linger unnoticed.
+    stale = sorted(set(ROUTE_CONDITIONS) - seen)
+    if stale:
+        raise SystemExit(f"ROUTE_CONDITIONS names unregistered routes: {stale}")
 
     # GCP / Vertex AI compatibility routes are registered in
     # server-http.cpp::register_gcp_compat behind AIP_MODE=PREDICTION, with
@@ -367,7 +407,17 @@ def parse_schema(schema_cpp: str) -> list[dict]:
     with optional ``->add_alias("...")`` and ``->add_subfield(...)`` calls
     and ``->set_desc("...")`` descriptions. Commented-out declarations are
     skipped.
+
+    Only ``make_llama_cmpl_schema`` is read. The file also declares the TTS
+    request schema, whose ``seed`` or ``stream`` would otherwise overwrite the
+    completion field of the same name.
     """
+    body = re.search(
+        r"\bmake_llama_cmpl_schema\s*\([^)]*\)\s*\{\n(.*?)\n\}\n", schema_cpp, re.DOTALL
+    )
+    if body is None:
+        raise SystemExit("server-schema.cpp no longer defines make_llama_cmpl_schema")
+    schema_cpp = "\n" + body.group(1)
     fields: list[dict] = []
     lines = [ln for ln in schema_cpp.splitlines() if not ln.lstrip().startswith("//")]
     text = "\n".join(lines)
@@ -543,7 +593,7 @@ def main() -> None:
         "--llama-server",
         type=Path,
         required=True,
-        help="path to the extracted official b10621 llama-server binary",
+        help="path to the extracted official llama-server binary",
     )
     ap.add_argument(
         "--source-dir",
@@ -562,7 +612,7 @@ def main() -> None:
     ap.add_argument(
         "--manifest-dir",
         type=Path,
-        default=Path(__file__).resolve().parents[2] / "compat" / "llama-server" / "b10621",
+        default=Path(__file__).resolve().parents[2] / "compat" / "llama-server" / PINNED_TAG,
     )
     args = ap.parse_args()
 
@@ -583,7 +633,10 @@ def main() -> None:
     help_text = run_help(args.llama_server)
     options = parse_help(help_text)
     routes = parse_routes(
-        find_source(args.source_dir, "server.cpp").read_text(encoding="utf-8"),
+        {
+            name: find_source(args.source_dir, name).read_text(encoding="utf-8")
+            for name in ROUTE_SOURCES
+        },
         find_source(args.source_dir, "server-http.cpp").read_text(encoding="utf-8"),
     )
     fields = parse_schema(
@@ -654,6 +707,7 @@ def main() -> None:
         "reference": {
             "project": "llama.cpp",
             "release_tag": PINNED_TAG,
+            "stable_release": PINNED_STABLE_RELEASE,
             "build": PINNED_BUILD,
             "commit": PINNED_COMMIT,
             "published": PINNED_PUBLISHED,
@@ -664,6 +718,7 @@ def main() -> None:
                 "arguments": f"https://github.com/ggml-org/llama.cpp/blob/{PINNED_COMMIT}/common/arg.cpp",
                 "routes": f"https://github.com/ggml-org/llama.cpp/blob/{PINNED_COMMIT}/tools/server/server.cpp",
                 "http": f"https://github.com/ggml-org/llama.cpp/blob/{PINNED_COMMIT}/tools/server/server-http.cpp",
+                "service": f"https://github.com/ggml-org/llama.cpp/blob/{PINNED_COMMIT}/tools/server/server-service.cpp",
                 "schema": f"https://github.com/ggml-org/llama.cpp/blob/{PINNED_COMMIT}/tools/server/server-schema.cpp",
             },
         },

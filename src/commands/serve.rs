@@ -992,14 +992,18 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         warmup: args.warmup,
         no_warmup: args._no_warmup,
         temperature: args.temp,
-        temperature_was_set: long_cli_flag_was_set("temp") || long_cli_flag_was_set("temperature"),
+        temperature_was_set: long_cli_flag_was_set("temp")
+            || long_cli_flag_was_set("temperature")
+            || std::env::var_os("LLAMA_ARG_TEMPERATURE").is_some(),
         top_k: args.top_k,
         top_k_was_set: long_cli_flag_was_set("top-k")
             || std::env::var_os("LLAMA_ARG_TOP_K").is_some(),
         top_p: args.top_p,
-        top_p_was_set: long_cli_flag_was_set("top-p"),
+        top_p_was_set: long_cli_flag_was_set("top-p")
+            || std::env::var_os("LLAMA_ARG_TOP_P").is_some(),
         min_p: args.min_p,
-        min_p_was_set: long_cli_flag_was_set("min-p"),
+        min_p_was_set: long_cli_flag_was_set("min-p")
+            || std::env::var_os("LLAMA_ARG_MIN_P").is_some(),
         typical_p: args.typical_p,
         top_n_sigma: args.top_n_sigma,
         xtc_probability: args.xtc_probability,
@@ -1011,10 +1015,12 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
-        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty")
+            || std::env::var_os("LLAMA_ARG_REPEAT_PENALTY").is_some(),
         repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
-        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
+        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty")
+            || std::env::var_os("LLAMA_ARG_PRESENCE_PENALTY").is_some(),
         frequency_penalty: args.frequency_penalty,
         dry_multiplier: args.dry_multiplier,
         dry_base: args.dry_base,

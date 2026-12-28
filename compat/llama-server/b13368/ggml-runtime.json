@@ -50,7 +50,7 @@
       "value_hint": "TYPE",
       "env": "LLAMA_ARG_CACHE_TYPE_K",
       "default": "f16",
-      "description": "KV cache data type for K allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_CACHE_TYPE_K)",
+      "description": "KV cache data type for K allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_CACHE_TYPE_K)",
       "discovery": "help-entry-head",
       "state": "aliased",
       "issue": 1445,
@@ -83,7 +83,7 @@
       "value_hint": "TYPE",
       "env": "LLAMA_ARG_CACHE_TYPE_V",
       "default": "f16",
-      "description": "KV cache data type for V allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_CACHE_TYPE_V)",
+      "description": "KV cache data type for V allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 (default: f16) (env: LLAMA_ARG_CACHE_TYPE_V)",
       "discovery": "help-entry-head",
       "state": "aliased",
       "issue": 1445,
@@ -352,37 +352,6 @@
     },
     {
       "kind": "option",
-      "id": "--defrag-thold",
-      "section": "common params",
-      "spellings": [
-        "-dt",
-        "--defrag-thold"
-      ],
-      "long_spellings": [
-        "--defrag-thold"
-      ],
-      "value_hint": "N",
-      "env": "LLAMA_ARG_DEFRAG_THOLD",
-      "default": null,
-      "description": "KV cache defragmentation threshold (DEPRECATED) (env: LLAMA_ARG_DEFRAG_THOLD)",
-      "discovery": "help-entry-head",
-      "state": "not_applicable",
-      "issue": 1445,
-      "test": "tests/llama_ggml_runtime_cli.rs::inert_values_fail_only_for_the_missing_model",
-      "notes": "b10621 deprecated this option and its handler is now literally `GGML_UNUSED(params); GGML_UNUSED(value);` plus a deprecation warning, so no value of `--defrag-thold` changes anything upstream. It is therefore inert by construction and every value is accepted; rejecting it would refuse a command line that starts on llama-server. mlxcel's paged KV cache reclaims blocks on release and has no defragmentation pass either, so the two agree. Accepted as a hidden compatibility argument. llama.cpp writes this option with a single dash and several letters, which clap reads as a cluster of one-letter shorts; the argv pre-pass in `src/cli/llama_short_flags.rs` rewrites the exact upstream tokens to the long spelling before clap sees them. The flag-surface dump the manifest gate reads is long-spelling-only, so `accepted_spellings` records the long form; `tests/llama_ggml_runtime_cli.rs::every_b10621_short_spelling_reaches_its_own_option` covers the short ones.",
-      "divergence": [],
-      "rationale": null,
-      "mlxcel": {
-        "accepted_spellings": [
-          "--defrag-thold"
-        ],
-        "env": "LLAMA_ARG_DEFRAG_THOLD",
-        "env_binding": "clap",
-        "hidden": true
-      }
-    },
-    {
-      "kind": "option",
       "id": "--device",
       "section": "common params",
       "spellings": [
@@ -411,45 +380,6 @@
         ],
         "env": "LLAMA_ARG_DEVICE",
         "env_binding": "clap",
-        "hidden": true
-      }
-    },
-    {
-      "kind": "option",
-      "id": "--direct-io",
-      "section": "common params",
-      "spellings": [
-        "-dio",
-        "--direct-io",
-        "-ndio",
-        "--no-direct-io"
-      ],
-      "long_spellings": [
-        "--direct-io",
-        "--no-direct-io"
-      ],
-      "value_hint": null,
-      "env": "LLAMA_ARG_DIO",
-      "default": null,
-      "description": "DEPRECATED in favor of `--load-mode`: use DirectIO if available (env: LLAMA_ARG_DIO)",
-      "discovery": "help-entry-head",
-      "state": "not_applicable",
-      "issue": 1445,
-      "test": "src/cli/ggml_compat_args_tests.rs::every_memory_and_loading_request_mlxcel_cannot_honour_is_rejected",
-      "notes": "b10621 reads weights with DirectIO where the platform supports it. mlxcel reads through the page cache, so `--no-direct-io` is inert and `--direct-io` is rejected. b10621 deprecates both in favour of `--load-mode`. Accepted as a hidden compatibility argument and classified at startup, before any weight is read: an inert value is accepted silently, and any other value stops startup with a diagnostic naming the option, the value, the platform limitation, and the mlxcel alternative. Hidden rather than documented because rendering it in `--help` would imply a GGML backend mlxcel does not have. Its environment variable is bound at runtime rather than through clap, so it reproduces b10621's `parse_bool_value` vocabulary and its `LLAMA_ARG_NO_*` alias exactly instead of clap's wider boolish one. b10621 writes `--load-mode`, `--mlock`, `--mmap` and `--direct-io` into one `params.load_mode` field in command-line order, deprecates the last three in favour of the first, and warns that combining them is last-wins. mlxcel makes `--load-mode` the authority when it is present and does not classify the deprecated three at all, so `--no-mmap --load-mode mmap` starts here exactly as it does upstream. llama.cpp writes this option with a single dash and several letters, which clap reads as a cluster of one-letter shorts; the argv pre-pass in `src/cli/llama_short_flags.rs` rewrites the exact upstream tokens to the long spelling before clap sees them. The flag-surface dump the manifest gate reads is long-spelling-only, so `accepted_spellings` records the long form; `tests/llama_ggml_runtime_cli.rs::every_b10621_short_spelling_reaches_its_own_option` covers the short ones.",
-      "divergence": [
-        "`--direct-io` is rejected; mlxcel has no DirectIO read path.",
-        "A deprecated loading flag written AFTER `--load-mode` wins upstream (last-wins) but is ignored here, where `--load-mode` is the authority whatever the order; the reverse order agrees."
-      ],
-      "rationale": null,
-      "mlxcel": {
-        "accepted_spellings": [
-          "--direct-io",
-          "--no-direct-io"
-        ],
-        "env": "LLAMA_ARG_DIO",
-        "env_binding": "runtime",
-        "env_test": "src/cli/ggml_compat_args_tests.rs",
         "hidden": true
       }
     },
@@ -662,6 +592,39 @@
     },
     {
       "kind": "option",
+      "id": "--lazy-mode",
+      "section": "common params",
+      "spellings": [
+        "-lzm",
+        "--lazy-mode"
+      ],
+      "long_spellings": [
+        "--lazy-mode"
+      ],
+      "value_hint": "MODE",
+      "env": "LLAMA_ARG_LAZY_MODE",
+      "default": "auto",
+      "description": "on-demand reading of certain tensors, for example per-layer embeddings (default: auto) - on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap) - auto: on, but only for tensors larger than 4 GiB - off: always keep them resident (env: LLAMA_ARG_LAZY_MODE)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Reads rows of very large tensors, such as per-layer embeddings, from disk on demand. `off` is what mlxcel does and `auto` leaves the choice to the server, so both are inert; `on` is rejected. The MoE models that stream experts use `mlxcel prepare-expert-stream` instead. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "`on` is rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--lazy-mode"
+        ],
+        "env": "LLAMA_ARG_LAZY_MODE",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
       "id": "--list-devices",
       "section": "common params",
       "spellings": [
@@ -759,72 +722,98 @@
     },
     {
       "kind": "option",
-      "id": "--mlock",
+      "id": "--moe-cache-cpu-share",
       "section": "common params",
       "spellings": [
-        "--mlock"
+        "--moe-cache-cpu-share"
       ],
       "long_spellings": [
-        "--mlock"
+        "--moe-cache-cpu-share"
       ],
-      "value_hint": null,
-      "env": "LLAMA_ARG_MLOCK",
-      "default": null,
-      "description": "DEPRECATED in favor of `--load-mode`: force system to keep model in RAM rather than swapping or compressing (env: LLAMA_ARG_MLOCK)",
+      "value_hint": "F",
+      "env": "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+      "default": "0.00",
+      "description": "share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00) (env: LLAMA_ARG_MOE_CACHE_CPU_SHARE)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
-      "issue": 1445,
+      "issue": 4562,
       "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
-      "notes": "b10621 wires the model's pages so the operating system cannot swap or compress them. MLX owns mlxcel's allocation and the operating system owns its residency, so there is nothing to pin and the flag is rejected, pointing at `MLXCEL_WIRED_LIMIT`, which bounds Apple Silicon wired memory rather than guaranteeing residency. Before #1445 this parsed and did nothing, which left a deployment believing its weights were locked. Accepted as a hidden compatibility argument and classified at startup, before any weight is read: an inert value is accepted silently, and any other value stops startup with a diagnostic naming the option, the value, the platform limitation, and the mlxcel alternative. Hidden rather than documented because rendering it in `--help` would imply a GGML backend mlxcel does not have. Its environment variable is bound at runtime rather than through clap: b10621 fires a value-less option from the environment only for `on`/`enabled`/`true`/`1` (`common_arg_utils::is_truthy`), while clap's boolish parser accepts a wider vocabulary and errors outside it. b10621 writes `--load-mode`, `--mlock`, `--mmap` and `--direct-io` into one `params.load_mode` field in command-line order, deprecates the last three in favour of the first, and warns that combining them is last-wins. mlxcel makes `--load-mode` the authority when it is present and does not classify the deprecated three at all, so `--no-mmap --load-mode mmap` starts here exactly as it does upstream.",
+      "notes": "Splits the misses of the `--moe-cache-mib` cache between CPU and GPU. mlxcel has neither the cache nor a CPU expert path, so only `0` is inert. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
       "divergence": [
-        "Rejected at startup; mlxcel cannot pin weights into resident memory.",
-        "A deprecated loading flag written AFTER `--load-mode` wins upstream (last-wins) but is ignored here, where `--load-mode` is the authority whatever the order; the reverse order agrees."
+        "Only `0` is accepted."
       ],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [
-          "--mlock"
+          "--moe-cache-cpu-share"
         ],
-        "env": "LLAMA_ARG_MLOCK",
-        "env_binding": "runtime",
-        "env_test": "src/cli/ggml_compat_args_tests.rs",
+        "env": "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+        "env_binding": "clap",
         "hidden": true
       }
     },
     {
       "kind": "option",
-      "id": "--mmap",
+      "id": "--moe-cache-mib",
       "section": "common params",
       "spellings": [
-        "--mmap",
-        "--no-mmap"
+        "--moe-cache-mib"
       ],
       "long_spellings": [
-        "--mmap",
-        "--no-mmap"
+        "--moe-cache-mib"
       ],
-      "value_hint": null,
-      "env": "LLAMA_ARG_MMAP",
-      "default": null,
-      "description": "DEPRECATED in favor of `--load-mode`: whether to memory-map model. (if mmap disabled, slower load but may reduce pageouts if not using mlock) (env: LLAMA_ARG_MMAP)",
+      "value_hint": "N",
+      "env": "LLAMA_ARG_MOE_CACHE_MIB",
+      "default": "0, disabled",
+      "description": "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled) (env: LLAMA_ARG_MOE_CACHE_MIB)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
-      "issue": 1445,
+      "issue": 4562,
       "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
-      "notes": "b10621's positive half asks for memory-mapped loading, which is what mlxcel always does, so `--mmap` is inert. `--no-mmap` asks for a read-into-anonymous path mlxcel does not have and is rejected. Before #1445 `--no-mmap` parsed and did nothing. Accepted as a hidden compatibility argument and classified at startup, before any weight is read: an inert value is accepted silently, and any other value stops startup with a diagnostic naming the option, the value, the platform limitation, and the mlxcel alternative. Hidden rather than documented because rendering it in `--help` would imply a GGML backend mlxcel does not have. Its environment variable is bound at runtime rather than through clap, so it reproduces b10621's `parse_bool_value` vocabulary and its `LLAMA_ARG_NO_*` alias exactly instead of clap's wider boolish one. b10621 writes `--load-mode`, `--mlock`, `--mmap` and `--direct-io` into one `params.load_mode` field in command-line order, deprecates the last three in favour of the first, and warns that combining them is last-wins. mlxcel makes `--load-mode` the authority when it is present and does not classify the deprecated three at all, so `--no-mmap --load-mode mmap` starts here exactly as it does upstream.",
+      "notes": "Sizes a GPU cache for the experts `--cpu-moe` keeps on the CPU. mlxcel has no CPU expert path, so only `0` is inert. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
       "divergence": [
-        "`--no-mmap` is rejected; mlxcel has no non-mmap loading path.",
-        "A deprecated loading flag written AFTER `--load-mode` wins upstream (last-wins) but is ignored here, where `--load-mode` is the authority whatever the order; the reverse order agrees."
+        "Only `0` is accepted."
       ],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [
-          "--mmap",
-          "--no-mmap"
+          "--moe-cache-mib"
         ],
-        "env": "LLAMA_ARG_MMAP",
-        "env_binding": "runtime",
-        "env_test": "src/cli/ggml_compat_args_tests.rs",
+        "env": "LLAMA_ARG_MOE_CACHE_MIB",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--n-cpu-ffn",
+      "section": "common params",
+      "spellings": [
+        "-ncffn",
+        "--n-cpu-ffn"
+      ],
+      "long_spellings": [
+        "--n-cpu-ffn"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_N_CPU_FFN",
+      "default": null,
+      "description": "keep the dense FFN weights of the first N layers in the CPU (dense models; for MoE expert weights use --n-cpu-moe) (env: LLAMA_ARG_N_CPU_FFN)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Keeps the first N layers' dense FFN weights on the CPU. mlxcel keeps every weight on the accelerator, so only `0` is inert. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Only `0` is accepted."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--n-cpu-ffn"
+        ],
+        "env": "LLAMA_ARG_N_CPU_FFN",
+        "env_binding": "clap",
         "hidden": true
       }
     },

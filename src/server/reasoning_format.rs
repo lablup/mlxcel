@@ -37,7 +37,7 @@
 //! upstream's `auto` inspects the chat template's own declared format, and
 //! mlxcel's reasoning split is the same `<think>` / `<|channel>` marker set for
 //! every family it supports, so there is nothing else for it to detect. The
-//! entry in `compat/llama-server/b10621/chat-templates.json` records that.
+//! entry in `compat/llama-server/b13368/chat-templates.json` records that.
 //!
 //! The table above is b10621's `--reasoning-format` help text. Upstream also
 //! sets `chat_parser_params.reasoning_in_content = stream && legacy` in

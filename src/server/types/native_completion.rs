@@ -199,7 +199,7 @@ impl NativeTimings {
 /// emits the block on every completion; mlxcel emits it only for a request a
 /// drafter served, so a deployment that runs no drafter answers the body it
 /// always did. That difference is recorded against both chat routes in
-/// `compat/llama-server/b10621/routes.json`.
+/// `compat/llama-server/b13368/routes.json`.
 ///
 /// The field mapping is the native route's, so the two shapes report the same
 /// quantities for the same request.

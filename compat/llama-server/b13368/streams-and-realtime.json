@@ -28,6 +28,24 @@
     },
     {
       "kind": "route",
+      "id": "GET /v1/realtime",
+      "method": "GET",
+      "path": "/v1/realtime",
+      "source": "tools/server/server.cpp",
+      "condition": "WebSocket upgrade",
+      "discovery": "source-route-registration",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "A WebSocket transcription session. mlxcel mounts this path only for a Nemotron VoiceChat checkpoint, as a speech-to-speech session with its own events.",
+      "divergence": [
+        "Not mounted for transcription models; the VoiceChat session uses other events."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "route",
       "id": "GET /v1/stream",
       "method": "GET",
       "path": "/v1/stream",

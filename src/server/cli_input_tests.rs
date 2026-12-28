@@ -733,20 +733,31 @@ fn into_startup_config_rejects_non_object_chat_template_kwargs_json() {
 }
 
 #[test]
-fn into_startup_config_empty_chat_template_kwargs_collapses_to_none() {
+fn into_startup_config_empty_chat_template_kwargs_leaves_only_the_default() {
+    // `--reasoning-preserve` is on by default (#4562).
+    let default_kwargs = serde_json::Map::from_iter([(
+        "preserve_reasoning".to_string(),
+        serde_json::Value::Bool(true),
+    )]);
     let mut input = sample_input();
     input.chat_template_kwargs = Some("".to_string());
     let startup = input
         .into_startup_config()
         .expect("empty string is a valid no-op");
-    assert!(startup.chat_template_kwargs.is_none());
+    assert_eq!(
+        startup.chat_template_kwargs.expect("resolved").as_map(),
+        &default_kwargs
+    );
 
     let mut input = sample_input();
     input.chat_template_kwargs = Some("{}".to_string());
     let startup = input
         .into_startup_config()
         .expect("empty JSON object is a valid no-op");
-    assert!(startup.chat_template_kwargs.is_none());
+    assert_eq!(
+        startup.chat_template_kwargs.expect("resolved").as_map(),
+        &default_kwargs
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -3580,4 +3591,29 @@ fn explicit_parallel_and_modelless_auto_keep_their_slot_count() {
     // A directory with no checkpoint gives no exact weight figure: 4.
     assert_eq!(resolve_n_parallel_for_model(-1, tmp.path()), Ok(4));
     assert!(resolve_n_parallel_for_model(0, tmp.path()).is_err());
+}
+
+#[test]
+fn reasoning_is_preserved_by_default_and_every_explicit_choice_wins() {
+    let resolved = |kwargs: Option<&str>, flag: Option<bool>| {
+        let mut input = sample_input();
+        input.chat_template_kwargs = kwargs.map(str::to_string);
+        if let Some(value) = flag {
+            input.chat_compat.template_kwargs = vec![(
+                "preserve_reasoning".to_string(),
+                Some(serde_json::Value::Bool(value)),
+            )];
+        }
+        let config = input.into_startup_config().expect("valid");
+        let kwargs = config.chat_template_kwargs.expect("always resolved");
+        kwargs
+            .get("preserve_reasoning")
+            .and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(resolved(None, None), Some(true));
+    assert_eq!(resolved(Some(r#"{"custom": 1}"#), None), Some(true));
+    assert_eq!(resolved(None, Some(false)), Some(false));
+    let off = Some(r#"{"preserve_reasoning": false}"#);
+    assert_eq!(resolved(off, None), Some(false));
+    assert_eq!(resolved(off, Some(true)), Some(true));
 }

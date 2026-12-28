@@ -2651,20 +2651,20 @@ fn is_loopback_webui_host(host: &str) -> bool {
 
 #[cfg(feature = "webui")]
 fn webui_listen_kind(
-    resolution: &crate::server::transport::ListenResolution,
+    resolutions: &[crate::server::transport::ListenResolution],
 ) -> super::webui::security::startup::WebUiListenKind {
-    match &resolution.target {
-        crate::server::transport::ListenTarget::Unix(_) => {
-            super::webui::security::startup::WebUiListenKind::UnixSocket
-        }
-        crate::server::transport::ListenTarget::Tcp { host, .. }
-            if is_loopback_webui_host(host) =>
-        {
-            super::webui::security::startup::WebUiListenKind::LoopbackTcp
-        }
-        crate::server::transport::ListenTarget::Tcp { .. } => {
-            super::webui::security::startup::WebUiListenKind::NonLoopbackTcp
-        }
+    use super::webui::security::startup::WebUiListenKind;
+    if resolutions.iter().any(|entry| {
+        matches!(
+            entry.target,
+            crate::server::transport::ListenTarget::Unix(_)
+        )
+    }) {
+        WebUiListenKind::UnixSocket
+    } else if resolutions.iter().all(|entry| is_local_only(&entry.target)) {
+        WebUiListenKind::LoopbackTcp
+    } else {
+        WebUiListenKind::NonLoopbackTcp
     }
 }
 
@@ -2709,17 +2709,26 @@ fn resolve_webui_startup(
     if !startup.webui_enabled {
         return Ok((api_keys, None));
     }
-    let resolution = crate::server::transport::resolve_listen_target(&startup.host, startup.port)?;
-    let (host, port) = match &resolution.target {
-        crate::server::transport::ListenTarget::Tcp { host, port } => (host.as_str(), *port),
-        crate::server::transport::ListenTarget::Unix(_) => ("localhost", startup.port),
-    };
+    let resolutions =
+        crate::server::transport::resolve_listen_targets(&startup.host, startup.port)?;
     let scheme = if startup.tls.is_some() {
         "https"
     } else {
         "http"
     };
-    let allowed_hosts = webui_allowed_hosts(host, port);
+    let mut allowed_hosts: Vec<String> = resolutions
+        .iter()
+        .flat_map(|entry| match &entry.target {
+            crate::server::transport::ListenTarget::Tcp { host, port } => {
+                webui_allowed_hosts(host, *port)
+            }
+            crate::server::transport::ListenTarget::Unix(_) => {
+                webui_allowed_hosts("localhost", startup.port)
+            }
+        })
+        .collect();
+    allowed_hosts.sort();
+    allowed_hosts.dedup();
     let allowed_origins = allowed_hosts
         .iter()
         .map(|host| webui_origin(scheme, host))
@@ -2727,7 +2736,7 @@ fn resolve_webui_startup(
     let security = super::webui::security::startup::resolve_webui_security(
         super::webui::security::startup::WebUiSecurityConfig {
             enabled: true,
-            listen: webui_listen_kind(&resolution),
+            listen: webui_listen_kind(&resolutions),
             tls_enabled: startup.tls.is_some(),
             configured_key_present: !api_keys.is_empty(),
             interactive_terminal: webui_can_show_secret(),
@@ -2832,9 +2841,13 @@ fn log_endpoints(startup: &ServerStartupConfig, addr: &str) {
 /// drained or `--shutdown-timeout` expired; the caller then joins its workers
 /// as on any other exit.
 pub(crate) async fn serve_http(startup: &ServerStartupConfig, app: axum::Router) -> Result<()> {
-    let resolved = crate::server::transport::resolve_listen_target(&startup.host, startup.port)?;
-    if let Some(warning) = &resolved.legacy_socket_warning {
-        tracing::warn!("{warning}");
+    let resolved = crate::server::transport::resolve_listen_targets(&startup.host, startup.port)?;
+    let mut targets = Vec::with_capacity(resolved.len());
+    for entry in resolved {
+        if let Some(warning) = &entry.legacy_socket_warning {
+            tracing::warn!("{warning}");
+        }
+        targets.push(entry.target);
     }
 
     let tls = match startup.tls.as_ref() {
@@ -2843,7 +2856,7 @@ pub(crate) async fn serve_http(startup: &ServerStartupConfig, app: axum::Router)
     };
 
     crate::server::listen::serve(
-        &resolved.target,
+        &targets,
         app,
         crate::server::listen::ServeOptions {
             timeouts: crate::server::transport::HttpTimeouts::from_secs(startup.http_timeout),
@@ -3640,6 +3653,20 @@ fn is_loopback_bind_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+fn is_local_only(target: &crate::server::transport::ListenTarget) -> bool {
+    match target {
+        crate::server::transport::ListenTarget::Unix(_) => true,
+        crate::server::transport::ListenTarget::Tcp { host, .. } => is_loopback_bind_host(host),
+    }
+}
+
+/// Whether every address in `--host` is reachable from this machine only. One
+/// network address in the list is enough to expose the server.
+fn listens_locally_only(hosts: &str, port: u16) -> Result<bool> {
+    let resolved = crate::server::transport::resolve_listen_targets(hosts, port)?;
+    Ok(resolved.iter().all(|entry| is_local_only(&entry.target)))
+}
+
 /// Gate the server-side MCP tool loop (#1457). MCP children run with the
 /// server's privileges, so the loop needs a listener that is local-only or
 /// authenticated, and a single loaded chat model to run beside.
@@ -3655,16 +3682,10 @@ fn validate_mcp_startup(
     // MCP runtime: refuse instead of accepting the flag and ignoring it.
     super::mcp::validate_mcp_single_node(ServerDistributedFlags::from(startup).first_requested())
         .map_err(|message| anyhow::anyhow!(message))?;
-    let resolution = crate::server::transport::resolve_listen_target(&startup.host, startup.port)?;
-    let scope = match &resolution.target {
-        crate::server::transport::ListenTarget::Unix(_) => super::mcp::ListenerScope::LocalOnly,
-        crate::server::transport::ListenTarget::Tcp { host, .. } => {
-            if is_loopback_bind_host(host) {
-                super::mcp::ListenerScope::LocalOnly
-            } else {
-                super::mcp::ListenerScope::Network
-            }
-        }
+    let scope = if listens_locally_only(&startup.host, startup.port)? {
+        super::mcp::ListenerScope::LocalOnly
+    } else {
+        super::mcp::ListenerScope::Network
     };
     super::mcp::validate_mcp_exposure(scope, &startup.host, !api_keys.is_empty())
         .map_err(|message| anyhow::anyhow!(message))?;
@@ -3691,12 +3712,7 @@ fn validate_settings_endpoint_exposure(
         return Ok(());
     }
 
-    let resolution = crate::server::transport::resolve_listen_target(host, port)?;
-    let local_only = match &resolution.target {
-        crate::server::transport::ListenTarget::Unix(_) => true,
-        crate::server::transport::ListenTarget::Tcp { host, .. } => is_loopback_bind_host(host),
-    };
-    if local_only {
+    if listens_locally_only(host, port)? {
         return Ok(());
     }
 

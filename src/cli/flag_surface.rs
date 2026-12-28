@@ -15,7 +15,7 @@
 //! Machine-readable dump of a binary's complete clap flag surface.
 //!
 //! `--help` renders only the visible arguments, but the llama-server b10621
-//! compatibility manifest (`compat/llama-server/b10621/`, issue #1443) must
+//! compatibility manifest (`compat/llama-server/b13368/`, issue #1443) must
 //! also see the hidden compatibility arguments (`hide = true`) that both
 //! server entry points accept, for example `--n-gpu-layers` or `--no-mmap`.
 //! Scanning the clap definitions in source would drift from what the built
@@ -43,7 +43,7 @@
 //! Consumers:
 //! - `tests/llama_compat_manifest.rs` validates the checked-in manifest's
 //!   `supported` / `aliased` claims against this dump.
-//! - `scripts/compat/extract_b10621_manifest.py` seeds and refreshes the
+//! - `scripts/compat/extract_llama_server_manifest.py` seeds and refreshes the
 //!   manifest's mlxcel-side acceptance data from it.
 //!
 //! The document layout is versioned via `schema_version`; bump it on any

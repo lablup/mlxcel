@@ -45,6 +45,31 @@
     },
     {
       "kind": "option",
+      "id": "--allow-unauthenticated-tools",
+      "section": "example-specific params",
+      "spellings": [
+        "--allow-unauthenticated-tools"
+      ],
+      "long_spellings": [
+        "--allow-unauthenticated-tools"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",
+      "default": "disabled",
+      "description": "allow server tools, MCP servers or MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled) (env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Opts out of the refusal to expose server tools on a non-loopback address without an API key. mlxcel refuses `--mcp-tools` in that case and has no opt-out.",
+      "divergence": [
+        "Not accepted; the refusal cannot be turned off."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--mcp-servers-config",
       "section": "example-specific params",
       "spellings": [
@@ -238,7 +263,7 @@
       "value_hint": null,
       "env": "LLAMA_ARG_UI",
       "default": "enabled",
-      "description": "whether to enable the Web UI (default: enabled) (env: LLAMA_ARG_UI)",
+      "description": "whether to enable Llama Chat, the built-in chat app (default: enabled) (env: LLAMA_ARG_UI)",
       "discovery": "help-entry-head",
       "state": "by_design",
       "issue": 1838,
@@ -266,6 +291,34 @@
         "env_binding": "runtime",
         "env_test": "src/cli/ui_compat_args_tests.rs",
         "hidden": false
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-agent",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-agent"
+      ],
+      "long_spellings": [
+        "--ui-agent"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI_AGENT",
+      "default": null,
+      "description": "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server (env: LLAMA_ARG_UI_AGENT)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/ui_compat_args_tests.rs::v1_2_0_ui_flags_are_inert",
+      "notes": "Deprecated and ignored upstream, and ignored here. LLAMA_ARG_UI_AGENT is not read, which has the same effect. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-agent"
+        ],
+        "hidden": true
       }
     },
     {
@@ -357,7 +410,7 @@
       "value_hint": null,
       "env": "LLAMA_ARG_UI_MCP_PROXY",
       "default": "disabled",
-      "description": "experimental: whether to enable MCP CORS proxy - do not enable in untrusted environments (default: disabled) (env: LLAMA_ARG_UI_MCP_PROXY)",
+      "description": "experimental: whether to enable MCP CORS proxy, for Llama Chat to reach public MCP servers without CORS headers; local and private addresses are refused unless --ui-mcp-proxy-allow-private-urls is set - do not enable in untrusted environments (default: disabled) note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_UI_MCP_PROXY)",
       "discovery": "help-entry-head",
       "state": "not_applicable",
       "issue": 1435,
@@ -381,6 +434,54 @@
         "env_binding": "runtime",
         "env_test": "src/cli/ui_compat_args_tests.rs",
         "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-mcp-proxy-allow-private-urls",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-mcp-proxy-allow-private-urls"
+      ],
+      "long_spellings": [
+        "--ui-mcp-proxy-allow-private-urls"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS",
+      "default": "disabled, only public addresses",
+      "description": "allow the MCP CORS proxy to reach local or private addresses (e.g. MCP servers on localhost or LAN) - anyone who can reach the proxy can then reach your local network (default: disabled, only public addresses) note: only has effect with --ui-mcp-proxy (env: LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/ui_compat_args_tests.rs::v1_2_0_ui_flags_are_inert",
+      "notes": "Widens the MCP CORS proxy. Upstream reads it only with `--ui-mcp-proxy`, which mlxcel rejects, so on its own it is inert. Its variable is not read, which has the same effect. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-mcp-proxy-allow-private-urls"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "route",
+      "id": "DELETE /tools/tasks",
+      "method": "DELETE",
+      "path": "/tools/tasks",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "DELETE /tools/tasks"
       }
     },
     {
@@ -467,6 +568,46 @@
     },
     {
       "kind": "route",
+      "id": "GET /tools/tasks/events",
+      "method": "GET",
+      "path": "/tools/tasks/events",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /tools/tasks/events"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET /tools/tasks/output",
+      "method": "GET",
+      "path": "/tools/tasks/output",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /tools/tasks/output"
+      }
+    },
+    {
+      "kind": "route",
       "id": "POST ${AIP_PREDICT_ROUTE:-/predict}",
       "method": "POST",
       "path": "${AIP_PREDICT_ROUTE:-/predict}",
@@ -521,6 +662,26 @@
       "rationale": null,
       "mlxcel": {
         "route": "POST /tools"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST /tools/tasks",
+      "method": "POST",
+      "path": "/tools/tasks",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /tools/tasks"
       }
     }
   ]

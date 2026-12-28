@@ -934,7 +934,7 @@ jobs:
     name: llama-compat manifest
     # Deliberately not behind the `changes` filter, like `crate-versions`: it
     # needs no toolchain and runs in seconds. Validates the checked-in
-    # llama-server b10621 compatibility manifest (compat/llama-server/b10621/,
+    # llama-server compatibility manifest (compat/llama-server/b13368/,
     # issue #1443, epic #1431): pinned counts (249 help entries, 323 long
     # spellings, 134 LLAMA_* env vars), one policy state per entry (five
     # states since #1499: supported / aliased / not_applicable / deferred /
@@ -964,7 +964,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Validate the b10621 compatibility manifest
+      - name: Validate the llama-server compatibility manifest
         run: python3 scripts/ci/check_llama_compat_manifest.py --check-issues-open
       - name: Validator negative coverage
         run: bash scripts/ci/check_llama_compat_manifest_test.sh

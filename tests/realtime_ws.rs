@@ -496,7 +496,15 @@ async fn localhost_policy_gates_and_default_policy_accepts_any_origin() {
     let policy = CorsPolicy::resolve("localhost", "GET", "*", true, None).unwrap();
     let url = start_server_with_policy(policy).await;
     assert_forbidden(connect_from(&url, Some("https://localhost.evil.com")).await);
-    created_after_release(&url, Some("http://localhost:3000")).await;
+    // Another port on localhost is another origin; the server's own is not.
+    assert_forbidden(connect_from(&url, Some("http://localhost:3000")).await);
+    let authority = url
+        .strip_prefix("ws://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    created_after_release(&url, Some(&format!("http://{authority}"))).await;
     let url = start_server().await;
     created_after_release(&url, Some("https://evil.example")).await;
 }

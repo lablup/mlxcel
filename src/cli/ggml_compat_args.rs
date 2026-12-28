@@ -417,6 +417,75 @@ pub struct GgmlCompatArgs {
     )]
     pub defrag_thold: Option<String>,
 
+    // ── added by llama-server v1.2.0 ────────────────────────────────────
+    /// `--lazy-mode`: on | auto | off. Read large tensors from disk on demand.
+    #[arg(
+        long = "lazy-mode",
+        env = "LLAMA_ARG_LAZY_MODE",
+        value_name = "MODE",
+        hide = true
+    )]
+    pub lazy_mode: Option<String>,
+
+    /// `--moe-cache-mib`: GPU cache for the experts `--cpu-moe` keeps on the CPU.
+    #[arg(
+        long = "moe-cache-mib",
+        env = "LLAMA_ARG_MOE_CACHE_MIB",
+        value_name = "N",
+        hide = true
+    )]
+    pub moe_cache_mib: Option<String>,
+
+    /// `--moe-cache-cpu-share`: share of that cache's misses run on the CPU.
+    #[arg(
+        long = "moe-cache-cpu-share",
+        env = "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+        value_name = "F",
+        hide = true
+    )]
+    pub moe_cache_cpu_share: Option<String>,
+
+    /// `--n-cpu-ffn`: keep the first N layers' dense FFN weights on the CPU.
+    #[arg(
+        long = "n-cpu-ffn",
+        env = "LLAMA_ARG_N_CPU_FFN",
+        value_name = "N",
+        hide = true
+    )]
+    pub n_cpu_ffn: Option<String>,
+
+    /// `--shard` / `--ple`: extra GGUF shards, repeatable.
+    #[arg(
+        long = "ple",
+        alias = "shard",
+        env = "LLAMA_ARG_SHARD",
+        value_name = "FNAME,...",
+        hide = true
+    )]
+    pub gguf_shards: Vec<String>,
+
+    /// `--connect`: open a llama-connect peer-to-peer tunnel to this server.
+    #[arg(long = "connect", hide = true)]
+    pub connect: bool,
+
+    /// `--connect-code`: the code `--connect` uses. Inert without it.
+    #[arg(
+        long = "connect-code",
+        env = "LLAMA_ARG_CONNECT_CODE",
+        value_name = "CODE",
+        hide = true
+    )]
+    pub connect_code: Option<String>,
+
+    /// `--service-sock`: the control socket `llama service` talks to.
+    #[arg(
+        long = "service-sock",
+        env = "LLAMA_ARG_SERVICE_SOCK",
+        value_name = "PATH",
+        hide = true
+    )]
+    pub service_sock: Option<String>,
+
     // ── profiling ───────────────────────────────────────────────────────
     /// b10621 `--perf` (positive half of the pair).
     #[arg(long = "perf", overrides_with = "no_perf", hide = true)]
@@ -836,6 +905,66 @@ impl GgmlCompatArgs {
             }
         }
 
+        // ── added by llama-server v1.2.0 ────────────────────────────────
+        // `auto` reads only tensors above 4 GiB on demand, a loader choice
+        // that changes no output, and `off` is what mlxcel does.
+        if let Some(mode) = present(self.lazy_mode.as_deref())
+            && !matches!(mode, "auto" | "off")
+        {
+            return Some(reject_owned(
+                "--lazy-mode",
+                mode,
+                "mlxcel has no option to read tensor rows from disk on demand for every model",
+                Some("`mlxcel prepare-expert-stream` for the MoE models that stream experts"),
+            ));
+        }
+        for (option, value) in [
+            ("--moe-cache-mib", self.moe_cache_mib.as_deref()),
+            ("--moe-cache-cpu-share", self.moe_cache_cpu_share.as_deref()),
+            ("--n-cpu-ffn", self.n_cpu_ffn.as_deref()),
+        ] {
+            if let Some(value) = present(value)
+                && value.parse::<f32>() != Ok(0.0)
+            {
+                return Some(reject_owned(
+                    option,
+                    value,
+                    "mlxcel keeps every weight on the accelerator; there is no CPU weight path to \
+                     cache for or move layers to",
+                    None,
+                ));
+            }
+        }
+        if let Some(shard) = self
+            .gguf_shards
+            .iter()
+            .find_map(|shard| present(Some(shard.as_str())))
+        {
+            return Some(reject_owned(
+                "--shard",
+                shard,
+                "mlxcel loads a SafeTensors checkpoint directory and does not read GGUF shards",
+                Some("-m <directory>, which loads every shard its index names"),
+            ));
+        }
+        if self.connect {
+            return Some(reject(
+                "--connect",
+                "--connect",
+                "mlxcel does not ship the llama-connect peer-to-peer tunnel",
+                Some("--host with --api-key and TLS, or a tunnel of your own"),
+            ));
+        }
+        if let Some(path) = present(self.service_sock.as_deref()) {
+            return Some(reject_owned(
+                "--service-sock",
+                path,
+                "the socket is the control channel of the `llama service` command, which mlxcel \
+                 does not have",
+                Some("your service manager to start and stop mlxcel-server"),
+            ));
+        }
+
         // ── profiling ───────────────────────────────────────────────────
         if self.perf {
             return Some(reject(
@@ -867,6 +996,7 @@ impl GgmlCompatArgs {
         self.cpu_moe |= env_flag("LLAMA_ARG_CPU_MOE");
         self.no_host |= env_flag("LLAMA_ARG_NO_HOST");
         self.mlock |= env_flag("LLAMA_ARG_MLOCK");
+        self.connect |= env_flag("LLAMA_ARG_CONNECT");
 
         for (var, positive, negative) in [
             ("LLAMA_ARG_MMAP", &mut self.mmap, &mut self.no_mmap),

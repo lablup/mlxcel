@@ -201,6 +201,30 @@ pub struct SpecCompatArgs {
         hide = true
     )]
     pub spec_draft_prio_batch: Option<String>,
+    /// `--spec-draft-n-ubatch` (v1.2.0). `0`, "same as --n-ubatch", is inert.
+    #[arg(
+        long = "spec-draft-n-ubatch",
+        env = "LLAMA_ARG_SPEC_DRAFT_N_UBATCH",
+        value_name = "N",
+        hide = true
+    )]
+    pub spec_draft_n_ubatch: Option<String>,
+    /// `--spec-synth-len` (v1.2.0): synthetic acceptance, benchmarking only.
+    #[arg(
+        long = "spec-synth-len",
+        env = "LLAMA_ARG_SPEC_SYNTH_LEN",
+        value_name = "N",
+        hide = true
+    )]
+    pub spec_synth_len: Option<String>,
+    /// `--spec-synth-rates` (v1.2.0): the per-position form of the same knob.
+    #[arg(
+        long = "spec-synth-rates",
+        env = "LLAMA_ARG_SPEC_SYNTH_RATES",
+        value_name = "P1,P2,...",
+        hide = true
+    )]
+    pub spec_synth_rates: Option<String>,
     /// b10621 `--spec-draft-threads`. Inert for any non-positive count
     /// ("use hardware concurrency", the upstream default request).
     #[arg(
@@ -410,7 +434,7 @@ impl SpecCompatArgs {
                         _ => "full-model",
                     });
                 }
-                "draft-eagle3" | "draft-dspark" => {
+                "draft-eagle3" | "draft-dspark" | "draft-dflash2" | "draft-lilicorr" => {
                     return Err(reject_owned(
                         "--spec-type",
                         value,
@@ -525,6 +549,31 @@ impl SpecCompatArgs {
                 "mlxcel does not load GGUF draft checkpoints from HuggingFace",
                 Some("--model-draft <repo-id>, which auto-downloads the MLX checkpoint"),
             ));
+        }
+
+        if let Some(value) = present(self.spec_draft_n_ubatch.as_deref())
+            && !numeric_equals(value, 0)
+        {
+            return Some(reject_owned(
+                "--spec-draft-n-ubatch",
+                value,
+                "mlxcel's drafter has no batch size of its own to shrink",
+                Some("--ubatch-size, which applies to the whole server"),
+            ));
+        }
+        for (option, value) in [
+            ("--spec-synth-len", self.spec_synth_len.as_deref()),
+            ("--spec-synth-rates", self.spec_synth_rates.as_deref()),
+        ] {
+            if let Some(value) = present(value) {
+                return Some(reject_owned(
+                    option,
+                    value,
+                    "it fakes draft acceptance for llama.cpp benchmarks, and mlxcel only \
+                     accepts verified draft tokens",
+                    None,
+                ));
+            }
         }
 
         // ── GGML draft-side process placement ──

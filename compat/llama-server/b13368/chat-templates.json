@@ -4,6 +4,33 @@
   "entries": [
     {
       "kind": "option",
+      "id": "--chat-input-special",
+      "section": "example-specific params",
+      "spellings": [
+        "--chat-input-special",
+        "--no-chat-input-special"
+      ],
+      "long_spellings": [
+        "--chat-input-special",
+        "--no-chat-input-special"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CHAT_INPUT_SPECIAL",
+      "default": "enabled",
+      "description": "experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled) note: this is not a security feature, do not rely on it to prevent prompt injection (env: LLAMA_ARG_CHAT_INPUT_SPECIAL)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Default on. `--no-chat-input-special` stops special tokens in user messages from being parsed as such.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
       "id": "--chat-template",
       "section": "example-specific params",
       "spellings": [
@@ -383,13 +410,13 @@
       ],
       "value_hint": null,
       "env": "LLAMA_ARG_REASONING_PRESERVE",
-      "default": "template default",
-      "description": "preserve reasoning trace in the full history, not just the last assistant message (default: template default) compatible with certain templates having 'supports_preserve_reasoning' capability example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking (env: LLAMA_ARG_REASONING_PRESERVE)",
+      "default": "enabled",
+      "description": "preserve reasoning trace in the full history, not just the last assistant message (default: enabled) compatible with certain templates having 'supports_preserve_reasoning' capability example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking (env: LLAMA_ARG_REASONING_PRESERVE)",
       "discovery": "help-entry-head",
       "state": "aliased",
       "issue": 1447,
-      "test": "src/cli/chat_compat_args_tests.rs::both_reasoning_preserve_halves_write_the_kwarg",
-      "notes": "b10621 writes `preserve_reasoning=true` or `false` into the template kwargs and relies on templates that advertise a `supports_preserve_reasoning` capability to act on it. mlxcel writes the same key into the same map. b10621 implements this by writing into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills, and mlxcel writes the same key into the same place: the server-wide `ChatTemplateKwargs` that `chat_template_kwargs::merge_server_and_request` merges under a per-request override. Whether the loaded template acts on the key is the template's business on both sides. mlxcel additionally has its own `preserve_thinking` request kwarg for the same idea, which is unaffected. Its environment variable is bound at runtime so the pair's vocabulary matches b10621's. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`.",
+      "test": "src/server/chat_request_tests.rs::the_reasoning_preserve_default_reaches_the_template",
+      "notes": "Writes the `preserve_reasoning` chat-template kwarg, enabled by default since the v1.2.0 pin, and passes it to the template under the names templates read: `preserve_thinking`, and the opposite value as `clear_thinking`, `truncate_history_thinking` and `drop_thinking`. An explicit value for one of those names wins. LLAMA_ARG_REASONING_PRESERVE and its LLAMA_ARG_NO_ alias are read at runtime with parse_bool_value rules.",
       "divergence": [
         "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
       ],
@@ -472,44 +499,6 @@
     },
     {
       "kind": "native_request_field",
-      "id": "field:chat_format",
-      "field": "chat_format",
-      "aliases": [],
-      "parent": null,
-      "field_type": "json",
-      "description": "Chat format used internally by the server",
-      "discovery": "source-schema-declaration",
-      "state": "not_applicable",
-      "issue": 1447,
-      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
-      "notes": "b10621's native `/completion` accepts this field, which selects the chat format the response is parsed as. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
-      "divergence": [
-        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `chat_format` to configure."
-      ],
-      "rationale": null,
-      "mlxcel": null
-    },
-    {
-      "kind": "native_request_field",
-      "id": "field:chat_parser",
-      "field": "chat_parser",
-      "aliases": [],
-      "parent": null,
-      "field_type": "str",
-      "description": "Chat parser configuration string",
-      "discovery": "source-schema-declaration",
-      "state": "not_applicable",
-      "issue": 1447,
-      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
-      "notes": "b10621's native `/completion` accepts this field, which selects the chat parser configuration. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
-      "divergence": [
-        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `chat_parser` to configure."
-      ],
-      "rationale": null,
-      "mlxcel": null
-    },
-    {
-      "kind": "native_request_field",
       "id": "field:continue_final_message",
       "field": "continue_final_message",
       "aliases": [],
@@ -533,8 +522,8 @@
       "field": "echo",
       "aliases": [],
       "parent": null,
-      "field_type": "bool",
-      "description": "Whether to echo the input tokens in the output",
+      "field_type": "json",
+      "description": "Whether to include the continued assistant message in the output",
       "discovery": "source-schema-declaration",
       "state": "supported",
       "issue": 1470,
@@ -545,44 +534,6 @@
       "mlxcel": {
         "field": "echo"
       }
-    },
-    {
-      "kind": "native_request_field",
-      "id": "field:generation_prompt",
-      "field": "generation_prompt",
-      "aliases": [],
-      "parent": null,
-      "field_type": "str",
-      "description": "Generation prompt appended to the chat template output",
-      "discovery": "source-schema-declaration",
-      "state": "not_applicable",
-      "issue": 1447,
-      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
-      "notes": "b10621's native `/completion` accepts this field, which appends text to the chat template's output. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
-      "divergence": [
-        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `generation_prompt` to configure."
-      ],
-      "rationale": null,
-      "mlxcel": null
-    },
-    {
-      "kind": "native_request_field",
-      "id": "field:parse_tool_calls",
-      "field": "parse_tool_calls",
-      "aliases": [],
-      "parent": null,
-      "field_type": "bool",
-      "description": "Whether to parse tool calls from the generated output",
-      "discovery": "source-schema-declaration",
-      "state": "not_applicable",
-      "issue": 1447,
-      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
-      "notes": "b10621's native `/completion` accepts this field, which turns tool-call parsing on or off. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
-      "divergence": [
-        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `parse_tool_calls` to configure."
-      ],
-      "rationale": null,
-      "mlxcel": null
     },
     {
       "kind": "native_request_field",

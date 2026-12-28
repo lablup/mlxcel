@@ -36,6 +36,69 @@
     },
     {
       "kind": "option",
+      "id": "--connect",
+      "section": "example-specific params",
+      "spellings": [
+        "--connect"
+      ],
+      "long_spellings": [
+        "--connect"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CONNECT",
+      "default": "disabled",
+      "description": "(experimental) open a peer-to-peer tunnel for server using llama-connect (default: disabled) (env: LLAMA_ARG_CONNECT)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Opens a peer-to-peer tunnel through the separate llama-connect program, which mlxcel does not ship. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--connect"
+        ],
+        "env": "LLAMA_ARG_CONNECT",
+        "env_binding": "runtime",
+        "env_test": "src/cli/ggml_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--connect-code",
+      "section": "example-specific params",
+      "spellings": [
+        "--connect-code"
+      ],
+      "long_spellings": [
+        "--connect-code"
+      ],
+      "value_hint": "CODE",
+      "env": "LLAMA_ARG_CONNECT_CODE",
+      "default": "generate a new one for each run",
+      "description": "manually specify a 40-character code for --connect (default: generate a new one for each run) (env: LLAMA_ARG_CONNECT_CODE)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::every_b10621_ggml_spelling_reaches_mlxcels_own_classification",
+      "notes": "The code `--connect` uses. It has no effect without `--connect` upstream, so it is inert here, where `--connect` is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--connect-code"
+        ],
+        "env": "LLAMA_ARG_CONNECT_CODE",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
       "id": "--cors-credentials",
       "section": "example-specific params",
       "spellings": [
@@ -147,12 +210,12 @@
       "value_hint": "ORIGINS",
       "env": "LLAMA_ARG_CORS_ORIGINS",
       "default": "*",
-      "description": "comma-separated list of allowed origins for CORS (default: *) if set to special value 'localhost', reflect the Origin header only if it is localhost (env: LLAMA_ARG_CORS_ORIGINS)",
+      "description": "comma-separated list of allowed origins for CORS (default: *) if set to special value 'localhost', only allow same-origin requests (e.g. the built-in UI) (env: LLAMA_ARG_CORS_ORIGINS)",
       "discovery": "help-entry-head",
       "state": "supported",
-      "issue": 1432,
-      "test": "src/server/cors_tests.rs",
-      "notes": "All three upstream value shapes behave identically: * echoes the request Origin while credentials are enabled (and emits the literal * when they are not), the special value localhost reflects an Origin only when its host is localhost / 127.0.0.1 / ::1, and any other value is emitted verbatim. The mlxcel-native --allowed-origins (#244) keeps its per-origin allow-list matching and is mutually exclusive with this flag at the CLI, so exactly one origin rule is ever in force. LLAMA_ARG_CORS_ORIGINS is read at runtime (env_fallback_cors_origins, src/server/cli_input.rs) rather than as a clap env attribute, because clap counts an env value as present for conflicts_with and would refuse LLAMA_ARG_CORS_ORIGINS together with --allowed-origins (#2664); --allowed-origins on the command line makes the variable ignored with a warning, and setting it together with MLXCEL_ALLOWED_ORIGINS without either flag stops startup.",
+      "issue": 4562,
+      "test": "src/server/cors_tests.rs::the_guard_refuses_cross_origin_requests_unless_the_policy_is_star",
+      "notes": "All three value shapes follow v1.2.0: `*` echoes the request Origin while credentials are enabled (the literal * when they are not), `localhost` allows same-origin requests only and sends no header, and any other value is a comma-separated list whose entries are echoed with `Vary: Origin`. Unless the value is `*`, other cross-origin requests get the 403 `permission_error`, and a loopback connection must name loopback or a listed origin in Host. The mlxcel-native --allowed-origins (#244) only sets the response header and is mutually exclusive with this flag at the CLI. LLAMA_ARG_CORS_ORIGINS is read at runtime (env_fallback_cors_origins, src/server/cli_input.rs, #2664).",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
@@ -180,12 +243,12 @@
       "value_hint": "HOST",
       "env": "LLAMA_ARG_HOST",
       "default": "127.0.0.1",
-      "description": "ip address to listen, or bind to an UNIX socket if the address ends with .sock (default: 127.0.0.1) (env: LLAMA_ARG_HOST)",
+      "description": "IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1) (env: LLAMA_ARG_HOST)",
       "discovery": "help-entry-head",
       "state": "supported",
-      "issue": 1432,
-      "test": "src/server/transport_tests.rs",
-      "notes": "TCP binding matches (default 127.0.0.1, env LLAMA_ARG_HOST), and a value ending in .sock now binds a Unix domain socket as b10621 does. The legacy mlxcel spelling (--port 0 with a filesystem path) still selects a socket and logs a deprecation warning pointing at the .sock suffix.",
+      "issue": 4562,
+      "test": "src/server/listen_tests.rs::every_address_in_a_host_list_is_served_until_shutdown",
+      "notes": "A comma-separated list listens on every address, as v1.2.0 does: `::` is bound IPv6-only next to another TCP address, `--port 0` is refused with several of them, and nothing is served when one address cannot be bound. An entry ending in .sock is a Unix domain socket. The legacy mlxcel spelling (--port 0 with a filesystem path) still selects a socket and logs a deprecation warning. The WebUI, `--mcp-tools` and `--settings` exposure checks treat the server as local only when every address is.",
       "divergence": [],
       "rationale": null,
       "mlxcel": {
@@ -211,15 +274,21 @@
       ],
       "value_hint": "PORT",
       "env": "LLAMA_ARG_PORT",
-      "default": "8080",
-      "description": "port to listen (default: 8080) (env: LLAMA_ARG_PORT)",
+      "default": "9931",
+      "description": "port to listen (default: 9931) (env: LLAMA_ARG_PORT)",
       "discovery": "help-entry-head",
-      "state": "supported",
-      "issue": 1432,
-      "test": "src/server/transport_tests.rs",
-      "notes": "Default 8080 matches. --port 0 binds an ephemeral TCP port and logs the port it received, as upstream's bind_to_any_port does; it only selects a Unix socket when --host is a filesystem path, which is the deprecated mlxcel spelling covered on the --host entry.",
-      "divergence": [],
-      "rationale": null,
+      "state": "by_design",
+      "issue": 4562,
+      "test": "tests/llama_compat_manifest.rs::manifest_option_claims_hold_on_both_server_binaries",
+      "notes": "Default 8080, which b10621 shared until upstream moved to 9931. --port 0 binds an ephemeral TCP port and logs the port it received, as upstream's bind_to_any_port does; it only selects a Unix socket when --host is a filesystem path, which is the deprecated mlxcel spelling covered on the --host entry.",
+      "divergence": [
+        "The default port is 8080; v1.2.0 defaults to 9931."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "8080 is the port existing mlxcel deployments, container images and the Helm chart use, and b10621 used it too. Following the new default would break them on upgrade, while a client that needs 9931 can pass --port or LLAMA_ARG_PORT.",
+        "revisit_if": "mlxcel makes a release that is allowed to change its default port."
+      },
       "mlxcel": {
         "accepted_spellings": [
           "--port"

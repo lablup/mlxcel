@@ -80,9 +80,14 @@ async fn spawn_server(options: ServeOptions) -> String {
             port: 0,
         };
         let mut tx = Some(tx);
-        let _ = serve(&target, test_router(), options, |addr| {
-            let _ = tx.take().expect("announced once").send(addr.to_string());
-        })
+        let _ = serve(
+            std::slice::from_ref(&target),
+            test_router(),
+            options,
+            |addr| {
+                let _ = tx.take().expect("announced once").send(addr.to_string());
+            },
+        )
         .await;
     });
     rx.await.expect("the server announces its address")
@@ -103,24 +108,24 @@ async fn read_to_end_with_deadline(stream: &mut TcpStream, deadline: Duration) -
 
 #[tokio::test]
 async fn binding_port_zero_reports_the_ephemeral_port() {
-    let listener = bind_tcp("127.0.0.1", 0, false).expect("binds");
+    let listener = bind_tcp("127.0.0.1", 0, false, false).expect("binds");
     let local = listener.local_addr().expect("local addr");
     assert_ne!(local.port(), 0, "b10621 reports the port it actually got");
 }
 
 #[tokio::test]
 async fn a_second_bind_without_reuse_port_fails() {
-    let first = bind_tcp("127.0.0.1", 0, false).expect("binds");
+    let first = bind_tcp("127.0.0.1", 0, false, false).expect("binds");
     let port = first.local_addr().expect("local addr").port();
     assert!(
-        bind_tcp("127.0.0.1", port, false).is_err(),
+        bind_tcp("127.0.0.1", port, false, false).is_err(),
         "SO_REUSEADDR alone must not let a second listener share a live port"
     );
 }
 
 #[tokio::test]
 async fn a_second_socket_with_so_reuseaddr_cannot_take_a_live_port() {
-    let first = bind_tcp("127.0.0.1", 0, false).expect("binds");
+    let first = bind_tcp("127.0.0.1", 0, false, false).expect("binds");
     let addr = first.local_addr().expect("local addr");
     let intruder = socket2::Socket::new(
         socket2::Domain::IPV4,
@@ -139,14 +144,14 @@ async fn a_second_socket_with_so_reuseaddr_cannot_take_a_live_port() {
 #[cfg(unix)]
 #[tokio::test]
 async fn reuse_port_lets_two_listeners_share_one_port() {
-    let first = bind_tcp("127.0.0.1", 0, true).expect("binds");
+    let first = bind_tcp("127.0.0.1", 0, true, false).expect("binds");
     let port = first.local_addr().expect("local addr").port();
-    bind_tcp("127.0.0.1", port, true).expect("--reuse-port must allow a second bind");
+    bind_tcp("127.0.0.1", port, true, false).expect("--reuse-port must allow a second bind");
 }
 
 #[tokio::test]
 async fn an_unresolvable_host_is_a_named_startup_error() {
-    let err = bind_tcp("no-such-host.invalid", 8080, false).expect_err("must fail");
+    let err = bind_tcp("no-such-host.invalid", 8080, false, false).expect_err("must fail");
     assert!(
         format!("{err:#}").contains("no-such-host.invalid"),
         "{err:#}"
@@ -220,7 +225,7 @@ async fn tls_is_refused_on_a_unix_domain_socket() {
     let tls = build_server_config(&paths).expect("valid pair");
     let target = ListenTarget::Unix(dir.path().join("mlxcel.sock"));
     let err = serve(
-        &target,
+        std::slice::from_ref(&target),
         test_router(),
         ServeOptions {
             timeouts: HttpTimeouts::default(),
@@ -241,9 +246,12 @@ async fn tls_is_refused_on_a_unix_domain_socket() {
 async fn a_unix_socket_target_is_refused_off_unix() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = ListenTarget::Unix(dir.path().join("mlxcel.sock"));
-    let err = serve(&target, test_router(), options(30), |_| {
-        panic!("nothing may be announced for a refused socket")
-    })
+    let err = serve(
+        std::slice::from_ref(&target),
+        test_router(),
+        options(30),
+        |_| panic!("nothing may be announced for a refused socket"),
+    )
     .await
     .expect_err("a Unix socket target must be refused off Unix");
     assert!(
@@ -261,9 +269,14 @@ async fn a_unix_socket_listener_answers_requests() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut tx = Some(tx);
-        let _ = serve(&target, test_router(), options(30), |addr| {
-            let _ = tx.take().expect("announced once").send(addr.to_string());
-        })
+        let _ = serve(
+            std::slice::from_ref(&target),
+            test_router(),
+            options(30),
+            |addr| {
+                let _ = tx.take().expect("announced once").send(addr.to_string());
+            },
+        )
         .await;
     });
     let announced = rx.await.expect("announced");
@@ -304,7 +317,7 @@ async fn a_tls_listener_completes_a_handshake_and_answers() {
             port: 0,
         };
         let mut tx = Some(tx);
-        let _ = serve(&target, test_router(), opts, |addr| {
+        let _ = serve(std::slice::from_ref(&target), test_router(), opts, |addr| {
             let _ = tx.take().expect("announced once").send(addr.to_string());
         })
         .await;
@@ -398,4 +411,109 @@ async fn a_keep_alive_connection_is_bounded_again_after_a_response() {
         String::from_utf8_lossy(&buf).contains("200 OK"),
         "the response itself must still have been delivered"
     );
+}
+
+/// Serve on `targets` until the returned token is cancelled.
+fn spawn_targets(
+    targets: Vec<ListenTarget>,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let options = options(30);
+    let shutdown = options.shutdown.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let served = tokio::spawn(async move {
+        serve(&targets, test_router(), options, |_| {
+            let _ = tx.send(());
+        })
+        .await
+    });
+    (shutdown, rx, served)
+}
+
+/// A port that was free a moment ago.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("ephemeral port")
+        .port()
+}
+
+#[tokio::test]
+async fn every_address_in_a_host_list_is_served_until_shutdown() {
+    let port = free_port();
+    let tcp = |host: &str| ListenTarget::Tcp {
+        host: host.to_string(),
+        port,
+    };
+    // `::` would also claim 0.0.0.0 if it were not bound IPv6-only.
+    let (shutdown, bound, served) = spawn_targets(vec![tcp("0.0.0.0"), tcp("::")]);
+    bound.await.expect("both addresses bind");
+    for address in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+        let mut stream = TcpStream::connect(&address).await.expect("connects");
+        stream
+            .write_all(b"GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("sends");
+        let reply = read_to_end_with_deadline(&mut stream, Duration::from_secs(5)).await;
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "{address}");
+    }
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), served)
+        .await
+        .expect("both listeners stop")
+        .expect("task")
+        .expect("clean shutdown");
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_served_when_one_address_cannot_be_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("mlxcel.sock");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let (_shutdown, bound, served) = spawn_targets(vec![
+        ListenTarget::Unix(socket.clone()),
+        ListenTarget::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: taken.local_addr().expect("address").port(),
+        },
+    ]);
+    assert!(bound.await.is_err(), "no address is announced");
+    assert!(served.await.expect("task").is_err());
+    assert!(!socket.exists(), "the socket that was bound is removed");
+}
+
+#[tokio::test]
+async fn a_request_carries_the_local_address_of_its_connection() {
+    let router = Router::new().route(
+        "/local",
+        get(|request: axum::extract::Request| async move {
+            let local = request.extensions().get::<super::LocalAddr>();
+            local.map_or(String::new(), |local| local.0.to_string())
+        }),
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let target = ListenTarget::Tcp {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        };
+        let _ = serve(std::slice::from_ref(&target), router, options(30), |addr| {
+            let _ = tx.send(addr.to_string());
+        })
+        .await;
+    });
+    let address = host_port(&rx.await.expect("announced"));
+    let mut stream = TcpStream::connect(&address).await.expect("connects");
+    stream
+        .write_all(b"GET /local HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("sends");
+    let reply = read_to_end_with_deadline(&mut stream, Duration::from_secs(5)).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.ends_with(&address), "{reply}");
 }
