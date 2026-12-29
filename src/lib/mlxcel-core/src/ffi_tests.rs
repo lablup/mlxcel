@@ -5632,7 +5632,8 @@ fn grouped_mxfp4_w4a4_tracks_per_expert_reference_with_empty_and_skewed_routes()
 
 /// Invalid widths are rejected while the graph is constructed, before a
 /// custom CUDA primitive can launch. The GPT-OSS caller uses the same shape
-/// predicate to retain its existing sorted `gather_qmm` fallback.
+/// predicate to retain its existing sorted `gather_qmm` fallback. A build
+/// without CUDA has no shape check to reach and refuses every call.
 #[test]
 fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
     let x = zeros(&[1, 64], dtype::BFLOAT16);
@@ -5643,10 +5644,12 @@ fn grouped_mxfp4_rejects_unsupported_width_before_launch() {
         Err(err) => err,
         Ok(_) => panic!("an output width not divisible by 8 must be rejected"),
     };
-    assert!(
-        err.to_string()
-            .contains("output must be a positive multiple of 8")
-    );
+    let expected = if cfg!(feature = "cuda") {
+        "output must be a positive multiple of 8"
+    } else {
+        "needs the CUDA backend"
+    };
+    assert!(err.to_string().contains(expected), "{err}");
 }
 
 /// Two contiguous slices share one MLX allocation. Reusing the first tiled
