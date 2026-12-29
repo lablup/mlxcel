@@ -3,7 +3,7 @@ import { lazy, memo, Suspense, type ReactNode } from 'react';
 import { Button, useButtonFeedback } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 const HighlightedCode = lazy(() => import('./code-highlight'));
-const MAX_MARKDOWN_CHARS = 65_536;
+export const MAX_MARKDOWN_CHARS = 65_536;
 const MAX_BLOCKS = 512;
 
 // Rendered with the WebUI's own components on the type scale and the code surface (chat.css);

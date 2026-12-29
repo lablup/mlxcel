@@ -1018,7 +1018,8 @@
           "audio_speech",
           "vision_input",
           "image_generation",
-          "music_generation"
+          "music_generation",
+          "denoising_preview"
         ]
       },
       "UiEventType": {

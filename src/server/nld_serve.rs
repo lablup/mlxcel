@@ -105,6 +105,8 @@ pub(crate) fn resolve_serve_mode(
 /// Whether a server running `model_path` under `--generation-mode` answers
 /// `"diffusing": true` with replacement previews. Every other combination
 /// ignores the field and streams committed text.
+///
+/// Used by: `AppState`, whose WebUI catalog entry reports it.
 pub fn supports_previews(model_path: &Path, generation_mode: Option<&str>) -> bool {
     match crate::models::get_model_type(model_path) {
         Ok(crate::models::ModelType::DiffusionGemma) => true,

@@ -45,6 +45,10 @@ export class WebUiHttpError extends Error {
 
 const maxJsonBytes = 2 * 1024 * 1024;
 
+// A denoising preview repeats the whole answer in each frame, its reasoning twice, so a frame can
+// be far larger than one delta. The feature that reads the stream bounds the text itself.
+const MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
+
 export class WebUiApiClient {
   readonly apiBase: string;
   private readonly fetchImpl: typeof fetch;
@@ -182,7 +186,7 @@ export class WebUiApiClient {
       const response = fetched.response;
       if (!response.ok) await this.throwHttp(response, fetched.signal);
       if (response.body === null) throw new Error('WebUI event stream response has no body.');
-      const parser = new SseParser({ onDone: handlers.onDone, onMessage: handlers.onFrame });
+      const parser = new SseParser({ maxFrameBytes: MAX_STREAM_FRAME_BYTES, onDone: handlers.onDone, onMessage: handlers.onFrame });
       const reader = response.body.getReader();
       try {
         for (;;) {

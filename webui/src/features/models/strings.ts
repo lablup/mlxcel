@@ -643,6 +643,12 @@ export const modelStrings = [
     test_id: 'models-task-music-generation',
   },
   {
+    key: 'models.task.denoising_preview',
+    en: 'Denoising preview',
+    ko: '디노이징 미리보기',
+    test_id: 'models-task-denoising-preview',
+  },
+  {
     key: 'models.download.queued',
     en: 'Queued',
     ko: '대기 중',

@@ -183,6 +183,9 @@ Every preview carries the whole text so far, so the bytes sent grow with the
 square of the answer's length; raise `--diffusing-interval` to send fewer. A
 client that reads slowly receives the newest preview, not every one.
 
+The [WebUI chat](webui/chat.md#denoising-previews) asks for previews when the
+model supports them, and marks what changed in each one.
+
 A stop string ends the generation in the block that completes it. The answer
 and every preview end before the stop string.
 
