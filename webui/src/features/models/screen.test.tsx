@@ -695,6 +695,14 @@ describe('library row actions', () => {
     expect(chips('task').join(' ')).not.toMatch(/audio_transcription|models_dir/);
     // Both models are stopped, so a state filter would change nothing and is not offered.
     expect(chips('status')).toEqual([]);
+    // One task, but not every model has it: the chip leaves the model without one out.
+    const chat = { ...model(), capabilities: model().capabilities.filter((cap) => cap.task === 'chat') };
+    state = { ...state, catalog: [chat, { ...speech, capabilities: [] }] };
+    render();
+    expect(chips('task')).toEqual([`${t('en', 'models.task.chat')} 1`]);
+    state = { ...state, catalog: [chat] };
+    render();
+    expect(chips('task')).toEqual([]);
   });
 
   it('filters by one chip at a time, counts what each would leave, and clears a chosen chip', async () => {

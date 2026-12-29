@@ -32,9 +32,9 @@ function numberFormat(locale: Locale, maximumFractionDigits: number): Intl.Numbe
   return cached(numberFormats, `${locale}:${maximumFractionDigits}`, () => new Intl.NumberFormat(localeTag(locale), { maximumFractionDigits }));
 }
 
-/** A number as copy: grouped digits in the reader's locale. Values that are read back (inputs, wire spellings) stay plain. */
+/** A number as copy: grouped digits in the reader's locale. One in exponent form (1e-25) stays as it is, or it would read as 0. Values that are read back (inputs, wire spellings) stay plain. */
 export function formatNumber(value: number, locale: Locale): string {
-  return numberFormat(locale, 20).format(value);
+  return String(value).includes('e') ? String(value) : numberFormat(locale, 20).format(value);
 }
 
 export function formatBytes(bytes: number, locale: Locale): string {

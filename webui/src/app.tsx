@@ -15,7 +15,7 @@ import { requestDetail } from './features/models/detail-request';
 import { classifyAuthFailure, connectionItems, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
 import { useWebUi, useWebUiActions } from './state';
 import { t, testId } from './i18n/catalog';
-import { replaceConversations, requestChat, useChatLocked, useConversations, useCurrentConversation, type ChatRequest } from './features/chat/session';
+import { replaceConversations, requestChat, useChatLocked, useCurrentConversation, useHasConversations, type ChatRequest } from './features/chat/session';
 import { resetLibraryView } from './features/models/library-view';
 import { DEFAULT_SETTINGS_SECTION, settingsSectionFrom, settingsSectionHash, type SettingsSection } from './features/settings/sections';
 
@@ -166,7 +166,8 @@ export function App(): React.JSX.Element {
       replaceConversations([]);
       if (signedInRef.current) { signedInRef.current = false; setSessionEnded(true); }
     }
-  }, [snapshot.auth.status]);
+    // Every sign-out is a new `auth`, also when the session began and ended between two renders.
+  }, [snapshot.auth]);
 
   const navigate = (next: RouteId): void => {
     setHashLocation({ route: next, section: DEFAULT_SETTINGS_SECTION });
@@ -181,7 +182,7 @@ export function App(): React.JSX.Element {
     const attempt = authAttemptRef.current + 1;
     authAttemptRef.current = attempt;
     setAuthFailure(null);
-    void actions.login(token).catch((error: unknown) => {
+    void actions.login(token).then(() => { if (authAttemptRef.current === attempt) signedInRef.current = true; }).catch((error: unknown) => {
       if (authAttemptRef.current !== attempt) return;
       if (error instanceof DOMException && error.name === 'AbortError') return;
       setAuthFailure(classifyAuthFailure(error));
@@ -223,7 +224,7 @@ export function App(): React.JSX.Element {
     setOverlay(null);
   };
   const newChat = (): void => askChat({ kind: 'new' });
-  const hasConversations = useConversations().length > 0;
+  const hasConversations = useHasConversations();
   // Held as state, not as React.lazy: a lazy component would leave the drawer without its list for a moment after it opens.
   const [ConversationNav, setConversationNav] = useState<Awaited<ReturnType<typeof loadConversationNav>> | null>(null);
   useEffect(() => { if (hasConversations) void loadConversationNav().then((component) => setConversationNav(() => component), () => undefined); }, [hasConversations]);

@@ -22,6 +22,12 @@ describe('shared number formatting', () => {
   });
 });
 
+describe('formatNumber', () => {
+  it('groups digits and never rounds a small value to 0', () => {
+    expect([131072, 0.00001, 1e-25, 0].map((value) => formatNumber(value, 'en'))).toEqual(['131,072', '0.00001', '1e-25', '0']);
+  });
+});
+
 describe('cached', () => {
   it('holds at most CACHE_LIMIT keys, evicting the oldest first', () => {
     const cache = new Map<string, number>();

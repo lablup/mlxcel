@@ -208,6 +208,25 @@ test('Activity starts every heading and table at one edge', async ({ page }) => 
   for (const [name, left] of Object.entries(edges)) expect(Math.abs(left - edges.heading), `${name} ${JSON.stringify(edges)}`).toBeLessThanOrEqual(1);
 });
 
+test('a conversation is renamed in the sidebar, where a bracket is a character and not the shortcut to the next screen', async ({ page }) => {
+  await signedIn(page, 1440);
+  await go(page, 'chat');
+  await page.getByRole('button', { name: fixtureString('en', 'chat.settings.title'), exact: true }).click();
+  await page.getByRole('textbox', { name: fixtureString('en', 'chat.settings.system_prompt'), exact: true }).fill('Answer briefly.');
+  await page.keyboard.press('Escape');
+  const row = page.locator('.desktop-sidebar .chat-row');
+  await expect(row).toHaveCount(1);
+  await row.hover();
+  await row.getByRole('button', { name: /^Actions for / }).click();
+  await page.getByRole('menuitem', { name: fixtureString('en', 'chat.list.rename'), exact: true }).click();
+  await expect(row.getByRole('textbox')).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('notes [draft]');
+  await page.keyboard.press('Enter');
+  await expect(row.locator('.chat-row-select')).toHaveText('notes [draft]');
+  expect(new URL(page.url()).hash).toBe('#chat');
+});
+
 test('Korean text breaks between words, in the parts the package styles too', async ({ page }) => {
   await installMockApi(page, 'happy', { catalog: (served) => ({ ...served, items: [], pagination: { ...served.pagination, total_known: 0 } }) });
   await bootProduct(page, { name: 'korean', width: 390, height: 844, signedIn: false, appearance: appearance('light', 'ko') });

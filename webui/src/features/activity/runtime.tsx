@@ -64,6 +64,8 @@ export function RuntimeView({ observation, points, historyEnd, locale, stale, ru
   // and with its precedence. It takes the rate's place even when older samples would give a rate
   // (a model stopped after a measurement, slots off with metrics on), so the page and the bar agree.
   const blocked = observation.blockers.length > 0 ? observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])) : !observation.running ? [t(locale, 'activity.reason.not_loaded')] : [];
+  // With metrics off the notice may leave out why there are no slots (no registry, or a model that is not running), and then the slot section still says it.
+  const slotsExplained = observation.blockers.includes('slots-disabled') || (blocked.length > 0 && observation.blockers.length === 0);
   // Cards that could only repeat one reason give way to that notice.
   const figuresKnown = PRIMARY.some((name) => measured(runtime.measurements[name]));
   const showFigures = blocked.length === 0 || figuresKnown;
@@ -94,7 +96,6 @@ export function RuntimeView({ observation, points, historyEnd, locale, stale, ru
         <HistoryTable points={points} locale={locale} />
       </>}
     </Disclosure>
-    {/* The notice already says why there are no slots. */}
-    {!runtime.slots.available && blocked.length > 0 && (runtime.slots.reason === null || SLOT_REASON_KEYS.has(runtime.slots.reason)) ? null : <SlotTable slots={runtime.slots} locale={locale} />}
+    {!runtime.slots.available && slotsExplained && (runtime.slots.reason === null || SLOT_REASON_KEYS.has(runtime.slots.reason)) ? null : <SlotTable slots={runtime.slots} locale={locale} />}
   </section>;
 }

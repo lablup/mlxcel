@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { consumeChatRequest, newConversation, replaceConversations, requestChat, sessionGeneration, setCurrentConversation, updateConversation, useChatRequest, useCurrentConversation } from './session';
+import { consumeChatRequest, newConversation, replaceConversations, requestChat, sessionGeneration, setCurrentConversation, updateConversation, useChatRequest, useCurrentConversation, useHasConversations } from './session';
 import type { ChatTurn } from './history';
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); replaceConversations([]); });
 afterEach(() => { replaceConversations([]); vi.unstubAllGlobals(); });
@@ -19,6 +19,17 @@ describe('bounded memory-only chat session', () => {
     replaceConversations([conversation]); expect(sessionGeneration()).toBe(initial + 1);
     updateConversation({ ...conversation, title: 'Updated' }); expect(sessionGeneration()).toBe(initial + 1);
     replaceConversations([]); expect(sessionGeneration()).toBe(initial + 2);
+  });
+  it('tells the shell whether there is a conversation without rendering it again for every update of one', () => {
+    const seen: boolean[] = [];
+    const root = createRoot(document.createElement('div'));
+    act(() => root.render(createElement(() => { seen.push(useHasConversations()); return null; })));
+    const conversation = newConversation('Test conversation');
+    act(() => { updateConversation(conversation); });
+    for (const title of ['one', 'two', 'three']) act(() => { updateConversation({ ...conversation, title }); });
+    act(() => replaceConversations([]));
+    expect(seen).toEqual([false, true, false]);
+    act(() => root.unmount());
   });
   it('refuses oversized replacements atomically without changing the active generation', () => {
     const initial = sessionGeneration();

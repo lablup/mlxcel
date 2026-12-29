@@ -26,10 +26,10 @@ export function LibraryToolbar({ locale, catalog, filter, onChange }: LibraryToo
     }),
     [catalog],
   );
-  // One value for every model filters nothing, so its chip is left out; a chosen one stays, so it can be cleared.
+  // One value that every model has filters nothing, so its chip is left out (a model may have no task at all); a chosen one stays, so it can be cleared.
   const chips = <Value extends string>(dimension: 'status' | 'source' | 'task', all: readonly Value[], label: (value: Value) => string): FilterChip[] => {
     const chosen = filter[dimension] as Value | '';
-    const values = all.length > 1 ? [...all] : [];
+    const values = all.length > 1 || (dimension === 'task' && catalog.some((entry) => !entry.capabilities.some((cap) => cap.task === all[0]))) ? [...all] : [];
     if (chosen && !values.includes(chosen)) values.push(chosen);
     const counts = filterCounts(catalog, filter, dimension);
     return values.map((value) => ({ value, label: label(value), count: (counts.get(value) ?? 0).toLocaleString(locale) }));

@@ -158,6 +158,14 @@ describe('an endpoint that is off', () => {
       expect(element.textContent?.split(t(locale, key))).toHaveLength(2);
     }
   });
+  it('still says why there are no slots when the notice names something else', () => {
+    const runtime = observe(Object.fromEntries(['active_requests', 'completed_requests_total', 'completion_tokens_total', 'queued_requests'].map((name) => [name, missing('requests', 'metrics disabled; restart with --metrics')])));
+    const broken = { ...runtime, slots: { ...runtime.slots, available: false, reason: 'slot registry is unavailable', items: [] } };
+    snapshot = { ...snapshot, runtimes: new Map([[broken.model_id, broken]]), runtimeHistory: [{ receivedAt: Date.parse(at), runtime: broken }] };
+    const element = mount('en');
+    expect(element.querySelector('[data-testid="activity-blocked"]')?.textContent).toBe(t('en', 'activity.reason.metrics_disabled'));
+    expect(element.querySelector('.activity-slots')?.textContent).toContain(t('en', 'activity.slots_reason.registry'));
+  });
 });
 
 describe('tokens per second, shared with the status bar', () => {

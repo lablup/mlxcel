@@ -195,7 +195,8 @@ describe('provider-backed WebUI shell', () => {
     renderApp(expired.fetchImpl);
     expect(document.querySelector('[data-testid="auth-login"]')).not.toBeNull();
     expect(notice()).toBeNull();
-    await submitSessionKey('good-key');
+    // One act, so that signing in and the rejection that ends the session reach the page in one update.
+    await act(async () => { await submitSessionKey('good-key'); await waitFor(() => expect(expired.calls.some((call) => call.url.startsWith('/ui-api/v1/operations'))).toBe(true)); await new Promise((resolve) => window.setTimeout(resolve, 100)); });
     await waitFor(() => expect(notice()).toBe('Your session ended. Enter the key again.'));
     expect(document.querySelector('[data-testid="login-notice"]')?.getAttribute('role')).toBe('alert');
     act(() => root?.unmount());

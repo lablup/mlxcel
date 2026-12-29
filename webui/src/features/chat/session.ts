@@ -75,6 +75,10 @@ export function setShowDenoising(value: boolean): void { showDenoising = value; 
 export function useShowDenoising(): boolean {
   return useSyncExternalStore(subscribe, () => showDenoising);
 }
+/** Whether there is any conversation: for the shell, which a stream's updates to one must not render again. */
+export function useHasConversations(): boolean {
+  return useSyncExternalStore(subscribe, () => conversations.length > 0);
+}
 export function useConversations(): ChatConversation[] {
   return useSyncExternalStore(subscribe, () => conversations);
 }

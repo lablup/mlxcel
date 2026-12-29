@@ -103,10 +103,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
       const target = event.target;
-      const editable = target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest('[role="combobox"], [role="listbox"]')) || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
       // The navigation sheet and the product dialogs are native modal dialogs; match the ARIA form too.
       const inModal = target instanceof HTMLElement && Boolean(target.closest('dialog[open], [role="dialog"][aria-modal="true"]'));
-      if (event.isComposing || event.altKey || editable || inModal) return;
+      if (event.isComposing || event.altKey || takesText(target) || inModal) return;
       const command = event.metaKey || event.ctrlKey;
       if (command && event.key.toLowerCase() === 'k') {
         event.preventDefault();
@@ -158,7 +157,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   }, [navOpen]);
   const handleNavKey = (event: React.KeyboardEvent<HTMLElement>): void => {
     if (event.key !== '[' && event.key !== ']') return;
-    if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
+    // The sidebar holds the rename field, where a bracket is a character of the title.
+    if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing || takesText(event.target)) return;
     event.preventDefault();
     const container = event.currentTarget;
     const index = navItems.findIndex((item) => item.id === props.route);
@@ -238,6 +238,11 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       </Dialog>
     </PageHeaderSlotContext>
   );
+}
+
+/** Where a printable key belongs to the control and is never a shortcut. */
+function takesText(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.closest('[role="combobox"], [role="listbox"]') !== null || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 }
 
 // The product mark, a link home named by the application title: at the top of the side navigation
