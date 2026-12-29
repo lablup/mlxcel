@@ -161,9 +161,12 @@ describe('theme stylesheets', () => {
     const appImports = Array.from(appEntry.matchAll(/@import\s+"([^"]+)"\s+layer\(([^)]+)\);/g));
     expect(appImports.length).toBeGreaterThan(0);
     expect(appImports.filter((match) => match[2] !== 'components').map((match) => `${match[1]} ${match[2]}`)).toEqual(['./design-system/ua-baseline.css base']);
-    // Every product stylesheet outside the theme entry is reached through app.css, once.
+    // The bundled fonts come first and carry no rules, so they need no layer; every file they name is in this repository.
+    expect(appEntry.trimStart().startsWith('@import "./design-system/fonts/fonts.css";')).toBe(true);
+    expect(stripComments(read('design-system/fonts/fonts.css'))).not.toMatch(/https?:|\/\//);
+    // Every other product stylesheet outside the theme entry is reached through app.css, once.
     const reached = new Set(appImports.map((match) => match[1].replace(/^\.\//, '')));
-    const product = Object.keys(productCss).filter((path) => !path.startsWith('design-system/themes/') && path !== 'app.css' && path !== 'ui-common-entry.css');
+    const product = Object.keys(productCss).filter((path) => !path.startsWith('design-system/themes/') && path !== 'app.css' && path !== 'ui-common-entry.css' && path !== 'design-system/fonts/fonts.css');
     expect(product.filter((path) => !reached.has(path))).toEqual([]);
     expect(appImports.length).toBe(reached.size);
   });

@@ -74,8 +74,9 @@ BINARY_SNIFF_BYTES = 8000
 # 996,492-byte tiny GLM-5 Next model and mlx-vlm reference (#2403), the
 # 135,228-byte tiny ACE-Music audio decoder and its reference (#3941), the
 # 132,446 bytes of ACE-Music DiT and sequence tower references (#3940), and the
-# 440,022-byte tiny ACE-Music looped language model and reference (#3938).
-TOTAL_BUDGET_BYTES = 54_338_096
+# 440,022-byte tiny ACE-Music looped language model and reference (#3938), and the
+# 1,350,644 bytes of the eight WebUI font files (#4607).
+TOTAL_BUDGET_BYTES = 55_688_740
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +89,11 @@ class Rule:
 
 
 DECLARED = (
+    Rule(
+        pattern="webui/src/design-system/fonts/*.woff2",
+        max_bytes=268_752,
+        why="WebUI fonts (Ubuntu Sans, Ubuntu Sans Mono, Pretendard), unmodified upstream releases listed with their checksums in fonts.json beside them.",
+    ),
     Rule(
         pattern="src/distributed/external_prefix/fixtures/[01]-layer-[01].bin",
         max_bytes=144,

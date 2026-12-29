@@ -259,7 +259,7 @@ def assert_index_html(root: Path) -> None:
 
 def assert_license_notice(root: Path) -> None:
     notice = (root / LICENSE_PATH).read_text()
-    for required in ("react 19.3.1", "react-dom 19.3.1", "scheduler 0.28.0", "MIT License", "Copyright (c) Meta Platforms, Inc. and affiliates."):
+    for required in ("react 19.3.1", "react-dom 19.3.1", "scheduler 0.28.0", "MIT License", "Copyright (c) Meta Platforms, Inc. and affiliates.", "UBUNTU FONT LICENCE Version 1.0", "Canonical Ltd.", "SIL OPEN FONT LICENSE Version 1.1", "Kil Hyung-jin"):
         if required not in notice:
             raise SystemExit(f"WebUI license notice is missing: {required}")
 

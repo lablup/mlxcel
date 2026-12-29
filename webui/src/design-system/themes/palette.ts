@@ -60,14 +60,17 @@ export interface ProductPalette {
   scrim: Pair;
 }
 
-/** System fonts only: the WebUI loads nothing from another origin. */
-const SYSTEM_FONT = { family: '-apple-system', fallbacks: 'BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif' };
+/**
+ * The bundled fonts (../fonts/fonts.css), each followed by the local stand-in its text shows in
+ * until the file arrives, then by the system font for the characters neither holds.
+ */
+const TEXT_FONT = { family: 'Ubuntu Sans', fallbacks: 'Pretendard, "WebUI Latin Fallback", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' };
 
-/** The system font for every role. Headings get 600 from the `--text-heading-*-weight` tokens; the sizes and line heights are `TYPE_SCALE`. */
+/** One family for every role. Headings get 500 from the `--text-heading-*-weight` tokens; the sizes and line heights are `TYPE_SCALE`. */
 export const productTypography: DefineThemeInput['typography'] = {
-  body: SYSTEM_FONT,
-  heading: SYSTEM_FONT,
-  code: { family: 'ui-monospace', fallbacks: '"SF Mono", Monaco, Consolas, "Liberation Mono", "Courier New", monospace' },
+  body: TEXT_FONT,
+  heading: TEXT_FONT,
+  code: { family: 'Ubuntu Sans Mono', fallbacks: '"WebUI Mono Fallback", Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace' },
 };
 
 /**
@@ -92,12 +95,12 @@ const TYPE_SCALE = {
   '--text-heading-4-leading': '1.25',
   '--text-heading-5-leading': '1.25',
   '--text-heading-6-leading': '1.25',
-  '--text-heading-1-weight': 'var(--font-weight-semibold)',
-  '--text-heading-2-weight': 'var(--font-weight-semibold)',
-  '--text-heading-3-weight': 'var(--font-weight-semibold)',
-  '--text-heading-4-weight': 'var(--font-weight-semibold)',
-  '--text-heading-5-weight': 'var(--font-weight-semibold)',
-  '--text-heading-6-weight': 'var(--font-weight-semibold)',
+  '--text-heading-1-weight': 'var(--font-weight-medium)',
+  '--text-heading-2-weight': 'var(--font-weight-medium)',
+  '--text-heading-3-weight': 'var(--font-weight-medium)',
+  '--text-heading-4-weight': 'var(--font-weight-medium)',
+  '--text-heading-5-weight': 'var(--font-weight-medium)',
+  '--text-heading-6-weight': 'var(--font-weight-medium)',
 } as const;
 
 /**
