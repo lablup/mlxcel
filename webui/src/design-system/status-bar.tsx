@@ -44,8 +44,6 @@ export interface ShellReachability {
   readonly phase: ConnectionPhase;
   /** The localized reachability, visible beside the dot. */
   readonly text: string;
-  /** The longer summary (mode, phase, version), as the hover title. */
-  readonly title: string;
   /** Retry (connecting, offline, stale, error), the session-key form (signed out, key rejected) or Reload; absent while the server is reachable. */
   readonly recovery?: { readonly label: string; readonly onRecover: () => void };
 }
@@ -91,6 +89,8 @@ export interface StatusBarProps {
   readonly reachability: ShellReachability;
   readonly onOpenModel: (id: ModelId) => void;
   readonly onMore: () => void;
+  /** Opens the connection details (version, mode, identifiers); absent before the server has answered. */
+  readonly onConnection?: () => void;
 }
 
 // A running model's accessible name is its visible text (name and lifecycle), so it takes no
@@ -106,6 +106,7 @@ export function StatusBar(props: StatusBarProps): React.JSX.Element {
   // Below 1024 px the bar shows one item: the reachability while the server is not live (it
   // carries the recovery action), otherwise the running models.
   const primary = props.reachability.kind === 'live' && props.models !== null ? 'models' : 'reachability';
+  const connection = <><span className="connection-dot" data-state={props.reachability.phase} aria-hidden="true" /><span className="status-text">{props.reachability.text}</span></>;
   return (
     <footer className="app-status-bar material-glass" aria-label={props.strings.label} data-testid="status-bar" data-state={state} data-primary={primary}>
       <div className="status-models" role="group" aria-label={props.strings.modelsLabel} data-testid="toolbar-loaded" onFocus={revealFocusedItem}>
@@ -126,9 +127,10 @@ export function StatusBar(props: StatusBarProps): React.JSX.Element {
         </>}
       </div>
       <Throughput throughput={props.throughput} />
-      <div className="status-reachability" data-state={props.reachability.phase} data-testid="status-bar-reachability" title={props.reachability.title}>
-        <span className="connection-dot" data-state={props.reachability.phase} aria-hidden="true" />
-        <span className="status-text">{props.reachability.text}</span>
+      <div className="status-reachability" data-state={props.reachability.phase} data-testid="status-bar-reachability">
+        {props.onConnection
+          ? <Button tone="ghost" className="status-action status-connection" aria-haspopup="dialog" data-testid="status-bar-connection" onClick={props.onConnection}><span className="status-connection-content">{connection}</span></Button>
+          : connection}
         {props.reachability.recovery ? <Button tone="ghost" className="status-action" data-testid="status-bar-recover" onClick={props.reachability.recovery.onRecover}>{props.reachability.recovery.label}</Button> : null}
       </div>
     </footer>

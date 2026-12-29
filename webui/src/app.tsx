@@ -12,10 +12,10 @@ import { Button, IconButton } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { Dialog } from './design-system/local-components';
 import { requestDetail } from './features/models/detail-request';
-import { classifyAuthFailure, connectedDetail, connectionFooterDetails, connectionFooterLabel, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
+import { classifyAuthFailure, connectionItems, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
 import { useWebUi, useWebUiActions } from './state';
 import { t, testId } from './i18n/catalog';
-import { replaceConversations, requestNewConversation } from './features/chat/session';
+import { replaceConversations, requestChat, useChatLocked, useConversations, useCurrentConversation, type ChatRequest } from './features/chat/session';
 import { resetLibraryView } from './features/models/library-view';
 import { DEFAULT_SETTINGS_SECTION, settingsSectionFrom, settingsSectionHash, type SettingsSection } from './features/settings/sections';
 
@@ -61,6 +61,8 @@ const Chat = chat.Route;
 const ActivityPage = activity.Route;
 const SettingsScreen = settings.Route;
 const DesignGallery = gallery.Route;
+// The sidebar's conversations: a chunk of its own, fetched after start-up and rendered only once a conversation exists.
+const loadConversationNav = () => import('./features/chat/conversation-nav').then((module) => module.ConversationNav);
 // The toast stack (ui-common NotificationStack) is fetched the first time a notice exists, so
 // the first bundle does not carry it.
 const ToastStack = React.lazy(() => import('./design-system/common-toasts').then((module) => ({ default: module.ToastStack })));
@@ -83,7 +85,7 @@ class RouteLoadBoundary extends React.Component<{ locale: AppearancePreferences[
 
 /** Loads every split route; a test awaits it once so later renders do not suspend. */
 export function preloadRoutes(): Promise<unknown> {
-  return Promise.all([models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload()]);
+  return Promise.all([models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload(), loadConversationNav()]);
 }
 
 type Overlay = 'command' | 'help' | null;
@@ -205,13 +207,20 @@ export function App(): React.JSX.Element {
     navigate('models');
     setOverlay(null);
   };
-  // Cmd/Ctrl+N and the palette. Signed out, Chat shows the connection surface and nothing
-  // would consume a request, so none is left behind.
-  const newChat = (): void => {
-    if (chatAvailable(snapshot)) requestNewConversation();
+  // The sidebar, Cmd/Ctrl+N and the palette ask Chat, which keeps the guards. Signed out, Chat
+  // shows the connection surface and nothing would consume a request, so none is left behind.
+  const askChat = (request: ChatRequest): void => {
+    if (chatAvailable(snapshot)) requestChat(request);
     navigate('chat');
     setOverlay(null);
   };
+  const newChat = (): void => askChat({ kind: 'new' });
+  const hasConversations = useConversations().length > 0;
+  // Held as state, not as React.lazy: a lazy component would leave the drawer without its list for a moment after it opens.
+  const [ConversationNav, setConversationNav] = useState<Awaited<ReturnType<typeof loadConversationNav>> | null>(null);
+  useEffect(() => { if (hasConversations) void loadConversationNav().then((component) => setConversationNav(() => component), () => undefined); }, [hasConversations]);
+  const currentConversation = useCurrentConversation();
+  const conversationLocked = useChatLocked();
   const loaded = loadedModels(snapshot);
   // Unknown until an authenticated session holds a catalog snapshot (signed out, the window
   // before the first page, and the reset after a server restart): the status bar must not claim
@@ -225,7 +234,7 @@ export function App(): React.JSX.Element {
   const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, login, logout, retry, recoverSchema });
   return (
     <ProductTheme family={appearance.themeFamily} scheme={scheme} locale={appearance.locale}>
-      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={{ label: connectionFooterLabel(appearance.locale, snapshot), state: snapshot.connection, details: connectionFooterDetails(appearance.locale, snapshot), summary: snapshot.bootstrap === null ? null : connectedDetail(appearance.locale, snapshot) }} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
+      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={connectionItems(appearance.locale, snapshot)} conversationOpen={currentConversation !== null} conversationLocked={conversationLocked} conversations={hasConversations && ConversationNav !== null ? (close) => <ConversationNav locale={appearance.locale} active={route === 'chat'} onRequest={(request) => { close(); askChat(request); }} /> : undefined} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
         <RouteLoadBoundary locale={appearance.locale} resetKey={route}><Suspense fallback={null}>{body}</Suspense></RouteLoadBoundary>
       </AppShell>
       <CommandPalette open={overlay === 'command'} locale={appearance.locale} catalog={snapshot.catalog} loaded={loaded} onClose={() => setOverlay(null)} onNavigate={(next) => { navigate(next); setOverlay(null); }} onNewChat={newChat} onOpenModel={openModel} />

@@ -25,6 +25,10 @@
 .ds-button[data-feedback="error"]:where(.ds-button-secondary, .ds-button-ghost) .ds-icon { color: var(--color-text-error); }
 /* Danger icon button: the neutral control with the glyph in the error color. */
 .ds-icon-button.ds-icon-button-danger { color: var(--color-text-error); }
+/* Primary icon button: the accent-filled round button (Send). */
+.ds-icon-button.ds-icon-button-primary { color: var(--color-on-accent); background: var(--mx-button-primary-fill); border-color: var(--mx-button-primary-border); box-shadow: var(--mx-button-primary-shadow); }
+.ds-icon-button.ds-icon-button-primary:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--mx-button-primary-fill-active); }
+.ds-icon-button.ds-icon-button-primary:focus-visible { box-shadow: 0 0 0 2px var(--color-background-surface), 0 0 0 4px var(--mx-color-accent); }
 
 /* StatusBadge: the lifecycle pill, a StatusDot beside the visible label. */
 .ds-status { display: inline-flex; align-items: center; text-transform: none; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; font-size: var(--text-supporting-size); font-weight: 700; border: 1px solid var(--color-border); border-radius: 999px; color: var(--color-text-primary); background: transparent; }
@@ -59,7 +63,8 @@
 /* Select: the product field over Astryx Selector. */
 .ds-common-select .astryx-field { gap: var(--mx-gap-2); }
 .ds-common-select .ds-common-select-label { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
-.ds-common-select .astryx-selector { min-width: 0; min-height: var(--mx-control-height); border-radius: var(--mx-radius-md); font: inherit; }
+/* The box is the text field's: same height, border, radius and surface, so the two line up in one row. */
+.ds-common-select .astryx-selector { box-sizing: border-box; min-width: 0; height: auto; min-height: var(--mx-field-height); border: var(--mx-field-border); border-radius: var(--mx-radius-lg); background: var(--color-background-surface); box-shadow: none; font: inherit; }
 /* A select draws the focus ring (design-system.md, Focus) around its whole box: the trigger is a button inside it that the ring rules above do not match. */
 .ds-common-select .astryx-selector:has([role="combobox"]:focus-visible) { box-shadow: var(--mx-focus-ring); }
 /* The trigger is the box's one text line; on the 14 px root that line is 21 px, so it keeps the 24 px target floor. */
@@ -85,19 +90,27 @@
 /* PageLayout: .app-content-grid already pads the column; drop the package's inline padding. */
 .ds-page-layout { padding-inline: 0; }
 
-/* PageHeader. Its bar (the route's h1 and actions over ui-common PageHeader) renders in the shell
-   header; the description and the error banner stay in the content column, where .screen-stack
-   owns the vertical rhythm. */
+/* PageHeader. Its bar (the route's h1 and actions over ui-common PageHeader) heads the content
+   column at the page title size; a workspace route's bar is in the shell's header row instead, at
+   text size. .screen-stack owns the vertical rhythm. */
 .ds-page-header { min-width: 0; max-width: 100%; display: grid; gap: var(--mx-gap-2); }
 .ds-page-header:empty { display: none; }
-.ds-page-header-bar { flex: 1 1 0; min-width: 0; }
+.ds-page-header-bar { position: relative; flex: 1 1 0; min-width: 0; }
 .ds-page-header-bar .uic-page-header { margin: 0; min-width: 0; }
-.ds-page-header-bar .uic-page-header__content { display: flex; flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--mx-gap-3); min-width: 0; }
-/* Heading 3 at weight 600. While the actions sit in the bar the title keeps its width on one line, so the bar's overflow says when they no longer fit; once they are folded (or there are none) the title may wrap, and the header grows instead of clipping it. */
+.ds-page-header-bar .uic-page-header__content { min-height: var(--mx-field-height); display: flex; flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--mx-gap-3); min-width: 0; }
+/* While the actions sit in the bar the title keeps its width on one line, so the bar's overflow says when they no longer fit; once they are folded (or there are none) the title may wrap instead of clipping. */
 .ds-page-header-bar .uic-page-header__text { flex: none; min-width: 0; }
-.ds-page-header-bar .uic-page-header__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: var(--font-size-lg); font-weight: 600; line-height: 1.35; letter-spacing: normal; white-space: nowrap; }
+.ds-page-header-bar .uic-page-header__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: var(--font-size-2xl); font-weight: 500; line-height: 1.25; letter-spacing: normal; white-space: nowrap; }
+/* The title is only ever focused by script, as the place to land after a dialog; it is no control and shows no ring. */
+[data-dialog-focus-fallback]:focus { outline: none; box-shadow: none; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__text, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__text { flex: 0 1 auto; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__title, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__title { white-space: normal; overflow-wrap: anywhere; }
+/* In the header row a long conversation title gives way to the actions, on one line. */
+.app-header .ds-page-header-bar .uic-page-header__text { flex: 0 1 auto; }
+@media (width < 1024px) { .app-header .ds-page-header-bar .uic-page-header__text { min-width: 8.5rem; } }
+.app-header .ds-page-header-bar .uic-page-header__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-base); }
+/* Beside the open sidebar the current row already names the conversation; the heading stays for a screen reader. */
+.app-shell:has(.desktop-sidebar:not([data-collapsed="true"])) .app-header .uic-page-header__title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 /* The fold must take effect in the frame HeaderActions measures it. Under reduced motion every element gets a 1 ms transition-duration (the reduce-motion rules in components.css) over the default transition-property `all`, so without this the title column kept `flex-shrink: 0` for at least one frame after folding, and a title wider than its share (DejaVu Sans on Linux at 195 px) pushed the More actions trigger 4 px past the viewport. */
 .ds-page-header-bar :is(.uic-page-header__text, .uic-page-header__title) { transition-property: none; }
 .ds-page-header-bar .uic-page-header__actions { flex: none; flex-wrap: nowrap; align-items: center; min-width: 0; max-width: 100%; }
@@ -106,7 +119,7 @@
 .ds-header-actions__items { display: flex; align-items: center; gap: var(--mx-gap-2); flex-wrap: nowrap; }
 .ds-header-actions__items[hidden] { display: none; }
 .ds-header-actions__items > * { flex: none; }
-.ds-header-actions[data-folded="true"] .ds-header-actions__items { position: absolute; inset-block-start: calc(100% + var(--mx-gap-1)); inset-inline-end: var(--mx-gap-2); z-index: 40; flex-direction: column; align-items: stretch; gap: var(--mx-gap-2); width: max-content; max-width: calc(100vw - 2 * var(--mx-gap-2)); max-height: calc(100dvh - var(--mx-shell-header-height) - var(--mx-shell-status-height) - 2 * var(--mx-gap-2)); overflow: auto; padding: var(--mx-padding-3); color: var(--color-text-primary); background: var(--color-background-popover); border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-xl); box-shadow: var(--mx-shadow-raised); }
+.ds-header-actions[data-folded="true"] .ds-header-actions__items { position: absolute; inset-block-start: calc(100% + var(--mx-gap-1)); inset-inline-end: 0; z-index: 40; flex-direction: column; align-items: stretch; gap: var(--mx-gap-2); width: max-content; max-width: calc(100vw - 2 * var(--mx-gap-2)); max-height: calc(100dvh - 2 * var(--mx-shell-header-height) - var(--mx-shell-status-height) - 2 * var(--mx-gap-2)); overflow: auto; padding: var(--mx-padding-3); color: var(--color-text-primary); background: var(--color-background-popover); border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-xl); box-shadow: var(--mx-shadow-raised); }
 .ds-header-actions[data-folded="true"] .ds-header-actions__items > * { flex: none; max-width: 100%; }
 .ds-page-description { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.5715; overflow-wrap: anywhere; }
 /* The route's stale or action error: the inline error banner, wrapping its Retry below the text when narrow. */

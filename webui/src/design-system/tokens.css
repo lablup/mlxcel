@@ -32,11 +32,23 @@
   /* Control heights: 2.25rem default, 2rem small. Astryx's element sizes are px, so these stand alone. */
   --mx-control-height: 2.25rem;
   --mx-control-height-sm: 2rem;
-  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar. */
-  --mx-shell-sidebar-width: 200px;
+  /* Every text field and select: one height and one border, so fields in a row share a baseline. */
+  --mx-field-height: 2.5rem;
+  --mx-field-border: 1px solid var(--color-border);
+  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar, spectrum band. */
+  --mx-shell-sidebar-width: 240px;
   --mx-shell-rail-width: 64px;
-  --mx-shell-header-height: 52px;
-  --mx-shell-status-height: 28px;
+  --mx-shell-header-height: 64px;
+  --mx-shell-status-height: 32px;
+  --mx-shell-band-height: 3px;
+  /* Column widths: the conversation, lists and forms, dashboards (PageLayout), sign-in. */
+  --mx-width-chat: 58rem;
+  --mx-width-list: 900px;
+  --mx-width-form: 24rem;
+  /* Display type, always at weight 300: the greeting and the figures. */
+  --mx-font-size-display: clamp(1.75rem, 1.25rem + 2.4vw, 3rem);
+  --mx-font-size-figure: 2.25rem;
+  --mx-font-weight-display: 300;
   /* Radius ladder plus pill. Cards and panels lg, dialogs and menus xl. */
   --mx-radius-xs: 0.125rem;
   --mx-radius-sm: 0.25rem;
@@ -53,7 +65,7 @@
   --mx-motion-theme: 250ms;
   --mx-motion-rise: 10px;
   /* Lucide outline icons, non-scaling. */
-  --mx-icon-stroke: 1.25px;
+  --mx-icon-stroke: 1.5px;
   --mx-focus-ring: 0 0 0 2px var(--mx-color-accent);
   --mx-material-glass-alpha: 0.72;
   --mx-material-glass-blur: 18px;
@@ -75,10 +87,12 @@
 [data-astryx-theme]:not(:root) { --color-border: inherit; --color-overlay-hover: inherit; }
 :root[data-material="tinted"] { --mx-material-glass-bg: color-mix(in srgb, var(--color-background-surface) 64%, var(--mx-color-accent) 12%); }
 :root[data-material="opaque"], :root[data-reduce-transparency="true"], :root[data-backdrop-filter="unsupported"] { --mx-material-glass-bg: var(--color-background-surface); }
+:root[data-high-contrast="on"], :root[data-reduce-transparency="true"] { --mx-canvas-light: none; }
 :root[data-high-contrast="on"] { --color-border: currentColor; --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); --mx-material-glass-bg: var(--color-background-surface); }
 
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) { --color-border: currentColor; --mx-material-glass-bg: var(--color-background-surface); --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); } }
-@media (prefers-reduced-transparency: reduce) { :root[data-theme] { --mx-material-glass-bg: var(--color-background-surface); } }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) { --mx-canvas-light: none; } }
+@media (prefers-reduced-transparency: reduce) { :root[data-theme] { --mx-canvas-light: none; --mx-material-glass-bg: var(--color-background-surface); } }
 @media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; } }
 /* Compact layout, below 1024 px: the status bar shows one item, a 44 px hit target. Declared here, after the base value, so everything that takes the bar's height off the viewport follows it. */
 @media (width < 1024px) { :root { --mx-shell-status-height: 44px; } }

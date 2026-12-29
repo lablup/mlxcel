@@ -1,23 +1,23 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
-// Chat state and request flow. Chat is a workspace: the conversation list and the
-// conversation are two panes that scroll on their own, one at a time at 960 px and below.
-// Every control sits with the scope it acts on: conversation tools (parameters, privacy) in
-// the header, the per-turn input and model in the composer, per-message actions on each
-// message and conversation navigation in the list. The list, message list, composer, model
-// picker and dialogs are presentational; every guard stays here.
-import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+// Chat state and request flow. Chat is a workspace: one centered column of messages over the
+// composer, with only the messages scrolling. Every control sits with the scope it acts on:
+// conversation tools (parameters, privacy) in the header row, the per-turn input and model in
+// the composer, per-message actions on each message. The conversations are in the sidebar
+// (conversation-nav.tsx), which asks Chat through session.ts; the message list, composer, model
+// picker and dialogs are presentational, and every guard stays here.
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isPrimaryModifier } from '../../design-system/keyboard';
-import { Button, ConfirmDialog, ErrorBanner, IconButton, PageHeader, Toggle, Tooltip, useConfirm } from '../../design-system/primitives';
+import { ConfirmDialog, ErrorBanner, IconButton, PageHeader, Toggle, useConfirm } from '../../design-system/primitives';
 import { useWebUi, useWebUiActions } from '../../state';
 import { t, testId, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatConversation, ChatTurn } from './history';
 import { loadLocalImages, validateRequestImages } from './images';
 import { appendFrame, buildMessages, completeTurn, MAX_PROMPT_CHARACTERS } from './stream';
-import { consumeNewConversationRequest, newConversation, replaceConversations, setShowDenoising, updateConversation, useConversations, useNewConversationRequest, useShowDenoising, sessionGeneration } from './session';
+import { consumeChatRequest, newConversation, replaceConversations, setChatLocked, setCurrentConversation, setShowDenoising, updateConversation, useChatRequest, useConversations, useCurrentConversation, useShowDenoising, sessionGeneration } from './session';
 import { MessageList, canRegenerate } from './message-list';
-import { ConversationList, TITLE_LIMIT } from './conversation-list';
+import { CONVERSATION_LIMIT } from './conversation-nav';
 import { Composer } from './composer';
-import { ModelPicker } from './model-picker';
+import { ModelPicker, readyForChat } from './model-picker';
 import { ParametersDialog, PrivacyDialog } from './parameters-dialog';
 import { HistoryControls } from './privacy';
 import { clockTime, hasClockTime } from '../activity/format';
@@ -27,19 +27,6 @@ import { resolveTurnParameters, TurnParameters, type TurnParameterDraft } from '
 
 // Untitled conversations are auto-titled from their first prompt in either locale.
 const DEFAULT_TITLES = new Set((['en', 'ko'] as const).map((code) => t(code, 'chat.conversation.default_title')));
-const CONVERSATION_LIMIT = 50;
-// The workspace breakpoint (docs/webui/design-system.md#screen-kinds): at and below it one pane shows at a time.
-const COMPACT_QUERY = '(max-width: 960px)';
-
-function subscribeCompact(listener: () => void): () => void {
-  if (typeof window.matchMedia !== 'function') return () => undefined;
-  const query = window.matchMedia(COMPACT_QUERY);
-  query.addEventListener('change', listener);
-  return () => query.removeEventListener('change', listener);
-}
-function useCompact(): boolean {
-  return useSyncExternalStore(subscribeCompact, () => typeof window.matchMedia === 'function' && window.matchMedia(COMPACT_QUERY).matches, () => false);
-}
 
 /** What one send carries: the composer's draft, or a stored turn's prompt for Regenerate and Retry. */
 interface SendSource {
@@ -50,7 +37,6 @@ interface SendSource {
   readonly fromComposer: boolean;
 }
 
-type Pane = 'list' | 'conversation';
 /** How often a running turn is redrawn. Under reduced motion denoising snapshots, which rewrite text in place, come slower. */
 const FLUSH_MS = 50;
 const REDUCED_MOTION_PREVIEW_MS = 500;
@@ -65,7 +51,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const [parameterDraft, setParameterDraft] = useState<TurnParameterDraft>({});
   const conversations = useConversations();
   const showDenoising = useShowDenoising();
-  const [currentId, setCurrentId] = useState<string | null>(null);
+  const currentId = useCurrentConversation();
   const [draft, setDraft] = useState('');
   const [images, setImages] = useState<ChatTurn['images']>([]);
   const [error, setError] = useState<string | null>(null);
@@ -76,22 +62,16 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const [pendingEdit, setPendingEdit] = useState<PendingTurn | null>(null);
   const [pendingRegenerate, setPendingRegenerate] = useState<PendingTurn | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
-  const [pane, setPane] = useState<Pane>('conversation');
   const [parametersOpen, setParametersOpen] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [privacyChanged, setPrivacyChanged] = useState(false);
   const { ask, dialog: confirmation } = useConfirm();
-  const compact = useCompact();
-  const titleId = useId();
   const parametersDescriptionId = useId();
   const privacyDescriptionId = useId();
   // Async continuations and the unmount cleanup localize with the locale current when they run.
   const localeRef = useRef(locale); localeRef.current = locale;
   const localized = (key: StringKey, values?: Record<string, string>): string => t(localeRef.current, key, values);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const listRef = useRef<HTMLUListElement>(null);
-  const listPaneRef = useRef<HTMLElement>(null);
-  const conversationRef = useRef<HTMLElement>(null);
   const imageEpoch = useRef(0);
   const composing = useRef(false);
   const statusEpoch = useRef(0);
@@ -104,10 +84,9 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   // Confirmed by the running provider: a MIR server in `ar` mode, for one, does not offer it.
   const canPreview = canChat && model.capabilities.some((cap) => cap.task === 'denoising_preview' && cap.phase === 'provider_ready' && cap.available);
   const locked = busy || historyBusy || imagesBusy;
-  const atLimit = conversations.length >= CONVERSATION_LIMIT;
   const hasDraft = draft.trim() !== '' || images.length > 0;
   // A confirmation answers after an await; it re-checks against this render's state, not its own.
-  const live = useRef({ locked, atLimit, hasDraft, conversations }); live.current = { locked, atLimit, hasDraft, conversations };
+  const live = useRef({ locked, hasDraft, conversations }); live.current = { locked, hasDraft, conversations };
 
   useEffect(() => () => {
     imageEpoch.current++; statusEpoch.current++;
@@ -118,79 +97,58 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       request.flush();
     }
   }, []);
-  // Narrowing to one pane shows the pane that holds focus, so focus never lands on a hidden
-  // control; a pane left over from an earlier narrow window does not win over it.
-  useEffect(() => {
-    if (!compact) return;
-    const focused = document.activeElement;
-    setPane(focused && listPaneRef.current?.contains(focused) ? 'list' : 'conversation');
-  }, [compact]);
+  // The sidebar greys out the conversations while Chat could not switch.
+  useEffect(() => { setChatLocked(locked); return () => setChatLocked(false); }, [locked]);
+  // With one model ready to chat there is nothing to choose, so the first message needs no
+  // selection. A selection that exists, running or not, is never replaced.
+  const only = snapshot.selectedModelId === null ? snapshot.catalog.filter(readyForChat) : [];
+  const onlyId = only.length === 1 ? only[0].identity.id : null;
+  const selectModelRef = useRef(actions.selectModel); selectModelRef.current = actions.selectModel;
+  useEffect(() => { if (onlyId !== null) selectModelRef.current(onlyId); }, [onlyId]);
 
-  // Each pane's focus target skips controls a running request disables, so focus never drops to <body>.
-  const focusList = (): void => {
-    (listRef.current?.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)') ?? listPaneRef.current?.querySelector<HTMLElement>('button:not(:disabled, [aria-disabled="true"])'))?.focus();
-  };
-  const focusConversation = (): void => {
-    const field = composer.current;
-    if (field && !field.disabled) { field.focus(); return; }
-    const pane = conversationRef.current;
-    (pane?.querySelector<HTMLElement>('.chat-composer-bar > button:not(:disabled, [aria-disabled="true"])') ?? pane?.querySelector<HTMLElement>('.chat-messages'))?.focus();
-  };
-  // At one pane a time, the pane switch moves focus into the pane that is now shown.
-  const showPane = (next: Pane): void => {
-    setPane(next);
-    if (!compact) return;
-    window.requestAnimationFrame(() => { if (next === 'list') focusList(); else focusConversation(); });
-  };
+  // After a dialog or a switch, continue in the message field once it is enabled again.
+  const focusComposer = (): void => { window.setTimeout(() => composer.current?.focus(), 0); };
   // Discarding a draft (its text or attached images) asks first; nothing to lose runs at once.
   const discardingDraft = (run: () => void): void => {
     if (!live.current.hasDraft) { run(); return; }
     void ask({ title: localized('chat.draft.discard.confirm.title'), body: localized('chat.draft.discard.confirm.body'), confirmLabel: localized('chat.draft.discard.confirm'), cancelLabel: localized('common.cancel'), closeLabel: localized('common.close'), testId: 'chat-discard-draft-dialog' }).then((confirmed) => { if (confirmed) run(); });
   };
 
-  const create = (): void => {
-    if (locked || atLimit) return;
-    discardingDraft(() => {
-      if (live.current.locked || live.current.atLimit) return;
-      imageEpoch.current++;
-      const next = newConversation(localized('chat.conversation.default_title'));
-      updateConversation(next); setCurrentId(next.id); setDraft(''); setImages([]);
-      showPane('conversation');
-    });
-  };
-  // Cmd/Ctrl+N and the palette ask through session.ts; consume first, then act, so a
-  // StrictMode re-run or a later mount finds nothing. create() keeps its own guards, so
-  // a request refused by the busy state or the 50-conversation cap is simply dropped.
-  const newConversationRequest = useNewConversationRequest();
-  const createRef = useRef(create); createRef.current = create;
-  useEffect(() => { if (consumeNewConversationRequest()) createRef.current(); }, [newConversationRequest]);
-  // One click switches; the running request, a history operation or an image load blocks it.
-  const select = (id: string): void => {
+  // A new conversation is stored when something is written in it, so an unused one leaves no row.
+  const show = (id: string | null): void => {
     if (locked) return;
-    if (id === currentId) { showPane('conversation'); return; }
+    if (id === currentId) { if (id !== null || !hasDraft) { focusComposer(); return; } }
     discardingDraft(() => {
       if (live.current.locked) return;
-      setCurrentId(id); setDraft(''); setImages([]);
-      showPane('conversation');
+      imageEpoch.current++;
+      setCurrentConversation(id); setDraft(''); setImages([]); setError(null);
+      focusComposer();
     });
   };
-  const rename = (id: string, title: string): void => {
+  const askDelete = (id: string): void => {
     const item = conversations.find((entry) => entry.id === id);
-    if (item === undefined || locked || !title.trim()) return;
-    updateConversation({ ...item, title: title.slice(0, TITLE_LIMIT) });
+    if (item !== undefined && !locked) setPendingDelete({ id, title: item.title });
   };
+  // The sidebar, Cmd/Ctrl+N and the palette ask through session.ts; consume first, then act, so
+  // a StrictMode re-run or a later mount finds nothing. The guards above still apply, so a
+  // request made while something runs is dropped.
+  const request = useChatRequest();
+  const answer = (): void => {
+    const asked = consumeChatRequest();
+    if (asked === null) return;
+    if (asked.kind === 'delete') askDelete(asked.id);
+    else show(asked.kind === 'select' ? asked.id : null);
+  };
+  const answerRef = useRef(answer); answerRef.current = answer;
+  useEffect(() => { answerRef.current(); }, [request]);
   // Re-check at answer time: the conversation must still exist and nothing may be running.
   const confirmDelete = (): void => {
     const pending = pendingDelete;
     setPendingDelete(null);
     if (pending === null || locked || !conversations.some((entry) => entry.id === pending.id)) return;
     replaceConversations(conversations.filter((entry) => entry.id !== pending.id));
-    if (currentId === pending.id) setCurrentId(null);
-    // The row and its Delete button are gone; continue from the list rather than <body>.
-    window.setTimeout(() => {
-      const focused = document.activeElement;
-      if (focused === null || focused === document.body) focusList();
-    }, 0);
+    // The row and its menu are gone; continue in the message field rather than <body>.
+    focusComposer();
   };
   const stop = (): void => {
     const request = active.current;
@@ -215,7 +173,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     catch (cause) { setError(cause instanceof Error ? cause.message : localized('chat.error.invalid_parameters')); return; }
     let conversation = source.conversation ?? newConversation(localized('chat.conversation.default_title'));
     if (conversation.turns.length >= 100) { setError(localized('chat.error.turn_limit')); return; }
-    setCurrentId(conversation.id);
+    setCurrentConversation(conversation.id);
     const controller = new AbortController();
     const started = performance.now();
     const turn: ChatTurn = { id: crypto.randomUUID(), modelId: model.identity.id, inferenceId: model.identity.inference_id, modelName: model.identity.display_name, modelRevision: model.identity.revision, prompt, content: '', reasoning: '', tools: [], status: 'streaming', finishReason: null, usage: null, ttftMs: null, elapsedMs: null, error: null, parameters, images: source.images.map((image) => ({ ...image })), startedAt: Date.now() };
@@ -308,7 +266,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     setDraft(current.turns[index].prompt); setImages(current.turns[index].images);
     updateConversation({ ...current, turns: current.turns.slice(0, index) });
     // The edited turn's controls are gone; continue in the composer that now holds its prompt.
-    window.setTimeout(() => composer.current?.focus(), 0);
+    focusComposer();
   };
   // Reuse puts a sent prompt and its images back in the composer and keeps the transcript.
   const reuse = (index: number): void => {
@@ -320,7 +278,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       const turn = conversation?.turns[index];
       if (live.current.locked || turn === undefined || turn.id !== turnId) return;
       setDraft(turn.prompt); setImages(turn.images);
-      window.setTimeout(() => composer.current?.focus(), 0);
+      focusComposer();
     });
   };
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -331,7 +289,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     // it is left untouched (no preventDefault, no create); a held key creates at most once.
     if (isPrimaryModifier(event) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'n') {
       event.preventDefault();
-      if (!event.repeat) create();
+      if (!event.repeat) show(null);
       return;
     }
     // Enter and Cmd/Ctrl+Enter send regardless of platform; Ctrl+Enter has no native binding
@@ -360,42 +318,29 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       {privacyChanged ? <span id={privacyDescriptionId} className="sr-only" data-testid="chat-privacy-changed">{t(locale, 'chat.privacy.changed')}</span> : null}
     </span>
   </>;
-  const newButton = <Button icon="add" onClick={create} disabled={locked || atLimit} data-testid={testId('chat.new_conversation')}>{t(locale, 'chat.new_conversation')}</Button>;
   const editBody = t(locale, 'chat.transcript.edit.confirm.body') + (hasDraft ? ` ${t(locale, 'chat.draft.discard.note')}` : '');
-  return <div className="chat-screen">
-    <PageHeader title={t(locale, 'chat.title')} titleTestId={testId('chat.title')} description={t(locale, 'chat.intro')} actions={headerActions} />
-    <div className="chat-panes" data-pane={pane}>
-      <nav className="chat-list-pane" aria-label={t(locale, 'chat.list.label')} ref={listPaneRef}>
-        <div className="chat-list-head">
-          {/* A disabled button does not reliably get hover, so the list also says why it is disabled. */}
-          {atLimit ? <Tooltip content={t(locale, 'chat.list.limit')}>{newButton}</Tooltip> : newButton}
-          <IconButton className="chat-pane-toggle" label={t(locale, 'chat.list.back')} icon="chat" onClick={() => showPane('conversation')} data-testid="chat-list-back" />
-        </div>
-        <ConversationList locale={locale} conversations={conversations} currentId={currentId} disabled={locked} atLimit={atLimit} onSelect={select} onRename={rename} onDelete={(id) => { const item = conversations.find((entry) => entry.id === id); if (item && !locked) setPendingDelete({ id, title: item.title }); }} listRef={listRef} />
-      </nav>
-      <section className="chat-conversation" aria-labelledby={titleId} ref={conversationRef}>
-        <header className="chat-conversation-header">
-          <IconButton className="chat-pane-toggle" label={t(locale, 'chat.list.open')} icon="list" onClick={() => showPane('list')} data-testid="chat-list-open" />
-          <h2 className="chat-conversation-title" id={titleId}>{current?.title ?? t(locale, 'chat.conversation.default_title')}</h2>
-        </header>
-        <MessageList turns={current?.turns ?? []} onEdit={(index) => {
-          if (locked || current === null) return;
-          const turn = current.turns[index];
-          if (!turn) return;
-          setPendingEdit({ conversationId: current.id, turnId: turn.id, index });
-        }} onReuse={reuse} onRegenerate={regenerate} busy={locked} canSend={canChat} locale={locale} />
-        <div className="chat-footer">
-          {error ? <ErrorBanner title={t(locale, 'chat.error.title')} body={error} /> : null}
-          <Composer locale={locale} textareaRef={composer} draft={draft} onDraftChange={setDraft} images={images} onRemoveImage={(index) => setImages(images.filter((_, position) => index !== position))} canImage={Boolean(canImage)} onAddImages={addImages} picker={<ModelPicker locale={locale} />} disabled={locked} running={busy} canSend={canChat && !locked && draft.trim() !== ''} onSend={() => { void send(); }} onStop={stop} onKeyDown={handleKeyDown} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
-          <p className="chat-announcement" role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
-        </div>
-      </section>
+  const turns = current?.turns ?? [];
+  // What the Parameters dialog edits while nothing is stored yet; its first edit stores it.
+  const blank = useMemo(() => newConversation(t(locale, 'chat.conversation.default_title')), [locale, currentId]);
+  // Before the first message there is a greeting and the composer, together in the middle.
+  return <div className="chat-screen" data-empty={turns.length === 0 || undefined}>
+    <PageHeader placement="shell" title={turns.length > 0 && current !== null ? current.title : t(locale, 'chat.title')} titleTestId={testId('chat.title')} actions={headerActions} />
+    {turns.length > 0 ? <MessageList key={current?.id} turns={turns} onEdit={(index) => {
+      if (locked || current === null) return;
+      const turn = current.turns[index];
+      if (!turn) return;
+      setPendingEdit({ conversationId: current.id, turnId: turn.id, index });
+    }} onReuse={reuse} onRegenerate={regenerate} busy={locked} canSend={canChat} locale={locale} /> : <p className="chat-greeting" data-testid="chat-greeting">{t(locale, 'chat.greeting')}</p>}
+    <div className="chat-footer">
+      {error ? <ErrorBanner title={t(locale, 'chat.error.title')} body={error} /> : null}
+      <Composer locale={locale} textareaRef={composer} draft={draft} onDraftChange={setDraft} images={images} onRemoveImage={(index) => setImages(images.filter((_, position) => index !== position))} canImage={Boolean(canImage)} onAddImages={addImages} picker={<ModelPicker locale={locale} />} disabled={locked} running={busy} canSend={canChat && !locked && draft.trim() !== ''} onSend={() => { void send(); }} onStop={stop} onKeyDown={handleKeyDown} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
+      <p className={turns.some((turn) => turn.status === 'streaming' && turn.preview) ? 'chat-announcement' : 'chat-announcement sr-only'} role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
     </div>
-    <ParametersDialog open={parametersOpen} onClose={() => setParametersOpen(false)} locale={locale} conversation={current} disabled={locked} onConversationChange={updateConversation}
+    <ParametersDialog open={parametersOpen} onClose={() => setParametersOpen(false)} locale={locale} conversation={current ?? blank} disabled={locked} onConversationChange={(next) => { if (updateConversation(next)) setCurrentConversation(next.id); }}
       denoising={canPreview ? <Toggle label={t(locale, 'chat.denoising.show')} hint={t(locale, 'chat.denoising.hint')} checked={showDenoising} onChange={setShowDenoising} testId="chat-show-denoising" /> : null}
       parameters={<TurnParameters defaults={defaults} draft={parameterDraft} onChange={setParameterDraft} locale={locale} />} />
     <PrivacyDialog open={privacyOpen} onClose={() => setPrivacyOpen(false)} locale={locale}>
-      <HistoryControls conversations={conversations} busy={busy || imagesBusy} onPending={setHistoryBusy} limits={snapshot.bootstrap?.media_limits} onReplace={(next) => { replaceConversations(next); setCurrentId(null); }} onChanged={setPrivacyChanged} locale={locale} />
+      <HistoryControls conversations={conversations} busy={busy || imagesBusy} onPending={setHistoryBusy} limits={snapshot.bootstrap?.media_limits} onReplace={(next) => { replaceConversations(next); setCurrentConversation(null); }} onChanged={setPrivacyChanged} locale={locale} />
     </PrivacyDialog>
     {pendingEdit !== null ? <ConfirmDialog open title={t(locale, 'chat.transcript.edit.confirm.title')} body={editBody} confirmLabel={t(locale, 'chat.transcript.edit.confirm')} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} tone="danger" testId="chat-edit-dialog" onConfirm={confirmEdit} onClose={() => setPendingEdit(null)} /> : null}
     {pendingRegenerate !== null ? <ConfirmDialog open title={t(locale, 'chat.message.regenerate.confirm.title')} body={t(locale, 'chat.message.regenerate.confirm.body')} confirmLabel={t(locale, 'chat.message.regenerate.confirm')} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} tone="danger" testId="chat-regenerate-dialog" onConfirm={confirmRegenerate} onClose={() => setPendingRegenerate(null)} /> : null}

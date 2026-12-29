@@ -8,6 +8,7 @@ import { ErrorBanner } from './design-system/common-feedback';
 import { PageHeader } from './design-system/common-layout';
 import { LoginView, SchemaMismatchView } from './design-system/local-components';
 import { formatTokensPerSecond } from './design-system/format';
+import type { ShellConnectionItem } from './design-system/shell';
 import type { ShellReachability, ShellThroughput } from './design-system/status-bar';
 import type { Locale, StringKey } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
@@ -114,34 +115,34 @@ export function shellReachability(locale: Locale, snapshot: WebUiSnapshot, recov
   // bar says so and offers Retry, so no state of it is left without a recovery action.
   const reached = REACHABILITY[phase] === 'live' && snapshot.catalogSequence === null ? 'connecting' : REACHABILITY[phase];
   const kind = snapshot.auth.status === 'signed-out' ? 'signed-out' : reached;
-  const base = { kind, phase, text: t(locale, REACHABILITY_KEYS[kind]), title: connectionFooterLabel(locale, snapshot) };
+  const base = { kind, phase, text: t(locale, REACHABILITY_KEYS[kind]) };
   if (kind === 'live') return base;
   if (kind === 'signed-out' || kind === 'unauthorized') return { ...base, recovery: { label: t(locale, 'common.enter_key'), onRecover: recover.signIn } };
   if (phase === 'schema-mismatch') return { ...base, recovery: { label: t(locale, 'common.reload'), onRecover: recover.reload } };
   return { ...base, recovery: { label: t(locale, 'common.retry'), onRecover: recover.retry } };
 }
 
-export function connectionFooterLabel(locale: Locale, snapshot: WebUiSnapshot): string {
-  if (snapshot.bootstrap === null) return t(locale, 'connection.ready');
-  return t(locale, 'connection.footer.connected', {
-    mode: serverModeLabel(locale, snapshot.bootstrap.server.mode),
-    version: snapshot.bootstrap.server.build.version,
-    status: connectionPhaseLabel(locale, snapshot.connection),
-  });
-}
-
-export interface ConnectionFooterDetails {
-  readonly instance: string;
-  readonly sequence: string;
-}
-
-/** Internal identifiers for the footer's details disclosure; null before bootstrap. */
-export function connectionFooterDetails(locale: Locale, snapshot: WebUiSnapshot): ConnectionFooterDetails | null {
-  if (snapshot.bootstrap === null) return null;
+/**
+ * The connection details the status bar opens: the server's mode, version and state, what the
+ * provider has read from it, and its internal identifiers. Null before bootstrap.
+ */
+export function connectionItems(locale: Locale, snapshot: WebUiSnapshot): ReadonlyArray<ShellConnectionItem> | null {
+  const bootstrap = snapshot.bootstrap;
+  if (bootstrap === null) return null;
   const unknown = t(locale, 'format.unknown');
-  const instance = snapshot.serverInstanceId ?? snapshot.bootstrap.server.server_instance_id;
+  const pending = t(locale, 'connection.snapshot.pending');
+  const instance = snapshot.serverInstanceId ?? bootstrap.server.server_instance_id;
   const sequence = snapshot.lastSequence ?? snapshot.catalogSequence ?? snapshot.resourceFences.operationsSnapshot;
-  return { instance: instance || unknown, sequence: sequence === null ? unknown : String(sequence) };
+  const item = (id: 'mode' | 'version' | 'phase' | 'models' | 'operations' | 'instance' | 'sequence', value: string): ShellConnectionItem => ({ id, label: t(locale, `connection.item.${id}`), value });
+  return [
+    item('mode', serverModeLabel(locale, bootstrap.server.mode)),
+    item('version', bootstrap.server.build.version),
+    item('phase', connectionPhaseLabel(locale, snapshot.connection)),
+    item('models', snapshot.catalogSequence === null ? pending : String(snapshot.catalog.length)),
+    item('operations', snapshot.resourceFences.operationsSnapshot === null ? pending : String(snapshot.operations.size)),
+    item('instance', instance || unknown),
+    item('sequence', sequence === null ? unknown : String(sequence)),
+  ];
 }
 
 export function connectionPhaseLabel(locale: Locale, phase: ConnectionPhase): string {
@@ -186,33 +187,28 @@ export function ProductConnectionSurface(props: ProductConnectionSurfaceProps): 
 function SignedOutSurface(props: ProductConnectionSurfaceProps): React.JSX.Element {
   if (props.authFailure === 'schema') return <SchemaSurface {...props} />;
   return (
-    <div className="screen-stack">
-      <PageHeader className="connection-prompt" title={props.title} titleTestId={props.titleTestId} description={t(props.locale, 'connection.prompt.body')} descriptionTestId={testId('connection.prompt.body')} />
-      <LoginView
-        title={t(props.locale, 'state.unauthorized.title')}
-        body={t(props.locale, 'state.unauthorized.body')}
-        tokenLabel={t(props.locale, 'login.token.label')}
-        tokenHelp={t(props.locale, 'login.token.help')}
-        submitLabel={t(props.locale, 'login.submit')}
-        logoutLabel={t(props.locale, 'login.logout')}
-        error={props.authFailure === null ? undefined : loginErrorMessage(props.locale, props.authFailure)}
-        busy={props.snapshot.auth.status === 'authenticating'}
-        onSubmit={props.onLogin}
-        onLogout={props.onLogout}
-        testId={testId('auth.login')}
-      />
-    </div>
+    <LoginView
+      title={t(props.locale, 'login.title')}
+      titleTestId={testId('login.title')}
+      tokenLabel={t(props.locale, 'login.token.label')}
+      tokenHelp={t(props.locale, 'login.token.help')}
+      submitLabel={t(props.locale, 'login.submit')}
+      logoutLabel={t(props.locale, 'login.logout')}
+      error={props.authFailure === null ? undefined : loginErrorMessage(props.locale, props.authFailure)}
+      busy={props.snapshot.auth.status === 'authenticating'}
+      onSubmit={props.onLogin}
+      onLogout={props.onLogout}
+      testId={testId('auth.login')}
+    />
   );
 }
 
+// A signed-in session whose route has nothing to show: the server refused the session.
 function AuthenticatedSurface(props: ProductConnectionSurfaceProps): React.JSX.Element {
-  const retryable = props.snapshot.connection === 'offline' || props.snapshot.connection === 'stale' || props.snapshot.connection === 'error' || props.snapshot.connection === 'unauthorized' || props.snapshot.connection === 'forbidden';
   return (
     <div className="screen-stack">
-      <PageHeader className="connection-prompt" title={props.title} titleTestId={props.titleTestId} description={t(props.locale, 'connection.authenticated.body')} descriptionTestId={testId('connection.authenticated.body')} />
-      {/* No test id: the sidebar's Connection details carries the one `connection-authenticated-detail`. */}
-      <ErrorBanner tone="info" title={t(props.locale, 'connection.authenticated.title')} body={connectedDetail(props.locale, props.snapshot)} />
-      {retryable ? <ErrorBanner title={t(props.locale, 'connection.error.title')} body={connectionErrorBody(props.locale, props.snapshot.connection)} action={<Button onClick={props.onRetry}>{t(props.locale, 'common.retry')}</Button>} testId={testId('connection.error.title')} /> : null}
+      <PageHeader title={props.title} titleTestId={props.titleTestId} />
+      <ErrorBanner title={t(props.locale, 'connection.error.title')} body={connectionErrorBody(props.locale, props.snapshot.connection)} action={<Button onClick={props.onRetry}>{t(props.locale, 'common.retry')}</Button>} testId={testId('connection.error.title')} />
     </div>
   );
 }
@@ -220,23 +216,10 @@ function AuthenticatedSurface(props: ProductConnectionSurfaceProps): React.JSX.E
 function SchemaSurface(props: ProductConnectionSurfaceProps): React.JSX.Element {
   return (
     <div className="screen-stack">
-      <PageHeader className="connection-prompt" title={props.title} titleTestId={props.titleTestId} />
+      <PageHeader title={props.title} titleTestId={props.titleTestId} />
       <SchemaMismatchView title={t(props.locale, 'state.schema_mismatch.title')} body={t(props.locale, 'state.schema_mismatch.body')} actionLabel={t(props.locale, 'common.reload')} onRecover={props.onRecoverSchema} />
     </div>
   );
-}
-
-export function connectedDetail(locale: Locale, snapshot: WebUiSnapshot): string {
-  const bootstrap = snapshot.bootstrap;
-  if (bootstrap === null) return t(locale, 'connection.prompt.detail');
-  return t(locale, 'connection.authenticated.detail', {
-    mode: serverModeLabel(locale, bootstrap.server.mode),
-    version: bootstrap.server.build.version,
-    status: connectionPhaseLabel(locale, snapshot.connection),
-    count: snapshot.catalogSequence === null ? t(locale, 'connection.snapshot.pending') : String(snapshot.catalog.length),
-    operations: snapshot.resourceFences.operationsSnapshot === null ? t(locale, 'connection.snapshot.pending') : String(snapshot.operations.size),
-    sequence: snapshotSequence(locale, snapshot),
-  });
 }
 
 function connectionErrorBody(locale: Locale, phase: ConnectionPhase): string {
@@ -265,8 +248,4 @@ export function lifecycleLabel(locale: Locale, state: CatalogEntry['lifecycle'][
     failed: 'models.status.failed',
   };
   return t(locale, keys[state]);
-}
-
-function snapshotSequence(locale: Locale, snapshot: WebUiSnapshot): string {
-  return String(snapshot.lastSequence ?? snapshot.catalogSequence ?? snapshot.resourceFences.operationsSnapshot ?? t(locale, 'connection.snapshot.pending'));
 }

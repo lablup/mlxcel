@@ -28,7 +28,7 @@ const strings = (models: ReadonlyArray<ShellLoadedModel> | null, action?: () => 
   modelsStatus: models === null ? { text: 'Running models unknown', testId: 'toolbar-loaded-unknown' } : models.length === 0 ? { text: 'No running model', testId: 'toolbar-loaded-none', action: action ? { label: 'Open Models', onAction: action } : undefined } : null,
   count: `${models?.length ?? 0} running`, countTestId: 'toolbar-loaded-count', more: '+1', moreLabel: '+1, show all running models', moreTestId: 'toolbar-loaded-more',
 });
-const live: ShellReachability = { kind: 'live', phase: 'streaming', text: 'Server reachable', title: 'Multi-model · streaming · v1' };
+const live: ShellReachability = { kind: 'live', phase: 'streaming', text: 'Server reachable' };
 const running = (count: number): ShellLoadedModel[] => Array.from({ length: count }, (_, index) => ({ id: `mdl_${index}`, name: `model-${index}`, state: 'ready', stateLabel: 'Ready' }));
 
 describe('status bar', () => {
@@ -71,12 +71,21 @@ describe('status bar', () => {
     expect(rate.dataset.busy).toBe('true');
     expect(node('status-bar-reachability').textContent).toBe('Server reachable');
     expect(document.querySelector('[data-testid="status-bar-recover"]')).toBeNull();
+    // Without connection details to open, the server state is plain text; with them it is the button that opens them.
+    expect(document.querySelector('[data-testid="status-bar-connection"]')).toBeNull();
+    const onConnection = vi.fn();
+    act(() => root.render(<StatusBar strings={strings(models)} models={models} throughput={{ state: 'hidden' }} reachability={live} onOpenModel={onOpenModel} onMore={onMore} onConnection={onConnection} />));
+    const connection = node<HTMLButtonElement>('status-bar-connection');
+    expect(node('status-bar-reachability').contains(connection)).toBe(true);
+    expect(connection.getAttribute('aria-label') ?? connection.textContent).toContain('Server reachable');
+    act(() => connection.click());
+    expect(onConnection).toHaveBeenCalledOnce();
   });
 
   it('gives every non-ready state a recovery action with a test id', () => {
     const recover = vi.fn();
     const open = vi.fn();
-    act(() => root.render(<StatusBar strings={strings(null)} models={null} throughput={{ state: 'hidden' }} reachability={{ kind: 'offline', phase: 'offline', text: 'Server unreachable', title: 'offline', recovery: { label: 'Retry', onRecover: recover } }} onOpenModel={() => undefined} onMore={() => undefined} />));
+    act(() => root.render(<StatusBar strings={strings(null)} models={null} throughput={{ state: 'hidden' }} reachability={{ kind: 'offline', phase: 'offline', text: 'Server unreachable', recovery: { label: 'Retry', onRecover: recover } }} onOpenModel={() => undefined} onMore={() => undefined} />));
     expect(node('status-bar').dataset.state).toBe('offline');
     expect(node('status-bar').dataset.primary).toBe('reachability');
     expect(node('toolbar-loaded-unknown').textContent).toBe('Running models unknown');

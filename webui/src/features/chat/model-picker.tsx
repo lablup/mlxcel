@@ -1,5 +1,5 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
-// The model for the next turn, in the conversation header: Ready chat models first,
+// The model for the next turn, a quiet text button in the composer: Ready chat models first,
 // then models on their way, then models that can be loaded. Selecting never loads;
 // only the inline Load button does, after a confirmation, with the Models request.
 import React, { useMemo, useRef, useState } from 'react';
@@ -41,7 +41,7 @@ export function pickerOptions(catalog: ReadonlyArray<CatalogEntry>, selected: Ca
 
 // What the header says about a selection that cannot chat yet.
 function hintKey(state: WebUiSnapshot, model: CatalogEntry | undefined): StringKey | null {
-  if (model === undefined) return 'chat.model.hint.choose';
+  if (model === undefined) return state.catalogSequence === null ? null : state.catalog.some(readyForChat) ? 'chat.model.hint.choose' : 'chat.model.hint.none';
   if (readyForChat(model)) return null;
   if (['unloaded', 'failed'].includes(model.lifecycle.state) && hasChat(model)) {
     if (canLoad(state, model)) return 'chat.model.hint.load';
@@ -106,9 +106,9 @@ export function ModelPicker({ locale }: { locale: Locale }): React.JSX.Element {
   const requested = result !== null && result.error === null && model !== undefined && (model.lifecycle.state === 'loading' || model.lifecycle.busy || modelPending(state, model.identity.id));
   return <div className="chat-model">
     <Select locale={locale} label={t(locale, 'chat.model.label')} value={model?.identity.id ?? ''} options={options} onChange={(id) => actions.selectModel(id || null)} testId="chat-model-picker" />
-    {loadTarget ? <Button tone="primary" busy={pending} disabled={pending || !canLoad(state, loadTarget)} data-testid="chat-load" onClick={() => setConfirming(loadTarget)}>{t(locale, 'models.load')}</Button> : null}
+    {loadTarget ? <Button icon="run" busy={pending} disabled={pending || !canLoad(state, loadTarget)} data-testid="chat-load" onClick={() => setConfirming(loadTarget)}>{t(locale, 'models.load')}</Button> : null}
     {/* One polite status line for hints and the accepted request; load errors are alerts. */}
-    <p className="chat-model-status" role="status" data-testid="chat-model-status">{requested ? t(locale, 'chat.load.requested') : hint && !result?.error ? <>{t(locale, hint)}{hint === 'chat.model.hint.cannot_load' ? <> <a href="#models">{t(locale, 'chat.no_model.action')}</a></> : null}</> : null}</p>
+    <p className="chat-model-status" role="status" data-testid="chat-model-status">{requested ? t(locale, 'chat.load.requested') : hint && !result?.error ? <>{t(locale, hint)}{hint === 'chat.model.hint.cannot_load' || hint === 'chat.model.hint.none' ? <> <a href="#models">{t(locale, 'chat.no_model.action')}</a></> : null}</> : null}</p>
     {result?.error ? <p className="chat-model-status chat-model-error" role="alert">{result.error}</p> : null}
     {confirming ? <ConfirmDialog open title={t(locale, 'chat.load.confirm.title', { model: confirming.identity.display_name })} body={[t(locale, 'chat.load.confirm.body'), Object.keys(profile).length ? t(locale, 'models.next_profile.body') : ''].filter(Boolean).join(' ')} confirmLabel={t(locale, 'models.load')} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} testId="chat-load-dialog" onConfirm={confirmLoad} onClose={() => setConfirming(null)} /> : null}
     {capacity ? <ConfirmAction value={capacity} state={state} locale={locale} busy={pending} onClose={() => setCapacity(null)} onConfirm={confirmCapacity} /> : null}

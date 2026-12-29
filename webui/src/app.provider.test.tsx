@@ -6,7 +6,7 @@ import bootstrapFixture from '../../tests/fixtures/webui/examples/bootstrap.mode
 import catalogFixture from '../../tests/fixtures/webui/examples/catalog.page.json';
 import operationsFixture from '../../tests/fixtures/webui/examples/operations.list.json';
 import { App, preloadRoutes } from './app';
-import { replaceConversations, useConversations } from './features/chat/session';
+import { newConversation, replaceConversations, setCurrentConversation, useConversations, useCurrentConversation } from './features/chat/session';
 import { WebUiProvider, WebUiSynchronizer } from './state';
 import { accessibleName } from './test-dom';
 
@@ -25,7 +25,8 @@ type Scenario = 'happy' | 'bad-key' | 'offline' | 'malformed-bootstrap' | 'sync-
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
 let conversationCount = 0;
-function ConversationsProbe(): null { conversationCount = useConversations().length; return null; }
+let currentConversation: string | null = null;
+function ConversationsProbe(): null { conversationCount = useConversations().length; currentConversation = useCurrentConversation(); return null; }
 
 beforeEach(() => {
   HTMLDialogElement.prototype.showModal = vi.fn(function showModal(this: HTMLDialogElement) { this.setAttribute('open', ''); });
@@ -123,6 +124,9 @@ async function waitFor(assertion: () => unknown, attempts = 80): Promise<void> {
   throw new Error('Timed out waiting for assertion.');
 }
 
+// The value of one connection detail, in the dialog the status bar opens.
+const connectionValue = (id: string): string | null | undefined => document.querySelector(`[data-testid="connection-${id}"]`)?.textContent;
+
 function withoutSchemaName<T>(value: T): T {
   const copy = structuredClone(value);
   if (typeof copy === 'object' && copy !== null && '$schemaName' in copy) delete (copy as Record<string, unknown>).$schemaName;
@@ -168,10 +172,8 @@ describe('provider-backed WebUI shell', () => {
     const snapshotCalls = mock.calls.filter((call) => call.url.startsWith('/ui-api/v1/bootstrap') || call.url.startsWith('/ui-api/v1/catalog') || call.url.startsWith('/ui-api/v1/operations') || call.url.startsWith('/ui-api/v1/events'));
     expect(snapshotCalls.map((call) => call.auth)).toEqual(snapshotCalls.map(() => 'Bearer good-key'));
     expect(snapshotCalls.map((call) => call.url).join('\n')).toContain('/ui-api/v1/catalog');
-    expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog 1');
-    expect(document.querySelector('[data-testid="connection-ready"]')?.textContent).toContain('Multi-model, no models');
-    expect(document.querySelector('[data-testid="connection-ready"]')?.textContent).not.toContain('model_free');
-    expect(document.querySelector('[data-testid="connection-ready"]')?.textContent).not.toContain('seq');
+    expect(connectionValue('models')).toBe('1');
+    expect(connectionValue('mode')).toBe('Multi-model, no models');
     expect(`${localStorage.getItem('good-key')} ${sessionStorage.getItem('good-key')}`).not.toContain('good-key');
     expect(mock.calls.map((call) => call.url).join(' ')).not.toContain('good-key');
   });
@@ -182,9 +184,9 @@ describe('provider-backed WebUI shell', () => {
     await submitSessionKey('good-key');
     await waitFor(() => expect(mock.calls.some((call) => call.url.startsWith('/ui-api/v1/operations'))).toBe(true));
     await waitFor(() => expect(document.querySelector('[data-testid="auth-login"]')).not.toBeNull());
-    expect(document.body.textContent).toContain('Authentication required');
-    expect(document.querySelector('[data-testid="connection-ready"]')?.textContent).toBe('Shell loaded; local API not connected');
-    expect(document.body.textContent).not.toContain('Authenticated local API session');
+    expect(document.body.textContent).toContain('Connect to mlxcel');
+    expect(document.querySelector('[data-testid="status-bar-reachability"]')?.textContent).toContain('No session key');
+    expect(connectionValue('models')).toBeUndefined();
   });
 
   it('fails closed on malformed bootstrap schema and offers reload recovery', async () => {
@@ -194,7 +196,7 @@ describe('provider-backed WebUI shell', () => {
     await waitFor(() => expect(document.body.textContent).toContain('UI schema mismatch'));
     expect(mock.calls.map((call) => call.url)).toEqual(['/ui-api/v1/bootstrap']);
     expect(document.body.textContent).toContain('Reload');
-    expect(document.body.textContent).not.toContain('Authenticated local API session');
+    expect(connectionValue('models')).toBeUndefined();
   });
 
   it('shows localized wrong-key and offline login errors without persisting tokens', async () => {
@@ -234,12 +236,12 @@ describe('provider-backed WebUI shell', () => {
     };
     renderApp(fetchImpl);
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog pending'));
-    expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('operations pending');
+    await waitFor(() => expect(connectionValue('models')).toBe('pending'));
+    expect(connectionValue('operations')).toBe('pending');
     await waitFor(() => expect(catalogRequested).toBe(true));
     await waitFor(() => expect(document.querySelector('[data-testid="connection-error-title"]')).not.toBeNull());
-    expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog pending');
-    expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('operations pending');
+    expect(connectionValue('models')).toBe('pending');
+    expect(connectionValue('operations')).toBe('pending');
     expect(calls.map((call) => call.url).join('\n')).toContain('/ui-api/v1/catalog');
   });
 
@@ -272,7 +274,7 @@ describe('provider-backed WebUI shell', () => {
     expect(document.body.textContent).not.toContain('The session key was rejected');
     expect(document.body.textContent).not.toContain('old-bad-key');
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog 1'));
+    await waitFor(() => expect(connectionValue('models')).toBe('1'));
     expect(calls.map((call) => call.auth).filter(Boolean)).toContain('Bearer good-key');
   });
 
@@ -359,11 +361,11 @@ describe('provider-backed WebUI shell', () => {
     const region = (): HTMLElement | null => document.querySelector<HTMLElement>('[data-testid="toolbar-loaded"]');
     await submitSessionKey('good-key');
     // Authenticated, but the catalog snapshot has not arrived: still unknown, not "none".
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog pending'));
+    await waitFor(() => expect(connectionValue('models')).toBe('pending'));
     expect(document.querySelector('[data-testid="toolbar-logout"]')).not.toBeNull();
     expect(region()?.textContent).toBe('Running models unknown');
     await act(async () => { releaseCatalog?.(); await Promise.resolve(); });
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog 2'));
+    await waitFor(() => expect(connectionValue('models')).toBe('2'));
     expect(region()?.textContent).toBe('No running model');
     expect(region()?.querySelector('[data-testid="toolbar-loaded-none"]')).not.toBeNull();
     expect(region()?.querySelectorAll('[data-testid="toolbar-loaded-chip"]')).toHaveLength(0);
@@ -393,43 +395,45 @@ describe('provider-backed WebUI shell', () => {
     expect(selectionChanged).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the footer to mode, status and version and puts the instance and sequence only in its details', async () => {
+  it('shows the server state once, in the status bar, and opens the version and the identifiers from there', async () => {
     const mock = createMockFetch('happy');
     renderApp(mock.fetchImpl);
-    expect(document.querySelector('[data-testid="connection-footer-details"]')).toBeNull();
+    expect(document.querySelector('[data-testid="status-bar-connection"]')).toBeNull();
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-footer-details"]')).not.toBeNull());
+    await waitFor(() => expect(document.querySelector('[data-testid="status-bar-connection"]')).not.toBeNull());
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[data-testid="connection-dialog"]');
+    expect(dialog?.open).toBe(false);
     const instance = bootstrapFixture.server.server_instance_id;
-    const label = document.querySelector<HTMLElement>('[data-testid="connection-ready"]');
-    expect(label?.textContent).toMatch(/^Multi-model, no models · \w+ · v0\.7\.0$/);
-    const footer = label?.closest('footer');
-    const details = footer?.querySelector<HTMLDetailsElement>('details.connection-details');
-    expect(details?.open).toBe(false);
-    expect(details?.querySelector('summary')?.textContent).toBe('Connection details');
-    expect(details?.querySelector('[data-testid="connection-footer-instance"]')?.textContent).toBe(`Server instance: ${instance}`);
-    expect(details?.querySelector('[data-testid="connection-footer-sequence"]')?.textContent).toMatch(/^Event sequence: \d+$/);
-    // Outside the disclosure, the footer shows neither identifier.
-    const outside = Array.from(footer?.childNodes ?? []).filter((node) => node !== details).map((node) => node.textContent).join(' ');
+    // Closed, neither the version nor an identifier is on the screen.
+    const outside = Array.from(document.querySelectorAll('.app-shell, .app-status-bar')).map((node) => node.textContent).join(' ');
     expect(outside).not.toContain(instance);
-    expect(outside).not.toMatch(/sequence|seq/i);
+    expect(outside).not.toContain(bootstrapFixture.server.build.version);
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="status-bar-connection"]')?.click());
+    expect(dialog?.open).toBe(true);
+    expect(connectionValue('version')).toBe(bootstrapFixture.server.build.version);
+    expect(connectionValue('instance')).toBe(instance);
+    expect(connectionValue('sequence')).toMatch(/^\d+$/);
   });
 
-  it.each(['models', 'activity', 'settings'])('starts a new empty conversation with Cmd/Ctrl+N from %s', async (route) => {
+  it.each(['models', 'activity', 'settings'])('opens a new conversation with Cmd/Ctrl+N from %s', async (route) => {
     const mock = createMockFetch('happy', readyCatalog);
     renderApp(mock.fetchImpl);
     await submitSessionKey('good-key');
     await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')).not.toBeNull());
     act(() => document.querySelector<HTMLAnchorElement>(`[data-testid="nav-${route}"]`)?.click());
     act(() => { (document.activeElement as HTMLElement | null)?.blur(); });
-    expect(conversationCount).toBe(0);
+    act(() => { const item = newConversation('Kept'); replaceConversations([item]); setCurrentConversation(item.id); });
     let event: KeyboardEvent | undefined;
     act(() => { event = new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true, cancelable: true }); document.body.dispatchEvent(event); });
     expect(event?.defaultPrevented).toBe(true);
-    await waitFor(() => expect(conversationCount).toBe(1));
+    await waitFor(() => expect(currentConversation).toBeNull());
+    // Nothing is stored until something is written in it.
+    expect(conversationCount).toBe(1);
     expect(window.location.hash).toBe('#chat');
     expect(document.querySelector('[data-testid="chat-title"]')).not.toBeNull();
     act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', metaKey: true, bubbles: true, cancelable: true })); });
-    await waitFor(() => expect(conversationCount).toBe(2));
+    await act(async () => { await Promise.resolve(); });
+    expect(conversationCount).toBe(1);
     expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/v1/chat/completions');
   });
 
@@ -437,7 +441,7 @@ describe('provider-backed WebUI shell', () => {
     const mock = createMockFetch('happy');
     renderApp(mock.fetchImpl);
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog 1'));
+    await waitFor(() => expect(connectionValue('models')).toBe('1'));
     act(() => document.querySelector<HTMLAnchorElement>('[data-testid="nav-activity"]')?.click());
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.click());
     const dialog = document.querySelector<HTMLElement>('[data-testid="command-dialog"]');

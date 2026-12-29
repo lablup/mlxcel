@@ -112,13 +112,14 @@ export function useButtonFeedback(action: () => unknown, settleMs = 1600): { rea
   return { feedback, run };
 }
 
-export type IconButtonProps = Omit<ButtonProps, 'children' | 'tone' | 'aria-label'> & { label: string; icon: IconName; tone?: 'secondary' | 'danger' };
+export type IconButtonProps = Omit<ButtonProps, 'children' | 'tone' | 'aria-label'> & { label: string; icon: IconName; tone?: 'secondary' | 'danger' | 'primary' };
 
 // `danger` keeps the outlined control and draws the glyph in the error color, so a destructive
-// action in a dense row reads as one without a filled red button on every line.
+// action in a dense row reads as one without a filled red button on every line. `primary` is the
+// accent-filled round button, for a view whose one main action needs no label (Send).
 export function IconButton({ label, icon, tone = 'secondary', busy = false, disabled = false, className = '', title, role, ref, ...supported }: IconButtonProps): React.JSX.Element {
   const extras: NativeExtras = { title: title ?? label, role };
-  return <CommonButton {...supported} {...extras} ref={ref} isIconOnly icon={<Icon name={icon} />} label={label} variant="secondary" isLoading={busy} isDisabled={disabled} className={`ds-icon-button ${tone === 'danger' ? 'ds-icon-button-danger ' : ''}${className}`.trim()} />;
+  return <CommonButton {...supported} {...extras} ref={ref} isIconOnly icon={<Icon name={icon} />} label={label} variant="secondary" isLoading={busy} isDisabled={disabled} className={`ds-icon-button ${tone === 'secondary' ? '' : `ds-icon-button-${tone} `}${className}`.trim()} />;
 }
 
 const lifecycleVariants: Record<LifecycleState, StatusDotVariant> = {

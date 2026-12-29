@@ -61,7 +61,7 @@ describe('MessageList', () => {
     const assistant = article?.querySelector('.chat-message--assistant[data-role="assistant"]');
     expect(user?.querySelector('.chat-role')?.textContent).toBe(t('en', 'chat.message.you'));
     expect(user?.querySelector('.chat-prompt')?.textContent).toBe('Prompt a');
-    expect(assistant?.querySelector('.astryx-badge')?.textContent).toBe('qwen3-0.6b-4bit');
+    expect(assistant?.querySelector('.chat-model-name')?.textContent).toBe('qwen3-0.6b-4bit');
     expect(assistant?.querySelector('.chat-markdown')?.textContent).toContain('Answer a');
     // Send time on the prompt, completion time on the answer.
     expect(user?.querySelector('time')?.getAttribute('dateTime')).toBe(new Date(STARTED).toISOString());
@@ -173,9 +173,8 @@ describe('MessageList', () => {
     expect(writeText).toHaveBeenLastCalledWith('Prompt a');
     expect(host.querySelector('.chat-message--user [role="status"]:not(button [role="status"])')?.textContent).toBe(t('en', 'chat.message.copied_prompt'));
   });
-  it('shows the empty copy when a conversation has no turns', () => {
-    render([], false, 'ko');
+  it('names the transcript in the active locale', () => {
+    render([turn('a')], false, 'ko');
     expect(host.querySelector('section[aria-label]')?.getAttribute('aria-label')).toBe(t('ko', 'chat.transcript.label'));
-    expect(host.querySelector('.chat-empty')?.textContent).toBe(t('ko', 'chat.transcript.empty'));
   });
 });

@@ -79,17 +79,22 @@ describe('PageHeader adoption', () => {
     expectSharedHeader('gallery-title', 'gallery-subtitle');
   });
 
-  it('keeps the signed-out connection surface title and prompt', () => {
+  it('titles the signed-out route with the sign-in form, the one heading and the focus fallback', () => {
     renderRoute('models');
-    expectPageTitle('models-title', t('en', 'models.title'), 'connection-prompt-body', t('en', 'connection.prompt.body'));
-    expectSharedHeader('models-title', 'connection-prompt-body');
+    expectPageTitle('login-title', t('en', 'login.title'));
+    expect(byTestId('auth-login').contains(byTestId('login-title'))).toBe(true);
+    expect(byTestId('login-title').hasAttribute('data-dialog-focus-fallback')).toBe(true);
+    expect(byTestId('login-title').tabIndex).toBe(-1);
+    // The fact about the key stays next to the field.
+    const field = byTestId('auth-login').querySelector('input');
+    expect(document.getElementById(field?.getAttribute('aria-describedby') ?? '')?.textContent).toBe(t('en', 'login.token.help'));
   });
 
-  it.each([['offline', 'connection-authenticated-body'], ['schema-mismatch', undefined]] as const)('keeps the %s connection surface title', (connection, descriptionId) => {
+  it.each([['offline'], ['forbidden'], ['schema-mismatch']] as const)('keeps the %s connection surface title', (connection) => {
     const snapshot: WebUiSnapshot = { ...initialSnapshot(), auth: { status: 'authenticated', tokenPresent: true }, connection };
     act(() => root.render(<ProductConnectionSurface locale="en" title={t('en', 'activity.title')} titleTestId="activity-title" snapshot={snapshot} authFailure={null} onLogin={() => undefined} onLogout={() => undefined} onRetry={() => undefined} onRecoverSchema={() => undefined} />));
-    expectPageTitle('activity-title', t('en', 'activity.title'), descriptionId, descriptionId ? t('en', 'connection.authenticated.body') : undefined);
-    expectSharedHeader('activity-title', descriptionId);
+    expectPageTitle('activity-title', t('en', 'activity.title'));
+    expectSharedHeader('activity-title');
   });
 
   it('always makes the title the focus fallback and re-applies the error test id each time the error mounts', () => {

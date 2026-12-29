@@ -3,7 +3,7 @@
  * mlxcel family: the product-only tokens of the default family. Its colors are
  * the Astryx theme in mlxcel.theme.ts (built into built/mlxcel.css); what stays
  * here has no Astryx role: the chrome and content materials, the card and
- * chrome shadows, the solid button fills and the progress fill. Content surfaces are the opaque
+ * chrome shadows, the solid button fills, the progress fill, the spectrum and the canvas light. Content surfaces are the opaque
  * container tier and cards on the canvas carry no shadow
  * (docs/webui/design-system.md#elevation).
  *
@@ -14,9 +14,18 @@
 :root {
   --mx-material-glass-bg: light-dark(rgba(251, 251, 253, var(--mx-material-glass-alpha)), rgba(21, 18, 31, var(--mx-material-glass-alpha)));
   --mx-material-content-bg: var(--color-background-surface);
-  --mx-material-control-bg: var(--color-background-muted);
+  /* Buttons and chips: one step darker than the recessed fill, so a grey pill reads as a control on every surface. */
+  --mx-material-control-bg: light-dark(#ebebf1, #2b2440);
   --mx-shadow-chrome: none;
   --mx-shadow-card: none;
+  /* The composer floats over the canvas: a soft, wide shadow. */
+  --mx-shadow-composer: 0 4px 24px light-dark(rgba(40, 30, 90, 0.08), rgba(0, 0, 0, 0.32)), 0 1px 3px light-dark(rgba(40, 30, 90, 0.05), rgba(0, 0, 0, 0.24));
+    /* The spectrum: the 3 px band along the window's top edge, and the bar at the leading edge of the current sidebar row. */
+  --mx-spectrum-stops: #2f6cff, #7b61ff, #a855f7, #ec4899, #ff8a3d;
+  --mx-spectrum: linear-gradient(90deg, var(--mx-spectrum-stops));
+  --mx-spectrum-vertical: linear-gradient(180deg, var(--mx-spectrum-stops));
+  /* Faint light on the canvas from the top leading and the bottom trailing corner. Text surfaces over it are opaque. */
+  --mx-canvas-light: radial-gradient(56rem 34rem at 12% -8%, light-dark(rgba(123, 97, 255, 0.10), rgba(123, 97, 255, 0.16)), transparent 100%), radial-gradient(52rem 34rem at 100% 108%, light-dark(rgba(255, 138, 61, 0.10), rgba(255, 120, 80, 0.16)), transparent 100%);
   /* The progress bar's fill, the same in every family and scheme. */
   --mx-progress-fill: linear-gradient(90deg, #2f6cff, #7b61ff);
   --mx-button-primary-solid: var(--color-accent);

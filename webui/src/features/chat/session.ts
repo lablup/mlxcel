@@ -4,11 +4,15 @@ import type { ChatConversation, ChatTurn } from './history';
 import { HISTORY_LIMITS } from './history';
 let conversations: ChatConversation[] = [];
 let generation = 0;
-// A pending "start a new conversation" request from the global shortcut or the palette.
-// Chat consumes it on mount or on change; 0 means none. It is published through the same
-// listener set as the conversations, so a mounted Chat sees it without a second store.
-let newConversationRequest = 0;
-let requestCounter = 0;
+/** What the sidebar, the global shortcut or the palette asks Chat to do. Chat keeps every guard (a running request, an unsent draft), so the shell asks instead of acting. */
+export type ChatRequest = { readonly kind: 'new' } | { readonly kind: 'select' | 'delete'; readonly id: string };
+// Chat consumes a request on mount or on change. It is published through the same listener set
+// as the conversations, so a mounted Chat sees it without a second store.
+let pendingRequest: ChatRequest | null = null;
+// The conversation Chat shows, null for a new one that nothing was sent in yet; and whether a
+// request, a history operation or an image load blocks switching. Memory only, like the rest.
+let currentId: string | null = null;
+let locked = false;
 // Show denoising (chat.tsx): a memory-only preference for the browser session, on by default.
 let showDenoising = true;
 const listeners = new Set<() => void>();
@@ -34,28 +38,33 @@ function bounded(next: ChatConversation[]): boolean {
 }
 function notify(): void { for (const listener of listeners) listener(); }
 function publish(next: ChatConversation[]): void { conversations = next; notify(); }
-/** Imports, Clear All and logout (an empty list) also drop a pending new-conversation request. */
+/** Imports, Clear All and logout (an empty list) also drop a pending request, and the current conversation when it is gone. */
 export function replaceConversations(next: ChatConversation[]): void {
   if (!bounded(next)) throw new Error('Conversation memory limit exceeded.');
   generation++;
-  newConversationRequest = 0;
+  pendingRequest = null;
+  if (!next.some((entry) => entry.id === currentId)) currentId = null;
   publish(next);
 }
-/** Asks the next mounted (or already mounted) Chat to start an empty conversation once. */
-export function requestNewConversation(): void {
-  requestCounter++;
-  newConversationRequest = requestCounter;
-  notify();
+/** Asks the mounted, or the next mounted, Chat to act once; a later request replaces one not yet consumed. */
+export function requestChat(request: ChatRequest): void { pendingRequest = request; notify(); }
+/** The pending request, null when none. Every request is a new object, so asking twice is seen twice. */
+export function useChatRequest(): ChatRequest | null {
+  return useSyncExternalStore(subscribe, () => pendingRequest);
 }
-/** The pending request token, 0 when none; changes on every new request. */
-export function useNewConversationRequest(): number {
-  return useSyncExternalStore(subscribe, () => newConversationRequest);
+/** Clears and returns the pending request. Consume, then act: a second call finds nothing. */
+export function consumeChatRequest(): ChatRequest | null {
+  const request = pendingRequest;
+  pendingRequest = null;
+  return request;
 }
-/** Clears the pending request and reports whether there was one. Consume, then act: a second call finds nothing. */
-export function consumeNewConversationRequest(): boolean {
-  const pending = newConversationRequest !== 0;
-  newConversationRequest = 0;
-  return pending;
+export function setCurrentConversation(id: string | null): void { currentId = id; notify(); }
+export function useCurrentConversation(): string | null {
+  return useSyncExternalStore(subscribe, () => currentId);
+}
+export function setChatLocked(value: boolean): void { if (locked !== value) { locked = value; notify(); } }
+export function useChatLocked(): boolean {
+  return useSyncExternalStore(subscribe, () => locked);
 }
 export function updateConversation(value: ChatConversation): boolean {
   const next = conversations.some((entry) => entry.id === value.id) ? conversations.map((entry) => entry.id === value.id ? value : entry) : [...conversations, value];

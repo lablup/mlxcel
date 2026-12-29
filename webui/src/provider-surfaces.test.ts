@@ -7,7 +7,7 @@ import { t } from './i18n/catalog';
 import { paletteModelMatches, PALETTE_MODEL_LIMIT } from './command-palette';
 import { model, snapshot } from './features/models/test-fixtures';
 import contractText from '../../docs/webui/api.yaml?raw';
-import { connectedDetail, connectionFooterDetails, connectionFooterLabel, currentTokensPerSecond, loadedModels, modelSelectionFor, serverModeLabel, shellReachability, shellThroughput } from './provider-surfaces';
+import { connectionItems, currentTokensPerSecond, loadedModels, modelSelectionFor, serverModeLabel, shellReachability, shellThroughput } from './provider-surfaces';
 import { appendRuntimeHistory } from './state/observation';
 import { initialSnapshot, reduceWebUiSnapshot } from './state/reducer';
 import { observedModelId, runtimeObservation } from './state/runtime';
@@ -73,12 +73,25 @@ describe('modelSelectionFor', () => {
   });
 });
 
-describe('connection footer', () => {
-  it('prints mode, status and version without the internal sequence', () => {
-    const state = { ...snapshot(), lastSequence: 42 };
-    expect(connectionFooterLabel('en', state)).toBe('Multi-model, no models · ready · v0.7.0');
-    expect(connectionFooterLabel('en', state)).not.toContain('42');
-    expect(connectionFooterLabel('en', initialSnapshot())).toBe('Shell loaded; local API not connected');
+describe('connection details', () => {
+  const value = (locale: 'en' | 'ko', state: WebUiSnapshot, id: string): string | undefined => connectionItems(locale, state)?.find((item) => item.id === id)?.value;
+
+  it('lists mode, version, state, counts and the internal identifiers once each, and nothing before bootstrap', () => {
+    expect(connectionItems('en', initialSnapshot())).toBeNull();
+    const items = connectionItems('en', { ...snapshot(), lastSequence: 42 }) ?? [];
+    expect(items.map((item) => item.id)).toEqual(['mode', 'version', 'phase', 'models', 'operations', 'instance', 'sequence']);
+    expect(items.slice(0, 3).map((item) => item.value)).toEqual(['Multi-model, no models', '0.7.0', 'ready']);
+    expect(items.at(-1)?.value).toBe('42');
+    expect(new Set(items.map((item) => item.label)).size).toBe(items.length);
+  });
+
+  it('counts the catalog and the operations once read, and says pending until then', () => {
+    const state = snapshot();
+    const read = { ...state, catalogSequence: 3, resourceFences: { ...state.resourceFences, operationsSnapshot: 5 } };
+    expect(value('en', read, 'models')).toBe(String(state.catalog.length));
+    expect(value('en', read, 'operations')).toBe(String(state.operations.size));
+    const pending = { ...state, catalogSequence: null, resourceFences: { ...state.resourceFences, operationsSnapshot: null } };
+    for (const locale of ['en', 'ko'] as const) for (const id of ['models', 'operations']) expect(value(locale, pending, id)).toBe(t(locale, 'connection.snapshot.pending'));
   });
 
   it('names every contract server mode in both locales, never by its snake_case identifier', () => {
@@ -92,11 +105,10 @@ describe('connection footer', () => {
       const labels = new Set<string>();
       for (const mode of modes) {
         const state = { ...base, bootstrap: { ...bootstrap, server: { ...bootstrap.server, mode } } } as typeof base;
-        const footer = connectionFooterLabel(locale, state);
-        expect(footer, `${locale} ${mode}`).not.toMatch(/[a-z]+_[a-z]+/);
-        expect(footer.startsWith(serverModeLabel(locale, mode)), `${locale} ${mode}`).toBe(true);
-        expect(connectedDetail(locale, state), `${locale} ${mode}`).not.toContain(mode);
-        labels.add(serverModeLabel(locale, mode));
+        const label = value(locale, state, 'mode') ?? '';
+        expect(label, `${locale} ${mode}`).not.toMatch(/[a-z]+_[a-z]+/);
+        expect(label, `${locale} ${mode}`).toBe(serverModeLabel(locale, mode));
+        labels.add(label);
       }
       // Each mode has its own label, and none is the unknown-mode fallback.
       expect(labels.size).toBe(modes.length);
@@ -110,13 +122,13 @@ describe('connection footer', () => {
     expect(serverModeLabel('en', 'toString')).toBe('Server');
   });
 
-  it('returns details only after bootstrap, preferring the live instance and the newest sequence', () => {
-    expect(connectionFooterDetails('en', initialSnapshot())).toBeNull();
+  it('prefers the live instance and the newest sequence', () => {
     const state = snapshot();
-    expect(connectionFooterDetails('en', { ...state, serverInstanceId: 'srv_live', lastSequence: 9, catalogSequence: 3 })).toEqual({ instance: 'srv_live', sequence: '9' });
-    expect(connectionFooterDetails('en', { ...state, serverInstanceId: null, lastSequence: null, catalogSequence: 3 })).toEqual({ instance: 'srv_20260912_a', sequence: '3' });
+    const read = (next: WebUiSnapshot): (string | undefined)[] => ['instance', 'sequence'].map((id) => value('en', next, id));
+    expect(read({ ...state, serverInstanceId: 'srv_live', lastSequence: 9, catalogSequence: 3 })).toEqual(['srv_live', '9']);
+    expect(read({ ...state, serverInstanceId: null, lastSequence: null, catalogSequence: 3 })).toEqual(['srv_20260912_a', '3']);
     const fences = { ...state.resourceFences, operationsSnapshot: 5 };
-    expect(connectionFooterDetails('en', { ...state, lastSequence: null, catalogSequence: null, resourceFences: fences })?.sequence).toBe('5');
+    expect(read({ ...state, lastSequence: null, catalogSequence: null, resourceFences: fences })[1]).toBe('5');
   });
 
   it('prints unknown for absent values in the active locale', () => {
@@ -124,8 +136,7 @@ describe('connection footer', () => {
     const bootstrap = state.bootstrap;
     if (bootstrap === null) throw new Error('Missing bootstrap fixture');
     const blank = { ...state, bootstrap: { ...bootstrap, server: { ...bootstrap.server, server_instance_id: '' } } };
-    expect(connectionFooterDetails('en', blank)).toEqual({ instance: 'unknown', sequence: 'unknown' });
-    expect(connectionFooterDetails('ko', blank)).toEqual({ instance: '알 수 없음', sequence: '알 수 없음' });
+    for (const id of ['instance', 'sequence']) { expect(value('en', blank, id)).toBe('unknown'); expect(value('ko', blank, id)).toBe('알 수 없음'); }
   });
 });
 

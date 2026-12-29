@@ -42,7 +42,7 @@ function Clock({ at, locale }: { at: number; locale: Locale }): React.JSX.Elemen
 function Elapsed({ startedAt, denoising, locale }: { startedAt: number; denoising: boolean; locale: Locale }): React.JSX.Element {
   const now = useNow(1000);
   const seconds = startedAt > 0 ? Math.max(0, Math.floor((now - startedAt) / 1000)) : 0;
-  return <Badge>{t(locale, 'chat.message.elapsed', { status: t(locale, denoising ? 'chat.transcript.status.denoising' : STATUS_KEYS.streaming), seconds: String(seconds) })}</Badge>;
+  return <>{t(locale, 'chat.message.elapsed', { status: t(locale, denoising ? 'chat.transcript.status.denoising' : STATUS_KEYS.streaming), seconds: String(seconds) })}</>;
 }
 
 function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: StringKey) => void] {
@@ -57,7 +57,7 @@ function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: S
 function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: ChatTurn; index: number; busy: boolean; locale: Locale; onEdit: (index: number) => void; onReuse: (index: number) => void }): React.JSX.Element {
   const [copyStatus, copy] = useCopy();
   return <div className="chat-message chat-message--user" data-role="user">
-    <div className="chat-message-meta"><span className="chat-role">{t(locale, 'chat.message.you')}</span><Clock at={turn.startedAt} locale={locale} /></div>
+    <span className="chat-role sr-only">{t(locale, 'chat.message.you')}</span>
     <div className="chat-bubble chat-bubble--user">
       <p className="chat-prompt">{turn.prompt}</p>
       {turn.images.length > 0 ? <p className="chat-attachments">{t(locale, 'chat.transcript.images', { count: String(turn.images.length) })}</p> : null}
@@ -68,6 +68,7 @@ function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: Cha
         <IconButton label={t(locale, 'chat.transcript.edit')} icon="edit" disabled={busy} onClick={() => onEdit(index)} />
         <ActionMenu label={t(locale, 'chat.message.more_prompt')} actions={[{ id: 'reuse', label: t(locale, 'chat.message.reuse_prompt'), disabled: busy, onSelect: () => onReuse(index) }]} />
       </div>
+      <Clock at={turn.startedAt} locale={locale} />
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
   </div>;
@@ -89,9 +90,8 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
   const finishedAt = turn.startedAt > 0 && turn.elapsedMs !== null ? turn.startedAt + Math.round(turn.elapsedMs) : turn.startedAt;
   return <div className="chat-message chat-message--assistant" data-role="assistant">
     <div className="chat-message-meta">
-      <Badge tone="accent">{turn.modelName}</Badge>
-      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} denoising={preview !== null} locale={locale} /> : <Badge>{t(locale, STATUS_KEYS[turn.status])}</Badge>}</span>
-      <Clock at={finishedAt} locale={locale} />
+      <span className="chat-model-name">{turn.modelName}</span>
+      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} denoising={preview !== null} locale={locale} /> : t(locale, STATUS_KEYS[turn.status])}</span>
     </div>
     <div className="chat-bubble chat-bubble--assistant">
       {/* Open while a snapshot is shown: the thinking is where most of the denoising happens. */}
@@ -109,6 +109,7 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
       {turn.error ? <p className="chat-turn-error" role="alert">{turn.error}</p> : null}
     </div>
     <div className="chat-message-tools">
+      <Clock at={finishedAt} locale={locale} />
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.response_actions')}>
         <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" disabled={preview !== null} onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
         {canRegenerate(turn) ? <IconButton label={t(locale, canRetry(turn, last) ? 'chat.message.retry' : 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
@@ -175,7 +176,7 @@ export function MessageList({ turns, onEdit, onReuse, onRegenerate, busy, canSen
       if (!node) return;
       following.current = atEnd(node, node.clientHeight);
       setShowJump(!following.current);
-    }}>{turns.length ? turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />) : <p className="chat-empty">{t(locale, 'chat.transcript.empty')}</p>}</div>
+    }}>{turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />)}</div>
     {showJump ? <Button className="chat-jump" onClick={() => { following.current = true; if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; setShowJump(false); }}>{t(locale, 'chat.transcript.jump')}</Button> : null}
   </section>;
 }

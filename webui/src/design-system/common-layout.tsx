@@ -29,7 +29,9 @@ export type PageHeaderProps = {
   titleTestId?: string;
   descriptionTestId?: string;
   className?: string;
-  /** Route actions, rendered in the shell header beside the title; the ones that do not fit fold into its overflow menu. */
+  /** `content` (default): the title and actions head the content column. `shell`: they sit in the shell's header row, for a route that is a workspace (Chat). */
+  placement?: 'content' | 'shell';
+  /** Route actions beside the title; the ones that do not fit fold into one overflow menu. */
   actions?: React.ReactNode;
   /** The route's stale or action error, shown as an inline error banner at the top of the content column. */
   error?: string | null;
@@ -38,10 +40,11 @@ export type PageHeaderProps = {
   errorTestId?: string;
 } & PageHeaderRetry;
 
-// Shell contract: every route renders exactly one PageHeader as the first child of the
-// shell's PageLayout. Its title (the route's one h1) and its actions go to the shell's 52 px
-// header through PageHeaderSlotContext; its description and its error stay here, in the content
-// column. Rendered without a shell (a screen on its own), the bar renders in place instead.
+// Shell contract: every route renders exactly one PageHeader as the first child of the shell's
+// PageLayout. Its bar (the route's one h1 and its actions) heads the content column, apart from
+// the shell's own actions, which float at the top right; a workspace route sends the bar to the
+// shell's header row through PageHeaderSlotContext instead. The description and the error follow
+// in the content column.
 // The h1 is always the route's dialog focus fallback (tabIndex=-1 plus
 // data-dialog-focus-fallback), so restoreModalFocus always finds one named landing target
 // when a dialog closes after its opener is gone. ui-common PageHeader forwards only
@@ -60,7 +63,7 @@ export function PageHeader(props: PageHeaderProps): React.JSX.Element {
     if (props.titleTestId) heading.dataset.testid = props.titleTestId;
   }}><CommonPageHeader title={props.title} actions={props.actions ? <HeaderActions moreLabel={slot?.moreLabel ?? ''}>{props.actions}</HeaderActions> : undefined} /></section>;
   return <div className={`ds-page-header ${props.className ?? ''}`.trim()}>
-    {slot === undefined ? bar : slot.element ? createPortal(bar, slot.element) : null}
+    {slot === undefined || props.placement !== 'shell' ? bar : slot.element ? createPortal(bar, slot.element) : null}
     {props.description ? <p className="ds-page-description" data-testid={props.descriptionTestId}>{props.description}</p> : null}
     {props.error ? <div className="ds-page-error" role="alert" data-testid={props.errorTestId}>
       <div className="ds-page-error__body"><p className="ds-page-error__text">{props.error}</p>{props.errorDetail ? <p className="ds-page-error__detail">{props.errorDetail}</p> : null}</div>

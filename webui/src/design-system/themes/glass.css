@@ -64,7 +64,7 @@
 :root[data-theme-family="glass"][data-backdrop-filter="unsupported"],
 :root[data-theme-family="glass"][data-high-contrast="on"] {
   --mx-material-content-bg: var(--color-background-surface);
-  --mx-material-control-bg: var(--color-background-muted);
+  --mx-material-control-bg: light-dark(#e8e8ee, #34343c);
   --mx-button-primary-fill: var(--mx-button-primary-solid);
   --mx-button-danger-fill: var(--mx-button-danger-solid);
 }
@@ -72,7 +72,7 @@
 @media (prefers-reduced-transparency: reduce) {
   :root[data-theme-family="glass"] {
     --mx-material-content-bg: var(--color-background-surface);
-    --mx-material-control-bg: var(--color-background-muted);
+    --mx-material-control-bg: light-dark(#e8e8ee, #34343c);
     --mx-button-primary-fill: var(--mx-button-primary-solid);
     --mx-button-danger-fill: var(--mx-button-danger-solid);
   }
@@ -81,7 +81,7 @@
 @media (prefers-contrast: more) {
   :root[data-theme-family="glass"]:not([data-high-contrast="off"]) {
     --mx-material-content-bg: var(--color-background-surface);
-    --mx-material-control-bg: var(--color-background-muted);
+    --mx-material-control-bg: light-dark(#e8e8ee, #34343c);
     --mx-button-primary-fill: var(--mx-button-primary-solid);
     --mx-button-danger-fill: var(--mx-button-danger-solid);
   }
