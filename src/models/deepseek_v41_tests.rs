@@ -189,6 +189,28 @@ fn a_source_layer_with_a_zero_ratio_is_refused() {
     assert!(args.normalized().is_err());
 }
 
+/// The lookup and the agreement check are DeepSeek-V4's.
+#[test]
+fn mlx_vlm_quantization_paths_reach_their_modules() {
+    let path = "model.layers.0.mlp.switch_mlp.up_proj";
+    let args = |plain: serde_json::Value| {
+        let block = serde_json::json!({
+            "group_size": 64, "bits": 4,
+            path: plain,
+            format!("language_model.{path}"): {"group_size": 32, "bits": 8}
+        });
+        ModelArgs {
+            quantization: Some(serde_json::from_value(block).unwrap()),
+            ..ModelArgs::default()
+        }
+    };
+    let valid = args(true.into()).normalized().expect("valid");
+    assert_eq!(valid.expert_quantization(path), (32, 8, "affine".into()));
+    let other = serde_json::json!({"group_size": 64, "bits": 8});
+    let err = args(other).normalized().expect_err("refused");
+    assert!(err.contains("different parameters"), "{err}");
+}
+
 #[test]
 fn arch_registry_lists_deepseek_v41_and_its_text_alias() {
     let registry = crate::models::registry::build_architecture_registry("test");

@@ -35,7 +35,9 @@ use mlxcel_core::MlxArray;
 use mlxcel_core::weights::WeightMap;
 
 use super::ModelArgs;
+use crate::models::deepseek_v4::sanitize::{insert_unique, strip_mlx_vlm_prefix};
 
+const FAMILY: &str = "DeepSeek-V4.1";
 const DROP_PREFIXES: [&str; 4] = ["vision.", "aligner.", "image_", "mtp."];
 
 /// Map one native DeepSeek name to its canonical MLX name.
@@ -177,10 +179,7 @@ pub(crate) fn sanitize_weights_with_mode(
     keep_vision: bool,
 ) -> Result<WeightMap, String> {
     // Layout 3: strip the wrapper prefix and drop vision/MTP tensors.
-    let stripped: HashMap<&str, &mlxcel_core::UniquePtr<MlxArray>> = weights
-        .iter()
-        .map(|(k, v)| (k.strip_prefix("language_model.").unwrap_or(k), v))
-        .collect();
+    let stripped = strip_mlx_vlm_prefix(weights, FAMILY)?;
 
     let mut clean: WeightMap = HashMap::new();
     let mut experts = BTreeMap::new();
@@ -191,10 +190,15 @@ pub(crate) fn sanitize_weights_with_mode(
         }
         // Native per-expert planes stack into one SwitchLinear.
         if let Some((layer, expert, proj, kind)) = parse_expert_key(key) {
-            experts
+            let earlier = experts
                 .entry((layer, proj, kind))
                 .or_insert_with(BTreeMap::new)
                 .insert(expert, &***value);
+            if earlier.is_some() {
+                return Err(format!(
+                    "layer {layer} has two {proj} {kind} planes for expert {expert}"
+                ));
+            }
             continue;
         }
         // A native singular `.scale` plane follows its weight; a `.scale`
@@ -245,7 +249,7 @@ pub(crate) fn sanitize_weights_with_mode(
         {
             value = split_o_a_groups(&value, args.o_groups)?;
         }
-        clean.insert(canonical.clone(), value);
+        insert_unique(&mut clean, canonical.clone(), value, FAMILY)?;
         if let Some(scale) = scale {
             let name = format!("{}.scales", canonical.trim_end_matches(".weight"));
             let scale = if name.ends_with(".o_a_proj.scales") {
@@ -253,7 +257,7 @@ pub(crate) fn sanitize_weights_with_mode(
             } else {
                 scale
             };
-            clean.insert(name, scale);
+            insert_unique(&mut clean, name, scale, FAMILY)?;
         }
     }
 
@@ -271,7 +275,7 @@ pub(crate) fn sanitize_weights_with_mode(
             .collect();
         let stacked = mlxcel_core::stack(&pointers, 0);
         let prefix = format!("model.layers.{layer}.mlp.experts.switch_mlp.{proj}");
-        clean.insert(format!("{prefix}.{kind}"), stacked);
+        insert_unique(&mut clean, format!("{prefix}.{kind}"), stacked, FAMILY)?;
     }
     let native: Vec<_> = clean
         .keys()
@@ -290,7 +294,7 @@ pub(crate) fn sanitize_weights_with_mode(
             .ok_or_else(|| format!("missing {stem}.weight"))?;
         let (weight, scale) = repack(weight, &scale);
         clean.insert(format!("{stem}.weight"), weight);
-        clean.insert(format!("{stem}.scales"), scale);
+        insert_unique(&mut clean, format!("{stem}.scales"), scale, FAMILY)?;
     }
     Ok(clean)
 }

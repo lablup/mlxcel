@@ -14,7 +14,8 @@
 
 //! DeepSeek-V4 weight sanitization and load-parity validation.
 //!
-//! Two tensor-name planes exist in the wild and both must load:
+//! Two tensor-name planes exist in the wild and both must load, with or
+//! without the `language_model.` prefix that mlx-vlm saves every name under:
 //!
 //! * The mlx-community plane (the real `DeepSeek-V4-Flash-4bit` ships this):
 //!   `model.layers.N.attn.wq_a`, `model.layers.N.ffn.switch_mlp.gate_proj`,
@@ -35,9 +36,15 @@
 //! `num_hidden_layers`) are dropped: MTP drafting is out of scope.
 
 use mlxcel_core::weights::WeightMap;
-use std::collections::HashSet;
+use mlxcel_core::{MlxArray, UniquePtr};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use super::ModelArgs;
+use crate::models::rope_utils::printable_label;
+
+const FAMILY: &str = "DeepSeek-V4";
 
 /// Rename a legacy `embed.*` / `head.*` plane by stem, so an MLX-quantized
 /// legacy export's `.scales` / `.biases` follow its `.weight`
@@ -55,9 +62,53 @@ fn rename_legacy_embed_or_head(key: &str) -> Option<String> {
     None
 }
 
+/// What mlx-vlm puts before every tensor name and quantization path of a
+/// checkpoint it converts.
+pub(crate) const MLX_VLM_PREFIX: &str = "language_model.";
+
+/// Insert `value` as `name`, or refuse a checkpoint that holds two tensors for
+/// that name. Keeping either one would let the order of a hash map decide which
+/// weights are served.
+///
+/// Used by: the DeepSeek-V4 and DeepSeek-V4.1 sanitizers
+pub(crate) fn insert_unique<K: AsRef<str> + Eq + Hash, V>(
+    out: &mut HashMap<K, V>,
+    name: K,
+    value: V,
+    family: &str,
+) -> Result<(), String> {
+    match out.entry(name) {
+        Entry::Vacant(entry) => {
+            entry.insert(value);
+            Ok(())
+        }
+        Entry::Occupied(entry) => Err(format!(
+            "{family} checkpoint ships two tensors for `{}`, for example with and without \
+             `{MLX_VLM_PREFIX}`",
+            printable_label(entry.key().as_ref()).escape_debug()
+        )),
+    }
+}
+
+/// The tensors of `weights` without [`MLX_VLM_PREFIX`] in their names.
+///
+/// Used by: the DeepSeek-V4 and DeepSeek-V4.1 sanitizers
+pub(crate) fn strip_mlx_vlm_prefix<'a>(
+    weights: &'a WeightMap,
+    family: &str,
+) -> Result<HashMap<&'a str, &'a UniquePtr<MlxArray>>, String> {
+    let mut out = HashMap::with_capacity(weights.len());
+    for (k, v) in weights {
+        let name = k.strip_prefix(MLX_VLM_PREFIX).unwrap_or(k);
+        insert_unique(&mut out, name, v, family)?;
+    }
+    Ok(out)
+}
+
 /// Remap a checkpoint weight map onto the canonical module names.
 pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
     let n_layers = args.num_hidden_layers;
+    let weights = strip_mlx_vlm_prefix(weights, FAMILY)?;
 
     // Pass 1: drop MTP tensors, extra layers, and rope frequency caches.
     let keep = |k: &str| -> bool {
@@ -80,7 +131,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
     // weight ships as uint8 and must be reinterpreted as uint32.
     let mut out = WeightMap::new();
     let mut consumed: HashSet<String> = HashSet::new();
-    for (k, v) in weights.iter() {
+    for (&k, &v) in &weights {
         if !keep(k) {
             continue;
         }
@@ -88,7 +139,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
             continue;
         };
         let wk = format!("{stem}.weight");
-        let Some(weight) = weights.get(&wk) else {
+        let Some(&weight) = weights.get(wk.as_str()) else {
             continue;
         };
         let w_dtype = mlxcel_core::array_dtype(weight);
@@ -109,7 +160,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
                 wk.clone(),
                 mlxcel_core::view(weight, mlxcel_core::dtype::UINT32),
             );
-            consumed.insert(k.clone());
+            consumed.insert(k.to_string());
             consumed.insert(wk);
         } else if w_dtype == mlxcel_core::dtype::UINT8 {
             let scales = mlxcel_core::repeat(&mlxcel_core::repeat(v, 4, -1), 128, 0);
@@ -118,22 +169,23 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
                 wk.clone(),
                 mlxcel_core::view(weight, mlxcel_core::dtype::UINT32),
             );
-            consumed.insert(k.clone());
+            consumed.insert(k.to_string());
             consumed.insert(wk);
         }
         // Non-u8 sibling: the `.scale` key is kept verbatim below (it is a
         // model parameter such as `attn_hc.scale`, never a quant plane).
     }
-    for (k, v) in weights.iter() {
-        if !keep(k) || consumed.contains(k) || out.contains_key(k) {
+    for (&k, &v) in &weights {
+        if !keep(k) || consumed.contains(k) {
             continue;
         }
-        if k.contains("tid2eid") {
+        let value = if k.contains("tid2eid") {
             // Shipped int64; index arithmetic wants int32.
-            out.insert(k.clone(), mlxcel_core::astype(v, mlxcel_core::dtype::INT32));
+            mlxcel_core::astype(v, mlxcel_core::dtype::INT32)
         } else {
-            out.insert(k.clone(), mlxcel_core::copy(v));
-        }
+            mlxcel_core::copy(v)
+        };
+        insert_unique(&mut out, k.to_string(), value, FAMILY)?;
     }
     let weights = out;
 
@@ -166,7 +218,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
                 &format!(".shared_experts.{new}."),
             );
         }
-        out.insert(nk, v);
+        insert_unique(&mut out, nk, v, FAMILY)?;
     }
     let mut weights = out;
 
@@ -191,10 +243,12 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
                     planes.push(plane);
                 }
                 let stacked = mlxcel_core::utils::stack_arrays(&planes, 0);
-                weights.insert(
+                insert_unique(
+                    &mut weights,
                     format!("model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"),
                     stacked,
-                );
+                    FAMILY,
+                )?;
             }
         }
     }

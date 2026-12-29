@@ -283,6 +283,27 @@ pub(crate) struct LimitedSwitchGlu {
 }
 
 impl LimitedSwitchGlu {
+    /// Check each stack's input width against the config. A group size and bit
+    /// width whose product matches the packed plane can still describe another
+    /// width, and `gather_qmm` would abort on it at the first forward.
+    ///
+    /// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_moe.rs`)
+    pub(crate) fn check_input_widths(
+        &self,
+        prefix: &str,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<(), String> {
+        for (name, proj, width) in [
+            ("gate_proj", &self.gate_proj, hidden),
+            ("up_proj", &self.up_proj, hidden),
+            ("down_proj", &self.down_proj, intermediate),
+        ] {
+            proj.check_input_width(&format!("{prefix}.{name}"), width)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn forward(&self, x: &MlxArray, indices: &MlxArray) -> UniquePtr<MlxArray> {
         // Share the `uint32` expert ids across all three projections and the
         // broadcast `lhs_indices` across gate/up (issues #1713, #1859).
@@ -483,6 +504,11 @@ impl DeepseekV4MoE {
             down_proj,
             limit: args.swiglu_limit,
         };
+        switch_mlp.check_input_widths(
+            &format!("{prefix}.switch_mlp"),
+            args.hidden_size,
+            args.moe_intermediate_size,
+        )?;
         Ok(Self {
             single: SingleExpert::new(&gate, &switch_mlp),
             gate,
