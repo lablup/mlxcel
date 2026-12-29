@@ -162,7 +162,7 @@
             "schema": {
               "$ref": "#/components/schemas/TaskKind"
             },
-            "description": "Filter by declared task capability."
+            "description": "Filter by declared task, or by a capability the running provider confirmed."
           },
           {
             "name": "lifecycle",

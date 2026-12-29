@@ -248,3 +248,50 @@ fn denoising_preview_is_dropped_when_the_provider_goes_away() {
     );
     assert!(preview_capabilities(&entry).is_empty());
 }
+
+/// `task=denoising_preview` lists the models that preview now, which only their
+/// running provider knows.
+#[test]
+fn denoising_preview_filter_follows_the_running_provider() {
+    let cache = test_cache();
+    let root = temp_dir("denoising-preview-filter");
+    let mut gemma = model(
+        "gemma",
+        write_model(&root, "gemma", "diffusion_gemma"),
+        RouterModelSource::ModelsDir,
+    );
+    let mut text = model(
+        "text",
+        write_model(&root, "text", "qwen3"),
+        RouterModelSource::ModelsDir,
+    );
+    text.lifecycle = lifecycle_with(ModelLifecycleState::Ready, false, 0);
+    text.provider_capabilities = provider();
+    let previews = Some(RouterCatalogProviderCapabilities {
+        denoising_previews: true,
+        ..provider().unwrap()
+    });
+    for (state, capabilities, expected) in [
+        (ModelLifecycleState::Unloaded, None, &[][..]),
+        (ModelLifecycleState::Ready, previews, &["gemma"][..]),
+        // Reloaded in a mode without previews.
+        (ModelLifecycleState::Ready, provider(), &[][..]),
+        (ModelLifecycleState::Ready, previews, &["gemma"][..]),
+        (ModelLifecycleState::Unloaded, None, &[][..]),
+    ] {
+        gemma.lifecycle = lifecycle_with(state, false, 0);
+        gemma.provider_capabilities = capabilities;
+        let query = CatalogQuery {
+            task: Some("denoising_preview".to_string()),
+            ..Default::default()
+        };
+        let models = vec![gemma.clone(), text.clone()];
+        let page = list_catalog_with_cache(&cache, models, &query, "srv".into(), 0).unwrap();
+        let names: Vec<_> = page
+            .items
+            .iter()
+            .map(|entry| entry.identity.display_name.as_str())
+            .collect();
+        assert_eq!(names, expected, "{state:?} {capabilities:?}");
+    }
+}

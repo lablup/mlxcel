@@ -510,6 +510,11 @@ impl Filters {
         if self.task.is_some_and(|task| {
             !entry.metadata.input_tasks.contains(&task)
                 && !entry.metadata.output_tasks.contains(&task)
+                // `denoising_preview` is known only from the running provider.
+                && !entry
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap.task == task && cap.available)
         }) {
             return false;
         }
