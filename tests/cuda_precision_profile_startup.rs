@@ -28,7 +28,9 @@
 //!   --profile test-fast --test cuda_precision_profile_startup -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
-//! `MLXCEL_TEST_PRECISION_MODEL` runs it on one other checkpoint directory.
+//! None of the checkpoints it names replays decode graphs on a server.
+//! `MLXCEL_TEST_PRECISION_MODEL` names one that does and that has dense MXFP4
+//! layers, such as Llama 3.2 1B quantized to MXFP4 outside the embeddings.
 #![cfg(feature = "cuda")]
 
 mod common;
@@ -43,8 +45,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mlxcel_core::autotune::precision::{
-    DigestCache, KvStorage, LayerRange, PhaseModes, PrecisionCandidate, PrecisionIdentity,
-    ProcessSetup, ProtectedRange, RowRules,
+    DigestCache, ExecutionIdentity, KvStorage, LayerRange, PhaseModes, PrecisionCandidate,
+    PrecisionIdentity, ProcessSetup, ProtectedRange, RowRules,
 };
 use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::fp4_policy::{Fp4Format, Fp4Mode};
@@ -179,8 +181,8 @@ impl Bench<'_> {
         assert!(output.status.success(), "{log}");
         let ids = log
             .lines()
-            .find_map(|l| l.strip_prefix("token ids"))
-            .and_then(|l| l.rsplit(':').next())
+            .find_map(|l| l.strip_prefix("[token ids"))
+            .and_then(|l| l.trim_end().trim_end_matches(']').rsplit(':').next())
             .expect("a token id line")
             .split_whitespace()
             .filter_map(|id| id.parse().ok())
@@ -195,8 +197,13 @@ impl Bench<'_> {
             .port();
         let log_path = self.cache.join(format!("serve-{port}.log"));
         let log_file = std::fs::File::create(&log_path).unwrap();
+        let mut command = self.command("serve", env);
+        if !args.contains(&"--kv-cache-mode") {
+            // A checkpoint can ask a server, and only a server, for fp8.
+            command.args(["--kv-cache-mode", "fp16"]);
+        }
         let mut child = Server(
-            self.command("serve", env)
+            command
                 .args(["-m", self.model.to_str().unwrap()])
                 .args(["--port", &port.to_string(), "--parallel", "2", "--metrics"])
                 .args(["--ctx-size", "4096"])
@@ -206,6 +213,7 @@ impl Bench<'_> {
                 .spawn()
                 .expect("run mlxcel serve"),
         );
+        drop(command);
         let started = Instant::now();
         while http(port, "GET", "/health", "").is_none_or(|(status, _)| status != 200) {
             let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -275,8 +283,14 @@ fn profile(path: &Path, identity: &PrecisionIdentity, candidate: &PrecisionCandi
     path.to_path_buf()
 }
 
-fn matrix(model: &Path, format: Fp4Format) {
-    let dir = tempfile::tempdir().unwrap();
+/// `replays`: whether a server without a profile replays decode graphs on this
+/// model.
+fn matrix(model: &Path, format: Fp4Format, replays: bool) {
+    // Digests are not kept in a directory that a group can write.
+    let dir = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     // SAFETY: this target runs with `--test-threads=1`, and the tests start no
     // thread before this.
     unsafe { std::env::set_var("MLXCEL_CACHE_DIR", dir.path()) };
@@ -314,6 +328,14 @@ fn matrix(model: &Path, format: Fp4Format) {
     )
     .unwrap();
     let decode = profile(&at("decode.json"), &identity, &everywhere);
+    let mut other = identity.clone();
+    other.execution.kv_cache = ExecutionIdentity::current(&ProcessSetup {
+        kv: KvStorage::resolve(KVCacheMode::Fp8E4m3, &Default::default()),
+        changes_model_at_load: false,
+    })
+    .unwrap()
+    .kv_cache;
+    let fp8_entry = profile(&at("fp8.json"), &other, &prefill(vec![]));
     let mut other = identity.clone();
     other.execution.build.mlx_commit = "another".into();
     let stale = profile(&at("stale.json"), &other, &prefill(vec![]));
@@ -354,7 +376,11 @@ fn matrix(model: &Path, format: Fp4Format) {
         // The entry: W4A4 in prefill and nowhere else.
         let applied = bench.run(&[("MLXCEL_TUNING_PROFILE", &env(&entry))], &[]);
         note("entry", &applied);
-        assert!(applied.says(APPLIED) && !applied.says(REFUSED));
+        assert!(
+            applied.says(APPLIED) && !applied.says(REFUSED),
+            "{}",
+            applied.log
+        );
         let phases = applied.w4a4_phases();
         assert!(!phases.is_empty(), "no W4A4 kernel ran");
         assert!(
@@ -382,9 +408,20 @@ fn matrix(model: &Path, format: Fp4Format) {
             &[],
         );
         assert_eq!(checked.tokens, applied.tokens, "{label}: no decode graphs");
+        // A server replays under the entry where it does without one.
+        let mut graphs_replay = false;
         if serve {
-            println!("serve entry: {} replayed steps", replay.replays());
-            assert!(replay.replays() > 0 && checked.replays() == 0);
+            let plain = bench.run_untraced(&[], &[]);
+            assert_eq!(plain.tokens, none.tokens);
+            println!(
+                "serve: {} replayed steps, {} under the entry",
+                plain.replays(),
+                replay.replays()
+            );
+            graphs_replay = plain.replays() > 0;
+            assert_eq!(graphs_replay, replays);
+            assert_eq!(replay.replays() > 0, graphs_replay);
+            assert_eq!(checked.replays(), 0);
         }
 
         // W4A4 in decode too, with every replay checked by an evaluation.
@@ -403,7 +440,7 @@ fn matrix(model: &Path, format: Fp4Format) {
             assert!(!run.says("decode graph verify: the replayed step"));
             if serve {
                 println!("serve W4A4 decode, {graphs}: {} replays", run.replays());
-                assert_eq!(run.replays() > 0, graphs != "0", "{graphs}");
+                assert_eq!(run.replays() > 0, graphs_replay && graphs != "0");
             }
         }
 
@@ -504,6 +541,28 @@ fn matrix(model: &Path, format: Fp4Format) {
         with.assert_same_as(&plain, "int8 KV");
         assert!(with.says(REFUSED) && with.says("kv_cache"));
 
+        if serve {
+            // An fp8 entry holds where the worker settles on fp8. Where it
+            // does not, the model is loaded again and runs as without one.
+            let fp8 = ["--kv-cache-mode", "fp8_e4m3"];
+            let with = bench.run(&[("MLXCEL_TUNING_PROFILE", &env(&fp8_entry))], &fp8);
+            note("fp8 KV", &with);
+            if with.says(APPLIED) {
+                assert!(!with.w4a4_phases().is_empty());
+            } else {
+                // A hybrid model keeps fp16 whatever the storage backend.
+                assert!(!replays && with.says("loading the model again without it"));
+                with.assert_same_as(&bench.run(&[], &fp8), "fp8 KV");
+            }
+            let dense = [fp8[0], fp8[1], "--decode-storage-backend", "dense"];
+            let plain = bench.run(&[], &dense);
+            let with = bench.run(&[("MLXCEL_TUNING_PROFILE", &env(&fp8_entry))], &dense);
+            note("fp8 KV declined", &with);
+            assert_eq!(with.tokens, plain.tokens, "fp8 KV declined");
+            assert!(with.w4a4_phases().is_empty(), "{:?}", with.launches);
+            assert!(!with.says(APPLIED) && with.says("loading the model again without it"));
+        }
+
         let off = bench.run(&[("MLXCEL_TUNING_PROFILE", "off")], &[]);
         off.assert_same_as(&none, "off");
         assert!(!off.says("precision profile"));
@@ -540,20 +599,33 @@ fn model_dir(name: &str) -> Option<PathBuf> {
 
 #[test]
 #[ignore = "starts about 50 processes on a real checkpoint"]
-fn mxfp4_starts_follow_an_entry_only_where_it_applies() {
+fn routed_mxfp4_starts_follow_an_entry_only_where_it_applies() {
     if let Some(dir) = model_dir("gpt-oss-20b-mxfp4-q4") {
-        matrix(&dir, Fp4Format::MxFp4);
+        matrix(&dir, Fp4Format::MxFp4, false);
     }
 }
 
 #[test]
 #[ignore = "starts about 50 processes on a real checkpoint"]
-fn nvfp4_starts_follow_an_entry_only_where_it_applies() {
-    let dir = match std::env::var_os("MLXCEL_TEST_PRECISION_MODEL") {
-        Some(dir) => Some(PathBuf::from(dir)),
-        None => model_dir("qwen3-30b-a3b-nvfp4"),
-    };
-    if let Some(dir) = dir {
-        matrix(&dir, Fp4Format::NvFp4);
+fn routed_nvfp4_starts_follow_an_entry_only_where_it_applies() {
+    if let Some(dir) = model_dir("qwen3-30b-a3b-nvfp4") {
+        matrix(&dir, Fp4Format::NvFp4, false);
+    }
+}
+
+#[test]
+#[ignore = "starts about 50 processes on a real checkpoint"]
+fn dense_mxfp4_starts_follow_an_entry_only_where_it_applies() {
+    if let Some(dir) = model_dir("minicpm-v-4.6-mxfp4") {
+        matrix(&dir, Fp4Format::MxFp4, false);
+    }
+}
+
+#[test]
+#[ignore = "starts about 50 processes on a real checkpoint"]
+fn decode_graphs_replay_under_an_entry() {
+    match std::env::var_os("MLXCEL_TEST_PRECISION_MODEL") {
+        Some(dir) => matrix(Path::new(&dir), Fp4Format::MxFp4, true),
+        None => println!("skipping: MLXCEL_TEST_PRECISION_MODEL names no checkpoint"),
     }
 }

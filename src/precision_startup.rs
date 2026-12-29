@@ -276,7 +276,7 @@ fn process_blocker() -> Option<String> {
 /// The first of [`FP4_ROUTE_SETTINGS`] that is set for this process.
 #[must_use]
 pub fn explicit_route() -> Option<&'static str> {
-    operator_route(|name| std::env::var_os(name))
+    operator_route(std::env::var_os)
 }
 
 /// The first of [`FP4_ROUTE_SETTINGS`] the operator set. `auto` is the default
