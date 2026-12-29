@@ -263,7 +263,7 @@ fn ctrl_z_takes_the_open_block_off_the_screen_until_the_run_goes_on() {
     display.commit("final");
     display.show(" open");
     captured.wait_for("open");
-    display.shared.suspend(|| {
+    display.shared.clone().suspend(|| {
         assert_eq!(captured.terminal().all_rows(), ["final", ""]);
         display.show(" later");
         std::thread::sleep(FRAME_INTERVAL * 2);
@@ -275,6 +275,64 @@ fn ctrl_z_takes_the_open_block_off_the_screen_until_the_run_goes_on() {
     display.finish();
     let rows = captured.terminal().all_rows();
     assert_eq!(rows, ["final", "shell", " text"]);
+}
+
+/// After `bg` the cursor and the rows below it belong to the shell.
+#[test]
+#[cfg(unix)]
+fn in_the_background_only_final_text_is_added() {
+    static AWAY: AtomicBool = AtomicBool::new(false);
+    let size = || (!AWAY.load(Ordering::Acquire)).then_some(SIZE);
+    let captured = Captured::default();
+    let view = DenoisingView::new(true, SIZE, "");
+    let display = Display::start(view, size, Box::new(captured.clone()));
+    display.commit("final");
+    display.show(" open");
+    captured.wait_for("open");
+    display.shared.clone().suspend(|| {
+        AWAY.store(true, Ordering::Release);
+        let _ = captured.clone().write_all(b"$ bg\r\n$ ");
+    });
+    display.show("draft");
+    display.commit("more");
+    captured.wait_for("more");
+    display.show("draft");
+    display.commit(" text");
+    captured.wait_for(" text");
+    let text = captured.text();
+    let background = &text[text.find("$ bg").expect("stopped")..];
+    assert!(!background.contains("draft"), "{background:?}");
+    for moves in ["\x1b7", "\x1b8", "\x1b[J", "\x1bD"] {
+        assert!(!background.contains(moves), "{background:?}");
+    }
+    let _ = captured.clone().write_all(b"\r\n$ fg\r\n");
+    AWAY.store(false, Ordering::Release);
+    display.show("draft");
+    captured.wait_for("draft");
+    display.commit("\nend");
+    display.finish();
+    let rows = captured.terminal().all_rows();
+    assert_eq!(rows, ["final", "$ bg", "$ more text", "$ fg", "", "end"]);
+}
+
+/// SIGINT is ignored in the background jobs of a script, for example.
+#[test]
+#[cfg(unix)]
+fn a_signal_that_is_ignored_stays_ignored() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let _inside = runtime.enter();
+    // One that nothing else in this process uses.
+    let number = libc::SIGUSR2;
+    // SAFETY: neither disposition runs any code.
+    unsafe { libc::signal(number, libc::SIG_IGN) };
+    assert!(Listener::new(number).expect("a signal").0.is_none());
+    // SAFETY: as above.
+    let before = unsafe { libc::signal(number, libc::SIG_DFL) };
+    assert_eq!(before, libc::SIG_IGN);
+    assert!(Listener::new(number).expect("a signal").0.is_some());
 }
 
 /// A terminal that takes no output, as after Ctrl+S.
@@ -327,6 +385,23 @@ fn a_stuck_terminal_does_not_delay_an_interrupt_between_frames() {
     stuck.store(false, Ordering::Release);
     drop(display);
     assert_eq!(captured.terminal().all_rows(), ["final", ""]);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_stuck_terminal_does_not_keep_the_process_from_stopping() {
+    let stuck = Arc::new(AtomicBool::new(true));
+    let captured = Captured::default();
+    let display = display(Box::new(Stuck(stuck.clone(), captured.clone())));
+    display.commit("final");
+    let mut stopped = false;
+    display.shared.clone().suspend(|| stopped = true);
+    assert!(stopped && captured.text().is_empty());
+    stuck.store(false, Ordering::Release);
+    display.commit(" text");
+    drop(display);
+    let text = captured.terminal().text().replace('\n', "");
+    assert_eq!(text, "final text");
 }
 
 #[test]

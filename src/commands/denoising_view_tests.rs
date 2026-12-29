@@ -369,6 +369,47 @@ fn a_tiny_window_shows_only_final_text() {
     assert_eq!(session.terminal.all_rows(), ["abcd", "efg"]);
 }
 
+/// One row has none for the block: a frame would scroll the window each time.
+#[test]
+fn a_window_of_one_row_shows_only_final_text() {
+    let size = Size { rows: 1, cols: 10 };
+    let mut session = Session::new(size);
+    for draft in ["one", "two", "three"] {
+        session.step("ab", draft);
+    }
+    session.finish("c", false);
+    assert_eq!(session.terminal.all_rows(), ["abababc"]);
+    // A window that shrinks to it loses the block.
+    let mut session = Session::new(NARROW);
+    session.step("ab", "draft");
+    session.resize(1, 10);
+    session.step("cd", "draft");
+    session.finish("e", false);
+    assert_eq!(session.terminal.all_rows(), ["abcde"]);
+}
+
+/// A model that repeats itself may never end the line. The time of a frame
+/// must not depend on how long the line is, nor on characters without width.
+#[test]
+fn a_line_without_an_end_stays_cheap() {
+    let size = Size {
+        rows: 24,
+        cols: 120,
+    };
+    let start = std::time::Instant::now();
+    for text in ["\t", "\u{200b}", "word "] {
+        let mut view = DenoisingView::new(true, size, "");
+        // No region can start in the last column.
+        view.frame(&"x".repeat(119), "", true, size);
+        for _ in 0..40 {
+            view.frame(&text.repeat(500), "draft", true, size);
+        }
+        view.finish(&text.repeat(20_000), false, size);
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 5, "{took:?}");
+}
+
 /// Random blocks and commits, half of the runs with resizes and the others on
 /// terminals that draw emoji in different ways. Whatever happened, the
 /// terminal ends up as if the final text had been printed at once.

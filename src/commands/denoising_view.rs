@@ -60,8 +60,9 @@ const CHANGED: &str = "\x1b[4;36m";
 const CHANGED_NO_COLOR: &str = "\x1b[4m";
 const RESET: &str = "\x1b[0m";
 const TAB_STOP: usize = 8;
-/// Below this the open block is not drawn, only final text is.
+/// Below these the open block is not drawn, only final text is.
 const MIN_COLUMNS: usize = 8;
+const MIN_ROWS: usize = 2;
 /// Largest comparison of two frames, in table cells. Beyond it the whole
 /// differing part counts as changed.
 const MAX_COMPARED_CELLS: usize = 250_000;
@@ -71,6 +72,53 @@ const MAX_COMPARED_CELLS: usize = 250_000;
 pub(super) struct Size {
     pub(super) rows: usize,
     pub(super) cols: usize,
+}
+
+impl Size {
+    fn fits_block(self) -> bool {
+        self.rows >= MIN_ROWS && self.cols >= MIN_COLUMNS
+    }
+}
+
+/// Column after a line, equal to the width after a filled row.
+///
+/// Some terminals draw an emoji sequence as its separate characters, and tmux
+/// wraps it by the width of the first one, so there are three of them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Column {
+    by_cluster: usize,
+    by_char: usize,
+    by_first: usize,
+}
+
+impl Column {
+    fn after(line: &str, cols: usize) -> Self {
+        let mut column = Self::default();
+        column.add(line, cols);
+        column
+    }
+
+    /// Go on with `text`, which has no newline.
+    fn add(&mut self, text: &str, cols: usize) {
+        // The first width says whether the character still fits on the row.
+        let add = |col: &mut usize, first: usize, width: usize| {
+            let start = if *col + first > cols { 0 } else { *col };
+            *col = (start + width).min(cols);
+        };
+        for cluster in text.graphemes(true) {
+            let whole = cluster.width();
+            let mut chars = cluster.chars().map(|c| c.width().unwrap_or(0));
+            let first = chars.next().unwrap_or(0);
+            add(&mut self.by_cluster, whole, whole);
+            add(&mut self.by_first, first, whole);
+            add(&mut self.by_char, first, first);
+            chars.for_each(|width| add(&mut self.by_char, width, width));
+        }
+    }
+
+    fn largest(self) -> usize {
+        self.by_cluster.max(self.by_char).max(self.by_first)
+    }
 }
 
 /// What is on the screen after the final text.
@@ -89,8 +137,9 @@ pub(super) struct DenoisingView {
     changed_style: &'static str,
     size: Size,
     region: Region,
-    /// The last line of the final text, as it was written.
+    /// The last line of the final text, as it was written, and where it ends.
     line: String,
+    end: Column,
     /// The final text fills its row and the cursor is on the next one.
     on_next_row: bool,
     /// Final text that is still drawn as part of the region.
@@ -111,6 +160,7 @@ impl DenoisingView {
             size,
             region: Region::Empty,
             line: String::new(),
+            end: Column::default(),
             on_next_row: false,
             held: String::new(),
             text: Vec::new(),
@@ -154,10 +204,7 @@ impl DenoisingView {
         let mut out = self.begin(size);
         // The next character may still join the last final one.
         let keep = usize::from(!self.held.ends_with('\n'));
-        let mut settled = final_count.saturating_sub(keep);
-        while settled > 0 && !self.is_clear_after(&clusters[..settled]) {
-            settled -= 1;
-        }
+        let settled = self.settled(&clusters[..final_count.saturating_sub(keep)]);
         out.push_str(&self.write_final(clusters[..settled].iter().copied()));
         let bytes: usize = clusters[..settled].iter().map(|c| c.len()).sum();
         self.held.drain(..bytes);
@@ -183,15 +230,22 @@ impl DenoisingView {
         out
     }
 
-    /// Something else wrote to the terminal: go on from where the cursor is.
+    /// Something else wrote whole lines to the terminal: go on from where the
+    /// cursor is, in the first column.
     pub(super) fn displaced(&mut self) {
         if self.region == Region::Drawn {
             self.region = Region::Moved;
         }
+        self.line.clear();
+        self.end = Column::default();
+        self.on_next_row = false;
     }
 
     /// Start a frame for a window of `size` by erasing the region.
     fn begin(&mut self, size: Size) -> String {
+        if size != self.size {
+            self.end = Column::after(&self.line, size.cols);
+        }
         if size != self.size && self.region != Region::Empty {
             // The terminal moved the cursor along with the region's first
             // cell, which is on the next row if it no longer fits on this one.
@@ -200,7 +254,7 @@ impl DenoisingView {
                 .text
                 .first()
                 .map_or(1, |cluster| cluster.width().max(1));
-            self.on_next_row = column(&self.line, size.cols) + first > size.cols;
+            self.on_next_row = self.end.by_cluster + first > size.cols;
         }
         self.size = size;
         let mut out = String::from(BEGIN_FRAME);
@@ -218,56 +272,60 @@ impl DenoisingView {
 
     /// What to write for text that leaves the region for good.
     fn write_final<'a>(&mut self, clusters: impl IntoIterator<Item = &'a str>) -> String {
+        let cols = self.size.cols;
         let mut out = String::new();
         for cluster in clusters {
             let on_next_row = std::mem::take(&mut self.on_next_row);
             if !is_newline(cluster) {
-                out.push_str(extend(&mut self.line, cluster, self.size.cols));
+                let text = shown(cluster, self.end.by_cluster, cols);
+                self.end.add(&text, cols);
+                self.line.push_str(&text);
+                out.push_str(&text);
                 continue;
             }
             if !on_next_row {
                 out.push_str("\r\n");
             }
             self.line.clear();
+            self.end = Column::default();
         }
         out
     }
 
-    /// Whether the region can start after these final `clusters`: not on a
-    /// filled row, where the cursor has no cell to come back to, nor in the
-    /// last column, where the `^C` a terminal echoes would wrap.
-    fn is_clear_after(&self, clusters: &[&str]) -> bool {
+    /// How many of these final `clusters` leave the region: as many as let it
+    /// start neither on a filled row, where the cursor has no cell to come
+    /// back to, nor in the last column, where the `^C` a terminal echoes
+    /// would wrap.
+    fn settled(&self, clusters: &[&str]) -> usize {
+        if !self.size.fits_block() {
+            return clusters.len();
+        }
         let cols = self.size.cols;
-        let mut line = self.line.clone();
-        for cluster in clusters {
+        let mut end = self.end;
+        let mut settled = 0;
+        for (index, cluster) in clusters.iter().enumerate() {
             if is_newline(cluster) {
-                line.clear();
+                end = Column::default();
             } else {
-                extend(&mut line, cluster, cols);
+                end.add(&shown(cluster, end.by_cluster, cols), cols);
+            }
+            if end.largest() + 1 < cols {
+                settled = index + 1;
             }
         }
-        // Some terminals draw an emoji sequence as its separate characters,
-        // and tmux wraps it by the width of the first one.
-        let width = |c: char| c.width().unwrap_or(0);
-        let by_char = wrapped(line.chars().map(|c| (width(c), width(c))), cols);
-        let by_first = wrapped(
-            line.graphemes(true)
-                .map(|c| (c.chars().next().map_or(0, width), c.width())),
-            cols,
-        );
-        cols < MIN_COLUMNS || column(&line, cols).max(by_char).max(by_first) + 1 < cols
+        settled
     }
 
     /// Draw the open block and put the cursor back on its first cell.
     fn draw_open(&mut self, out: &mut String, clusters: &[&str], marks: &[bool]) {
         let Size { rows, cols } = self.size;
-        if cols < MIN_COLUMNS {
+        if !self.size.fits_block() {
             return;
         }
         let mut col = if self.on_next_row {
             0
         } else {
-            column(&self.line, cols)
+            self.end.by_cluster
         };
         if col >= cols {
             // Take the cursor from the filled row to the next one.
@@ -279,7 +337,7 @@ impl DenoisingView {
         let mut below = 0;
         let mut marked = false;
         for (cluster, &mark) in clusters.iter().zip(marks) {
-            let text = shown(cluster, || col, cols);
+            let text = shown(cluster, col, cols);
             let width = text.width();
             if is_newline(cluster) || col + width > cols {
                 // A row above the region and one below it stay free.
@@ -312,38 +370,16 @@ impl DenoisingView {
     }
 }
 
-/// Column after characters of the given widths, `cols` after a filled row.
-/// The first width of each says whether it still fits on the row.
-fn wrapped(widths: impl Iterator<Item = (usize, usize)>, cols: usize) -> usize {
-    widths.fold(0, |col, (first, width)| {
-        let start = if col + first > cols { 0 } else { col };
-        (start + width).min(cols)
-    })
-}
-
-fn column(line: &str, cols: usize) -> usize {
-    wrapped(line.graphemes(true).map(|c| (c.width(), c.width())), cols)
-}
-
-/// Add a character to a line. Returns what is written for it.
-fn extend<'a>(line: &'a mut String, cluster: &str, cols: usize) -> &'a str {
-    let from = line.len();
-    let shown = shown(cluster, || column(line, cols), cols);
-    line.push_str(&shown);
-    &line[from..]
-}
-
 fn is_newline(cluster: &str) -> bool {
     matches!(cluster, "\n" | "\r\n")
 }
 
 /// What to write for `cluster` in a column, nothing for a newline.
-fn shown(cluster: &str, col: impl FnOnce() -> usize, cols: usize) -> String {
+fn shown(cluster: &str, col: usize, cols: usize) -> String {
     match cluster {
         "\n" | "\r\n" => String::new(),
         // Spaces, because a tab neither wraps nor erases.
         "\t" => {
-            let col = col();
             let stop = ((col / TAB_STOP + 1) * TAB_STOP).min(cols);
             " ".repeat(stop.saturating_sub(col))
         }

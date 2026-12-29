@@ -25,6 +25,8 @@
 use std::cell::RefCell;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,8 +41,8 @@ use crate::DiffusionCliOptions;
 
 /// The shortest time between two frames.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// How long an interrupt waits for a terminal that takes no output.
-const INTERRUPT_PATIENCE: Duration = Duration::from_millis(300);
+/// How long a signal waits for a terminal that takes no output.
+const SIGNAL_PATIENCE: Duration = Duration::from_millis(300);
 
 /// Whether `--diffusing` has something to show for this checkpoint and mode.
 fn shows_denoising(model_path: &Path, diffusion: &DiffusionCliOptions) -> bool {
@@ -194,12 +196,26 @@ fn can_redraw(is_terminal: bool, term: Option<&str>) -> bool {
     is_terminal
         && match term {
             Some(term) => !term.is_empty() && term != "dumb",
-            // Windows consoles do not set it.
-            None => cfg!(windows),
+            // Windows consoles do not set it, and have to be told to take
+            // escape sequences. This call does that.
+            None => cfg!(windows) && console::Term::stdout().features().colors_supported(),
         }
 }
 
+/// The window to redraw, `None` when its size is unknown or the shell has the
+/// terminal (`bg` after Ctrl+Z): the cursor and the rows below it are then not
+/// ours.
 fn terminal_size() -> Option<Size> {
+    #[cfg(unix)]
+    {
+        // SAFETY: neither call has a precondition. The owner is not positive
+        // when stdout is not the terminal that controls this process, or when
+        // the owner is outside of this container.
+        let (owner, own) = unsafe { (libc::tcgetpgrp(libc::STDOUT_FILENO), libc::getpgrp()) };
+        if owner > 0 && owner != own {
+            return None;
+        }
+    }
     let (rows, cols) = console::Term::stdout().size_checked()?;
     (rows > 0 && cols > 0).then_some(Size {
         rows: rows.into(),
@@ -222,6 +238,8 @@ struct Screen {
     view: DenoisingView,
     size_now: fn() -> Option<Size>,
     out: Box<dyn Write + Send>,
+    /// `size_now` had no window the last time.
+    away: bool,
     closed: bool,
 }
 
@@ -254,6 +272,7 @@ impl Display {
                 view,
                 size_now,
                 out,
+                away: false,
                 closed: false,
             }),
             pending: Mutex::new(Pending::default()),
@@ -333,7 +352,7 @@ impl Drop for Display {
     fn drop(&mut self) {
         // An error or a panic left the answer unfinished.
         if std::thread::panicking() {
-            // Its message is where the open block was.
+            // Its message is where the open block was, and ends its line.
             lock(&self.shared.screen).view.displaced();
         }
         self.close(true);
@@ -388,8 +407,16 @@ impl Shared {
                 std::mem::take(&mut pending.is_snapshot),
             )
         };
-        let size = screen.measure();
-        if let Some(frame) = screen.view.frame(&committed, &open, is_snapshot, size) {
+        let frame = match screen.window() {
+            Some(size) => screen.view.frame(&committed, &open, is_snapshot, size),
+            // Only add the final text, as a run without the view does.
+            None if committed.is_empty() => None,
+            None => {
+                let size = screen.view.size();
+                Some(screen.view.finish(&committed, false, size))
+            }
+        };
+        if let Some(frame) = frame {
             screen.write(&frame);
         }
     }
@@ -404,29 +431,41 @@ impl Shared {
 
     fn remove_open_block(&self, screen: &mut Screen, own_line: bool) {
         let committed = std::mem::take(&mut lock(&self.pending).committed);
-        let size = screen.measure();
+        let size = screen.window().unwrap_or(screen.view.size());
         let frame = screen.view.finish(&committed, own_line, size);
         screen.write(&frame);
     }
 
-    /// Stop the process with the terminal in order, and draw again when it
-    /// goes on.
+    /// Stop the process with the terminal in order, if it takes output, and
+    /// draw again when the process goes on.
     #[cfg(unix)]
-    fn suspend(&self, stop: impl FnOnce()) {
-        // Kept locked, so that nothing is drawn before the process stops.
-        let mut screen = lock(&self.screen);
-        if !screen.closed {
-            self.remove_open_block(&mut screen, true);
-        }
+    fn suspend(self: Arc<Self>, stop: impl FnOnce()) {
+        let (go_on, stopped) = mpsc::channel::<()>();
+        let shared = self.clone();
+        briefly(move |cleared| {
+            // Kept locked, so that nothing is drawn before the process stops.
+            let mut screen = lock(&shared.screen);
+            if !screen.closed {
+                shared.remove_open_block(&mut screen, true);
+            }
+            let _ = cleared.send(());
+            let _ = stopped.recv();
+        });
         stop();
+        drop(go_on);
         lock(&self.pending).changed = true;
         self.wake.notify_all();
     }
 }
 
 impl Screen {
-    fn measure(&self) -> Size {
-        (self.size_now)().unwrap_or(self.view.size())
+    /// The window to redraw, if there is one now.
+    fn window(&mut self) -> Option<Size> {
+        let size = (self.size_now)();
+        if std::mem::replace(&mut self.away, size.is_none()) != size.is_none() {
+            self.view.displaced();
+        }
+        size
     }
 
     /// A terminal that is gone is no reason to stop generating.
@@ -436,46 +475,83 @@ impl Screen {
     }
 }
 
+/// Run `task` on a thread until it reports, but do not wait long for a
+/// terminal that takes no output.
+fn briefly(task: impl FnOnce(mpsc::Sender<()>) + Send + 'static) {
+    let (done, wait) = mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || task(done));
+    let _ = wait.recv_timeout(SIGNAL_PATIENCE);
+}
+
 /// Close the display, if it still is there, before a signal ends the process.
-/// Does not wait long for a terminal that takes no output.
 fn close_on_interrupt(shared: &Weak<Shared>) {
-    let Some(shared) = shared.upgrade() else {
-        return;
-    };
-    let (closed, wait) = mpsc::channel();
-    let _ = std::thread::Builder::new().spawn(move || {
-        shared.close(true);
-        let _ = closed.send(());
-    });
-    let _ = wait.recv_timeout(INTERRUPT_PATIENCE);
+    if let Some(shared) = shared.upgrade() {
+        briefly(move |closed| {
+            shared.close(true);
+            let _ = closed.send(());
+        });
+    }
 }
 
 /// Close the display and end the process by the signal, as an unhandled one
 /// does. Runs until then.
 #[cfg(unix)]
 async fn watch_signals(shared: Weak<Shared>, ready: mpsc::Sender<()>) -> io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut suspend = signal(SignalKind::from_raw(libc::SIGTSTP))?;
+    let mut interrupt = Listener::new(SIGINT)?;
+    let mut terminate = Listener::new(libc::SIGTERM)?;
+    let mut suspend = Listener::new(libc::SIGTSTP)?;
     let _ = ready.send(());
+    let suspending = Arc::new(AtomicBool::new(false));
     let number = loop {
         tokio::select! {
-            _ = interrupt.recv() => break SIGINT,
-            _ = terminate.recv() => break libc::SIGTERM,
-            _ = suspend.recv() => {
-                let shared = shared.clone();
-                // On a thread, because a stuck terminal holds it up, and
-                // Ctrl+C has to work meanwhile.
-                std::thread::spawn(move || match shared.upgrade() {
-                    Some(shared) => shared.suspend(stop_process),
-                    None => stop_process(),
+            () = interrupt.recv() => break SIGINT,
+            () = terminate.recv() => break libc::SIGTERM,
+            // One that comes before the process has stopped asks for the
+            // same stop, not for another one after `fg`.
+            () = suspend.recv() => if !suspending.swap(true, Ordering::AcqRel) {
+                let (shared, suspending) = (shared.clone(), suspending.clone());
+                // On a thread, so that Ctrl+C works meanwhile.
+                let _ = std::thread::Builder::new().spawn(move || {
+                    match shared.upgrade() {
+                        Some(shared) => shared.suspend(stop_process),
+                        None => stop_process(),
+                    }
+                    suspending.store(false, Ordering::Release);
                 });
-            }
+            },
         }
     };
     close_on_interrupt(&shared);
     terminate_by_signal(number)
+}
+
+/// Receives a signal, unless the process was started with it ignored, as a
+/// script does with SIGINT for its background jobs. Then it stays ignored.
+#[cfg(unix)]
+struct Listener(Option<tokio::signal::unix::Signal>);
+
+#[cfg(unix)]
+impl Listener {
+    fn new(number: i32) -> io::Result<Self> {
+        // SAFETY: `sigaction` gets a valid pointer and changes nothing.
+        let ignored = unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(number, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == libc::SIG_IGN
+        };
+        if ignored {
+            return Ok(Self(None));
+        }
+        let kind = tokio::signal::unix::SignalKind::from_raw(number);
+        tokio::signal::unix::signal(kind).map(|signal| Self(Some(signal)))
+    }
+
+    async fn recv(&mut self) {
+        match &mut self.0 {
+            Some(signal) => drop(signal.recv().await),
+            None => std::future::pending().await,
+        }
+    }
 }
 
 /// Do what an unhandled SIGTSTP does. Returns when the process goes on.
