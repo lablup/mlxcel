@@ -2,6 +2,8 @@
 
 Activity consumes the authenticated shared WebUI provider; it does not create another fetch client, timer, or model registry. Loading a screen, opening a chart, or selecting a model does not load a provider or touch inference LRU state. Controls use the `@lablup/ui-common@0.3.0` adapters (see [ui-common.md](ui-common.md)). Native disclosure elements and the active-request sparkline (an always-rendered SVG dot plot drawn as a single path in the Active requests tile) are product-specific compositions, not replacement control libraries.
 
+The page is a dashboard ([screen kinds](design-system.md#screen-kinds)) without boxes: the model picker with the time of the shown snapshot, one row of figures, the slot table and the operations table. When metrics are off or the observed model is not running, one notice with the reason replaces the whole row of figures. The slot table is left out while its reason is the one already shown.
+
 ## Sources, units and missing data
 
 `GET /ui-api/v1/runtime?model_id=<opaque-id>&autoload=false` projects existing CPU atomics and a redacted slot registry snapshot. It never calls allocator/device getters, initializes MLX, evaluates an array or synchronizes the GPU. `--metrics` and `--slots` remain independent opt-ins. Disabled and unloaded groups return null values and actionable reasons. No process resident, allocator, device-total or exact KV memory reading is invented when no cheap existing snapshot exists. These memory scopes overlap on unified memory and are never summed.
