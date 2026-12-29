@@ -378,7 +378,21 @@ impl MemoryPlan {
 /// runtime state, both released afterwards, and clears the buffer cache so
 /// nothing the profile allocated stays resident. The scheduler's paged pool
 /// does not exist yet, so none of its slabs are counted as activation.
+///
+/// Under a precision selection the workspace depends on the phase, so each
+/// phase of another precision is profiled and the largest peak counts.
 pub fn profile_activation_peak<M: LanguageModel + ?Sized>(model: &M, tokens: usize) -> u64 {
+    mlxcel_core::fp4_runtime::distinct_prefill_phases()
+        .iter()
+        .map(|&phase| {
+            let _phase = mlxcel_core::fp4_runtime::enter(phase);
+            profile_prefill(model, tokens)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn profile_prefill<M: LanguageModel + ?Sized>(model: &M, tokens: usize) -> u64 {
     let tokens = tokens.max(1);
     let baseline = mlxcel_core::memory::active_memory();
     mlxcel_core::memory::reset_peak_memory();
@@ -387,10 +401,6 @@ pub fn profile_activation_peak<M: LanguageModel + ?Sized>(model: &M, tokens: usi
         let ids: Vec<i32> = vec![0; tokens];
         let input = mlxcel_core::from_slice_i32(&ids, &[1, tokens as i32]);
         let mut caches = model.make_caches();
-        // Under a precision selection the workspace depends on the phase.
-        let _phase = mlxcel_core::fp4_runtime::enter(
-            mlxcel_core::autotune::precision::InferencePhase::Prefill,
-        );
         let logits = model.forward_last_logits(&input, &mut caches, None, tokens - 1);
         mlxcel_core::eval(&logits);
         // What is still alive here is the profile's own KV (the throwaway

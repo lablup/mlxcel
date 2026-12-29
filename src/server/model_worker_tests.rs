@@ -1819,6 +1819,14 @@ fn a_worker_that_cannot_always_follow_a_precision_entry_never_starts_one() {
         config: Default::default(),
         max_batch: 1,
     };
+    let full = SpeculativeDispatch::FullModel {
+        draft_model_path: "/tmp/d".into(),
+        block_size: 4,
+        block_size_source: BlockSizeSource::Override,
+        user_requested_explicit_kind: false,
+        max_batch: 1,
+    };
+    assert!(precision_blocker(false, false, &full).is_some());
     let none = SpeculativeDispatch::Disabled;
     assert_eq!(precision_blocker(false, false, &none), None);
     assert_eq!(precision_blocker(false, false, &lookup), None);
@@ -1826,6 +1834,27 @@ fn a_worker_that_cannot_always_follow_a_precision_entry_never_starts_one() {
     assert!(precision_blocker(false, true, &none).is_some());
     assert!(precision_blocker(false, false, &mtp).is_some());
     assert!(precision_blocker(false, false, &dflash).is_some());
+}
+
+/// A selection looked up with fp8 KV goes exactly when the worker then settles
+/// on fp16 (issue #4593).
+#[test]
+fn an_fp8_selection_goes_when_the_worker_settles_on_other_kv() {
+    use crate::cli::kv_fp8::decide_paged_fp8;
+    use mlxcel_core::autotune::precision::KvStorage;
+    use mlxcel_core::cache::KVCacheMode;
+    let fp8 = KVCacheMode::Fp8E4m3;
+    for in_pool in [false, true] {
+        let settled = decide_paged_fp8(true, in_pool, false, false, None, 4);
+        assert_eq!(super::fp8_kv_declined(fp8, false, in_pool), !settled.apply);
+        // Any other storage is what the lookup already named.
+        assert!(!super::fp8_kv_declined(fp8, true, in_pool));
+        assert!(!super::fp8_kv_declined(KVCacheMode::Fp16, false, in_pool));
+    }
+    assert_ne!(
+        KvStorage::resolve(fp8, &Default::default()),
+        KvStorage::resolve(KVCacheMode::Fp16, &Default::default())
+    );
 }
 
 /// The lookup sees the adapters exactly as the load fuses them.

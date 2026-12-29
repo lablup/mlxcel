@@ -28,8 +28,10 @@
 //!   into host staging and queued for the worker.
 //!
 //! [`ExternalPrefixRuntime`] outlives a scheduler: an idle-sleep rebuild
-//! reuses it (unless the precision selection changed), and its generation counter keeps rising, so a completion from
-//! before the rebuild can never match a request admitted after it.
+//! reuses it, and its generation counter keeps rising, so a completion from
+//! before the rebuild can never match a request admitted after it. A rebuild
+//! under another precision selection (#4593) opens a new one, because the
+//! identity differs.
 
 use super::*;
 use crate::distributed::disaggregated::handoff_impl::probe_block_geometry;

@@ -155,6 +155,23 @@ pub(crate) fn prefill() -> Scope {
     })
 }
 
+/// The prefill phases whose precision differs on this thread, for a caller
+/// that measures the workspace of a prompt. Without a candidate, one.
+///
+/// Used by: `profile_activation_peak`
+#[must_use]
+pub fn distinct_prefill_phases() -> &'static [InferencePhase] {
+    let differ = CANDIDATE.with_borrow(|c| {
+        c.as_ref()
+            .is_some_and(|c| c.phases().prefill != c.phases().chunked_prefill)
+    });
+    if differ {
+        &[InferencePhase::Prefill, InferencePhase::ChunkedPrefill]
+    } else {
+        &[InferencePhase::Prefill]
+    }
+}
+
 /// Count tokens before gather sorting expands one token into top-k rows.
 pub fn routed_rows(rows: i32) -> Scope {
     Scope::replace(phase(), rows.try_into().unwrap_or(0))
@@ -362,6 +379,24 @@ mod tests {
         with_candidate(&candidate(), || assert!(!graphs.replaying()));
         assert!(graphs.replaying());
     }
+    #[test]
+    fn a_workspace_profile_covers_each_prefill_mode() {
+        assert_eq!(distinct_prefill_phases(), [InferencePhase::Prefill]);
+        with_candidate(&candidate(), || {
+            assert_eq!(distinct_prefill_phases(), [InferencePhase::Prefill]);
+        });
+        let mut phases = PhaseModes::prefill_only();
+        phases.prefill = Fp4Mode::W4a16;
+        let split =
+            PrecisionCandidate::new(Fp4Format::MxFp4, phases, RowRules::all(), vec![]).unwrap();
+        with_candidate(&split, || {
+            assert_eq!(
+                distinct_prefill_phases(),
+                [InferencePhase::Prefill, InferencePhase::ChunkedPrefill]
+            );
+        });
+    }
+
     /// Only a candidate that is fixed for the life of the model replays, and
     /// a trial nested in one does not inherit that.
     #[test]

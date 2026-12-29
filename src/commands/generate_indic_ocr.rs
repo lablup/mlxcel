@@ -238,9 +238,22 @@ pub(crate) fn run_indic_ocr_pipeline(args: &GenerateArgs) -> Result<()> {
         .collect();
 
     let backend = select_backend();
-    let (ocr_model, tokenizer) = backend
-        .load_model(&ocr_dir)
-        .map_err(|error| anyhow!("failed to load IndicOCR OCR stage: {error}"))?;
+    let (_precision, loaded) = mlxcel::precision_startup::load_with_precision(
+        &mlxcel::precision_startup::PrecisionStart {
+            model_dir: &ocr_dir,
+            adapters: Vec::new(),
+            kv: mlxcel_core::autotune::precision::KvStorage::resolve(
+                mlxcel_core::cache::KVCacheMode::Fp16,
+                &Default::default(),
+            ),
+            blocker: Some(mlxcel::precision_startup::PAGE_MODEL),
+        },
+        |notice| println!("{notice}"),
+        || backend.load_model(&ocr_dir),
+        |_| None,
+    );
+    let (ocr_model, tokenizer) =
+        loaded.map_err(|error| anyhow!("failed to load IndicOCR OCR stage: {error}"))?;
     let kv_cache_mode = mlxcel::cli::turbo_args::resolve_and_announce_kv_cache_mode(
         mlxcel::cli::turbo_args::resolve_kv_cache_mode(
             generation.turbo.cache_type_k.as_deref(),

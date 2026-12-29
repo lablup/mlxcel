@@ -386,13 +386,24 @@ fn precision_blocker(
 
 /// Why the loaded model cannot keep the selection it was loaded under.
 fn precision_unsuited(model: &LoadedModel, config: &WorkerSchedulerConfig) -> Option<String> {
-    if config.kv_cache_mode.is_paged_fp8()
-        && !config.batch_kv_quant.is_enabled()
-        && !kv_in_pool(model, config.decode_storage_backend)
-    {
+    if fp8_kv_declined(
+        config.kv_cache_mode,
+        config.batch_kv_quant.is_enabled(),
+        kv_in_pool(model, config.decode_storage_backend),
+    ) {
         return Some("it was measured with fp8 KV and this model stores fp16 here".to_string());
     }
     crate::precision_startup::own_loop_reason(model, config.nld_generation_mode.as_deref())
+}
+
+/// Whether a start looked its entry up with fp8 KV and `decide_paged_fp8` will
+/// not give it that. With batch quantization the lookup did not name fp8.
+fn fp8_kv_declined(
+    mode: mlxcel_core::cache::KVCacheMode,
+    batch_kv_quant: bool,
+    in_pool: bool,
+) -> bool {
+    mode.is_paged_fp8() && !batch_kv_quant && !in_pool
 }
 
 /// Whether the model's KV lives in the scheduler's paged pool, the only

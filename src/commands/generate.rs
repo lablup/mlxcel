@@ -299,6 +299,8 @@ fn precision_start(
             Some(mlxcel::precision_startup::PARTIAL_MODEL)
         } else if args.model.draft_model.is_some() {
             Some(mlxcel::precision_startup::DRAFT_MODEL)
+        } else if args.generation.output_audio.is_some() {
+            Some(mlxcel::precision_startup::SPEECH_OUTPUT)
         } else {
             None
         },

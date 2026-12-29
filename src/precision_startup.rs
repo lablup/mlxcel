@@ -64,6 +64,13 @@ pub const DRAFT_MODEL: &str = "a draft model runs beside the target";
 /// whole one, and peers would have to agree on it.
 pub const PARTIAL_MODEL: &str = "this process loads or runs only a part of the model";
 
+/// Blocker of `mlxcel generate --output-audio`: a speech loop runs the model
+/// outside the engine, for LFM2.5-Audio all of it.
+pub const SPEECH_OUTPUT: &str = "speech output does not run through the text engine";
+
+/// Blocker of a pipeline that runs a text model once per page region.
+pub const PAGE_MODEL: &str = "page models do not follow precision entries";
+
 /// What a start is about to load, and how.
 #[derive(Debug, Clone)]
 pub struct PrecisionStart<'a> {
@@ -122,18 +129,25 @@ impl PrecisionScope {
     /// same model, for a cache that outlives the process. `None` without a
     /// selection, so that existing keys stay as they are.
     ///
+    /// The fused adapters and their scales are part of it.
+    ///
     /// It names the device and the kernels too, because the same candidate
     /// falls back on different launches where the kernels differ.
     #[must_use]
     pub fn cache_key(&self) -> Option<String> {
         let selection = self.selection.as_ref()?;
-        let execution = &selection.entry.identity.execution;
-        Some(format!(
+        let identity = &selection.entry.identity;
+        let execution = &identity.execution;
+        let mut key = format!(
             "{}|{}|{}",
             selection.candidate,
             execution.device.arch.as_deref().unwrap_or(""),
             execution.build.kernel_sources_sha256
-        ))
+        );
+        for adapter in &identity.adapters {
+            key.push_str(&format!("|{}:{}", adapter.sha256, adapter.scale));
+        }
+        Some(key)
     }
 }
 
@@ -179,7 +193,7 @@ fn load_under<M, E>(
         loaded = load();
         return (PrecisionScope::default(), loaded);
     }
-    if let Some(notice) = &notice {
+    if let (Some(notice), Ok(_)) = (&notice, &loaded) {
         announce(notice);
     }
     (scope, loaded)

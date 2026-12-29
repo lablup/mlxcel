@@ -20,9 +20,9 @@ use std::ffi::OsString;
 
 use mlxcel_core::autotune::catalog::{DeviceSignature, KNOBS, ProfileSource};
 use mlxcel_core::autotune::precision::{
-    BuildIdentity, CheckpointIdentity, IdentityError, LayerRange, PRECISION_SETTINGS, PhaseModes,
-    PrecisionCandidate, PrecisionError, PrecisionFinding, PrecisionIdentity, ProtectedRange,
-    RowRange, RowRules,
+    AdapterIdentity, BuildIdentity, CheckpointIdentity, IdentityError, LayerRange,
+    PRECISION_SETTINGS, PhaseModes, PrecisionCandidate, PrecisionError, PrecisionFinding,
+    PrecisionIdentity, ProtectedRange, RowRange, RowRules,
 };
 use mlxcel_core::fp4_policy::Fp4Format;
 use mlxcel_core::fp4_runtime;
@@ -259,10 +259,12 @@ fn a_start_without_an_entry_loads_once_and_says_nothing() {
 #[test]
 fn a_failed_load_ends_with_the_scope() {
     let calls = Cell::new(0);
+    let (chosen, notice) = judge(Ok(selection(vec![])));
+    assert!(notice.is_some());
     let (scope, loaded) = load_under(
-        Some(selection(vec![])),
-        None,
-        |_| {},
+        chosen,
+        notice,
+        |notice| panic!("said of a failed load: {notice}"),
         || {
             calls.set(calls.get() + 1);
             Err::<(), _>("no weights")
@@ -291,5 +293,15 @@ fn a_cache_key_names_the_candidate_the_device_and_the_kernels() {
     let mut other = selection(vec![]);
     other.entry.identity.execution.device.arch = Some("sm_100".into());
     assert_ne!(base, key(other));
+    let adapted = |scale| {
+        let mut other = selection(vec![]);
+        other.entry.identity.adapters = vec![AdapterIdentity {
+            sha256: "5".repeat(64),
+            scale,
+        }];
+        key(other)
+    };
+    assert_ne!(base, adapted(1.0));
+    assert_ne!(adapted(0.5), adapted(1.0));
     assert_eq!(PrecisionScope::default().cache_key(), None);
 }

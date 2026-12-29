@@ -47,7 +47,7 @@ use mlxcel_core::autotune::precision::{
     ProcessSetup, ProtectedRange, RowRules,
 };
 use mlxcel_core::cache::KVCacheMode;
-use mlxcel_core::fp4_policy::Fp4Format;
+use mlxcel_core::fp4_policy::{Fp4Format, Fp4Mode};
 use serde_json::{Value, json};
 
 const TOKENS: &str = "24";
@@ -100,6 +100,15 @@ impl Outcome {
             .filter(|l| l.4 == "w4a4")
             .map(|l| l.1.as_str())
             .collect()
+    }
+
+    /// Decode steps a captured graph answered, from `/metrics` of a server.
+    fn replays(&self) -> u64 {
+        self.log
+            .lines()
+            .find_map(|l| l.strip_prefix("mlxcel_batch_decode_graph_replays_total "))
+            .and_then(|n| n.trim().parse().ok())
+            .expect("the replay counter")
     }
 
     fn says(&self, text: &str) -> bool {
@@ -189,7 +198,7 @@ impl Bench<'_> {
         let mut child = Server(
             self.command("serve", env)
                 .args(["-m", self.model.to_str().unwrap()])
-                .args(["--port", &port.to_string(), "--parallel", "2"])
+                .args(["--port", &port.to_string(), "--parallel", "2", "--metrics"])
                 .args(["--ctx-size", "4096"])
                 .args(args)
                 .stdout(Stdio::from(log_file.try_clone().unwrap()))
@@ -219,8 +228,10 @@ impl Bench<'_> {
             .iter()
             .filter_map(Value::as_i64)
             .collect();
+        let (_, metrics) = http(port, "GET", "/metrics", "").unwrap();
         drop(child);
-        Outcome::new(tokens, std::fs::read_to_string(&log_path).unwrap())
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        Outcome::new(tokens, format!("{log}\n{metrics}"))
     }
 }
 
@@ -295,6 +306,14 @@ fn matrix(model: &Path, format: Fp4Format) {
     let entry = profile(&at("entry.json"), &identity, &prefill(vec![]));
     let outer = profile(&at("outer.json"), &identity, &prefill(protect(0, 3)));
     let every = profile(&at("every.json"), &identity, &prefill(protect(0, 9999)));
+    let everywhere = PrecisionCandidate::new(
+        format,
+        PhaseModes::uniform(Fp4Mode::W4a4),
+        RowRules::all(),
+        vec![],
+    )
+    .unwrap();
+    let decode = profile(&at("decode.json"), &identity, &everywhere);
     let mut other = identity.clone();
     other.execution.build.mlx_commit = "another".into();
     let stale = profile(&at("stale.json"), &other, &prefill(vec![]));
@@ -345,6 +364,12 @@ fn matrix(model: &Path, format: Fp4Format) {
             "{phases:?}"
         );
         assert!(applied.launches.iter().any(|l| l.1 == "decode"));
+        // Every launch of a text request is labelled, the memory plan's too.
+        assert!(
+            applied.launches.iter().all(|l| l.1 != "unknown"),
+            "{:?}",
+            applied.launches
+        );
 
         // Without the trace the decode graphs may replay; the tokens stay.
         let replay = bench.run_untraced(&[("MLXCEL_TUNING_PROFILE", &env(&entry))], &[]);
@@ -357,6 +382,30 @@ fn matrix(model: &Path, format: Fp4Format) {
             &[],
         );
         assert_eq!(checked.tokens, applied.tokens, "{label}: no decode graphs");
+        if serve {
+            println!("serve entry: {} replayed steps", replay.replays());
+            assert!(replay.replays() > 0 && checked.replays() == 0);
+        }
+
+        // W4A4 in decode too, with every replay checked by an evaluation.
+        let traced = bench.run(&[("MLXCEL_TUNING_PROFILE", &env(&decode))], &[]);
+        note("W4A4 in every phase", &traced);
+        assert!(traced.w4a4_phases().contains("decode"));
+        for graphs in ["0", "verify", "1"] {
+            let run = bench.run_untraced(
+                &[
+                    ("MLXCEL_TUNING_PROFILE", &env(&decode)),
+                    ("MLXCEL_DECODE_GRAPHS", graphs),
+                ],
+                &[],
+            );
+            assert_eq!(run.tokens, traced.tokens, "{label}: graphs {graphs}");
+            assert!(!run.says("decode graph verify: the replayed step"));
+            if serve {
+                println!("serve W4A4 decode, {graphs}: {} replays", run.replays());
+                assert_eq!(run.replays() > 0, graphs != "0", "{graphs}");
+            }
+        }
 
         let auto = bench.run(
             &[

@@ -176,11 +176,12 @@ A selection holds for every forward of the model or for none. These starts follo
 | `--lora` and `--lora-scaled` on a server without `--lora-fuse` | A request can change the scales, and the entry holds for the adapters it was measured with. With `--lora-fuse` they are fixed, and an entry measured with them applies. Adapters therefore never change under a selection, and no sequence or cached prefix can mix the two |
 | `--tp-size`, `--pp-layers` and the other pipeline options, `--node-role` | The process has only a part of the model or of the work |
 | `--surgery`, `--rope-*`, `--yarn-*` | The model that runs is not the checkpoint on disk |
-| Block diffusion, encoder-decoder and page models, and `--generation-mode` other than `ar` | They generate in their own loop |
+| Block diffusion and encoder-decoder models, and `--generation-mode` other than `ar` | They generate in their own loop, which the start knows only after loading. It loads the weights a second time, without the entry |
+| `mlxcel generate --output-audio`, and page models such as IndicOCR | The model runs outside the text engine for some or all of its forwards |
 | FP8 KV that the model turns out not to store | The entry was measured with FP8 KV. The start loads the weights a second time, without the entry |
 | `MLXCEL_BACKEND=xla`, embedding, rerank, audio, image and music workers | They do not run these kernels, and do not look |
 
-A forward the engine does not label, such as a vision or audio encoder, runs as W4A16 under a selection. A server that wakes from `--sleep-idle-seconds` loads the model again and looks again; its prompt cache was cleared when it went to sleep. The external prefix store keeps KV computed under a selection under its own key, by candidate, device architecture and kernel sources, and the keys of a start without a selection are what they always were. `--slot-save-path` files hold tokens and no KV.
+A forward the engine does not label, such as a vision or audio encoder, runs as W4A16 under a selection. A server that wakes from `--sleep-idle-seconds` loads the model again and looks again; its prompt cache was cleared when it went to sleep. The external prefix store keeps KV computed under a selection under its own key, by candidate, fused adapters, device architecture and kernel sources, and the keys of a start without a selection are what they always were. `--slot-save-path` files hold tokens and no KV.
 
 Decode graph replay stays on under a selection. The mode of each launch is part of the graph that is compared before a replay, so a step in another phase or at other row counts never reuses it. With `MLXCEL_FP4_TRACE=1` a selection does not replay, so that every launch is reported.
 

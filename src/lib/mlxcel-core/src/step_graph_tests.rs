@@ -731,27 +731,32 @@ fn a_replay_never_crosses_a_precision_mode_or_phase() {
         let x = ffi::astype(&x, crate::dtype::FLOAT16);
         ffi::precision_qmm(&x, &w, &s, true, w4a4, phase).expect("a precision node")
     };
-    let graph = {
-        let _scope = buffers.begin_step().expect("begin step");
-        let out = build(false, "decode");
-        let walk = StepWalk::of(&out).expect("walk");
-        step_inputs::flush_active().expect("flush");
-        StepGraph::capture(&out, walk).expect("capture")
-    };
-    let signature = graph.info().signature;
-    let matches = |w4a4: bool, phase: &str| {
+    let matches = |graph: &StepGraph, w4a4: bool, phase: &str| {
         let _scope = buffers.begin_step().expect("begin step");
         let mut walk = StepWalk::of(&build(w4a4, phase)).expect("walk");
         // As if every hash collided: only the nodes are left to tell.
-        walk.set_signature(signature);
+        walk.set_signature(graph.info().signature);
         step_inputs::mark_active_consumed();
         graph.matches(&walk)
     };
-    assert_eq!(matches(false, "decode"), Ok(()));
-    for (w4a4, phase) in [(true, "decode"), (false, "prefill"), (true, "prefill")] {
-        assert!(
-            matches(w4a4, phase).is_err(),
-            "a W4A16 decode graph answered w4a4={w4a4} in {phase}"
-        );
+    for captured in [false, true] {
+        let graph = {
+            let _scope = buffers.begin_step().expect("begin step");
+            let out = build(captured, "decode");
+            let walk = StepWalk::of(&out).expect("walk");
+            step_inputs::flush_active().expect("flush");
+            StepGraph::capture(&out, walk).expect("capture")
+        };
+        assert_eq!(matches(&graph, captured, "decode"), Ok(()));
+        for (w4a4, phase) in [
+            (!captured, "decode"),
+            (captured, "prefill"),
+            (!captured, "prefill"),
+        ] {
+            assert!(
+                matches(&graph, w4a4, phase).is_err(),
+                "a decode graph with w4a4={captured} answered w4a4={w4a4} in {phase}"
+            );
+        }
     }
 }
