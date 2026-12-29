@@ -745,13 +745,21 @@ fn nvfp4_layer_not_repacked(
 /// activations). A checkpoint without `input_scale` (MXFP4, or NVFP4 not
 /// from ModelOpt) never takes it. Only environment parsing is cached.
 pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
+    mlp_enabled(mlxcel_core::fp4_runtime::prepare_nvfp4())
+}
+
+pub(crate) fn process_mlp_enabled() -> bool {
+    mlp_enabled(false)
+}
+
+fn mlp_enabled(trial: bool) -> bool {
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let legacy = *LEGACY.get_or_init(|| {
         w4a4_mlp_legacy_enabled(std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref())
     });
     w4a4_mlp_switch_with_global(
         mlxcel_core::fp4_policy::fp4_mode(),
-        legacy,
+        legacy || trial,
         mlxcel_core::fp4_capability::current_variant_available(
             mlxcel_core::fp4_capability::Fp4KernelVariant::NvGatedMlpSm100Cutlass,
         ),
@@ -1906,8 +1914,8 @@ pub(crate) fn is_routed_expert_plane(prefix: &str) -> bool {
 ///
 /// The value is a unit f32 scalar because a `WeightMap` stores arrays, while
 /// the suffix alone names the disposition and the core loader ignores the
-/// payload. Packed weights are never copied or rewritten. Routed expert
-/// planes are deliberately left to the routed integrations (#4542 and #4543).
+/// payload. Packed weights are never copied or rewritten. MXFP4 expert banks carry the same markers after stacking, without
+/// affecting dense counts. Static NVFP4 banks retain their scale guards.
 /// Router/score projections are marked excluded: their logits choose discrete
 /// experts, so a dense activation-quantization request must not change routing
 /// as an accidental side effect.
@@ -1941,9 +1949,7 @@ pub(crate) fn annotate_dense_fp4_execution(
     let mut planes = Vec::new();
     for key in weights.keys().filter(|key| key.ends_with(".scales")) {
         let prefix = key.trim_end_matches(".scales");
-        if is_routed_expert_plane(prefix) {
-            continue;
-        }
+        let routed = is_routed_expert_plane(prefix);
         let (Some(weight), Some(scales)) =
             (weights.get(&format!("{prefix}.weight")), weights.get(key))
         else {
@@ -1961,21 +1967,33 @@ pub(crate) fn annotate_dense_fp4_execution(
             "mxfp4" => Fp4Format::MxFp4,
             _ => continue,
         };
-        planes.push((
-            prefix.to_string(),
-            format,
-            is_moe_routing_score_projection(prefix),
-        ));
+        let excluded = if routed {
+            let shape = mlxcel_core::array_shape(weight);
+            metadata.excludes_bank(prefix, if shape.len() == 3 { shape[0] } else { 0 })
+        } else {
+            is_moe_routing_score_projection(prefix)
+        };
+        // Calibrated NVFP4 adapters already validate their scales. Carry
+        // explicit refusals across stacking without adding dense metadata.
+        if routed && format == Fp4Format::NvFp4 && !excluded {
+            continue;
+        }
+        planes.push((prefix.to_string(), format, excluded, routed));
     }
 
     let unit = mlxcel_core::from_slice_f32(&[1.0], &[1]);
     let mut summary = DenseFp4ExecutionSummary::default();
-    for (prefix, actual_format, routing_score) in planes {
+    for (prefix, actual_format, excluded, routed) in planes {
         for suffix in MARKERS {
             weights.remove(&format!("{prefix}{suffix}"));
         }
-        let projection = metadata.projection(&prefix, Fp4Operation::Dense)?;
-        let (suffix, count) = if routing_score || projection.exclusion == Fp4Exclusion::Excluded {
+        let operation = if routed {
+            Fp4Operation::RoutedMoe
+        } else {
+            Fp4Operation::Dense
+        };
+        let projection = metadata.projection(&prefix, operation)?;
+        let (suffix, count) = if excluded || projection.exclusion == Fp4Exclusion::Excluded {
             (DENSE_FP4_EXCLUDED_MARKER, &mut summary.excluded)
         } else if !projection.compatible || projection.weight_format != Some(actual_format) {
             (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible)
@@ -1996,7 +2014,9 @@ pub(crate) fn annotate_dense_fp4_execution(
                 _ => (DENSE_FP4_INCOMPATIBLE_MARKER, &mut summary.incompatible),
             }
         };
-        *count += 1;
+        if !routed {
+            *count += 1;
+        }
         weights.insert(format!("{prefix}{suffix}"), mlxcel_core::copy(&unit));
     }
     if summary.total() > 0 {

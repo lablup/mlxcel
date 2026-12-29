@@ -263,7 +263,7 @@ impl DecodeGraphs {
     /// Whether matching steps are answered by a captured graph.
     #[must_use]
     pub fn replaying(&self) -> bool {
-        self.mode.replays() && !self.disabled
+        !crate::fp4_runtime::active() && self.mode.replays() && !self.disabled
     }
 
     #[must_use]

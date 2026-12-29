@@ -145,7 +145,8 @@ array cached_tile_weight_sf(const array& scales, cu::CommandEncoder& encoder, co
 // s_down, alpha_gate, alpha_up, alpha_down, in13, in2.
 class MlxcelFusedMoe : public UnaryPrimitive {
  public:
-  MlxcelFusedMoe(Stream stream, int activation) : UnaryPrimitive(stream), activation_(activation) {}
+  MlxcelFusedMoe(Stream stream, int activation, const std::string& phase)
+      : UnaryPrimitive(stream), activation_(activation), phase_(phase) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(std::string(kOp) + "CUDA only");
@@ -268,7 +269,9 @@ class MlxcelFusedMoe : public UnaryPrimitive {
               ? "fused_moe_sm100_kernel"
               : "fused_moe_sm12x",
           "w4a4",
-          nullptr);
+          nullptr,
+          phase_.empty() ? nullptr : phase_.c_str(),
+          phase_.empty() ? nullptr : "w4a4");
     }
   }
 
@@ -282,6 +285,7 @@ class MlxcelFusedMoe : public UnaryPrimitive {
 
  private:
   int activation_;
+  std::string phase_;
 };
 
 } // namespace
@@ -322,7 +326,7 @@ MLX_API array mlxcel_fused_moe_nvfp4(
     const array& gs_down,
     const array& in13,
     const array& in2,
-    int activation,
+    int activation, const std::string& phase,
     StreamOrDevice s_) {
   if (x.ndim() != 2 || (x.dtype() != bfloat16 && x.dtype() != float16)) {
     reject("x must be bf16 or f16 [T, H]");
@@ -373,7 +377,7 @@ MLX_API array mlxcel_fused_moe_nvfp4(
   return array(
       x.shape(),
       x.dtype(),
-      std::make_shared<MlxcelFusedMoe>(s, activation),
+      std::make_shared<MlxcelFusedMoe>(s, activation, phase),
       {x, topk_ids, topk_weights, w_gate, w_gate_scales, w_up, w_up_scales, w_down, w_down_scales,
        multiply(vE(gs_gate), a13, s), multiply(vE(gs_up), a13, s), multiply(vE(gs_down), a2, s),
        a13, a2});

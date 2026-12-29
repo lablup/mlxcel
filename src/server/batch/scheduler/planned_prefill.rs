@@ -299,6 +299,11 @@ impl BatchScheduler {
         // cache offset. The terminal piece's logits are evaluated by the first
         // sample in `finish_prefill`, exactly as the single-forward prefill
         // always was.
+        let _phase = (!plan.is_single_pass()).then(|| {
+            mlxcel_core::fp4_runtime::enter(
+                mlxcel_core::autotune::precision::InferencePhase::ChunkedPrefill,
+            )
+        });
         let outcome = self
             .engine
             .prefill(&PrefillStep {

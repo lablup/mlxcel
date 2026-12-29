@@ -287,6 +287,7 @@ impl LimitedSwitchGlu {
         // Share the `uint32` expert ids across all three projections and the
         // broadcast `lhs_indices` across gate/up (issues #1713, #1859).
         let x_exp = mlxcel_core::expand_dims_multi(x, &[-3, -2]);
+        let _rows = mlxcel_core::fp4_runtime::routed_rows(mlxcel_core::array_shape(indices)[0]);
         if self.gate_proj.uses_grouped_mxfp4_w4a4()
             || self.up_proj.uses_grouped_mxfp4_w4a4()
             || self.down_proj.uses_grouped_mxfp4_w4a4()

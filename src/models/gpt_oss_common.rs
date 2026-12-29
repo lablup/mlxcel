@@ -137,6 +137,10 @@ pub(crate) fn yarn_rope_freqs(params: &YarnRopeParams) -> (Vec<f32>, f32) {
 /// Used by: GptOss, OpenAIPrivacyFilter
 pub(crate) enum ExpertLinear {
     Quantized {
+        mx_site: Option<(
+            mlxcel_core::fp4_runtime::Site,
+            mlxcel_core::layers::DenseFp4Disposition,
+        )>,
         weight: UniquePtr<MlxArray>,
         scales: UniquePtr<MlxArray>,
         quant_biases: Option<UniquePtr<MlxArray>>,
@@ -152,9 +156,10 @@ pub(crate) enum ExpertLinear {
 }
 
 impl ExpertLinear {
-    fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
+    pub(crate) fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
         match self {
             Self::Quantized {
+                mx_site: Some((site, disposition)),
                 weight,
                 scales,
                 quant_biases,
@@ -169,8 +174,9 @@ impl ExpertLinear {
                 *group_size,
                 *bits,
                 mode,
-            ),
-            Self::Regular { .. } => None,
+            )
+            .map(|p| p.at(*site, *disposition)),
+            _ => None,
         }
     }
 
@@ -345,6 +351,14 @@ impl ExpertLinear {
             )?;
 
             Ok(Self::Quantized {
+                mx_site: if mode == "mxfp4" {
+                    Some((
+                        mlxcel_core::fp4_runtime::Site::new(prefix),
+                        mlxcel_core::layers::dense_fp4_marker(weights, prefix)?,
+                    ))
+                } else {
+                    None
+                },
                 weight,
                 scales,
                 quant_biases,
