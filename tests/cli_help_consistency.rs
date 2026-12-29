@@ -1547,7 +1547,7 @@ fn collect_command_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+        if name.ends_with(".rs") && !name.ends_with("_tests.rs") && name != "tests.rs" {
             out.push(path);
         }
     }
@@ -1555,19 +1555,18 @@ fn collect_command_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 /// `hide = true` flags that a command passes only to a child process of its
 /// own, with the subcommand that takes them. No help lists them, so the source
-/// may name one only as a whole string literal, the way `Command::arg` takes
-/// it. A message or comment that names one still fails, because a user cannot
-/// look it up.
+/// may name one only as `.arg("--flag")`. A message or comment that names one
+/// still fails, quoted or not, because a user cannot look it up.
 const INTERNAL_FLAGS: &[(&str, &str)] = &[
     ("tune", "--combined-profile"),
     ("tune", "--combined-serving"),
     ("tune", "--fp4-probe"),
 ];
 
-/// Whether `line` names `flag` only as whole string literals.
+/// Whether `line` names `flag` only as `.arg("--flag")`.
 fn only_passes_flag(line: &str, flag: &str) -> bool {
     let named = long_flags(line).iter().filter(|f| **f == flag).count();
-    named > 0 && line.matches(&format!("\"{flag}\"")).count() == named
+    named > 0 && line.matches(&format!(".arg(\"{flag}\")")).count() == named
 }
 
 #[test]
@@ -1575,7 +1574,12 @@ fn an_internal_flag_is_allowed_as_an_argument_but_not_in_a_message() {
     let flag = "--fp4-probe";
     assert!(only_passes_flag(r#".arg("--fp4-probe")"#, flag));
     assert!(!only_passes_flag(r#"bail!("pass --fp4-probe");"#, flag));
+    assert!(!only_passes_flag(
+        r#"bail!("pass {}", "--fp4-probe");"#,
+        flag
+    ));
     assert!(!only_passes_flag("// see --fp4-probe", flag));
+    assert!(!only_passes_flag(r#"// see "--fp4-probe""#, flag));
     assert!(!only_passes_flag(
         r#".arg("--fp4-probe") // --fp4-probe"#,
         flag
