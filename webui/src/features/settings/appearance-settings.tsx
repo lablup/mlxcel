@@ -29,7 +29,7 @@ export function AppearanceSettings(props: { appearance: AppearancePreferences; s
   return (
     <div className="screen-stack settings-sections">
       <LevelHeader locale={locale} parent={t(locale, 'settings.section.appearance')} title={glassTitle} hidden={!glass} />
-      <SettingsSection title={t(locale, 'settings.appearance.title')} hidden={glass}>
+      <SettingsSection title={t(locale, 'settings.appearance.title')} quietTitle hidden={glass}>
         {APPEARANCE_ROWS.map((row) => <SettingRow key={row.anchor} anchor={row.anchor}>{controls[row.anchor]}</SettingRow>)}
         <DrillRow level="appearance.glass" label={glassTitle} description={t(locale, 'settings.level.glass.description')} />
       </SettingsSection>

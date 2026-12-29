@@ -1,0 +1,77 @@
+[
+  {
+    "name": "Ubuntu Sans",
+    "version": "1.006",
+    "license": "Ubuntu Font Licence 1.0",
+    "release": "https://github.com/canonical/Ubuntu-Sans-fonts/releases/download/v1.006/UbuntuSans-fonts-1.006.zip",
+    "releaseSha256": "20aa7af47beaa6d64327782f7bf60df375edeedbdee2fe407e0bf9721890fb83",
+    "files": [
+      {
+        "file": "ubuntu-sans-latin.woff2",
+        "path": "webfont-subsets/UbuntuSans[wdth,wght]-latin.woff2",
+        "bytes": 92180,
+        "sha256": "d319bf6e5712fa3f356e026ff1ed5d6f1acdf53872e51d36134b9bd3be6e48b2"
+      },
+      {
+        "file": "ubuntu-sans-latin-extended.woff2",
+        "path": "webfont-subsets/UbuntuSans[wdth,wght]-latin-extended.woff2",
+        "bytes": 111760,
+        "sha256": "09054037d5075536c9cc48c58167c012d1a71317667e3c22a94b2e0e780b7969"
+      }
+    ]
+  },
+  {
+    "name": "Ubuntu Sans Mono",
+    "version": "1.100",
+    "license": "Ubuntu Font Licence 1.0",
+    "release": "https://github.com/canonical/Ubuntu-Sans-Mono-fonts/releases/download/v1.100/Ubuntu-Sans-Mono-fonts-v1.100.zip",
+    "releaseSha256": "0e459ed18b552190971561b3e474d0c4583db40483debf9e951321c2a1c2dec8",
+    "files": [
+      {
+        "file": "ubuntu-sans-mono-latin.woff2",
+        "path": "fonts/webfont-subsets/UbuntuSansMono[wght]-latin.woff2",
+        "bytes": 30884,
+        "sha256": "8b6e81864c00b28387d51990b39c6262e392465dd051cbecb3734d977b9e33be"
+      },
+      {
+        "file": "ubuntu-sans-mono-latin-extended.woff2",
+        "path": "fonts/webfont-subsets/UbuntuSansMono[wght]-latin-extended.woff2",
+        "bytes": 43880,
+        "sha256": "561a451d6f20dcc4b3ae47583288736de8c600c5cb4b828f1ca9f9b8b28e5710"
+      }
+    ]
+  },
+  {
+    "name": "Pretendard",
+    "version": "1.3.9",
+    "license": "SIL Open Font License 1.1",
+    "release": "https://github.com/orioncactus/pretendard/releases/download/v1.3.9/Pretendard-1.3.9.zip",
+    "releaseSha256": "04be351a74d6bf7d60c480a3087e51d185485d35a52023142af1df19eb8c428a",
+    "files": [
+      {
+        "file": "pretendard-light-korean.woff2",
+        "path": "web/static/woff2-subset/Pretendard-Light.subset.woff2",
+        "bytes": 267768,
+        "sha256": "5486efe3cef8e887da8af6c07b48b4a78e18afa63d00894fde383eda44103a0b"
+      },
+      {
+        "file": "pretendard-regular-korean.woff2",
+        "path": "web/static/woff2-subset/Pretendard-Regular.subset.woff2",
+        "bytes": 267096,
+        "sha256": "01dd73155fdfab7ce9b25224523e85a96927e21aef97f21957d41f1bfa7e3878"
+      },
+      {
+        "file": "pretendard-medium-korean.woff2",
+        "path": "web/static/woff2-subset/Pretendard-Medium.subset.woff2",
+        "bytes": 268324,
+        "sha256": "6f4e897a59138903ae64e814df059790cf0e0ff73b8595810145aee23204469f"
+      },
+      {
+        "file": "pretendard-semibold-korean.woff2",
+        "path": "web/static/woff2-subset/Pretendard-SemiBold.subset.woff2",
+        "bytes": 268752,
+        "sha256": "4247dc5e260b92640c2cbd0e75091154647b71e1d5884116655e2903468c54cc"
+      }
+    ]
+  }
+]

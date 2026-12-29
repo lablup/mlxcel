@@ -23,12 +23,13 @@ export function activePoints(samples: Samples): HistoryPoint[] {
 }
 
 /**
- * Active requests over the five-minute window as a dot plot in one <path>: each point
- * is a zero-length subpath that the round line cap in activity.css draws as a dot, so a
- * full 150-sample ring costs one DOM node per poll instead of one <circle> per sample.
+ * Active requests over the five-minute window as thin bars on a base line, one vertical
+ * subpath per sample in one <path>, so a full 150-sample ring costs one DOM node per poll.
+ * The base line spans the whole window: the first few samples, and a window of zeros, read as
+ * a chart that has just begun rather than as a stray mark beside the figure.
  * The right edge is `end`, the latest runtime sample whether or not it carried a
  * measurement, so a trailing run of missing measurements stays blank instead of sliding
- * older dots to the edge where they would read as current.
+ * older bars to the edge where they would read as current.
  */
 export function Sparkline({ points, end, locale }: { points: readonly HistoryPoint[]; end: number; locale: Locale }): React.JSX.Element {
   const max = Math.max(1, ...points.map((point) => point.value));
@@ -36,9 +37,9 @@ export function Sparkline({ points, end, locale }: { points: readonly HistoryPoi
   const d = points.map((point) => {
     const x = INSET + Math.max(0, (point.time - end + WINDOW_MS) / WINDOW_MS) * span;
     const y = HEIGHT - INSET - point.value / max * (HEIGHT - 2 * INSET);
-    return `M${x.toFixed(1)} ${y.toFixed(1)}h0`;
+    return `M${x.toFixed(1)} ${HEIGHT - INSET}V${y.toFixed(1)}`;
   }).join('');
-  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /></svg>;
+  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /><path className="activity-sparkline__base" d={`M${INSET} ${HEIGHT - INSET}H${WIDTH - INSET}`} /></svg>;
 }
 
 const historyColumns = (locale: Locale): DataTableColumn<HistoryPoint>[] => [

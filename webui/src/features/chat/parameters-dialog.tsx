@@ -13,9 +13,12 @@ export interface ParametersDialogProps {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly locale: Locale;
-  readonly conversation: ChatConversation | null;
+  /** The current conversation, or the blank one its first edit stores. */
+  readonly conversation: ChatConversation;
   readonly disabled: boolean;
   readonly onConversationChange: (next: ChatConversation) => void;
+  /** Why the last edit of the system prompt was not kept, or null. */
+  readonly problem: string | null;
   /** The Show denoising control; null while the selected model has no previews. */
   readonly denoising: React.ReactNode;
   /** The next-turn overrides (TurnParameters). */
@@ -26,14 +29,14 @@ export function ParametersDialog(props: ParametersDialogProps): React.JSX.Elemen
   const { locale, conversation } = props;
   const conversationId = useId();
   const parametersId = useId();
+  const problemId = useId();
   const [samplingBefore, samplingAfter = ''] = t(locale, 'chat.settings.sampling').split('{link}');
   return <Dialog open={props.open} onClose={props.onClose} title={t(locale, 'chat.settings.title')} closeLabel={t(locale, 'common.close')} testId="chat-settings-drawer" size="medium">
     <div className="chat-settings">
       <section className="chat-settings-section" aria-labelledby={conversationId}>
         <h3 id={conversationId}>{t(locale, 'chat.settings.summary')}</h3>
-        {conversation
-          ? <label className="ds-field"><span>{t(locale, 'chat.settings.system_prompt')}</span><textarea value={conversation.systemPrompt} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} onChange={(event) => props.onConversationChange({ ...conversation, systemPrompt: event.target.value })} /></label>
-          : <p className="chat-settings-hint">{t(locale, 'chat.settings.none')}</p>}
+        <label className="ds-field"><span>{t(locale, 'chat.settings.system_prompt')}</span><textarea value={conversation.systemPrompt} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} aria-describedby={props.problem === null ? undefined : problemId} onChange={(event) => props.onConversationChange({ ...conversation, systemPrompt: event.target.value })} /></label>
+        {props.problem === null ? null : <p id={problemId} className="chat-settings-problem" role="alert">{props.problem}</p>}
         {props.denoising}
         <p>{samplingBefore}<a href="#settings/requests">{t(locale, 'nav.settings')}</a>{samplingAfter}</p>
       </section>

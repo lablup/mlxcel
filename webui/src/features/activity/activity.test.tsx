@@ -60,13 +60,13 @@ describe('Activity page', () => {
     expect(actions.selectModel).not.toHaveBeenCalled();
     expect(element.textContent).not.toContain('Show recent history');
   });
-  it('puts the last snapshot time in the header description instead of a separate line', () => {
+  it('says the snapshot time once, beside the model picker, and opens with no description', () => {
     snapshot = { ...initialSnapshot(), connection: 'ready', lastSuccessfulAt: Date.parse('2026-09-15T01:02:03Z') };
     const element = mount();
-    const description = element.querySelector('.ds-page-description')?.textContent ?? '';
-    expect(description.startsWith(t('en', 'activity.intro'))).toBe(true);
-    expect(description).toContain('Last snapshot');
-    expect(element.querySelector('.activity-updated')).toBeNull();
+    expect(element.querySelector('.ds-page-description')).toBeNull();
+    const updated = element.querySelectorAll('.activity-updated');
+    expect(updated).toHaveLength(1);
+    expect(updated[0].textContent).toMatch(/^Last snapshot \d/);
   });
   it('offers loaded models first, then catalog order, labelled by the verbatim display name', () => {
     const named = (id: string, state: CatalogEntry['lifecycle']['state']): CatalogEntry => ({ ...entry, identity: { ...entry.identity, id, display_name: `${id}-name` }, lifecycle: { ...entry.lifecycle, state } });

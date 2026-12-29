@@ -104,14 +104,15 @@ test.describe('design system gallery and shell', () => {
     await submitSessionKey(page, 'good-key');
     await expect.poll(() => unauthorized.calls.some((call) => call.url.startsWith('/ui-api/v1/operations') && call.auth === 'Bearer good-key')).toBe(true);
     await expect(page.getByTestId('auth-login')).toBeVisible();
-    await expect(page.getByTestId('connection-ready').first()).toHaveText('Shell loaded; local API not connected');
+    await expect(page.getByTestId('login-title')).toHaveText('Connect to mlxcel');
 
     await page.unroute('**/*');
     await installAbortRecorder(page);
     const slow = await installMockApi(page, 'slow-catalog');
     await page.reload();
     await submitSessionKey(page, 'good-key');
-    await expect(page.getByTestId('connection-authenticated-detail')).toContainText('catalog pending');
+    await expect(page.getByTestId('toolbar-logout')).toBeVisible();
+    await expect(page.getByTestId('toolbar-loaded')).toHaveText('Running models unknown');
     await page.getByTestId('toolbar-logout').click();
     slow.releaseCatalog();
     await expect(page.getByTestId('auth-login')).toBeVisible();
@@ -142,7 +143,7 @@ test.describe('design system gallery and shell', () => {
   test('keeps production routes honest while gallery stays a direct artifact route', async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('mlxcel.webui.appearance', JSON.stringify({ theme: 'light', material: 'glass', locale: 'en', highContrast: 'system' })));
     await page.goto('/#models');
-    await expect(page.getByTestId('connection-prompt-body')).toBeVisible();
+    await expect(page.getByTestId('login-title')).toBeVisible();
     await expect(page.getByText('No local models yet')).toHaveCount(0);
     await expect(page.getByText('Unloaded')).toHaveCount(0);
     await expect(page.getByTestId('nav-gallery')).toHaveCount(0);
@@ -197,7 +198,7 @@ test.describe('design system gallery and shell', () => {
     await expect(page.getByTestId('command-dialog')).toBeHidden();
   });
 
-  test('lists the six global shortcuts in help and starts a new conversation with Control+N from Settings', async ({ page }) => {
+  test('lists the seven global shortcuts in help and starts a new conversation with Control+N from Settings', async ({ page }) => {
     const mock = await installMockApi(page, 'happy', { catalog: readyCatalog });
     await bootProduct(page, productVariants[0]);
     await loginWithMockApi(page);
@@ -207,9 +208,9 @@ test.describe('design system gallery and shell', () => {
     const help = page.getByTestId('help-dialog');
     await expect(help).toBeVisible();
     const shortcuts = help.getByTestId('help-shortcuts').locator(':scope > li');
-    await expect(shortcuts).toHaveCount(6);
-    const ids = ['command', 'new-chat', 'send', 'escape', 'navigate', 'help'];
-    const keys = ['help.shortcut.command', 'help.shortcut.new_chat', 'help.shortcut.send', 'help.shortcut.escape', 'help.shortcut.navigate', 'help.shortcut.help'];
+    await expect(shortcuts).toHaveCount(7);
+    const ids = ['command', 'new-chat', 'send', 'line', 'escape', 'navigate', 'help'];
+    const keys = ['help.shortcut.command', 'help.shortcut.new_chat', 'help.shortcut.send', 'help.shortcut.line', 'help.shortcut.escape', 'help.shortcut.navigate', 'help.shortcut.help'];
     for (const [index, id] of ids.entries()) {
       await expect(shortcuts.nth(index)).toHaveAttribute('data-testid', `help-shortcut-${id}`);
       await expect(shortcuts.nth(index)).toContainText(fixtureString('en', keys[index]));
@@ -223,7 +224,9 @@ test.describe('design system gallery and shell', () => {
     await page.keyboard.press('Control+N');
     await expect(page).toHaveURL(/#chat$/);
     await expect(page.getByTestId('chat-title')).toBeVisible();
-    await expect(page.getByRole('list', { name: 'Conversations', exact: true }).locator('button[aria-current="true"]')).toContainText('New conversation');
+    // A new conversation is empty and unsaved until its first message: the greeting shows and nothing joins the list.
+    await expect(page.getByTestId('chat-greeting')).toBeVisible();
+    await expect(page.getByRole('list', { name: 'Conversations', exact: true })).toHaveCount(0);
     expect(page.context().pages()).toHaveLength(1);
     expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/v1/chat/completions');
   });

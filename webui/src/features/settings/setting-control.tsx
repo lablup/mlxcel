@@ -128,5 +128,5 @@ export function SettingControl({ spec, value, draft, onChange, error, disabled =
 
 /** A help button whose tooltip carries a contract statement that used to be inline prose. */
 export function HelpTip({ label, content }: { label: string; content: string }): React.JSX.Element {
-  return <Tooltip content={content}><IconButton label={label} icon="help" className="settings-help" /></Tooltip>;
+  return <Tooltip content={content}><IconButton label={label} icon="help" className="ds-help settings-help" /></Tooltip>;
 }

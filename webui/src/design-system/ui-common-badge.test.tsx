@@ -18,11 +18,11 @@ afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(
 describe('Models library row metadata', () => {
   const cells = (): HTMLElement[] => [...host.querySelectorAll<HTMLElement>('[data-testid="models-table"] tbody tr:first-child td')];
 
-  it('prints the name as text, the quantization in its own column and one task badge per task in declared order', () => {
+  it('prints the name as text, and the quantization and one task badge per task in declared order as its format tags', () => {
     state = snapshot();
     act(() => root.render(<ModelsLibrary locale="en" />));
     const entry = model();
-    const [name, , quantization, tasks] = cells();
+    const [name, , format] = cells();
     const label = name.querySelector('.truncate');
     expect(label?.textContent).toBe(entry.identity.display_name);
     expect(label?.getAttribute('title')).toBe(entry.identity.display_name);
@@ -30,19 +30,19 @@ describe('Models library row metadata', () => {
     // badge there is the State column's, shown only once a narrow list hides that column.
     expect(name.querySelectorAll('button, a[href], input, select, textarea, [tabindex], .ds-badge')).toHaveLength(0);
     expect(name.querySelector('.models-name-state .ds-status')?.textContent).toBe(t('en', 'models.state.stopped'));
-    expect(quantization.textContent).toBe(entry.metadata.quantization);
     // Delivered by the shared component: asserted last so a pre-swap run fails here.
-    expect([...tasks.querySelectorAll('.ds-badge.astryx-badge')].map((node) => node.textContent)).toEqual(
-      entry.metadata.output_tasks.map((task) => t('en', `models.task.${task}`)),
-    );
+    expect([...format.querySelectorAll('.ds-badge.astryx-badge')].map((node) => node.textContent)).toEqual([
+      entry.metadata.quantization,
+      ...entry.metadata.output_tasks.map((task) => t('en', `models.task.${task}`)),
+    ]);
   });
 
   it('falls back to the weight dtype for an unquantized checkpoint and flags an unsupported one with one warning badge', () => {
     const entry = model();
     state = snapshot({ ...entry, supported: false, metadata: { ...entry.metadata, quantization: null, dtype: 'bf16' } });
     act(() => root.render(<ModelsLibrary locale="en" />));
-    const [name, , quantization] = cells();
-    expect(quantization.textContent).toBe('bf16');
+    const [name, , format] = cells();
+    expect(format.querySelector('.ds-badge')?.textContent).toBe('bf16');
     const flags = [...name.querySelectorAll('.ds-badge.astryx-badge')];
     expect(flags.map((node) => node.textContent)).toEqual([t('en', 'models.library.flag_unsupported')]);
     expect(flags[0].getAttribute('data-variant')).toBe('warning');

@@ -82,7 +82,7 @@ test('real bundled chat Stop releases the selected model request lease', async (
   });
   await saveArtifact('real-chat-viewport.png', await page.screenshot(), 'image/png');
   await saveArtifact('real-chat-render.png', await page.screenshot({ fullPage: true }), 'image/png');
-  await page.getByRole('navigation',{name:'Conversations',exact:true}).getByRole('button',{name:'New conversation',exact:true}).click();
+  await page.getByRole('navigation',{name:'Primary navigation',exact:true}).getByRole('link', { name: 'New conversation', exact: true }).click();
   await page.getByRole('button', {name:'Conversation parameters', exact:true}).click();
   await page.getByLabel('Next turn max_tokens', { exact: true }).fill('1024');
   await page.keyboard.press('Escape');

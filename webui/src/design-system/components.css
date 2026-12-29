@@ -22,25 +22,26 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-button-ghost { background: transparent; }
 .ds-field { display: grid; gap: var(--mx-gap-2); color: var(--color-text-secondary); }
 .ds-field > span { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
-/* Text fields: the control height and the field radius (md), on the container surface. */
-.ds-field input, textarea { width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-md); border: 1px solid var(--color-border); color: var(--color-text-primary); background: var(--color-background-surface); overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
+/* Text fields and selects share one height, one border and one radius (common-components.css, Select), on the container surface. */
+.ds-field input, textarea { width: 100%; min-width: 0; min-height: var(--mx-field-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-lg); border: var(--mx-field-border); color: var(--color-text-primary); background: var(--color-background-surface); overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
 .ds-field input[aria-invalid="true"] { border-color: var(--color-error); }
 .ds-field small { font-size: var(--font-size-xs); }
 .ds-field small[data-tone="error"] { color: var(--color-text-error); }
 .ds-field small[data-tone="hint"] { color: var(--color-text-secondary); }
-.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: var(--text-supporting-size); font-weight: 700; border: 1px solid var(--color-border); }
+.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: var(--text-supporting-size); font-weight: 500; border: 1px solid var(--color-border); }
 .ds-status[data-state="ready"] { color: var(--color-success); background: var(--color-success-muted); }
 .ds-status[data-state="failed"] { color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-status[data-state="loading"], .ds-status[data-state="draining"], .ds-status[data-state="unloading"] { color: var(--color-warning); background: var(--color-warning-muted); }
 .ds-status[data-state="loading"]::before, .ds-status[data-state="draining"]::before, .ds-status[data-state="unloading"]::before { animation: pulse var(--mx-motion-mid) ease-in-out 6 alternate; }
 .ds-progress { display: grid; gap: var(--mx-gap-2); }
-.ds-progress [role="progressbar"] { height: 10px; overflow: hidden; border-radius: 999px; background: var(--color-background-muted); border: 1px solid var(--color-border); }
+.ds-progress [role="progressbar"] { overflow: hidden; border-radius: 999px; }
 /* Cards on the canvas: the container surface, a secondary-border hairline and the family's card shadow (none in the mlxcel family). */
-.ds-empty, .surface-card, .ds-banner, .ds-table, .ds-list, .ds-login { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
+.surface-card, .ds-banner, .ds-table, .ds-list { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
+/* An empty state sits on the canvas or the surface it is in; it draws no box of its own. */
 .ds-empty { display: grid; place-items: center; text-align: center; gap: var(--mx-gap-2); padding: var(--mx-padding-8) var(--mx-padding-6); }
-/* One 64 px icon, at rest: no tile behind it and no motion. */
+/* One 40 px icon, at rest: no tile behind it and no motion. */
 .ds-empty .astryx-empty-state > div:first-child { display: grid; place-items: center; color: var(--mx-color-text-tertiary); }
-.ds-empty .ds-empty__icon { width: 64px; height: 64px; flex: none; }
+.ds-empty .ds-empty__icon { width: 40px; height: 40px; flex: none; }
 .ds-empty h2, .ds-empty p, .ds-banner p { margin: 0; }
 .ds-banner { display: grid; gap: var(--mx-gap-2); padding: var(--mx-padding-4); color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-banner[data-tone="warning"] { color: var(--color-warning); background: var(--color-warning-muted); }
@@ -53,7 +54,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-dialog[data-size="fullscreen"] { width: calc(100vw - 2rem); height: calc(100% - 2rem); max-height: calc(100% - 2rem); }
 .ds-dialog::backdrop { background: var(--color-overlay, rgba(8, 10, 14, 0.42)); }
 .ds-dialog__header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--mx-gap-4); padding: var(--mx-padding-4) var(--mx-padding-4) var(--mx-padding-2) var(--mx-padding-6); }
-.ds-dialog__header h2 { min-width: 0; margin: 0; font-size: var(--text-body-size); font-weight: 600; line-height: 1.5715; overflow-wrap: anywhere; }
+.ds-dialog__header h2 { min-width: 0; overflow-wrap: anywhere; }
 .ds-dialog__tabs { flex: none; padding: var(--mx-padding-1) var(--mx-padding-6) var(--mx-padding-2); }
 .ds-dialog__body { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: var(--mx-padding-2) var(--mx-padding-6) var(--mx-padding-6); }
 .ds-dialog__body:focus-visible { outline: 2px solid var(--mx-color-accent); outline-offset: -2px; }
@@ -65,8 +66,8 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-dialog__body > .dialog-actions { justify-content: flex-end; margin-top: var(--mx-gap-4); }
 .ds-tabs { display: grid; gap: var(--mx-gap-4); }
 .ds-tabs [role="tablist"] { display: flex; flex-wrap: wrap; gap: var(--mx-gap-1); padding: var(--mx-padding-1); border: 0; border-radius: var(--mx-radius-pill); background: var(--color-background-muted); width: 100%; max-width: 100%; overflow: visible; }
-.ds-tabs [role="tab"] { flex: 1 1 8rem; min-width: 0; min-height: var(--mx-control-height-sm); border: 0; border-radius: var(--mx-radius-pill); padding: var(--mx-padding-1) var(--mx-padding-3); color: var(--color-text-secondary); background: transparent; font: inherit; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
-.ds-tabs [aria-selected="true"] { color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: inset 0 0 0 1px var(--color-border); }
+.ds-tabs [role="tab"] { flex: 1 1 4.5rem; min-width: 0; min-height: var(--mx-control-height-sm); border: 0; border-radius: var(--mx-radius-pill); padding: var(--mx-padding-1) var(--mx-padding-3); color: var(--color-text-secondary); background: transparent; font: inherit; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
+.ds-tabs [aria-selected="true"] { color: var(--color-text-primary); background: var(--mx-tab-selected-bg); box-shadow: inset 0 0 0 1px var(--color-border); }
 .ds-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; overflow: hidden; }
 .ds-table caption { text-align: left; padding: var(--mx-padding-2) var(--mx-padding-4); color: var(--color-text-secondary); }
 .ds-table th, .ds-table td { padding: var(--mx-padding-2) var(--mx-padding-4); text-align: left; border-bottom: 1px solid var(--mx-color-border-secondary); overflow: hidden; }
@@ -76,12 +77,31 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-table th:nth-child(3), .ds-table td:nth-child(3) { width: 26%; }
 .ds-table .truncate { max-width: 100%; }
 .ds-list { display: grid; gap: var(--mx-gap-2); list-style: none; padding: var(--mx-padding-4); margin: 0; }
-.ds-login { display: grid; gap: var(--mx-gap-3); padding: var(--mx-padding-4); }
-/* A long word (the "Authentication" heading in a wide font such as DejaVu Sans) must not set the form's min-content above a 195 CSS px viewport. */
-.ds-login h2, .ds-login p { margin: 0; overflow-wrap: anywhere; }
+/* A search field: the icon inside the field's leading edge; the placeholder says what it searches, the label stays for a screen reader. */
+.ds-search { position: relative; min-width: 0; }
+.ds-search > .ds-icon { position: absolute; inset-block: 0; inset-inline-start: var(--mx-gap-3); margin-block: auto; color: var(--color-text-secondary); pointer-events: none; }
+.ds-search .ds-field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ds-search .ds-field > input { padding-inline-start: calc(2 * var(--mx-padding-3) + 18px); text-overflow: ellipsis; }
+/* Filter chips: grey pills, each with its count; the chosen one takes the accent tint and a check. */
+.ds-chips { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
+.ds-chip { min-height: var(--mx-control-height-sm); display: inline-flex; align-items: center; gap: var(--mx-gap-2); padding: 0 var(--mx-padding-3); border: 1px solid transparent; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; cursor: pointer; }
+.ds-chip:hover { background: var(--color-overlay-hover); }
+.ds-chip[aria-pressed="true"] { color: var(--color-text-accent); background: var(--color-accent-muted); }
+.ds-chip__count { color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.ds-chip[aria-pressed="true"] .ds-chip__count { color: inherit; }
+:root[data-high-contrast="on"] .ds-chip { border-color: currentColor; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-chip { border-color: currentColor; } }
+/* Sign-in: one narrow column in the middle of the window, with nothing around it. */
+.ds-login { width: 100%; max-width: var(--mx-width-form); margin: clamp(var(--mx-gap-6), 18dvh, 12rem) auto 0; display: grid; gap: var(--mx-gap-6); }
+.ds-login__title { font-size: var(--mx-font-size-figure); font-weight: var(--mx-font-weight-display); line-height: 1.25; text-align: center; overflow-wrap: anywhere; }
+/* The reason belongs to the title above it, so it closes half of the form's gap. */
+.ds-login__notice { margin: calc(-1 * var(--mx-gap-3)) 0 0; text-align: center; overflow-wrap: anywhere; }
+.ds-login .dialog-actions { display: grid; }
 @keyframes pulse { to { opacity: 0.45; } }
 @keyframes slide { from { transform: translateX(-60%); } to { transform: translateX(120%); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: 1ms !important; } }
 :root[data-reduce-motion="true"] *, :root[data-reduce-motion="true"] *::before, :root[data-reduce-motion="true"] *::after, :root[data-document-hidden="true"] *, :root[data-document-hidden="true"] *::before, :root[data-document-hidden="true"] *::after { animation: none !important; transition-duration: 1ms !important; }
-:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .surface-card, :root[data-high-contrast="on"] .ds-empty, :root[data-high-contrast="on"] .ds-banner { border-width: 2px; }
-@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .surface-card, :root:not([data-high-contrast="off"]) .ds-empty, :root:not([data-high-contrast="off"]) .ds-banner { border-width: 2px; } }
+:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .surface-card, :root[data-high-contrast="on"] .ds-banner { border-width: 2px; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .surface-card, :root:not([data-high-contrast="off"]) .ds-banner { border-width: 2px; } }
+/* On a narrow window each tab is as wide as its word needs, so a long one is not broken. */
+@media (max-width: 560px) { .ds-tabs [role="tab"] { flex-basis: auto; padding-inline: var(--mx-padding-2); } }

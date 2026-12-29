@@ -4,11 +4,15 @@
 // spelling, a plain list as one comma-separated line. Editable inputs and their edited check never
 // use this: they keep the wire spelling from formatSettingValue, which parseSettingInput reads back.
 import { formatSettingValue, type SettingSpec } from '../../api/settings';
+import { formatNumber } from '../../design-system/format';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { STARTUP_VALUE_KEYS } from './strings';
 
 const PREFIX = 'settings.startup.';
 const TABLE = '.values.';
+
+/** A number's own spelling with its digits grouped for reading; one in exponent form stays as it is. */
+export const groupedText = (locale: Locale, spelling: string): string => /^-?\d+(\.\d+)?$/.test(spelling) && Number.isSafeInteger(Math.trunc(Number(spelling))) ? formatNumber(Number(spelling), locale) : spelling;
 
 /** Where a value sits, for its catalog text; `null` inside the raw-name disclosure, where names and spellings stay raw. */
 export type ValuePath = readonly string[] | null;
@@ -23,22 +27,24 @@ const isRecord = (value: unknown): boolean => typeof value === 'object' && value
 /** A record, or a list holding one at any depth: a value shown as sub-rows rather than one line. */
 export const containsRecord = (value: unknown): boolean => isRecord(value) || Array.isArray(value) && value.some(containsRecord);
 
-/** What a string at `path` is: an enum spelling with a label, data shown as sent, or a spelling this UI has no label for. */
-function spelling(path: ValuePath, text: string): StringKey | 'data' | 'unknown' {
+/** What a string at `path` is: an enum spelling with a label, data shown as sent, a count in place of a spelling, or a spelling this UI has no label for. */
+function spelling(path: ValuePath, text: string): StringKey | 'data' | 'count' | 'unknown' {
   // A name holding the separator would address another path's spellings.
   if (path === null || path.some((segment) => segment.includes('.'))) return 'data';
   const table = path.join('.');
   if (!ENUM_PATHS.has(table)) return 'data';
   const key = `${PREFIX}${table}${TABLE}${valueKeySegment(text)}`;
   if (STARTUP_VALUE_KEYS.has(key)) return key as StringKey;
-  // A decimal count (the KV cache budget in bytes) is data, not a spelling.
-  return /^\d+$/.test(text) ? 'data' : 'unknown';
+  // A decimal count (the KV cache budget in bytes) is a number, not a spelling.
+  return /^\d+$/.test(text) ? 'count' : 'unknown';
 }
 
-/** The display text of a string at `path`: its catalog label for an enum spelling, otherwise the string itself; `null` for an unlabelled spelling. */
+/** The display text of a string at `path`: its catalog label for an enum spelling, a count with grouped digits, otherwise the string itself; `null` for an unlabelled spelling. */
 export function startupStringText(locale: Locale, path: ValuePath, text: string): string | null {
   const kind = spelling(path, text);
-  return kind === 'unknown' ? null : kind === 'data' ? text : t(locale, kind);
+  if (kind === 'unknown') return null;
+  if (kind === 'data') return text;
+  return kind === 'count' ? groupedText(locale, text) : t(locale, kind);
 }
 
 /** True when `value` holds an enum spelling this UI has no label for; its row then moves into the raw-name disclosure. */
@@ -53,6 +59,8 @@ const yesNo = (locale: Locale, value: boolean): string => t(locale, value ? 'set
 function itemText(locale: Locale, item: unknown, path: ValuePath): string {
   if (typeof item === 'string' && spelling(path, item) === 'data') return item === '' || /[,\p{Cc}]/u.test(item) || item.trim() !== item ? JSON.stringify(item) : item;
   if (Array.isArray(item)) return `(${listText(locale, item, path)})`;
+  // Commas separate the items, so a number in a list (often a token id) keeps its plain digits.
+  if (typeof item === 'number') return String(item);
   return plainValueText(locale, item, path);
 }
 
@@ -67,11 +75,20 @@ export function plainValueText(locale: Locale, value: unknown, path: ValuePath):
   if (typeof value === 'boolean') return yesNo(locale, value);
   if (typeof value === 'string') return startupStringText(locale, path, value) ?? value;
   if (Array.isArray(value)) return listText(locale, value, path);
-  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+  if (typeof value === 'object') return JSON.stringify(value);
+  // Inside the raw-name disclosure a number keeps its spelling, like the name beside it.
+  return path === null ? String(value) : groupedText(locale, String(value));
 }
+
+/** A setting's number in its schema formatting (an f32 reads as typed), grouped, except a seed: it is a name for a sequence, not a count. */
+export const settingNumberText = (locale: Locale, spec: SettingSpec, value: number): string => {
+  const text = formatSettingValue(spec, value);
+  return /(^|_)seed$/.test(spec.name) ? text : groupedText(locale, text);
+};
 
 /** The "Server value" hint of an editable setting. A structured value stays JSON, as its JSON field shows it. */
 export function settingValueText(locale: Locale, spec: SettingSpec, value: unknown): string {
-  if (typeof value === 'number' || containsRecord(value)) return formatSettingValue(spec, value);
+  if (typeof value === 'number') return settingNumberText(locale, spec, value);
+  if (containsRecord(value)) return formatSettingValue(spec, value);
   return plainValueText(locale, value, null);
 }

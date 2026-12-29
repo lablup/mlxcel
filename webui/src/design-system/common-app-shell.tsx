@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React from 'react';
 import { AppShell as CommonAppShell } from '@lablup/ui-common/AppShell';
-import { SideNav, SideNavItem, SideNavRenderContext } from '@lablup/ui-common/SideNav';
+import { SideNav, SideNavCollapseButton, SideNavItem, SideNavRenderContext, SideNavSection } from '@lablup/ui-common/SideNav';
 import { MobileNavToggle } from '@lablup/ui-common/MobileNav';
 import { glyph, Icon, type IconName } from './icons';
 
@@ -47,18 +47,17 @@ export function ShellFrame(props: ShellFrameProps): React.JSX.Element {
   );
 }
 
-/** The desktop rail: 200 px, or the 64 px icon rail while `isCollapsed`. Controlled, so the shell can store it. */
+/** The desktop rail: 240 px, or the 64 px icon rail while `isCollapsed`. Controlled, so the shell can store it. */
 export interface ShellNavCollapse {
   readonly isCollapsed: boolean;
   readonly onCollapsedChange: (isCollapsed: boolean) => void;
-  /** The localized name of ui-common's built-in collapse button. */
+  /** The localized name of the collapse button. */
   readonly buttonLabel: string;
 }
 
 type NavContainerProps = {
   readonly label: string;
   readonly header?: React.ReactNode;
-  readonly footer?: React.ReactNode;
   readonly className?: string;
   readonly onKeyDown?: (event: React.KeyboardEvent<HTMLElement>) => void;
   readonly children: React.ReactNode;
@@ -66,12 +65,12 @@ type NavContainerProps = {
 
 /**
  * ui-common SideNav as the desktop navigation landmark, named by `label`. `collapse` is SideNav's
- * own `collapsible` option in its controlled form: SideNav renders the toggle and the icon-only
- * rail (each item named by its label, with a tooltip), and `data-collapsed` lets the product
- * stylesheet size the rail.
+ * own `collapsible` option in its controlled form: SideNav renders the icon-only rail (each item
+ * named by its label, with a tooltip), its toggle sits in the header row beside the product mark,
+ * and `data-collapsed` lets the product stylesheet size the rail.
  */
 export const ShellSideNav = React.forwardRef<HTMLElement, NavContainerProps & { readonly collapse?: ShellNavCollapse }>((props, ref) => (
-  <SideNav ref={ref} aria-label={props.label} header={props.header} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown} collapsible={props.collapse ?? false} data-collapsed={props.collapse?.isCollapsed ? 'true' : 'false'}>
+  <SideNav ref={ref} aria-label={props.label} header={<div className="app-sidebar-head">{props.header}{props.collapse ? <SideNavCollapseButton label={props.collapse.buttonLabel} className="app-sidebar-toggle"><Icon name="sidebar" /></SideNavCollapseButton> : null}</div>} className={props.className} onKeyDown={props.onKeyDown} collapsible={props.collapse ? { ...props.collapse, hasButton: false } : false} data-collapsed={props.collapse?.isCollapsed ? 'true' : 'false'}>
     {props.children}
   </SideNav>
 ));
@@ -79,12 +78,15 @@ ShellSideNav.displayName = 'ShellSideNav';
 
 /**
  * The same SideNav as the compact navigation sheet (SideNav's `drawer` rendering): a ui-common MobileNav (a native modal dialog that
- * traps focus, closes on Escape and returns focus to its opener) titled by `label`.
+ * traps focus, closes on Escape and returns focus to its opener) named by `label`. `header`, the
+ * product mark, stands beside Close. SideNav hands props it does not know to the MobileNav, whose
+ * `label` names the dialog and its landmark when the header is not text.
  */
-export function ShellNavSheet(props: Omit<NavContainerProps, 'header'> & { readonly testId?: string; readonly topContent?: React.ReactNode }): React.JSX.Element {
+export function ShellNavSheet(props: NavContainerProps & { readonly testId?: string }): React.JSX.Element {
+  const name = { label: props.label };
   return (
     <SideNavRenderContext value="drawer">
-      <SideNav header={props.label} topContent={props.topContent} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown} data-testid={props.testId}>
+      <SideNav {...name} header={props.header} className={props.className} onKeyDown={props.onKeyDown} data-testid={props.testId}>
         {props.children}
       </SideNav>
     </SideNavRenderContext>
@@ -96,8 +98,14 @@ export interface ShellNavItemProps {
   readonly icon: IconName;
   readonly href: string;
   readonly isSelected: boolean;
+  readonly isDisabled?: boolean;
   readonly onSelect: () => void;
   readonly testId?: string;
+}
+
+/** A ui-common SideNavSection: a named group of items under a small label, hidden visually in the rail. */
+export function ShellNavSection(props: { readonly title: string; readonly children: React.ReactNode }): React.JSX.Element {
+  return <SideNavSection title={props.title}>{props.children}</SideNavSection>;
 }
 
 /** A ui-common SideNavItem link; a plain activation stays in the app (no hash navigation of its own). */
@@ -108,6 +116,7 @@ export function ShellNavItem(props: ShellNavItemProps): React.JSX.Element {
       icon={glyph(props.icon)}
       href={props.href}
       isSelected={props.isSelected}
+      isDisabled={props.isDisabled}
       data-testid={props.testId}
       onClick={(event) => {
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

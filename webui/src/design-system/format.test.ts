@@ -1,10 +1,16 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CACHE_LIMIT, cached, formatBytes } from './format';
+import { CACHE_LIMIT, cached, formatBytes, formatNumber } from './format';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('shared number formatting', () => {
+  it('groups the digits of a number and keeps its fraction', () => {
+    expect(formatNumber(1048576, 'en')).toBe('1,048,576');
+    expect(formatNumber(1048576, 'ko')).toBe('1,048,576');
+    expect(formatNumber(0.05, 'en')).toBe('0.05');
+  });
+
   it('reuses one formatter per locale and precision', () => {
     const constructed = vi.spyOn(Intl, 'NumberFormat');
     expect(formatBytes(1, 'en')).toBe('1 B');
@@ -13,6 +19,12 @@ describe('shared number formatting', () => {
     expect(formatBytes(2048, 'en')).toBe('2 KiB');
     // Bytes use 0 fraction digits, KiB and up 1: two formatters, never one per call.
     expect(constructed).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('formatNumber', () => {
+  it('groups digits and never rounds a small value to 0', () => {
+    expect([131072, 0.00001, 1e-25, 0].map((value) => formatNumber(value, 'en'))).toEqual(['131,072', '0.00001', '1e-25', '0']);
   });
 });
 

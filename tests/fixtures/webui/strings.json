@@ -115,46 +115,10 @@
       "test_id": "toolbar-loaded-more-label"
     },
     {
-      "key": "connection.ready",
-      "en": "Shell loaded; local API not connected",
-      "ko": "셸 로드됨; 로컬 API 미연결",
-      "test_id": "connection-ready"
-    },
-    {
-      "key": "connection.prompt.body",
-      "en": "The shell is loaded, but catalog, chat and activity data wait for the authenticated local server connection.",
-      "ko": "셸은 로드되었지만 카탈로그, 대화, 활동 데이터는 인증된 로컬 서버 연결을 기다립니다.",
-      "test_id": "connection-prompt-body"
-    },
-    {
-      "key": "connection.prompt.detail",
-      "en": "Start mlxcel-server with --webui, enter the terminal session key when prompted, then refresh this view.",
-      "ko": "mlxcel-server를 --webui로 시작하고, 요청되면 터미널 세션 키를 입력한 뒤 이 화면을 새로고침하세요.",
-      "test_id": "connection-prompt-detail"
-    },
-    {
-      "key": "connection.footer.connected",
-      "en": "{mode} · {status} · v{version}",
-      "ko": "{mode} · {status} · v{version}",
-      "test_id": "connection-footer-connected"
-    },
-    {
       "key": "connection.footer.details",
       "en": "Connection details",
       "ko": "연결 세부 정보",
       "test_id": "connection-footer-details"
-    },
-    {
-      "key": "connection.footer.instance",
-      "en": "Server instance: {id}",
-      "ko": "서버 인스턴스: {id}",
-      "test_id": "connection-footer-instance"
-    },
-    {
-      "key": "connection.footer.sequence",
-      "en": "Event sequence: {sequence}",
-      "ko": "이벤트 순번: {sequence}",
-      "test_id": "connection-footer-sequence"
     },
     {
       "key": "connection.mode.model_free",
@@ -185,24 +149,6 @@
       "en": "pending",
       "ko": "대기 중",
       "test_id": "connection-snapshot-pending"
-    },
-    {
-      "key": "connection.authenticated.title",
-      "en": "Authenticated local API session",
-      "ko": "인증된 로컬 API 세션",
-      "test_id": "connection-authenticated-title"
-    },
-    {
-      "key": "connection.authenticated.body",
-      "en": "This route is connected to the shared provider. Browsing does not load models or start inference; load, unload and chat actions remain explicit.",
-      "ko": "이 경로는 공유 provider에 연결되어 있습니다. 탐색만으로 모델을 로드하거나 추론을 시작하지 않으며, 로드·언로드·대화 동작은 명시적으로 실행됩니다.",
-      "test_id": "connection-authenticated-body"
-    },
-    {
-      "key": "connection.authenticated.detail",
-      "en": "Backend {mode}; build {version}; state {status}; catalog {count}; operations {operations}; snapshot {sequence}.",
-      "ko": "백엔드 {mode}; 빌드 {version}; 상태 {status}; 카탈로그 {count}; 작업 {operations}; 스냅샷 {sequence}.",
-      "test_id": "connection-authenticated-detail"
     },
     {
       "key": "connection.error.title",
@@ -500,8 +446,8 @@
     },
     {
       "key": "settings.browser_only",
-      "en": "Browser appearance only",
-      "ko": "브라우저 표시 설정 전용",
+      "en": "These choices are saved in this browser only.",
+      "ko": "이 선택은 이 브라우저에만 저장됩니다.",
       "test_id": "settings-browser-only"
     },
     {
@@ -509,18 +455,6 @@
       "en": "Clear only the explicit local browser history store; API keys are never persisted there.",
       "ko": "명시적으로 켠 로컬 브라우저 기록 저장소만 지웁니다. API 키는 그곳에 저장하지 않습니다.",
       "test_id": "dialog-clear-history-body"
-    },
-    {
-      "key": "state.unauthorized.title",
-      "en": "Authentication required",
-      "ko": "인증이 필요합니다",
-      "test_id": "state-unauthorized-title"
-    },
-    {
-      "key": "state.unauthorized.body",
-      "en": "Enter the session key printed by the local server terminal.",
-      "ko": "로컬 서버 터미널에 한 번 표시된 세션 키를 입력하세요.",
-      "test_id": "state-unauthorized-body"
     },
     {
       "key": "state.offline.body",
@@ -605,6 +539,12 @@
       "en": "Send the message from the composer",
       "ko": "입력 중인 메시지 보내기",
       "test_id": "help-shortcut-send"
+    },
+    {
+      "key": "help.shortcut.line",
+      "en": "Insert a line break in the message",
+      "ko": "메시지에서 줄 바꾸기",
+      "test_id": "help-shortcut-line"
     },
     {
       "key": "help.shortcut.escape",
@@ -968,8 +908,8 @@
     },
     {
       "key": "login.token.help",
-      "en": "Use the key printed once by the local server. It stays in memory only.",
-      "ko": "로컬 서버가 한 번 출력한 키를 사용하세요. 키는 메모리에만 유지됩니다.",
+      "en": "The server printed this key once in its terminal. It stays in this page's memory only.",
+      "ko": "서버 터미널에 한 번 표시됩니다. 이 페이지 메모리에만 남습니다.",
       "test_id": "login-token-help"
     },
     {
@@ -1049,12 +989,6 @@
       "en": "Model",
       "ko": "모델",
       "test_id": "models-library-name"
-    },
-    {
-      "key": "models.library.all",
-      "en": "All",
-      "ko": "전체",
-      "test_id": "models-library-all"
     },
     {
       "key": "models.library.add",
@@ -1256,9 +1190,15 @@
     },
     {
       "key": "models.library.unload_body",
-      "en": "Stop {name} ({source}): {count} active requests must finish before the worker exits. Files remain on disk. A timeout is a failure, not a completed stop.",
-      "ko": "{name} ({source}) 중지: 활성 요청 {count}개가 끝난 뒤 작업자가 종료됩니다. 디스크 파일은 유지됩니다. 시간 초과는 완료가 아닌 실패입니다.",
+      "en": "The files stay on disk.",
+      "ko": "디스크의 파일은 그대로 남습니다.",
       "test_id": "models-library-unload-body"
+    },
+    {
+      "key": "models.library.unload_active",
+      "en": "Active requests: {count}. The model stops when they finish. If that takes too long, the stop is reported as failed.",
+      "ko": "처리 중인 요청이 {count}개 있습니다. 요청이 끝나면 모델이 중지됩니다. 너무 오래 걸리면 중지 실패로 표시됩니다.",
+      "test_id": "models-library-unload-active"
     },
     {
       "key": "models.library.confirm",
@@ -1388,9 +1328,15 @@
     },
     {
       "key": "models.library.page",
-      "en": "Page {page} of {pages} · {count} models",
-      "ko": "{pages}페이지 중 {page} · 모델 {count}개",
+      "en": "Page {page} of {pages}, {count} found",
+      "ko": "{pages}페이지 중 {page}페이지, {count}개 찾음",
       "test_id": "models-library-page"
+    },
+    {
+      "key": "models.library.page_short",
+      "en": "Page {page} of {pages}",
+      "ko": "{pages}페이지 중 {page}페이지",
+      "test_id": "models-library-page-short"
     },
     {
       "key": "models.library.previous",
@@ -1469,6 +1415,12 @@
       "en": "Quantization",
       "ko": "양자화",
       "test_id": "models-library-quantization"
+    },
+    {
+      "key": "models.library.format",
+      "en": "Format",
+      "ko": "형식",
+      "test_id": "models-library-format"
     },
     {
       "key": "models.library.tasks",
@@ -1741,12 +1693,6 @@
       "test_id": "models-summary-models"
     },
     {
-      "key": "models.summary.running",
-      "en": "running",
-      "ko": "실행 중",
-      "test_id": "models-summary-running"
-    },
-    {
       "key": "models.summary.size",
       "en": "on disk",
       "ko": "디스크 사용",
@@ -1796,8 +1742,8 @@
     },
     {
       "key": "models.empty.run_body",
-      "en": "Browse, download, and run models explicitly. The shell never starts a model on its own.",
-      "ko": "모델을 명시적으로 탐색, 다운로드, 실행하세요. 셸은 모델을 스스로 시작하지 않습니다.",
+      "en": "Models in the configured roots appear here.",
+      "ko": "설정된 경로에 있는 모델이 여기에 표시됩니다.",
       "test_id": "models-empty-run-body"
     },
     {
@@ -1819,12 +1765,6 @@
       "test_id": "format-not-measured"
     },
     {
-      "key": "chat.intro",
-      "en": "Memory-only by default. Changing the model affects the next turn, never the running request.",
-      "ko": "기본적으로 메모리에만 보관합니다. 모델을 바꾸면 다음 턴에만 적용되며 실행 중인 요청은 바뀌지 않습니다.",
-      "test_id": "chat-intro"
-    },
-    {
       "key": "chat.new_conversation",
       "en": "New conversation",
       "ko": "새 대화",
@@ -1843,28 +1783,22 @@
       "test_id": "chat-list-label"
     },
     {
-      "key": "chat.list.open",
-      "en": "Show conversations",
-      "ko": "대화 목록 보기",
-      "test_id": "chat-list-open"
+      "key": "chat.list.actions",
+      "en": "Actions for {title}",
+      "ko": "{title} 메뉴",
+      "test_id": "chat-list-actions"
     },
     {
-      "key": "chat.list.empty.title",
-      "en": "No conversations yet",
-      "ko": "아직 대화가 없습니다",
-      "test_id": "chat-list-empty-title"
+      "key": "chat.list.show_all",
+      "en": "Show all {count}",
+      "ko": "{count}개 모두 보기",
+      "test_id": "chat-list-show-all"
     },
     {
-      "key": "chat.list.empty.body",
-      "en": "Send a message to start one, or choose New conversation.",
-      "ko": "메시지를 보내 대화를 시작하거나 새 대화를 선택하세요.",
-      "test_id": "chat-list-empty-body"
-    },
-    {
-      "key": "chat.list.no_messages",
-      "en": "No messages yet",
-      "ko": "아직 메시지 없음",
-      "test_id": "chat-list-no-messages"
+      "key": "chat.list.show_recent",
+      "en": "Show recent only",
+      "ko": "최근 대화만 보기",
+      "test_id": "chat-list-show-recent"
     },
     {
       "key": "chat.list.limit",
@@ -1874,8 +1808,8 @@
     },
     {
       "key": "chat.list.rename",
-      "en": "Rename {title}",
-      "ko": "{title} 이름 바꾸기",
+      "en": "Rename",
+      "ko": "이름 바꾸기",
       "test_id": "chat-list-rename"
     },
     {
@@ -1885,15 +1819,9 @@
       "test_id": "chat-list-rename-field"
     },
     {
-      "key": "chat.list.delete",
-      "en": "Delete {title}",
-      "ko": "{title} 삭제",
-      "test_id": "chat-list-delete"
-    },
-    {
       "key": "chat.list.delete.confirm.title",
-      "en": "Delete {title}?",
-      "ko": "{title} 대화를 삭제할까요?",
+      "en": "Delete “{title}”?",
+      "ko": "“{title}” 대화를 삭제할까요?",
       "test_id": "chat-list-delete-confirm-title"
     },
     {
@@ -1949,6 +1877,12 @@
       "en": "Choose a model to start.",
       "ko": "시작하려면 모델을 선택하세요.",
       "test_id": "chat-model-hint-choose"
+    },
+    {
+      "key": "chat.model.hint.none",
+      "en": "No model is running.",
+      "ko": "실행 중인 모델이 없습니다.",
+      "test_id": "chat-model-hint-none"
     },
     {
       "key": "chat.model.hint.load",
@@ -2012,8 +1946,8 @@
     },
     {
       "key": "chat.settings.sampling",
-      "en": "Sampling defaults are set in {link} and frozen when sending.",
-      "ko": "샘플링 기본값은 {link}에서 지정하며 전송할 때 고정됩니다.",
+      "en": "Defaults for every request are in {link}.",
+      "ko": "모든 요청의 기본값은 {link}에 있습니다.",
       "test_id": "chat-settings-sampling"
     },
     {
@@ -2021,12 +1955,6 @@
       "en": "Conversation parameters",
       "ko": "대화 매개변수",
       "test_id": "chat-settings-title"
-    },
-    {
-      "key": "chat.settings.none",
-      "en": "Start or select a conversation to set its system prompt.",
-      "ko": "대화를 시작하거나 선택하면 시스템 프롬프트를 지정할 수 있습니다.",
-      "test_id": "chat-settings-none"
     },
     {
       "key": "chat.overrides",
@@ -2039,6 +1967,18 @@
       "en": "Message",
       "ko": "메시지",
       "test_id": "chat-composer-label"
+    },
+    {
+      "key": "chat.composer.placeholder",
+      "en": "Ask anything",
+      "ko": "무엇이든 물어보세요",
+      "test_id": "chat-composer-placeholder"
+    },
+    {
+      "key": "chat.greeting",
+      "en": "What shall we work on?",
+      "ko": "무엇을 도와드릴까요?",
+      "test_id": "chat-greeting"
     },
     {
       "key": "chat.composer.hint",
@@ -2057,12 +1997,6 @@
       "en": "Limit reached",
       "ko": "한도 도달",
       "test_id": "chat-composer-limit"
-    },
-    {
-      "key": "chat.composer.keys",
-      "en": "Keyboard hints",
-      "ko": "키보드 도움말",
-      "test_id": "chat-composer-keys"
     },
     {
       "key": "chat.images.attach",
@@ -2150,8 +2084,8 @@
     },
     {
       "key": "chat.error.generation_failed",
-      "en": "Generation failed or disconnected. Partial output is preserved. Check context limits, authentication and server availability; nothing was retried.",
-      "ko": "생성에 실패했거나 연결이 끊겼습니다. 부분 출력은 보존됩니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.",
+      "en": "Generation failed or disconnected. The answer so far is kept. Check the server and the context limit, then retry.",
+      "ko": "생성에 실패했거나 연결이 끊겼습니다. 지금까지의 답변은 남아 있습니다. 서버 상태와 컨텍스트 한도를 확인한 뒤 다시 시도하세요.",
       "test_id": "chat-error-generation-failed"
     },
     {
@@ -2207,12 +2141,6 @@
       "en": "Conversation transcript",
       "ko": "대화 기록",
       "test_id": "chat-transcript-label"
-    },
-    {
-      "key": "chat.transcript.empty",
-      "en": "No messages yet. Start with a prompt once a model is running.",
-      "ko": "아직 메시지가 없습니다. 모델이 실행 중이면 프롬프트를 입력해 시작하세요.",
-      "test_id": "chat-transcript-empty"
     },
     {
       "key": "chat.transcript.jump",
@@ -2444,8 +2372,8 @@
     },
     {
       "key": "chat.params.body",
-      "en": "These overrides apply once, after Send accepts a request. Blank fields inherit Settings; absent Settings fields inherit the server. Changes never affect a running turn.",
-      "ko": "이 재정의 값은 보내기로 요청이 수락된 뒤 한 번만 적용됩니다. 빈 필드는 설정 값을, 설정에 없는 필드는 서버 값을 상속합니다. 실행 중인 턴에는 영향을 주지 않습니다.",
+      "en": "Used once, for the next message. A blank field inherits.",
+      "ko": "다음 메시지에 한 번만 적용됩니다. 비워 두면 상속합니다.",
       "test_id": "chat-params-body"
     },
     {
@@ -2459,6 +2387,12 @@
       "en": "Inherited: {value}",
       "ko": "상속 값: {value}",
       "test_id": "chat-params-inherited"
+    },
+    {
+      "key": "chat.params.unreadable",
+      "en": "The server defaults are not known here.",
+      "ko": "서버 기본값은 여기에서 알 수 없습니다.",
+      "test_id": "chat-params-unreadable"
     },
     {
       "key": "chat.params.clear",
@@ -2609,12 +2543,6 @@
       "en": "Replace with imported history",
       "ko": "가져온 기록으로 바꾸기",
       "test_id": "chat-privacy-replace-import-confirm"
-    },
-    {
-      "key": "chat.list.back",
-      "en": "Back to conversation",
-      "ko": "대화로 돌아가기",
-      "test_id": "chat-list-back"
     },
     {
       "key": "chat.params.changed_system",
@@ -2774,8 +2702,8 @@
     },
     {
       "key": "chat.error.denoising_failed",
-      "en": "Generation failed or disconnected before the answer was final. Check context limits, authentication and server availability; nothing was retried.",
-      "ko": "답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.",
+      "en": "Generation failed or disconnected before the answer was final. Check the server and the context limit, then retry.",
+      "ko": "답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 서버 상태와 컨텍스트 한도를 확인한 뒤 다시 시도하세요.",
       "test_id": "chat-error-denoising-failed"
     },
     {
@@ -2813,12 +2741,6 @@
       "en": "No model selected",
       "ko": "선택한 모델 없음",
       "test_id": "settings-server-model-none"
-    },
-    {
-      "key": "settings.server.model.hint",
-      "en": "Selection changes browser context only. It never runs or stops a model, or reroutes an existing request.",
-      "ko": "선택은 브라우저 문맥만 변경하며 모델을 실행하거나 중지하거나 기존 요청의 대상을 변경하지 않습니다.",
-      "test_id": "settings-server-model-hint"
     },
     {
       "key": "settings.server.context.title",
@@ -3260,21 +3182,9 @@
     },
     {
       "key": "settings.section.requests.description",
-      "en": "Defaults for the next request from this browser. Memory only; blank fields inherit.",
-      "ko": "이 브라우저에서 보내는 다음 요청의 기본값입니다. 메모리에만 유지되며 빈 필드는 상속합니다.",
+      "en": "Request defaults stay in this tab’s memory only and are gone after a reload.",
+      "ko": "요청 기본값은 이 탭의 메모리에만 남으며 새로 고치면 사라집니다.",
       "test_id": "settings-section-requests-description"
-    },
-    {
-      "key": "settings.section.model.description",
-      "en": "Next-run profile and live values for the selected model.",
-      "ko": "선택한 모델의 다음 실행 프로필과 실시간 값입니다.",
-      "test_id": "settings-section-model-description"
-    },
-    {
-      "key": "settings.section.server.description",
-      "en": "Read-only values fixed when the server started, and the observed context.",
-      "ko": "서버 시작 시 고정된 읽기 전용 값과 관측된 컨텍스트입니다.",
-      "test_id": "settings-section-server-description"
     },
     {
       "key": "settings.help.storage",
@@ -3728,8 +3638,8 @@
     },
     {
       "key": "settings.profile.ctx_size",
-      "en": "Context size (1–262144)",
-      "ko": "컨텍스트 크기 (1–262144)",
+      "en": "Context size (1–262,144)",
+      "ko": "컨텍스트 크기 (1–262,144)",
       "test_id": "settings-profile-ctx-size"
     },
     {
@@ -5011,12 +4921,6 @@
       "test_id": "settings-startup-serving-mode-values-router"
     },
     {
-      "key": "activity.intro",
-      "en": "Operations and runtime observations. Browsing never runs a model.",
-      "ko": "작업과 런타임 관측입니다. 조회는 모델을 실행하지 않습니다.",
-      "test_id": "activity-intro"
-    },
-    {
       "key": "activity.session",
       "en": "History belongs to this server session: up to 200 terminal operations for one hour. A restart clears it; reconnect reconciles the authoritative snapshot.",
       "ko": "기록은 서버 세션에 속합니다. 완료 작업 최대 200개를 한 시간 보관하며, 재시작 시 초기화하고 재연결 시 서버 상태와 대조합니다.",
@@ -5042,8 +4946,8 @@
     },
     {
       "key": "activity.updated",
-      "en": "Last snapshot {time}.",
-      "ko": "마지막 스냅샷 {time}.",
+      "en": "Last snapshot {time}",
+      "ko": "마지막 스냅샷 {time}",
       "test_id": "activity-updated"
     },
     {
@@ -5739,7 +5643,7 @@
     {
       "key": "activity.unit.tokens_per_second",
       "en": "{value} tokens/s",
-      "ko": "초당 {value} 토큰",
+      "ko": "{value} 토큰/초",
       "test_id": "activity-unit-tokens-per-second"
     },
     {
@@ -5875,6 +5779,18 @@
       "test_id": "nav-expand"
     },
     {
+      "key": "nav.section.server",
+      "en": "Server",
+      "ko": "서버",
+      "test_id": "nav-section-server"
+    },
+    {
+      "key": "nav.section.app",
+      "en": "WebUI",
+      "ko": "웹 UI",
+      "test_id": "nav-section-app"
+    },
+    {
       "key": "status.label",
       "en": "Status bar",
       "ko": "상태 표시줄",
@@ -5901,7 +5817,7 @@
     {
       "key": "status.throughput.value",
       "en": "{value} tokens/s",
-      "ko": "초당 {value} 토큰",
+      "ko": "{value} 토큰/초",
       "test_id": "status-throughput-value"
     },
     {
@@ -5909,6 +5825,12 @@
       "en": "tokens/s not yet measured",
       "ko": "토큰/초 아직 측정되지 않음",
       "test_id": "status-throughput-pending"
+    },
+    {
+      "key": "status.throughput.unavailable",
+      "en": "tokens/s unavailable",
+      "ko": "토큰/초 확인 불가",
+      "test_id": "status-throughput-unavailable"
     },
     {
       "key": "status.throughput.unobserved",
@@ -5957,6 +5879,60 @@
       "en": "Server error",
       "ko": "서버 오류",
       "test_id": "status-reachability-error"
+    },
+    {
+      "key": "connection.item.mode",
+      "en": "Mode",
+      "ko": "모드",
+      "test_id": "connection-item-mode"
+    },
+    {
+      "key": "connection.item.version",
+      "en": "Version",
+      "ko": "버전",
+      "test_id": "connection-item-version"
+    },
+    {
+      "key": "connection.item.phase",
+      "en": "State",
+      "ko": "상태",
+      "test_id": "connection-item-phase"
+    },
+    {
+      "key": "connection.item.models",
+      "en": "Models in the catalog",
+      "ko": "카탈로그의 모델",
+      "test_id": "connection-item-models"
+    },
+    {
+      "key": "connection.item.operations",
+      "en": "Operations",
+      "ko": "작업",
+      "test_id": "connection-item-operations"
+    },
+    {
+      "key": "connection.item.instance",
+      "en": "Server instance",
+      "ko": "서버 인스턴스",
+      "test_id": "connection-item-instance"
+    },
+    {
+      "key": "connection.item.sequence",
+      "en": "Event sequence",
+      "ko": "이벤트 순번",
+      "test_id": "connection-item-sequence"
+    },
+    {
+      "key": "login.title",
+      "en": "Connect to mlxcel",
+      "ko": "mlxcel에 연결",
+      "test_id": "login-title"
+    },
+    {
+      "key": "login.session_ended",
+      "en": "Your session ended. Enter the key again.",
+      "ko": "세션이 끝났습니다. 키를 다시 입력하세요.",
+      "test_id": "login-session-ended"
     },
     {
       "key": "notice.model.preparing",

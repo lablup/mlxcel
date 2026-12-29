@@ -112,13 +112,14 @@ export function useButtonFeedback(action: () => unknown, settleMs = 1600): { rea
   return { feedback, run };
 }
 
-export type IconButtonProps = Omit<ButtonProps, 'children' | 'tone' | 'aria-label'> & { label: string; icon: IconName; tone?: 'secondary' | 'danger' };
+export type IconButtonProps = Omit<ButtonProps, 'children' | 'tone' | 'aria-label'> & { label: string; icon: IconName; tone?: 'secondary' | 'danger' | 'primary' };
 
 // `danger` keeps the outlined control and draws the glyph in the error color, so a destructive
-// action in a dense row reads as one without a filled red button on every line.
+// action in a dense row reads as one without a filled red button on every line. `primary` is the
+// accent-filled round button, for a view whose one main action needs no label (Send).
 export function IconButton({ label, icon, tone = 'secondary', busy = false, disabled = false, className = '', title, role, ref, ...supported }: IconButtonProps): React.JSX.Element {
   const extras: NativeExtras = { title: title ?? label, role };
-  return <CommonButton {...supported} {...extras} ref={ref} isIconOnly icon={<Icon name={icon} />} label={label} variant="secondary" isLoading={busy} isDisabled={disabled} className={`ds-icon-button ${tone === 'danger' ? 'ds-icon-button-danger ' : ''}${className}`.trim()} />;
+  return <CommonButton {...supported} {...extras} ref={ref} isIconOnly icon={<Icon name={icon} />} label={label} variant="secondary" isLoading={busy} isDisabled={disabled} className={`ds-icon-button ${tone === 'secondary' ? '' : `ds-icon-button-${tone} `}${className}`.trim()} />;
 }
 
 const lifecycleVariants: Record<LifecycleState, StatusDotVariant> = {
@@ -137,7 +138,7 @@ export function ProgressBar(props: { label: string; value?: number; detail?: str
   return <div className="ds-progress"><CommonProgressBar value={value} isIndeterminate={value === undefined} label={props.label} isLabelHidden className="ds-progress__bar" />{props.detail ? <small>{props.detail}</small> : null}</div>;
 }
 
-// One 64 px icon at rest, a title, one line of text and the view's primary action (while a list
+// One 40 px icon at rest, a title, one line of text and the view's primary action (while a list
 // is empty the empty state owns that action). The product outline puts the title at level two.
 export function EmptyState(props: { title: string; body: string; action?: React.ReactNode; icon?: IconName; testId?: string }): React.JSX.Element {
   return <section className="ds-empty" data-testid={props.testId}><CommonEmptyState title={props.title} description={props.body} icon={<Icon name={props.icon ?? 'models'} className="ds-empty__icon" />} headingLevel={2} actions={props.action} /></section>;

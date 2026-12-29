@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useCallback, useMemo, useRef } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Table, pixel, useTableSortable, type TablePlugin, type TableColumn as CommonTableColumn, type TableSortState } from '@lablup/ui-common/Table';
+import { Table, useTableSortable, type TablePlugin, type TableColumn as CommonTableColumn, type TableSortState } from '@lablup/ui-common/Table';
 
 /** Marks a row's primary control, the one whole-row activation delegates to. */
 export const ROW_PRIMARY_CLASS = 'ds-row-primary';
@@ -32,13 +32,8 @@ export interface DataTableColumn<T> {
   id: string;
   header: React.ReactNode;
   render: (row: T, index: number) => React.ReactNode;
-  /** Added to the column's header and body cells. */
+  /** Added to the column's header and body cells; the product stylesheet gives the column its width through it. */
   className?: string;
-  /**
-   * A fixed width in px, through Astryx's `pixel()` column width. Without it the column takes an
-   * equal share of the room the fixed columns leave (or the width the product stylesheet gives it).
-   */
-  fixedWidth?: number;
   minWidth?: number;
   /** Kept for call-site compatibility: columns are never resizable. */
   noResize?: boolean;
@@ -126,9 +121,9 @@ export function DataTable<T>(props: DataTableAdapterProps<T>): React.JSX.Element
   const tableColumns = useMemo<CommonTableColumn<Item<T>>[]>(() => columns.map((column) => ({
     key: column.id,
     header: column.header,
-    // Header and cell alignment are Astryx's defaults. A fixed column uses Astryx's own width;
-    // the others get no minimum of Astryx's own, so the product stylesheets can size them.
-    width: column.fixedWidth !== undefined ? pixel(column.fixedWidth) : { type: 'proportional', value: 1, minWidth: column.minWidth ?? 0 },
+    // Header and cell alignment are Astryx's defaults. A column gets no minimum of Astryx's own,
+    // so the product stylesheets can size it.
+    width: { type: 'proportional', value: 1, minWidth: column.minWidth ?? 0 },
     sortable: column.sortable === true,
     renderCell: (item: Item<T>) => column.render(item.row, item.index),
   })), [columns]);
@@ -143,11 +138,11 @@ export function DataTable<T>(props: DataTableAdapterProps<T>): React.JSX.Element
   });
   const cells = useMemo<TablePlugin<Item<T>>>(() => ({
     // Astryx writes each header's proportional width inline, which would outrank the product
-    // stylesheets that size the columns (the Activity slot shares). A fixed width stays.
+    // stylesheets that size the columns.
     transformHeaderCell: (cellProps, column) => {
       const source = byId.get(column.key);
       const extra = source?.className;
-      const style = source?.fixedWidth !== undefined ? cellProps.htmlProps.style : { ...cellProps.htmlProps.style, width: undefined, minWidth: undefined };
+      const style = { ...cellProps.htmlProps.style, width: undefined, minWidth: undefined };
       return { ...cellProps, htmlProps: { ...cellProps.htmlProps, style, className: [cellProps.htmlProps.className, extra].filter(Boolean).join(' ') || undefined } };
     },
     transformBodyCell: (cellProps, column) => {

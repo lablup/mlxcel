@@ -37,9 +37,12 @@ async function shellGeometry(page: Page): Promise<ShellGeometry> {
       const style = window.getComputedStyle(element);
       return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
     };
-    const title = document.querySelector('.app-header .uic-page-header__title');
-    const box = title?.getBoundingClientRect();
-    const collisions = box === undefined ? ['missing header title'] : Array.from(document.querySelectorAll('.app-header .app-header-actions .ds-icon-button, .app-header .mobile-menu-button, .app-header .ds-header-actions .ds-icon-button'))
+    const title = document.querySelector('.uic-page-header__title, .ds-login__title');
+    // The part of the title on screen: a page title scrolls with the main landmark, which clips it under the header.
+    const full = title?.getBoundingClientRect();
+    const clip = title?.closest('[role="main"]')?.getBoundingClientRect().top ?? 0;
+    const box = full === undefined ? undefined : { left: full.left, right: full.right, top: Math.max(full.top, clip), bottom: full.bottom };
+    const collisions = box === undefined ? ['missing page title'] : Array.from(document.querySelectorAll('.app-header .app-header-actions .ds-icon-button, .app-header .mobile-menu-button, .ds-header-actions .ds-icon-button'))
       .filter(visible)
       .filter((element) => {
         const other = element.getBoundingClientRect();
@@ -94,13 +97,12 @@ for (const width of FLOOR_WIDTHS) {
         await expect(page.getByTestId('toolbar-loaded-chip')).toBeVisible();
         await expectFloor(page, `${width}-${locale}-${route}`);
       }
-      // The sidebar footer's details disclosure fits the drawer when opened.
-      await page.getByTestId('toolbar-menu').click();
-      const drawer = page.getByTestId('mobile-nav-sheet');
-      await drawer.getByText(fixtureString(locale, 'connection.footer.details'), { exact: true }).click();
-      await expect(drawer.getByTestId('connection-footer-instance')).toBeVisible();
-      await expectDrawerFits(drawer);
-      await expectFloor(page, `${width}-${locale}-drawer-details`);
+      // The version and connection details, opened from the status bar, fit the page too.
+      await page.getByTestId('status-bar-connection').click();
+      const details = page.getByTestId('connection-dialog');
+      await expect(details.getByTestId('connection-instance')).toBeVisible();
+      await expectDrawerFits(details);
+      await expectFloor(page, `${width}-${locale}-connection-details`);
     });
   }
 }
@@ -131,9 +133,9 @@ test('the status bar names the running model and its item opens the inspector wi
   const chip = region.getByRole('button', { name: 'alpha Ready', exact: true });
   await expect(chip).toBeVisible();
   expect((await chip.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(24);
-  // The bar is the contract's 28 px along the bottom edge, the header 52 px and the sidebar 200 px.
+  // The bar is the contract's 32 px along the bottom edge, the header 64 px and the sidebar 240 px.
   const frame = await page.evaluate(() => { const box = (selector: string): DOMRect | undefined => document.querySelector(selector)?.getBoundingClientRect(); const status = box('.app-status-bar'); return { status: status?.height, statusBottom: status?.bottom, viewport: window.innerHeight, header: box('.astryx-app-shell-header')?.height, sidebar: box('.astryx-app-shell-sidenav')?.width }; });
-  expect(frame).toEqual({ status: 28, statusBottom: 900, viewport: 900, header: 52, sidebar: 200 });
+  expect(frame).toEqual({ status: 32, statusBottom: 900, viewport: 900, header: 64, sidebar: 240 });
   await expectAxeClean(page);
   await expectSafeLayout(page);
   await page.getByRole('link', { name: 'Settings' }).first().click();
@@ -144,12 +146,14 @@ test('the status bar names the running model and its item opens the inspector wi
   await expect(details).toContainText('alpha');
   await page.keyboard.press('Escape');
   await expect(details).toBeHidden();
-  // The footer keeps identity and hides the internal counters in a collapsed disclosure.
-  const footer = page.locator('.desktop-sidebar footer');
-  await expect(footer.getByTestId('connection-ready')).toHaveText(/^Multi-model, no models · \S+ · v0\.7\.0$/);
-  await expect(footer.getByTestId('connection-footer-instance')).toBeHidden();
-  await footer.getByText('Connection details', { exact: true }).click();
-  await expect(footer.getByTestId('connection-footer-instance')).toHaveText('Server instance: srv_20260912_a');
+  // The server's identity and the internal counters open from the bar's reachability item; the sidebar repeats none of it.
+  await expect(page.locator('.desktop-sidebar')).not.toContainText(/v0\.7\.0|Server reachable/);
+  await bar.getByTestId('status-bar-connection').click();
+  const connection = page.getByTestId('connection-dialog');
+  await expect(connection.getByTestId('connection-mode')).toHaveText('Multi-model, no models');
+  await expect(connection.getByTestId('connection-version')).toContainText('0.7.0');
+  await expect(connection.getByTestId('connection-instance')).toHaveText('srv_20260912_a');
+  await expectAxeClean(page);
   expect(mock.calls.filter((call) => call.method !== 'GET')).toEqual([]);
 });
 
@@ -200,7 +204,7 @@ test('a tight desktop status bar keeps naming every running model on one line wi
     expect(chip.fits, JSON.stringify(geometry)).toBe(true);
   }
   expect(geometry.regionRight).toBeLessThanOrEqual(geometry.actionsLeft);
-  expect(geometry.barHeight).toBe(28);
+  expect(geometry.barHeight).toBe(32);
   // The accessible name is the visible text: the full name and the state.
   await expect(page.getByRole('button', { name: `${names[0]} Ready`, exact: true })).toBeVisible();
 });
@@ -223,7 +227,16 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     await loginWithMockApi(page);
     await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
     await expect(bar).toHaveAttribute('data-primary', 'models');
-    await expect(bar.getByTestId('status-bar-reachability')).toBeHidden();
+    // The reachability stands at the end of the row in words, whole, and opens the connection details;
+    // under 360 px only its dot is left there, and the words stay its name.
+    const reach = bar.getByTestId('status-bar-connection');
+    await expect(reach).toHaveAccessibleName(/Server reachable/);
+    const words = await reach.locator('.status-text').evaluate((element) => ({ width: element.getBoundingClientRect().width, right: element.getBoundingClientRect().right, button: element.closest('button')?.getBoundingClientRect().right ?? 0, cut: element.scrollWidth - element.clientWidth }));
+    if (width >= 360) {
+      expect(words.width).toBeGreaterThan(40);
+      expect(words.right).toBeLessThanOrEqual(words.button);
+      expect(words.cut).toBeLessThanOrEqual(1);
+    } else expect(words.width).toBeLessThanOrEqual(1);
     await expect(bar.getByTestId('status-bar-throughput')).toBeHidden();
     const oneChip = (await bar.boundingBox())?.height ?? Infinity;
     names = LONG_NAMES;
@@ -271,13 +284,14 @@ for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]] as const) {
       return { header: header?.height ?? 0, headerTop: header?.top ?? -1, sidebar: box('.astryx-app-shell-sidenav')?.width ?? 0, status: status?.height ?? 0, statusBottom: status?.bottom ?? 0, statusWidth: status?.width ?? 0, viewport: window.innerHeight };
     });
     console.log(`SHELL_GEOMETRY viewport=${width} ${JSON.stringify(frame)}`);
-    expect(frame.header).toBe(52);
+    expect(frame.header).toBe(64);
     expect(frame.headerTop).toBe(0);
     expect(frame.statusBottom).toBe(frame.viewport);
-    expect(frame.statusWidth).toBe(width);
+    // The sidebar runs the full height, so the bar starts beside it.
+    expect(frame.statusWidth).toBe(width - frame.sidebar);
     if (width >= 1024) {
-      expect(frame.sidebar).toBe(200);
-      expect(frame.status).toBe(28);
+      expect(frame.sidebar).toBe(240);
+      expect(frame.status).toBe(32);
       await expect(page.getByTestId('toolbar-menu')).toHaveCount(0);
       // The rail: 64 px, icons only, each route still named; the choice survives a reload.
       await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
@@ -292,7 +306,7 @@ for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]] as const) {
       // The choice is stored with the appearance preferences.
       expect(await page.evaluate(() => JSON.parse(localStorage.getItem('mlxcel.webui.appearance') ?? '{}').sidebarCollapsed)).toBe(true);
       await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
-      await expect.poll(async () => page.evaluate(() => document.querySelector('.astryx-app-shell-sidenav')?.getBoundingClientRect().width)).toBe(200);
+      await expect.poll(async () => page.evaluate(() => document.querySelector('.astryx-app-shell-sidenav')?.getBoundingClientRect().width)).toBe(240);
     } else {
       // Compact: the sidebar is the mobile navigation, and the bar's one item is a 44 px target.
       expect(frame.sidebar).toBe(0);
@@ -309,22 +323,21 @@ test('a stored collapsed sidebar renders as the 64 px rail on the first render',
   const sidebar = page.getByRole('navigation', { name: 'Primary navigation', exact: true });
   await expect(sidebar).toHaveAttribute('data-collapsed', 'true');
   expect(await page.evaluate(() => document.querySelector('.astryx-app-shell-sidenav')?.getBoundingClientRect().width)).toBe(64);
-  // The rail keeps the link home by name and hides the connection footer, which needs the full width.
+  // The rail keeps the link home by name.
   await expect(sidebar.getByRole('link', { name: 'mlxcel WebUI', exact: true })).toBeVisible();
-  await expect(sidebar.getByTestId('connection-ready')).toBeHidden();
   await expectAxeClean(page);
   await expectSafeLayout(page);
 });
 
-test('header actions that do not fit fold into one overflow menu and keep working from it', async ({ page }) => {
+test('page actions that do not fit fold into one overflow menu and keep working from it', async ({ page }) => {
   const mock = await installMockApi(page, 'happy', { catalog: readyCatalog });
   await bootProduct(page, { name: 'fold', width: 1440, height: 900, signedIn: false, appearance: appearance('en') });
   await loginWithMockApi(page);
   const refresh = page.getByRole('button', { name: 'Refresh server state', exact: true });
-  // Wide: the actions sit in the header beside the title, and there is no overflow menu.
+  // Wide: the actions sit beside the page's title, apart from the app's own actions, and there is no overflow menu.
   await expect(refresh).toBeVisible();
   await expect(page.getByTestId('header-more')).toHaveCount(0);
-  expect(await refresh.evaluate((element) => Boolean(element.closest('.app-header')))).toBe(true);
+  expect(await refresh.evaluate((element) => element.closest('.app-header') === null && Boolean(element.closest('.ds-page-header')))).toBe(true);
   await page.setViewportSize({ width: 390, height: 844 });
   const more = page.getByRole('button', { name: 'More actions', exact: true });
   await expect(more).toBeVisible();

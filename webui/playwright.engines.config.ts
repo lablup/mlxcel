@@ -3,7 +3,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: ['engines.spec.ts', 'performance.spec.ts'],
+  testMatch: ['engines.spec.ts', 'look.spec.ts', 'performance.spec.ts'],
   fullyParallel: false,
   workers: 1,
   reporter: 'list',
@@ -22,7 +22,7 @@ export default defineConfig({
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
     { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
-    { name: 'webkit', testMatch: ['engines.spec.ts'], use: { ...devices['Desktop Safari'] } },
+    { name: 'webkit', testMatch: ['engines.spec.ts', 'look.spec.ts'], use: { ...devices['Desktop Safari'] } },
     // Linux headed WebKit is a supported Playwright mode when the CI command is wrapped in Xvfb.
     // https://playwright.dev/docs/ci#running-headed
     {

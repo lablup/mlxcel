@@ -7,7 +7,7 @@ import React, { useEffect, useState } from 'react';
 import { t, type Locale } from '../../i18n/catalog';
 import { lifecycleLabel } from '../../provider-surfaces';
 import { ErrorBanner, Select } from '../../design-system/primitives';
-import { formatSettingValue, type ModelProps, type SettingSpec, type SettingsResponse } from '../../api/settings';
+import { type ModelProps, type SettingSpec, type SettingsResponse } from '../../api/settings';
 import { LiveSettings } from './live-settings';
 import { ProfileSettings } from './profile-settings';
 import { recordServerSettings } from './server-defaults';
@@ -15,12 +15,13 @@ import { HelpTip, startupLabel } from './setting-control';
 import { useSettingsTarget, type SettingsTarget } from './settings-target';
 import { LEVEL_TITLE } from './settings-index';
 import { DrillRow, LevelHeader, rowAnchorId, SettingRow, SettingsSection, useSettingsLevel, type SettingsLevel } from './settings-layout';
-import { containsRecord, hasUnknownSpelling, plainValueText, startupStringText, type ValuePath } from './value-text';
+import { formatNumber } from '../../design-system/format';
+import { containsRecord, hasUnknownSpelling, plainValueText, settingNumberText, startupStringText, type ValuePath } from './value-text';
 
 /** The app-wide model selection, scoped here to what Settings observes. Selecting never loads. */
 function ModelSelector({ locale, target }: { locale: Locale; target: SettingsTarget }): React.JSX.Element {
   const { snapshot, actions } = target;
-  return <Select locale={locale} label={t(locale, 'settings.server.model')} value={snapshot.selectedModelId ?? ''} options={[{ value: '', label: t(locale, 'settings.server.model.none') }, ...snapshot.catalog.map((entry) => ({ value: entry.identity.id, label: `${entry.identity.display_name} · ${lifecycleLabel(locale, entry.lifecycle.state)}` }))]} onChange={(value) => actions.selectModel(value === '' ? null : value)} hint={t(locale, 'settings.server.model.hint')} testId="settings-model-selector" />;
+  return <Select locale={locale} label={t(locale, 'settings.server.model')} value={snapshot.selectedModelId ?? ''} options={[...(snapshot.selectedModelId === null ? [{ value: '', label: t(locale, 'settings.server.model.none') }] : []), ...snapshot.catalog.map((entry) => ({ value: entry.identity.id, label: `${entry.identity.display_name} · ${lifecycleLabel(locale, entry.lifecycle.state)}` }))]} onChange={(value) => actions.selectModel(value === '' ? null : value)} testId="settings-model-selector" />;
 }
 
 const unavailable = (locale: Locale): React.JSX.Element => <ErrorBanner tone="warning" title={t(locale, 'settings.server.unavailable.title')} body={t(locale, 'settings.server.unavailable.body')} />;
@@ -101,9 +102,9 @@ function StartupValues({ locale, specs, current, details }: { locale: Locale; sp
     reasons.set(reason, [...reasons.get(reason) ?? [], label === null ? spec.name : `${label} (${spec.name})`]);
   }
   const valueOf = (spec: SettingSpec): unknown => Object.hasOwn(current, spec.name) ? current[spec.name] : spec.default;
-  // A number keeps its schema formatting (an f32 reads as typed); every other value is display text,
+  // A number has its own text (settingNumberText); every other value is display text,
   // never formatSettingValue's wire spelling, which prints `true` and lists as JSON.
-  const text = (spec: SettingSpec, value: unknown, path: ValuePath): React.ReactNode => typeof value === 'number' ? formatSettingValue(spec, value) : nestedValue(locale, value, path);
+  const text = (spec: SettingSpec, value: unknown, path: ValuePath): React.ReactNode => typeof value === 'number' ? settingNumberText(locale, spec, value) : nestedValue(locale, value, path);
   const rows = specs.map((spec) => { const value = valueOf(spec); return { spec, value, label: rowLabel(locale, [spec.name], value) }; });
   const raw = rows.filter((row) => row.label === null);
   return (
@@ -173,8 +174,8 @@ export function ServerSettings({ locale }: { locale: Locale }): React.JSX.Elemen
       {!target.connected ? unavailable(locale) : readyId === null ? noModel(locale) : <>
         <SettingsSection title={t(locale, 'settings.server.context.title')} help={<HelpTip label={t(locale, 'settings.help.context')} content={t(locale, 'settings.server.context.n_ctx_hint')} />} status={propsFailed ? <ErrorBanner tone="info" title={t(locale, 'settings.server.props_unavailable.title')} body={t(locale, 'settings.server.props_unavailable.body')} testId="settings-props-unavailable" /> : null} hidden={details}>
           <dl className="settings-values" data-testid="settings-context-values">
-            <ValueRow anchor="server.n_ctx" label={t(locale, 'settings.server.context.n_ctx')} testId="settings-context-n-ctx">{props?.nCtx?.toString() ?? unknown}</ValueRow>
-            <ValueRow anchor="server.slots" label={t(locale, 'settings.server.context.slots')}>{props?.totalSlots?.toString() ?? unknown}</ValueRow>
+            <ValueRow anchor="server.n_ctx" label={t(locale, 'settings.server.context.n_ctx')} testId="settings-context-n-ctx">{props?.nCtx == null ? unknown : formatNumber(props.nCtx, locale)}</ValueRow>
+            <ValueRow anchor="server.slots" label={t(locale, 'settings.server.context.slots')}>{props?.totalSlots == null ? unknown : formatNumber(props.totalSlots, locale)}</ValueRow>
             <ValueRow anchor="server.kv_mode" label={t(locale, 'settings.server.context.kv_mode')}>{kvCacheMode === null ? unknown : startupStringText(locale, ['kv_cache_mode'], kvCacheMode) ?? kvCacheMode}</ValueRow>
           </dl>
           <SettingRow anchor="server.context_check" wide><ContextCheck key={readyId} modelId={readyId} nCtx={props?.nCtx ?? null} locale={locale} /></SettingRow>

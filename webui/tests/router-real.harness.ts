@@ -383,8 +383,8 @@ test.describe('Rust router harness', () => {
     expect(chatRequests).toHaveLength(2);
     expect(chatRequests[1]).toEqual(firstRequest);
 
-    // Conversation navigation lives in the conversation list.
-    await page.getByRole('navigation', { name: 'Conversations', exact: true }).getByRole('button', { name: 'New conversation', exact: true }).click();
+    // New conversation is the first row under Chat in the sidebar.
+    await page.getByRole('navigation', { name: 'Primary navigation', exact: true }).getByRole('link', { name: 'New conversation', exact: true }).click();
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Stream until this browser presses Stop.');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     let observedActiveRequests = 0;

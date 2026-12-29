@@ -281,13 +281,11 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   const empty = catalogKnown && state.catalog.length === 0 && downloads.length === 0;
   const addDisabled = busy || downloadPending || !allowed(state, 'download');
   const openAdd = (): void => setAdd({ repo: '', revision: '' });
-  // Runtime and operation events re-render the page without touching the catalog; skip the recount.
-  const { running, totalSize } = useMemo(() => {
-    const ready = state.catalog.filter((entry) => entry.lifecycle.state === 'ready').length;
-    const sizes = state.catalog.map((entry) => entry.metadata.disk_bytes).filter((value): value is number => value !== null);
-    const total = sizes.length > 0 || state.catalog.length === 0 ? sizes.reduce((sum, value) => sum + value, 0) : null;
-    return { running: ready, totalSize: total };
-  }, [state.catalog]);
+  // Runtime and operation events re-render the page without touching the catalog; skip the re-sum.
+  const totalSize = useMemo(() => {
+    const sizes = rows.map((entry) => entry.metadata.disk_bytes).filter((value): value is number => value !== null);
+    return sizes.length > 0 || rows.length === 0 ? sizes.reduce((sum, value) => sum + value, 0) : null;
+  }, [rows]);
   const refreshAfterError = (): void => {
     setError(null);
     void actions.refresh();
@@ -324,20 +322,9 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           </>
         }
       />
-      {/* The list page's top: one summary line of counts, the notices, then the toolbar. It
+      {/* The list page's top: the notices, then the search field and the filter chips. It
           stays in place over the scrolling list where the viewport has the height for it. */}
       <div className="models-top">
-        {catalogKnown ? (
-          <StatSummary
-            label={t(locale, 'models.summary.label')}
-            testId="models-summary"
-            items={[
-              { value: state.catalog.length.toLocaleString(locale), label: t(locale, state.catalog.length === 1 ? 'models.summary.model' : 'models.summary.models') },
-              { value: running.toLocaleString(locale), label: t(locale, 'models.summary.running') },
-              { value: bytes(totalSize, locale), label: t(locale, 'models.summary.size') },
-            ]}
-          />
-        ) : null}
         {/* A stale snapshot takes precedence over a local action error: actions are refused until
             it is refreshed. The raw reason stays in the banner's Details disclosure. */}
         {!current(state) ? (
@@ -360,7 +347,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           />
         ) : null}
         {readOnly ? <NoticeBanner tone="info" title={t(locale, 'models.library.single')} body="mlxcel-server --webui" testId="models-read-only" /> : null}
-        <LibraryToolbar locale={locale} catalog={state.catalog} filter={filter} onChange={set} />
+        {empty ? null : <LibraryToolbar locale={locale} catalog={state.catalog} filter={filter} onChange={set} />}
         {state.pendingReconciliations.size ? (
           <NoticeBanner tone="info" title={t(locale, 'models.library.pending')} testId="models-pending" />
         ) : null}
@@ -372,7 +359,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           getRowKey={(row) => (row.kind === 'download' ? `op:${row.op.operation_id}` : row.entry.identity.id)}
           ariaLabel={t(locale, 'models.title')}
           testId="models-table"
-          className="models-table"
+          className={empty ? 'models-table models-table--empty' : 'models-table'}
           activateRowPrimary
           overflowRegionLabel={t(locale, 'models.title')}
           sortColumnId={sort.column}
@@ -408,21 +395,34 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
             />
           }
         />
-        <nav className="models-pagination" aria-label={t(locale, 'models.title')}>
-          <Button disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}>
-            {t(locale, 'models.library.previous')}
-          </Button>
-          <span role="status">
-            {t(locale, 'models.library.page', {
-              page: String(visiblePage + 1),
-              pages: String(pages),
-              count: String(rows.length),
-            })}
-          </span>
-          <Button disabled={visiblePage >= pages - 1} onClick={() => setPage(visiblePage + 1)}>
-            {t(locale, 'models.library.next')}
-          </Button>
-        </nav>
+        {/* Under the list: how many models and how large they are, and the pager once there is a second page. */}
+        {catalogKnown && !empty ? (
+          <div className="models-foot">
+            <StatSummary
+              label={t(locale, 'models.summary.label')}
+              testId="models-summary"
+              items={[
+                { value: rows.length.toLocaleString(locale), label: t(locale, rows.length === 1 ? 'models.summary.model' : 'models.summary.models') },
+                { value: bytes(totalSize, locale), label: t(locale, 'models.summary.size') },
+              ]}
+            />
+            {/* The live region is always there, so a search that leaves one page is announced too. */}
+            <span className="sr-only" role="status">
+              {t(locale, 'models.library.page', { page: String(visiblePage + 1), pages: String(pages), count: String(rows.length) })}
+            </span>
+            {pages > 1 ? (
+              <nav className="models-pagination" aria-label={t(locale, 'models.title')}>
+                <span aria-hidden="true">{t(locale, 'models.library.page_short', { page: String(visiblePage + 1), pages: String(pages) })}</span>
+                <Button disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}>
+                  {t(locale, 'models.library.previous')}
+                </Button>
+                <Button disabled={visiblePage >= pages - 1} onClick={() => setPage(visiblePage + 1)}>
+                  {t(locale, 'models.library.next')}
+                </Button>
+              </nav>
+            ) : null}
+          </div>
+        ) : null}
       </section>
       {selected && detailOpen ? (
         <ModelDetailDialog
