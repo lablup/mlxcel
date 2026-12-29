@@ -3,7 +3,7 @@
 // and the raw server reason kept inside a closed Details disclosure (#1910), so an internal id
 // or a server message is never user copy until the user asks for it.
 import React from 'react';
-import { Button, ErrorBanner } from '../../design-system/primitives';
+import { Button, Disclosure, ErrorBanner } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 
 export function ModelsErrorBanner(props: {
@@ -19,10 +19,9 @@ export function ModelsErrorBanner(props: {
     props.detail || props.onRetry ? (
       <div className="models-error-actions">
         {props.detail ? (
-          <details className="models-error-details">
-            <summary>{t(props.locale, 'models.library.disclosure')}</summary>
+          <Disclosure className="models-error-details" label={t(props.locale, 'models.library.disclosure')}>
             <p className="models-wrap">{props.detail}</p>
-          </details>
+          </Disclosure>
         ) : null}
         {props.onRetry ? <Button onClick={props.onRetry}>{t(props.locale, 'models.library.refresh')}</Button> : null}
       </div>

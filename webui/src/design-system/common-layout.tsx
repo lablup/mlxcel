@@ -1,18 +1,10 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import { createPortal } from 'react-dom';
-import { Card as CommonCard } from '@lablup/ui-common/Card';
 import { PageHeader as CommonPageHeader } from '@lablup/ui-common/components/PageHeader';
 import { PageLayout as CommonPageLayout } from '@lablup/ui-common/components/PageLayout';
-import { SmoothHeight as CommonSmoothHeight } from '@lablup/ui-common/components/SmoothHeight';
 import { Button } from './common-adapters';
 import { HeaderActions, PageHeaderSlotContext } from './shell-header';
-
-// Astryx Card renders a role-less div, so product cards pass their landmark role
-// (an aria-label on a role-less div is an axe aria-prohibited-attr failure).
-export function Card(props: { children: React.ReactNode; className?: string; role?: 'article' | 'region'; ariaLabel?: string; tabIndex?: number }): React.JSX.Element {
-  return <CommonCard className={`ds-card surface-card ${props.className ?? ''}`.trim()} role={props.role ?? 'article'} aria-label={props.ariaLabel} tabIndex={props.tabIndex}>{props.children}</CommonCard>;
-}
 
 // The shell's content column. PageLayout is a width container only: "wide" caps it
 // at 1400px and centers it; the shell keeps .app-shell, .app-header and the grid.
@@ -70,36 +62,4 @@ export function PageHeader(props: PageHeaderProps): React.JSX.Element {
       {props.onRetry ? <Button onClick={props.onRetry}>{props.retryLabel}</Button> : null}
     </div> : null}
   </div>;
-}
-
-// Covers the package transition (motion-standard) with margin for the last change.
-const SETTLE_MS = 400;
-
-// Animates height changes while `animate` is true (for example, while operations are
-// in flight) and for one settle window after it turns false, so the final change
-// still animates. SmoothHeight's active state pins an inline height with
-// overflow:hidden; releasing it once settled means a steady list never clips the focus
-// rings of controls at its edges.
-export function SmoothHeight(props: { animate: boolean; children: React.ReactNode }): React.JSX.Element {
-  const [previous, setPrevious] = useState(props.animate);
-  const [settling, setSettling] = useState(false);
-  // Bumped on every transition to false, even while already settling, so the effect
-  // below always restarts a fresh SETTLE_MS window from the latest one. Keying the
-  // effect on `settling` alone missed a false -> true -> false sequence inside the
-  // window: setSettling(true) while settling was already true is a no-op value-wise,
-  // so the effect would not rerun and the original timer ended the window early.
-  const [settledFrom, setSettledFrom] = useState(0);
-  if (previous !== props.animate) {
-    setPrevious(props.animate);
-    if (!props.animate) {
-      setSettling(true);
-      setSettledFrom((token) => token + 1);
-    }
-  }
-  useEffect(() => {
-    if (!settling) return;
-    const timer = window.setTimeout(() => setSettling(false), SETTLE_MS);
-    return () => window.clearTimeout(timer);
-  }, [settling, settledFrom]);
-  return <CommonSmoothHeight active={props.animate || settling} className="ds-smooth-height">{props.children}</CommonSmoothHeight>;
 }

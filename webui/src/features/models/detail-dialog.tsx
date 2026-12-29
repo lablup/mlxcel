@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useEffect, useRef, useState } from 'react';
 import type { CatalogEntry, LoadProfile, WebUiSnapshot } from '../../api/types';
-import { actionVerb, Badge, Button, Dialog, StatusBadge, useTabStrip } from '../../design-system/primitives';
+import { actionVerb, Badge, Button, Dialog, StatusBadge, useTabStrip, Disclosure, Link, Metadata } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { sourceLabel, taskLabel } from './labels';
 import { stateLabel } from './state-label';
@@ -125,14 +125,7 @@ function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: 
   return (
     <>
       <StatusBadge state={entry.lifecycle.state}>{stateLabel(locale, entry.lifecycle.state)}</StatusBadge>
-      <dl className="models-overview">
-        {overview.map(([label, value]) => (
-          <React.Fragment key={label}>
-            <dt>{label}</dt>
-            <dd>{value}</dd>
-          </React.Fragment>
-        ))}
-      </dl>
+      <Metadata className="models-overview" rows={overview.map(([label, value]) => ({ label, value }))} />
     </>
   );
 }
@@ -179,20 +172,10 @@ function DetailAdvanced({ entry, profile, state, locale }: { entry: CatalogEntry
   ];
   const unavailable = Object.entries(state.bootstrap?.actions ?? {}).filter(([, action]) => action.state !== 'enabled');
   return (
-    <details className="models-details" data-testid="models-details" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>{t(locale, 'models.library.disclosure')}</summary>
+    <Disclosure className="models-details" testId="models-details" label={t(locale, 'models.library.disclosure')} open={open} onOpenChange={setOpen}>
       {open ? (
         <div className="models-details-body">
-          <dl className="models-overview">
-            {identity.map(([label, value]) => (
-              <React.Fragment key={label}>
-                <dt>{label}</dt>
-                <dd>
-                  <code className="models-wrap">{value}</code>
-                </dd>
-              </React.Fragment>
-            ))}
-          </dl>
+          <Metadata className="models-overview" rows={identity.map(([label, value]) => ({ label, value: <code className="models-wrap">{value}</code> }))} />
           {entry.lifecycle.last_error ? (
             <p>
               {t(locale, 'models.library.last_error')}: <span className="models-wrap">{entry.lifecycle.last_error}</span>
@@ -233,12 +216,12 @@ function DetailAdvanced({ entry, profile, state, locale }: { entry: CatalogEntry
           <RootsList state={state} locale={locale} />
           <RootsHelp locale={locale} />
           <p>
-            <a href="https://github.com/lablup/mlxcel/blob/main/docs/llama-server-compat.md" target="_blank" rel="noreferrer">
+            <Link href="https://github.com/lablup/mlxcel/blob/main/docs/llama-server-compat.md" target="_blank" rel="noreferrer">
               {t(locale, 'models.library.api')}
-            </a>
+            </Link>
           </p>
         </div>
       ) : null}
-    </details>
+    </Disclosure>
   );
 }

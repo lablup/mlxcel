@@ -24,6 +24,7 @@
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::weights::WeightMap;
 
+use super::attention::{BAND_ROWS, MAX_UNSPLIT_ROWS};
 use super::compress::{
     OverlapRows, PoolingCache, overlap_compress_kv, pool_visible_counts, simple_compress_kv,
 };
@@ -689,6 +690,161 @@ fn single_routed_expert_matches_the_gated_path() {
     let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
     let moe = DeepseekV4MoE::from_weights(&weights, &args, "model.layers.1.ffn", 1).expect("moe");
     assert!(moe.routed_both_ways(&x, &ids).0.is_none());
+}
+
+/// Every query lands in one band, and a band starts at the oldest key any of
+/// its queries sees: position `p` sees the keys in `(p - window, p]`. That
+/// holds for the smallest and the largest window a config may declare; an i32
+/// that wraps would hand `slice_axis` a negative index, which it counts from
+/// the end.
+#[test]
+fn window_bands_cover_every_query_and_its_window() {
+    for (length, history, window) in [
+        (1, 0, 4),
+        (300, 0, 32),
+        (257, 31, 32),
+        (128, 5, 256),
+        (900, 255, 256),
+        (300, 0, 1),
+        (300, 40, i32::MAX),
+    ] {
+        for rows in [2, 128, i32::MAX] {
+            let mut next = 0;
+            for (start, end, first) in super::window_bands(length, history, window, rows) {
+                assert_eq!(start, next);
+                assert!(end > start && end - start <= rows);
+                let oldest = (0..history + end)
+                    .find(|key| (start..end).any(|query| history + query - key < window));
+                assert_eq!(
+                    Some(first),
+                    oldest,
+                    "{length} after {history}, {start}..{end}"
+                );
+                next = end;
+            }
+            assert_eq!(next, length);
+        }
+    }
+    let last = super::window_bands(300, i32::MAX - 300, 1, BAND_ROWS).last();
+    assert_eq!(last, Some((256, 300, i32::MAX - 44)));
+}
+
+/// A long prefill chunk is scored in bands (#4628), which must return what
+/// one pass over all of the keys returns: for a window narrower and wider than
+/// a band and at both ends of the accepted range, fresh and continued, last
+/// bands from one row to a full band, two sequences, and pooled rows that are
+/// absent, attended densely, or picked by `index_topk`.
+#[test]
+fn banded_attention_matches_one_pass_over_all_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
+        let mut args = tiny_args();
+        args.sliding_window = window as usize;
+        let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).unwrap();
+        for layer in 0..3 {
+            let prefix = format!("model.layers.{layer}.attn");
+            let attn = V4Attention::from_weights(&weights, &args, &prefix, layer).expect("attn");
+            for (b, l, history) in [
+                (1, 2 * BAND_ROWS + 1, 0),
+                (2, 2 * BAND_ROWS + 44, 5),
+                (1, 3 * BAND_ROWS, BAND_ROWS + 71),
+                (1, 3 * BAND_ROWS + 8, BAND_ROWS + 71),
+            ] {
+                // The cache keeps at most `window - 1` rows.
+                let history = history.min(window - 1);
+                // Wide enough that one missing key moves some output of every
+                // case by 3.6e-3 or more, so the tolerance can leave room for
+                // CUDA's TF32 matmuls.
+                let normal = |shape: &[i32], seed| {
+                    let n: i32 = shape.iter().product();
+                    let values: Vec<f32> =
+                        noise(n as usize, seed).iter().map(|v| v * 8.0).collect();
+                    mlxcel_core::from_slice_f32(&values, shape)
+                };
+                assert!(l > MAX_UNSPLIT_ROWS);
+                let q = normal(&[b, 2, l, 8], 11);
+                let kv = normal(&[b, 1, history + l, 8], 12);
+                let mask = create_sliding_window_prefill_mask(l, history, window);
+                // Keys the cache does not hold are cut off the front.
+                let wide = create_sliding_window_prefill_mask(l, history + 3, window);
+                let pool_sizes: &[i32] = if layer == 0 { &[0] } else { &[3, 20] };
+                for &np in pool_sizes {
+                    let pooled = (np > 0).then(|| normal(&[b, np, 8], 13));
+                    let k = np.min(args.index_topk as i32);
+                    let topk = (layer == 2).then(|| {
+                        let picks: Vec<i32> = (0..b * l)
+                            .flat_map(|row| (0..k).map(move |i| (row + i) % np))
+                            .collect();
+                        mlxcel_core::from_slice_i32(&picks, &[b, l, k])
+                    });
+                    let pool_mask = super::compress::pool_mask_additive(l, 16, 8, np);
+                    let run = |banded: bool| {
+                        let (pooled, topk) = (pooled.as_deref(), topk.as_deref());
+                        let pool_mask = pool_mask.as_deref();
+                        let out = if banded {
+                            attn.attend(&q, &kv, Some(&wide), pooled, topk, pool_mask)
+                        } else {
+                            attn.attend_rows(&q, &kv, Some(&mask), pooled, topk, pool_mask)
+                        };
+                        assert_eq!(mlxcel_core::array_shape(&out), [b, 2, l, 8]);
+                        array_to_vec_f32(&out)
+                    };
+                    let what = format!(
+                        "window {window}, layer {layer}, {b} x {l} after {history}, {np} pooled"
+                    );
+                    assert_close(&run(true), &run(false), 1e-3, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The same through the whole model: a prompt chunk longer than a band, fresh
+/// and continued, against chunks too short to be split, and against the
+/// read-only forward.
+#[test]
+fn tiny_model_long_chunk_matches_chunks_shorter_than_a_band() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_args();
+    // Keeps every pooled row in the softmax: past `index_topk`, equal scores
+    // may be picked differently by differently shaped calls.
+    args.index_topk = 512;
+    let (head, len) = (5, 2 * BAND_ROWS + 44);
+    let ids: Vec<i32> = (0..2 * (head + len))
+        .map(|v| (v * 7 + v / 31) % 31)
+        .collect();
+    let ids = mlxcel_core::from_slice_i32(&ids, &[2, head + len]);
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
+        args.sliding_window = window as usize;
+        let model = DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).unwrap();
+        let run = |ends: &[i32]| {
+            let mut caches = model.make_internal_caches();
+            let mut start = 0;
+            let mut logits = Vec::new();
+            for &end in ends {
+                let rows = mlxcel_core::utils::slice_axis(&ids, 1, start, end);
+                logits.push(model.forward_with_caches(&rows, &mut caches));
+                start = end;
+            }
+            let logits: Vec<_> = logits.iter().map(|l| &**l).collect();
+            mlxcel_core::concatenate_many(&logits, 1)
+        };
+        let short: Vec<i32> = (1..=4).map(|i| (i * 100).min(head + len)).collect();
+        let short = array_to_vec_f32(&run(&short));
+        for ends in [&[head + len][..], &[head, head + len]] {
+            let what = format!("window {window}, chunks up to {ends:?}");
+            assert_close(&array_to_vec_f32(&run(ends)), &short, 3e-3, &what);
+        }
+
+        let row = mlxcel_core::utils::slice_axis(&ids, 0, 0, 1);
+        let mut sequence = model.new_canvas_sequence();
+        let prompt = mlxcel_core::utils::slice_axis(&row, 1, 0, head);
+        let _ = model.forward_with_caches(&prompt, &mut sequence.caches);
+        let rest = mlxcel_core::utils::slice_axis(&row, 1, head, head + len);
+        let read = array_to_vec_f32(&model.read_causal(&rest, &sequence).0);
+        let written = &short[(head * 32) as usize..((head + len) * 32) as usize];
+        assert_close(&read, written, 3e-3, &format!("window {window}, read-only"));
+    }
 }
 
 /// The fused kernels against the graph ops at the real iteration count: for

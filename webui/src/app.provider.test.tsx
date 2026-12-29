@@ -442,7 +442,7 @@ describe('provider-backed WebUI shell', () => {
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]')?.click());
     expect(window.location.hash).toBe('#models');
     act(() => document.querySelector<HTMLAnchorElement>('[data-testid="nav-activity"]')?.click());
-    act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.click());
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.click(); });
     const dialog = document.querySelector<HTMLElement>('[data-testid="command-dialog"]');
     act(() => dialog?.querySelector<HTMLButtonElement>('[data-testid="command-model"]')?.click());
     expect(window.location.hash).toBe('#models');
@@ -498,16 +498,16 @@ describe('provider-backed WebUI shell', () => {
     await submitSessionKey('good-key');
     await waitFor(() => expect(connectionValue('models')).toBe('1'));
     act(() => document.querySelector<HTMLAnchorElement>('[data-testid="nav-activity"]')?.click());
-    act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.click());
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.click(); });
     const dialog = document.querySelector<HTMLElement>('[data-testid="command-dialog"]');
     expect(dialog?.hasAttribute('open')).toBe(true);
     // Nothing is loaded, so the empty query lists commands only.
     expect(dialog?.querySelectorAll('[data-testid="command-model"]')).toHaveLength(0);
     const search = dialog?.querySelector<HTMLInputElement>('[data-testid="command-search"]');
-    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'ALP'); search?.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'ALP'); search?.dispatchEvent(new Event('input', { bubbles: true })); });
     const hits = dialog?.querySelectorAll<HTMLButtonElement>('[data-testid="command-model"]');
     expect(Array.from(hits ?? []).map((hit) => hit.textContent)).toEqual(['alpha · Unloaded']);
-    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, catalogFixture.items[0].identity.id.slice(4, 14)); search?.dispatchEvent(new Event('input', { bubbles: true })); });
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, catalogFixture.items[0].identity.id.slice(4, 14)); search?.dispatchEvent(new Event('input', { bubbles: true })); });
     expect(dialog?.querySelectorAll('[data-testid="command-model"]')).toHaveLength(1);
     act(() => dialog?.querySelector<HTMLButtonElement>('[data-testid="command-model"]')?.click());
     await waitFor(() => expect(document.querySelector('dialog[data-testid="models-inspector-drawer"][open]')?.textContent).toContain('alpha'));

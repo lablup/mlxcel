@@ -23,8 +23,8 @@ function toItem(notice: Notice): NotificationStackItem {
 
 /**
  * The bottom-right toast stack over ui-common NotificationStack: 360 px wide, at most three
- * visible, above the status bar (adapter CSS). Mounted once by App, and fetched as its own chunk
- * the first time a notice exists, so it costs the first bundle nothing.
+ * visible, above the status bar (adapter CSS). Mounted once by App while a notice exists, and fetched
+ * as its own chunk after the first paint, so it costs the first bundle nothing.
  */
 export function ToastStack(): React.JSX.Element {
   const notices = useNotices();

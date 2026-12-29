@@ -6,7 +6,7 @@
 // command-palette.tsx) import the individual seam modules instead: the bundler keeps whatever a
 // barrel re-exports in the chunk that imports the barrel, so importing it from the entry would
 // pull every screen's controls (Table, Selector, TabList) into the first bundle.
-export { Button, IconButton, StatusBadge, ProgressBar, EmptyState, useButtonFeedback } from './common-adapters';
+export { Button, IconButton, StatusBadge, useButtonFeedback } from './common-adapters';
 export type { ButtonFeedback, ButtonProps, ButtonTone, LifecycleState } from './common-adapters';
 export { ACTION_VERBS, ActionButton, actionVerb } from './action-button';
 export type { ActionVerb } from './action-button';
@@ -17,15 +17,21 @@ export { Select } from './common-select';
 export { Tooltip } from './common-overlays';
 export { ActionMenu } from './common-menu';
 export type { ActionMenuProps, MenuAction } from './common-menu';
-export { ErrorBanner, LoadingStatus, NoticeBanner } from './common-feedback';
+export { ErrorBanner } from './common-feedback';
 export { notify, dismissNotice } from './notices';
 export type { Notice, NoticeTone } from './notices';
-export { Card, PageHeader, PageLayout, SmoothHeight } from './common-layout';
-export { RowButton } from './row-button';
-export { FilterChips } from './filter-chips';
-export type { FilterChip, FilterChipsProps } from './filter-chips';
+export { PageHeader, PageLayout } from './common-layout';
+export { Card, Disclosure, EmptyState, Link, List, ListRow, LoadingStatus, NoticeBanner, ProgressBar, SmoothHeight } from './common-content';
+export type { ListRowProps } from './common-content';
+export { Metadata } from './common-metadata';
+export type { MetadataRow } from './common-metadata';
+export { Field } from './common-input';
+export type { FieldProps } from './common-input';
+export { FileField, FilterChips, SliderField, TextAreaField, Toggle } from './common-form';
+export type { FilterChip, FilterChipsProps } from './common-form';
 export { Icon } from './icons';
 export type { IconName } from './icons';
 export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';
-export { Field, Dialog, ConfirmDialog, useConfirm, StaticTable, DenseList, AuthGate, LoginView, SchemaMismatchView, Toggle } from './local-components';
+export { Dialog, ConfirmDialog, useConfirm, AuthGate, LoginView, SchemaMismatchView } from './local-components';
 export type { ConfirmDialogProps, ConfirmRequest, DialogProps, DialogSize, DialogTabs } from './local-components';
+export { Markdown, type MarkdownComponents } from './common-markdown';

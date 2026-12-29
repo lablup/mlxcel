@@ -268,7 +268,7 @@ describe('conversation view', () => {
  // The heading names the conversation once it has a message.
  const answered: ChatTurn = { id: 'turn', modelId: 'model', modelRevision: 1, inferenceId: 'model', modelName: 'Model', prompt: 'Hi', content: 'Hello', reasoning: '', tools: [], status: 'complete', finishReason: 'stop', usage: null, ttftMs: null, elapsedMs: null, error: null, parameters: {}, images: [], startedAt: 1 };
  const withTurn = (item: ChatConversation): ChatConversation => ({ ...item, turns: [answered] });
- const rows = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('.chat-row button.chat-row-select'));
+ const rows = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('.chat-row > button'));
  const titles = (): string[] => rows().map((row) => row.textContent ?? '');
  const labelled = (label: string): HTMLButtonElement => { const found = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.getAttribute('aria-label') === label); if (!found) throw new Error(`Missing ${label}`); return found; };
  const heading = (): string => host.querySelector('[data-testid="chat-title"]')?.textContent ?? '';
@@ -279,7 +279,7 @@ describe('conversation view', () => {
   const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((entry) => entry.textContent?.includes(action)); if (!item) throw new Error(`Missing ${action}`);
   await act(async () => item.click());
  };
- const renameField = (): HTMLInputElement => { const field = host.querySelector<HTMLInputElement>('input.chat-row-rename'); if (!field) throw new Error('Missing rename field'); return field; };
+ const renameField = (): HTMLInputElement => { const field = host.querySelector<HTMLInputElement>('.chat-row-rename input'); if (!field) throw new Error('Missing rename field'); return field; };
  beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
@@ -420,7 +420,7 @@ describe('conversation view', () => {
   expect(titles().at(-1)).toBe('Chat 0');
  });
  it('stores a system prompt written before the first message', () => {
-  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
   expect(titles()).toEqual([t('en', 'chat.conversation.default_title')]);
@@ -443,7 +443,7 @@ describe('conversation view', () => {
   expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
   act(() => replaceConversations([conversation('Prompted', 1_000)]));
   act(() => rows()[0].click());
-  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
   expect(description()).toBe(t('en', 'chat.params.changed_system'));
@@ -478,7 +478,7 @@ describe('conversation view', () => {
   await frames();
   const dialog = host.querySelector<HTMLDialogElement>('dialog[data-testid="chat-settings-drawer"]');
   expect(dialog?.open).toBe(true);
-  const prompt = Array.from(dialog?.querySelectorAll('label') ?? []).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const prompt = Array.from(dialog?.querySelectorAll('label') ?? []).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => prompt.focus());
   await act(async () => { key(prompt, { key: 'Escape', isComposing: true }); key(prompt, { key: 'Escape', keyCode: 229 }); });

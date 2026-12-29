@@ -1,9 +1,9 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import React, { useId, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CommandPalette as SharedPalette, CommandPaletteInput } from '@lablup/ui-common/CommandPalette';
 import type { CatalogEntry, ModelId } from './api/types';
-// The first bundle imports seam modules directly, not the primitives barrel (see primitives.tsx).
-import { Button } from './design-system/common-adapters';
-import { Dialog, Field } from './design-system/local-components';
+import { IconButton } from './design-system/common-adapters';
+import { restoreModalFocus } from './design-system/dialog';
 import type { RouteId } from './design-system/shell';
 import type { Locale, StringKey } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
@@ -45,46 +45,59 @@ export interface CommandPaletteProps {
   readonly onOpenModel: (id: ModelId) => void;
 }
 
+type PaletteItem = { readonly id: string; readonly label: string; readonly auxiliaryData: { readonly group: string; readonly testId: string; readonly run: () => void } };
+
+/** ui-common's CommandPalette over the product's commands and catalog. Its own chunk: app.tsx loads it after first paint. */
 export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
-  const [query, setQuery] = useState('');
-  const [wasOpen, setWasOpen] = useState(props.open);
-  const commandsId = useId();
-  const modelsId = useId();
-  // Every opening starts from an empty query, which lists the loaded models. Closing clears it
-  // too, so a query typed before closing does not keep matching in the background and holding
-  // up to PALETTE_MODEL_LIMIT model buttons in a dialog nothing can see.
-  if (props.open !== wasOpen) {
-    setWasOpen(props.open);
-    setQuery('');
-  }
-  const needle = query.trim().toLowerCase();
-  const commands = COMMANDS.filter((command) => needle === '' || command.id.includes(needle) || t(props.locale, command.key).toLowerCase().includes(needle));
-  const models = needle === '' ? props.loaded : paletteModelMatches(props.catalog, needle);
-  const run = (command: PaletteCommand): void => {
-    if (command.id === 'new-chat') props.onNewChat();
-    else props.onNavigate(command.id);
-  };
+  const { locale, catalog, loaded, open } = props;
+  // The actions are read when an item runs, so a new callback identity does not restart the search.
+  const actions = useRef(props);
+  actions.current = props;
+  const items = useRef(new Map<string, PaletteItem>());
+  // ui-common keeps its query and results when its owner closes it, so each closing replaces it with a
+  // fresh, closed one. Focus then goes where the product's other dialogs send it, which includes the
+  // page heading when the opener is gone.
+  const [generation, setGeneration] = useState(0);
+  const opener = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
+  useLayoutEffect(() => { if (open && !wasOpen.current && document.activeElement instanceof HTMLElement) opener.current = document.activeElement; }, [open]);
+  useEffect(() => {
+    if (wasOpen.current && !open) {
+      setGeneration((current) => current + 1);
+      window.setTimeout(() => restoreModalFocus(null, opener.current), 0);
+    }
+    wasOpen.current = open;
+  }, [open]);
+  const source = useMemo(() => {
+    const commandGroup = t(locale, 'command.section.commands');
+    const modelGroup = t(locale, 'command.section.models');
+    const results = (query: string): PaletteItem[] => {
+      const needle = query.trim().toLowerCase();
+      const commands = COMMANDS.filter((command) => needle === '' || command.id.includes(needle) || t(locale, command.key).toLowerCase().includes(needle))
+        .map((command): PaletteItem => ({ id: `command:${command.id}`, label: t(locale, command.key), auxiliaryData: { group: commandGroup, testId: command.testId, run: () => { if (command.id === 'new-chat') actions.current.onNewChat(); else actions.current.onNavigate(command.id); } } }));
+      const models = (needle === '' ? loaded : paletteModelMatches(catalog, needle))
+        .map((entry): PaletteItem => ({ id: `model:${entry.identity.id}`, label: `${entry.identity.display_name} · ${lifecycleLabel(locale, entry.lifecycle.state)}`, auxiliaryData: { group: modelGroup, testId: 'command-model', run: () => actions.current.onOpenModel(entry.identity.id) } }));
+      const all = [...commands, ...models];
+      items.current = new Map(all.map((item) => [item.id, item]));
+      return all;
+    };
+    return { bootstrap: () => results(''), search: results };
+  }, [locale, catalog, loaded]);
   return (
-    <Dialog open={props.open} title={t(props.locale, 'command.title')} onClose={props.onClose} testId="command-dialog" closeLabel={t(props.locale, 'common.close')}>
-      <Field label={t(props.locale, 'command.search')} value={query} onChange={setQuery} testId={testId('command.search')} />
-      {commands.length === 0 && models.length === 0 ? <p data-testid={testId('command.no_results')}>{t(props.locale, 'command.no_results')}</p> : null}
-      {commands.length > 0 ? (
-        <div className="command-section" role="group" aria-labelledby={commandsId}>
-          <h3 id={commandsId}>{t(props.locale, 'command.section.commands')}</h3>
-          <div className="command-list">{commands.map((command) => <Button key={command.id} data-testid={command.testId} onClick={() => run(command)}>{t(props.locale, command.key)}</Button>)}</div>
-        </div>
-      ) : null}
-      {models.length > 0 ? (
-        <div className="command-section" role="group" aria-labelledby={modelsId}>
-          <h3 id={modelsId}>{t(props.locale, 'command.section.models')}</h3>
-          <div className="command-list">{models.map((entry) => (
-            <Button key={entry.identity.id} className="command-model" title={entry.identity.display_name} data-testid="command-model" onClick={() => props.onOpenModel(entry.identity.id)}>
-              {`${entry.identity.display_name} · ${lifecycleLabel(props.locale, entry.lifecycle.state)}`}
-            </Button>
-          ))}</div>
-        </div>
-      ) : null}
-    </Dialog>
+    <SharedPalette<PaletteItem>
+      key={generation}
+      className="ds-palette"
+      isOpen={open}
+      onOpenChange={(next: boolean) => { if (!next) actions.current.onClose(); }}
+      searchSource={source}
+      value=""
+      onValueChange={(id: string) => items.current.get(id)?.auxiliaryData.run()}
+      label={t(locale, 'command.title')}
+      data-testid="command-dialog"
+      // ui-common's palette has no close button of its own, and a narrow screen has no Escape key.
+      input={<CommandPaletteInput label={t(locale, 'command.search')} placeholder={t(locale, 'command.search')} data-testid={testId('command.search')} endContent={<IconButton label={t(locale, 'common.close')} icon="close" data-testid="dialog-close" onClick={() => actions.current.onClose()} />} />}
+      renderItem={(item: PaletteItem) => <span className="command-item" title={item.label} data-testid={item.auxiliaryData.testId}>{item.label}</span>}
+      emptySearchText={<span data-testid={testId('command.no_results')}>{t(locale, 'command.no_results')}</span>}
+    />
   );
 }
-

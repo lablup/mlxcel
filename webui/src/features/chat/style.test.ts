@@ -22,4 +22,10 @@ describe('chat shared theme authority', () => {
     const declared = new Set(Array.from(`${tokens}\n${theme}`.matchAll(/(--[a-z0-9-]+):/g), (match) => match[1]));
     for (const match of css.matchAll(/var\((--[a-z0-9-]+)/g)) expect(declared.has(match[1]), match[1]).toBe(true);
   });
+
+  // An answer holds thousands of siblings, and `~ *` matches each of them against all before it.
+  it('matches no element of an answer against every sibling before it', () => {
+    expect(css).toContain('.chat-markdown');
+    expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/\.chat-markdown[^{]*~/);
+  });
 });

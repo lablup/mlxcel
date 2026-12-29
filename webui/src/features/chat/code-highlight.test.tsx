@@ -12,6 +12,12 @@ it('leaves unknown languages and oversized blocks plain and preserves the full c
   const long = 'const '.repeat(6000);
   expect(renderToStaticMarkup(<HighlightedCode code={long} language="js" />)).toBe(`<code>${long}</code>`);
 });
+it('does not scan the rest of the code from every quote that is not closed', () => {
+  const code = '\\"'.repeat(16_384);
+  const start = performance.now();
+  expect(renderToStaticMarkup(<HighlightedCode code={code} language="js" />)).not.toContain('chat-code-string');
+  expect(performance.now() - start).toBeLessThan(200);
+});
 it('caps token nodes but preserves remaining code', () => {
   const markup = renderToStaticMarkup(<HighlightedCode code={'1 '.repeat(5000)} language="js" />);
   expect((markup.match(/<span/g) || []).length).toBe(4096); expect(markup).toContain('1 '.repeat(904));

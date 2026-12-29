@@ -913,6 +913,18 @@
       "test_id": "login-token-help"
     },
     {
+      "key": "login.token.show",
+      "en": "Show key",
+      "ko": "키 표시",
+      "test_id": "login-token-show"
+    },
+    {
+      "key": "login.token.hide",
+      "en": "Hide key",
+      "ko": "키 숨기기",
+      "test_id": "login-token-hide"
+    },
+    {
       "key": "login.submit",
       "en": "Connect",
       "ko": "연결",

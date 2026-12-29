@@ -60,15 +60,15 @@ function startupCells(host: HTMLElement): HTMLElement[] {
 function visibleLabels(host: HTMLElement): string[] {
   const section = host.querySelector('[data-testid="settings-startup-values"]')?.closest('section');
   if (!section) throw new Error('Missing startup section');
-  return Array.from(section.querySelectorAll('dt')).filter((cell) => cell.closest('details') === null).map((cell) => cell.textContent ?? '');
+  return Array.from(section.querySelectorAll('dt')).filter((cell) => cell.closest('.ds-disclosure') === null).map((cell) => cell.textContent ?? '');
 }
 
 const startup = (name: string, type: SettingKind, value: unknown): SettingSpec => ({ name, type, default: value, mutable: false, allowed: null, help: 'Startup server configuration.', reason: 'restart required' });
 const response = (schema: SettingSpec[]): SettingsResponse => ({ schema, current: {}, fingerprint: 'a'.repeat(64) });
 /** The value cell of a top-level row, or of a sub-row when `sub` is given. */
 const cell = (host: HTMLElement, field: string, sub?: string): string | null | undefined => {
-  const row = host.querySelector(`[data-testid="settings-startup-values"] > [data-setting="${field}"]`);
-  return (sub === undefined ? row?.querySelector(':scope > dd') : row?.querySelector(`.settings-subvalues > [data-setting="${sub}"] > dd`))?.textContent;
+  const row = host.querySelector(`[data-testid="settings-startup-values"] > dl > [data-setting="${field}"]`);
+  return (sub === undefined ? row?.querySelector(':scope > dd') : row?.querySelector(`.settings-subvalues > dl > [data-setting="${sub}"] > dd`))?.textContent;
 };
 
 /** Every enum path the server sends, split into its field and optional sub-field, with its spellings. */
@@ -127,7 +127,7 @@ describe('Settings > Server startup values', () => {
       // Structured values become sub-rows labelled from the catalog, never by their raw field names.
       const tensorParallel = rendered.host.querySelector('.settings-value-group[data-setting="tensor_parallel"]');
       expect(tensorParallel?.querySelector(':scope > dt')?.textContent).toBe(t(locale, 'settings.startup.tensor_parallel'));
-      const tpSize = tensorParallel?.querySelector('.settings-subvalues > [data-setting="tp_size"]');
+      const tpSize = tensorParallel?.querySelector('.settings-subvalues > dl > [data-setting="tp_size"]');
       expect(tpSize?.querySelector('dt')?.textContent).toBe(t(locale, 'settings.startup.tensor_parallel.tp_size'));
       expect(tpSize?.querySelector('dd')?.textContent).toBe('2');
       expect(tensorParallel?.textContent).not.toContain('tp_size');
@@ -143,7 +143,7 @@ describe('Settings > Server startup values', () => {
       expect(labels.filter((label) => RAW_NAME.test(label))).toEqual([]);
       expect(rendered.host.querySelector('[data-testid="settings-startup-other"]')).toBeNull();
       // The whole tab, the observed-context facts included: names, headings and summaries carry no raw field name.
-      const tabLabels = Array.from(rendered.host.querySelectorAll('dt, h2, label, summary')).filter((cell) => cell.tagName === 'SUMMARY' || cell.closest('details') === null).map((cell) => cell.textContent ?? '');
+      const tabLabels = Array.from(rendered.host.querySelectorAll('dt, h2, label, .ds-disclosure > button')).filter((cell) => cell.matches('.ds-disclosure > button') || cell.closest('.ds-disclosure') === null).map((cell) => cell.textContent ?? '');
       expect(tabLabels.filter((label) => RAW_NAME.test(label))).toEqual([]);
     });
 
@@ -162,8 +162,8 @@ describe('Settings > Server startup values', () => {
       const rendered = await renderServerTab(locale, { schema: [future], current: {}, fingerprint: 'a'.repeat(64) });
       cleanup = rendered.unmount;
       expect(visibleLabels(rendered.host)).toEqual([t(locale, 'settings.startup.tensor_parallel'), t(locale, 'settings.startup.tensor_parallel.tp_size')]);
-      const disclosure = rendered.host.querySelector('[data-setting="tensor_parallel"] details');
-      expect(disclosure?.querySelector('summary')?.textContent).toBe(t(locale, 'settings.server.startup.other'));
+      const disclosure = rendered.host.querySelector('[data-setting="tensor_parallel"] .ds-disclosure');
+      expect(disclosure?.querySelector(':scope > button')?.textContent).toBe(t(locale, 'settings.server.startup.other'));
       expect(disclosure?.querySelector('dt')?.textContent).toBe('future_knob');
       expect(disclosure?.querySelector('dd')?.textContent).toBe('3');
     });
@@ -180,7 +180,7 @@ describe('Settings > Server startup values', () => {
             expect(`${path} = ${cell(rendered.host, field, sub)}`).toBe(`${path} = ${label}`);
             expect(label).not.toBe(spelling);
           }
-          expect(rendered.host.querySelector('[data-testid="settings-startup-values"] details')).toBeNull();
+          expect(rendered.host.querySelector('[data-testid="settings-startup-values"] .ds-disclosure')).toBeNull();
           expect(rendered.host.querySelector('[data-testid="settings-startup-other"]')).toBeNull();
         } finally { rendered.unmount(); }
       }
@@ -201,7 +201,7 @@ describe('Settings > Server startup values', () => {
       expect(cell(rendered.host, 'model_alias')).toBe('qwen3-0.6b-4bit');
       const other = rendered.host.querySelector('[data-testid="settings-startup-other"]');
       expect(Array.from(other?.querySelectorAll('dt, dd') ?? []).map((node) => node.textContent)).toEqual(['serving_mode', 'future-mode']);
-      const nested = rendered.host.querySelector('[data-setting="tensor_parallel"] details');
+      const nested = rendered.host.querySelector('[data-setting="tensor_parallel"] .ds-disclosure');
       expect(Array.from(nested?.querySelectorAll('dt, dd') ?? []).map((node) => node.textContent)).toEqual(['moe_mode', 'future_mode']);
     });
 
@@ -242,7 +242,7 @@ describe('Settings > Server startup values', () => {
       const rendered = await renderServerTab(locale, { schema: specs, current, fingerprint: 'a'.repeat(64) });
       cleanup = rendered.unmount;
       const unset = t(locale, 'settings.value.unset');
-      const topLevel = Array.from(rendered.host.querySelectorAll('[data-testid="settings-startup-values"] > div > dd')).map((cell) => cell.textContent ?? '');
+      const topLevel = Array.from(rendered.host.querySelectorAll('[data-testid="settings-startup-values"] > dl > div > dd')).map((cell) => cell.textContent ?? '');
       expect(topLevel.filter((text) => text === unset)).toHaveLength(Object.keys(current).length);
       expect(startupCells(rendered.host).map((cell) => cell.textContent ?? '').filter(debugShaped)).toEqual([]);
     });

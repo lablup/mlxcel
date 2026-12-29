@@ -7,7 +7,8 @@ const KEYWORDS = new Set('const let var function return if else for while class 
 export default memo(function HighlightedCode({ code, language }: { code: string; language: string }) {
   if (!SUPPORTED.has(language.toLowerCase()) || code.length > 32_768) return <code>{code}</code>;
   const parts: ReactNode[] = [];
-  const tokens = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b[A-Za-z_]\w*\b|\b\d+(?:\.\d+)?\b)/g;
+  // A string is bounded: without a closing quote, each quote would otherwise scan the rest of the code.
+  const tokens = /("(?:[^"\\]|\\.){0,1000}"|'(?:[^'\\]|\\.){0,1000}'|\b[A-Za-z_]\w*\b|\b\d+(?:\.\d+)?\b)/g;
   let offset = 0;
   let count = 0;
   for (const match of code.matchAll(tokens)) {
