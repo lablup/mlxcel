@@ -305,6 +305,9 @@ pub(crate) fn run_run(args: RunArgs) -> Result<()> {
         {
             return crate::commands::run_generate(args.into_generate_args());
         }
+        if diffusion.diffusing {
+            super::denoising_output::note_diffusing_ignored();
+        }
         let opts = crate::commands::chat::ChatOptions {
             model: args
                 .model
@@ -340,6 +343,8 @@ fn run_once(args: RunArgs) -> Result<()> {
     if one_shot_stays_on_generate(&args.generation, &model_path) {
         return crate::commands::run_generate(args.into_generate_args());
     }
+
+    super::denoising_output::note_without_denoising(&model_path, &args.generation.diffusion);
 
     // Read `--image` files before the model loads, so a bad path fails fast.
     let images = image_data_uris(&args.generation.image)?;

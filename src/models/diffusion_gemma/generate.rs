@@ -384,7 +384,7 @@ impl CanvasRng {
 
 /// Receives the committed prefix followed by the provisional canvas (no EOS
 /// or out-of-budget positions). Returning false cancels the generation.
-pub(crate) type SnapshotCallback<'a> = &'a mut dyn FnMut(&[i32]) -> bool;
+pub type SnapshotCallback<'a> = &'a mut dyn FnMut(&[i32]) -> bool;
 
 /// Read the canvas back from the accelerator only for a scheduled snapshot.
 /// Reuse the prefix buffer, without letting a provisional stop or revision
@@ -450,7 +450,10 @@ impl DiffusionGemmaModel {
         self.generate_diffusion_with_snapshots(prompt_tokens, options, vision, on_token, None)
     }
 
-    pub(crate) fn generate_diffusion_with_snapshots<F: FnMut(i32) -> bool>(
+    /// [`Self::generate_diffusion_streaming`] that also calls `snapshots`,
+    /// every given number of denoising steps, with the committed tokens
+    /// followed by the canvas as it stands.
+    pub fn generate_diffusion_with_snapshots<F: FnMut(i32) -> bool>(
         &self,
         prompt_tokens: &[i32],
         options: &DiffusionGenerateOptions,

@@ -5370,7 +5370,8 @@ impl StreamingDecodeState {
     /// tokens. Changes nothing; only the open window is decoded, so a preview
     /// does not cost more as the committed text grows.
     ///
-    /// Used by: the replacement previews of `diffusion_worker_stream`.
+    /// Used by: the replacement previews of `diffusion_worker_stream`, and
+    /// [`Self::provisional_text`].
     pub(crate) fn preview(&mut self, provisional: &[i32], tokenizer: &MlxcelTokenizer) -> String {
         let committed = self.all_ids.len();
         self.all_ids.extend(provisional.iter().map(|&id| id as u32));
@@ -5379,6 +5380,19 @@ impl StreamingDecodeState {
         let delta = self.window_delta(tokenizer, &prefix_text, &new_text);
         self.all_ids.truncate(committed);
         format!("{}{delta}", self.generated_text)
+    }
+
+    /// The text a block-decoding engine's `snapshot` (the committed ids, then
+    /// the ones still being decoded) adds to what [`Self::on_token`] returned
+    /// so far, without an incomplete last character.
+    ///
+    /// Used by: `--diffusing` of `mlxcel generate`.
+    pub fn provisional_text(&mut self, snapshot: &[i32], tokenizer: &MlxcelTokenizer) -> String {
+        let provisional = snapshot.get(self.completion_tokens..).unwrap_or_default();
+        let text = self.preview(provisional, tokenizer);
+        text[self.generated_text.len()..]
+            .trim_end_matches('\u{FFFD}')
+            .to_owned()
     }
 
     /// Tokens committed through [`Self::on_token`].
