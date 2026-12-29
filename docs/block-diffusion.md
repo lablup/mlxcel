@@ -545,11 +545,11 @@ itself.
 
 ### Time to the first token
 
-Every mode reads the prompt causally, so a long prompt takes the same time in
-all three: 4.5 s for 3,643 tokens on an M3 Ultra. `ar` and
-`linear_speculative` then show the first token at once. `diffusion` has to
-settle its first block, which takes about one second more; with `diffusing`
-the draft of that block is visible earlier.
+Every mode reads the prompt causally, so a long prompt takes about the same
+time in all three: 4.5 to 4.6 s for 3,643 tokens with the bf16 checkpoint on an
+M3 Ultra. `ar` and `linear_speculative` then show the first token almost at
+once. `diffusion` first has to settle a whole block, which took 1.2 s more for
+16 slots; with `diffusing` the draft of that block is visible earlier.
 
 ### MIR in the server
 
