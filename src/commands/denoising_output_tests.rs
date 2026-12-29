@@ -23,6 +23,7 @@ use super::super::generate_nld::tests::parse;
 use super::*;
 
 const SIZE: Size = Size { rows: 8, cols: 20 };
+const END_OF_FRAME: &str = "\x1b[?2026l";
 
 /// Collects output that is still wanted after the writer is gone.
 #[derive(Clone, Default)]
@@ -59,9 +60,13 @@ impl Captured {
     }
 }
 
+fn interrupt(display: &Display) {
+    close_on_interrupt(&Arc::downgrade(&display.shared));
+}
+
 fn display(out: Box<dyn Write + Send>) -> Display {
     let view = DenoisingView::new(true, SIZE, "");
-    Display::start(view, Box::new(|| Some(SIZE)), out)
+    Display::start(view, || Some(SIZE), out)
 }
 
 /// A tokenizer whose ids are bytes.
@@ -151,7 +156,7 @@ fn a_redrawn_run_ends_with_the_final_text() {
     let terminal = captured.terminal();
     assert_eq!(terminal.all_rows(), plain.all_rows());
     assert_eq!(terminal.cursor(), plain.cursor());
-    assert!(terminal.attributes_are_reset());
+    assert!(terminal.is_restored());
     assert!(!captured.text().contains("\x1b[31m"));
 }
 
@@ -181,7 +186,7 @@ fn an_error_or_an_interrupt_restores_the_terminal() {
         captured.wait_for("open");
         display.commit(" and");
         if interrupted {
-            display.shared.interrupt();
+            interrupt(&display);
         }
         let shared = display.shared.clone();
         if interrupted {
@@ -197,7 +202,7 @@ fn an_error_or_an_interrupt_restores_the_terminal() {
         let terminal = captured.terminal();
         assert_eq!(terminal.all_rows(), ["final and", ""]);
         assert_eq!(terminal.cursor(), (1, 0));
-        assert!(terminal.attributes_are_reset());
+        assert!(terminal.is_restored());
         assert!(!captured.text().contains("?25"), "the cursor is not hidden");
     }
 }
@@ -211,11 +216,37 @@ fn a_panic_while_generating_restores_the_terminal() {
         display.commit("final");
         display.show(" open");
         out.wait_for("open");
+        // Stands in for the panic message, which is not captured.
+        let _ = out.clone().write_all(b"\r\nmessage\r\n");
         panic!("expected by the test");
     })
     .join();
     assert!(result.is_err());
-    assert_eq!(captured.terminal().all_rows(), ["final", ""]);
+    let terminal = captured.terminal();
+    assert_eq!(terminal.all_rows(), ["final open", "message", "l", ""]);
+    assert!(terminal.is_restored());
+}
+
+#[test]
+#[cfg(unix)]
+fn ctrl_z_takes_the_open_block_off_the_screen_until_the_run_goes_on() {
+    let captured = Captured::default();
+    let display = display(Box::new(captured.clone()));
+    display.commit("final");
+    display.show(" open");
+    captured.wait_for("open");
+    display.shared.suspend(|| {
+        assert_eq!(captured.terminal().all_rows(), ["final", ""]);
+        display.show(" later");
+        std::thread::sleep(FRAME_INTERVAL * 2);
+        assert!(!captured.text().contains("later"), "drawn while stopped");
+        let _ = captured.clone().write_all(b"shell\r\n");
+    });
+    captured.wait_for("later");
+    display.commit(" text");
+    display.finish();
+    let rows = captured.terminal().all_rows();
+    assert_eq!(rows, ["final", "shell", " text"]);
 }
 
 /// A terminal that takes no output, as after Ctrl+S.
@@ -247,12 +278,27 @@ fn a_stuck_terminal_delays_neither_the_model_nor_an_interrupt() {
     while display.shared.screen.try_lock().is_ok() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    display.shared.interrupt();
+    interrupt(&display);
     stuck.store(false, Ordering::Release);
     display.finish();
-    assert_eq!(captured.terminal().all_rows(), ["done"]);
+    assert_eq!(captured.terminal().text(), "done");
     let frames = captured.text().matches("\x1b[?2026h").count();
     assert!(frames < 100, "{frames} frames for 1000 snapshots");
+}
+
+/// Here the interrupt itself is the first to write to the stuck terminal.
+#[test]
+fn a_stuck_terminal_does_not_delay_an_interrupt_between_frames() {
+    let stuck = Arc::new(AtomicBool::new(false));
+    let captured = Captured::default();
+    let display = display(Box::new(Stuck(stuck.clone(), captured.clone())));
+    display.commit("final");
+    captured.wait_for(END_OF_FRAME);
+    stuck.store(true, Ordering::Release);
+    interrupt(&display);
+    stuck.store(false, Ordering::Release);
+    drop(display);
+    assert_eq!(captured.terminal().all_rows(), ["final", ""]);
 }
 
 #[test]

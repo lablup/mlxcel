@@ -399,7 +399,8 @@ impl DeepSeekV4Model {
     }
 
     /// Stream one generation in `mode` without previews.
-    pub fn generate_mir_streaming(
+    #[cfg(test)]
+    pub(crate) fn generate_mir_streaming(
         &self,
         prompt_tokens: &[i32],
         mode: NldGenerationMode,

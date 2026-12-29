@@ -18,11 +18,15 @@
 //! [`DenoisingView`] knows nothing about models or threads. It is given the
 //! text that became final, the text of the open block and the window size, and
 //! returns the bytes to write. The screen after the final text is its *region*.
-//! Between frames the cursor rests on the region's first cell, so the next
-//! frame starts by erasing to the end of the screen, wherever a resize moved
-//! that cell. Then it writes the text that became final, draws the open block
-//! and moves the cursor back.
+//! A frame erases the region, writes the text that became final, draws the
+//! open block and puts the cursor back on the region's first cell.
 //!
+//! * The terminal keeps the position of that cell, not this module. Terminals
+//!   disagree about the width of many emoji, so a computed column can be wrong,
+//!   and erasing from it would take final text along.
+//! * For the same reason the rows of the open block are written one by one
+//!   with automatic wrapping off. They then are as many as computed, whatever
+//!   the terminal makes of their widths.
 //! * Final text wraps by itself, so it scrolls, reflows and copies like any
 //!   other output, and is never written again. Its last character stays in the
 //!   region until the next one is known, because a combining mark may still
@@ -30,19 +34,28 @@
 //! * The region is at most one row shorter than the window. The rest of a
 //!   taller block is not drawn until it is final, so no provisional text
 //!   reaches the scrollback.
-//! * The cursor is never hidden and every frame ends with the attributes
-//!   reset, so there is nothing to restore if the process is killed.
+//! * The cursor is never hidden, and a frame leaves no attribute or mode
+//!   behind, so there is nothing to restore if the process is killed.
 
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Synchronized output: a terminal that knows it shows a frame at once, the
 /// others ignore it.
 const BEGIN_FRAME: &str = "\x1b[?2026h";
 const END_FRAME: &str = "\x1b[?2026l";
-const ERASE_BELOW: &str = "\x1b[J";
+const SAVE_CURSOR: &str = "\x1b7";
+const RESTORE_CURSOR: &str = "\x1b8";
+/// Erase to the end of the screen. The attributes and the wrapping are set
+/// first because Ctrl+C drops output that is still on its way, and with it
+/// maybe the end of the last frame.
+const ERASE_BELOW: &str = "\x1b[0m\x1b[?7h\x1b[J";
+/// To the next row in the same column, scrolling at the bottom.
+const NEXT_ROW: &str = "\x1bD";
+const WRAP_OFF: &str = "\x1b[?7l";
+const WRAP_ON: &str = "\x1b[?7h";
 const CHANGED: &str = "\x1b[4;36m";
 const CHANGED_NO_COLOR: &str = "\x1b[4m";
 const RESET: &str = "\x1b[0m";
@@ -60,125 +73,26 @@ pub(super) struct Size {
     pub(super) cols: usize,
 }
 
-/// What a drawn cell run does to the cursor.
+/// What is on the screen after the final text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Newline,
-    Columns(usize),
-}
-
-/// A place in the output. `col` equals the window's width right after a row
-/// was filled, when the next character goes to the next row.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Pos {
-    row: usize,
-    col: usize,
-}
-
-impl Pos {
-    fn after(self, step: Step, cols: usize) -> Self {
-        match step {
-            Step::Newline => Self {
-                row: self.row + 1,
-                col: 0,
-            },
-            Step::Columns(width) if self.col + width > cols => Self {
-                row: self.row + 1,
-                col: width.min(cols),
-            },
-            Step::Columns(width) => Self {
-                row: self.row,
-                col: self.col + width,
-            },
-        }
-    }
-
-    fn after_all(self, steps: &[Step], cols: usize) -> Self {
-        steps.iter().fold(self, |pos, &step| pos.after(step, cols))
-    }
-}
-
-/// Appends to a frame and follows the cursor.
-struct Pen {
-    out: String,
-    pos: Pos,
-    cols: usize,
-    /// The cursor already is on the row after a filled one.
-    wrapped: bool,
-    styled: bool,
-    changed_style: &'static str,
-}
-
-impl Pen {
-    /// Write one character of the text. Returns what was written.
-    fn write(&mut self, cluster: &str, changed: bool) -> Vec<Step> {
-        let already_wrapped = std::mem::take(&mut self.wrapped);
-        if is_newline(cluster) {
-            self.style(false);
-            if !already_wrapped {
-                self.out.push_str("\r\n");
-            }
-            return self.advance(vec![Step::Newline]);
-        }
-        self.style(changed);
-        if cluster == "\t" {
-            // Spaces, because a tab neither wraps nor erases.
-            let stop = ((self.pos.col / TAB_STOP + 1) * TAB_STOP).min(self.cols);
-            let spaces = stop.saturating_sub(self.pos.col);
-            self.out.extend(std::iter::repeat_n(' ', spaces));
-            return self.advance(vec![Step::Columns(1); spaces]);
-        }
-        let start = self.out.len();
-        self.out.extend(cluster.chars().map(printable));
-        let width = self.out[start..].width();
-        self.advance(vec![Step::Columns(width)])
-    }
-
-    fn advance(&mut self, steps: Vec<Step>) -> Vec<Step> {
-        self.pos = self.pos.after_all(&steps, self.cols);
-        steps
-    }
-
-    fn style(&mut self, changed: bool) {
-        if changed != self.styled {
-            self.out
-                .push_str(if changed { self.changed_style } else { RESET });
-            self.styled = changed;
-        }
-    }
-}
-
-fn is_newline(cluster: &str) -> bool {
-    matches!(cluster, "\n" | "\r\n")
-}
-
-/// The character to show for `c`. Control characters come from the model like
-/// any other text, so they are shown and not sent.
-fn printable(c: char) -> char {
-    match c {
-        '\0'..='\x1f' => char::from_u32(0x2400 + u32::from(c)).unwrap_or('\u{FFFD}'),
-        '\x7f' => '\u{2421}',
-        '\u{80}'..='\u{9f}' => '\u{FFFD}',
-        '\u{2028}' | '\u{2029}' => ' ',
-        c => c,
-    }
+enum Region {
+    /// Nothing. The cursor is where the final text ends.
+    Empty,
+    /// The open block. The cursor and the saved position are on its first cell.
+    Drawn,
+    /// The open block, with the cursor where the next frame starts and the
+    /// saved position out of date.
+    Moved,
 }
 
 pub(super) struct DenoisingView {
     changed_style: &'static str,
     size: Size,
-    /// The final text on the region's first line, before the region.
-    line: Vec<Step>,
-    /// Column after that text, where the region starts.
-    start_col: usize,
-    /// The final text fills its row and the cursor is on the next one, where
-    /// the region's first cell then is.
-    wrapped: bool,
-    /// Columns of the region's first character, 0 when nothing is drawn.
-    first_width: usize,
-    /// The width changed since the last frame. The terminal then moved the
-    /// cursor along with its cell.
-    resized: bool,
+    region: Region,
+    /// The last line of the final text, as it was written.
+    line: String,
+    /// The final text fills its row and the cursor is on the next one.
+    on_next_row: bool,
     /// Final text that is still drawn as part of the region.
     held: String,
     /// The region's text, with what did not fit, and the characters of it
@@ -195,39 +109,19 @@ impl DenoisingView {
         let mut view = Self {
             changed_style: if color { CHANGED } else { CHANGED_NO_COLOR },
             size,
-            line: Vec::new(),
-            start_col: 0,
-            wrapped: false,
-            first_width: 0,
-            resized: false,
+            region: Region::Empty,
+            line: String::new(),
+            on_next_row: false,
             held: String::new(),
             text: Vec::new(),
             marks: Vec::new(),
         };
-        let mut pen = view.pen();
-        for cluster in before.graphemes(true) {
-            extend_line(&mut view.line, pen.write(cluster, false));
-        }
-        view.start_col = pen.pos.col;
+        view.write_final(before.graphemes(true));
         view
     }
 
     pub(super) fn size(&self) -> Size {
         self.size
-    }
-
-    fn pen(&self) -> Pen {
-        Pen {
-            out: String::new(),
-            pos: Pos {
-                row: 0,
-                col: self.start_col,
-            },
-            cols: self.size.cols,
-            wrapped: self.wrapped,
-            styled: false,
-            changed_style: self.changed_style,
-        }
     }
 
     /// The frame that adds `committed` to the final text and shows `open`
@@ -243,10 +137,11 @@ impl DenoisingView {
         self.held.push_str(committed);
         let text = format!("{}{open}", self.held);
         let clusters: Vec<&str> = text.graphemes(true).collect();
+        let final_count = self.held.graphemes(true).count();
         let same_text = clusters.iter().eq(self.text.iter());
         let marks = if is_snapshot {
             let mut marks = changed(&self.text, &clusters);
-            marks[..whole_clusters(&clusters, self.held.len())].fill(false);
+            marks[..final_count].fill(false);
             marks
         } else if same_text {
             self.marks.clone()
@@ -256,164 +151,210 @@ impl DenoisingView {
         if committed.is_empty() && same_text && marks == self.marks && size == self.size {
             return None;
         }
-        self.start_frame(size);
+        let mut out = self.begin(size);
         // The next character may still join the last final one.
         let keep = usize::from(!self.held.ends_with('\n'));
-        let settled = self.held.graphemes(true).count().saturating_sub(keep);
-        let settled = self.room_for_echo(&clusters[..settled]);
-        Some(self.draw(&clusters, &marks, settled))
+        let mut settled = final_count.saturating_sub(keep);
+        while settled > 0 && !self.is_clear_after(&clusters[..settled]) {
+            settled -= 1;
+        }
+        out.push_str(&self.write_final(clusters[..settled].iter().copied()));
+        let bytes: usize = clusters[..settled].iter().map(|c| c.len()).sum();
+        self.held.drain(..bytes);
+        self.draw_open(&mut out, &clusters[settled..], &marks[settled..]);
+        self.text = clusters[settled..].iter().map(|c| c.to_string()).collect();
+        self.marks = marks[settled..].to_vec();
+        out.push_str(END_FRAME);
+        Some(out)
     }
 
     /// The last frame: adds `committed`, removes the open block, and leaves
     /// the cursor after the final text, or on a line of its own.
     pub(super) fn finish(&mut self, committed: &str, own_line: bool, size: Size) -> String {
-        self.held.push_str(committed);
-        let text = self.held.clone();
-        let clusters: Vec<&str> = text.graphemes(true).collect();
-        let marks = vec![false; clusters.len()];
-        self.start_frame(size);
-        let mut out = self.draw(&clusters, &marks, clusters.len());
-        if own_line && self.start_col > 0 && !self.wrapped {
-            out.push_str("\r\n");
+        let mut out = self.begin(size);
+        let text = std::mem::take(&mut self.held) + committed;
+        out.push_str(&self.write_final(text.graphemes(true)));
+        if own_line && !self.line.is_empty() {
+            out.push_str(&self.write_final(["\n"]));
+        }
+        self.text.clear();
+        self.marks.clear();
+        out.push_str(END_FRAME);
+        out
+    }
+
+    /// Something else wrote to the terminal: go on from where the cursor is.
+    pub(super) fn displaced(&mut self) {
+        if self.region == Region::Drawn {
+            self.region = Region::Moved;
+        }
+    }
+
+    /// Start a frame for a window of `size` by erasing the region.
+    fn begin(&mut self, size: Size) -> String {
+        if size != self.size && self.region != Region::Empty {
+            // The terminal moved the cursor along with the region's first
+            // cell, which is on the next row if it no longer fits on this one.
+            self.region = Region::Moved;
+            let first = self
+                .text
+                .first()
+                .map_or(1, |cluster| cluster.width().max(1));
+            self.on_next_row = column(&self.line, size.cols) + first > size.cols;
+        }
+        self.size = size;
+        let mut out = String::from(BEGIN_FRAME);
+        if self.region == Region::Drawn {
+            // Typed keys, also the ones of an interrupt, are echoed at the
+            // cursor and move it.
+            out.push_str(RESTORE_CURSOR);
+        }
+        if self.region != Region::Empty {
+            out.push_str(ERASE_BELOW);
+        }
+        self.region = Region::Empty;
+        out
+    }
+
+    /// What to write for text that leaves the region for good.
+    fn write_final<'a>(&mut self, clusters: impl IntoIterator<Item = &'a str>) -> String {
+        let mut out = String::new();
+        for cluster in clusters {
+            let on_next_row = std::mem::take(&mut self.on_next_row);
+            if !is_newline(cluster) {
+                out.push_str(extend(&mut self.line, cluster, self.size.cols));
+                continue;
+            }
+            if !on_next_row {
+                out.push_str("\r\n");
+            }
+            self.line.clear();
         }
         out
     }
 
-    /// Something else wrote to the terminal: leave the region as it is and go
-    /// on from the start of the cursor's line.
-    pub(super) fn restart(&mut self) {
-        self.line.clear();
-        self.start_col = 0;
-        self.wrapped = false;
-        self.first_width = 0;
-    }
-
-    /// How many of the `final_clusters` can leave the region so that it does
-    /// not start in the last column. There, the `^C` the terminal echoes for
-    /// an interrupt would wrap and take the cursor to another row.
-    fn room_for_echo(&self, final_clusters: &[&str]) -> usize {
-        if self.size.cols < MIN_COLUMNS {
-            return final_clusters.len();
-        }
-        let mut pen = self.pen();
-        let mut settled = 0;
-        for (index, cluster) in final_clusters.iter().enumerate() {
-            pen.write(cluster, false);
-            if pen.pos.col + 1 != self.size.cols {
-                settled = index + 1;
+    /// Whether the region can start after these final `clusters`: not on a
+    /// filled row, where the cursor has no cell to come back to, nor in the
+    /// last column, where the `^C` a terminal echoes would wrap.
+    fn is_clear_after(&self, clusters: &[&str]) -> bool {
+        let cols = self.size.cols;
+        let mut line = self.line.clone();
+        for cluster in clusters {
+            if is_newline(cluster) {
+                line.clear();
+            } else {
+                extend(&mut line, cluster, cols);
             }
         }
-        settled
+        // Some terminals draw an emoji sequence as its separate characters.
+        let by_char = wrapped(line.chars().filter_map(UnicodeWidthChar::width), cols);
+        cols < MIN_COLUMNS || column(&line, cols).max(by_char) + 1 < cols
     }
 
-    /// Replace the region. The first `settled` clusters leave it for good.
-    fn draw(&mut self, clusters: &[&str], marks: &[bool], settled: usize) -> String {
-        let size = self.size;
-        let mut pen = self.pen();
-        pen.out.push_str(BEGIN_FRAME);
-        // On a filled row nothing is drawn yet, the terminal wraps by itself,
-        // and erasing would take the row's last character.
-        if self.start_col < size.cols || self.wrapped {
-            if !self.resized {
-                // Not relative to the cursor, which an echo may have moved.
-                self.go_to_column(&mut pen.out);
-            }
-            pen.out.push_str(ERASE_BELOW);
+    /// Draw the open block and put the cursor back on its first cell.
+    fn draw_open(&mut self, out: &mut String, clusters: &[&str], marks: &[bool]) {
+        let Size { rows, cols } = self.size;
+        if cols < MIN_COLUMNS {
+            return;
         }
-
-        for cluster in &clusters[..settled] {
-            extend_line(&mut self.line, pen.write(cluster, false));
+        let mut col = if self.on_next_row {
+            0
+        } else {
+            column(&self.line, cols)
+        };
+        if col >= cols {
+            // Take the cursor from the filled row to the next one.
+            out.push_str(" \x08");
+            self.on_next_row = true;
+            col = 0;
         }
-        let settled_bytes: usize = clusters[..settled].iter().map(|c| c.len()).sum();
-        self.held.drain(..settled_bytes);
-        let start = pen.pos;
-        let start_filled = start.col >= size.cols;
-
-        // One row less than the window, so that the first one stays on it.
-        let last_row = start.row + size.rows.saturating_sub(2);
-        let mut drawn = false;
-        if size.cols >= MIN_COLUMNS {
-            for (cluster, &mark) in clusters[settled..].iter().zip(&marks[settled..]) {
-                let step = if is_newline(cluster) {
-                    Step::Newline
-                } else {
-                    Step::Columns(cluster.width())
-                };
-                if pen.pos.after(step, size.cols).row > last_row {
+        let mut open = String::new();
+        let mut below = 0;
+        let mut marked = false;
+        for (cluster, &mark) in clusters.iter().zip(marks) {
+            let text = shown(cluster, || col, cols);
+            let width = text.width();
+            if is_newline(cluster) || col + width > cols {
+                if below == rows.saturating_sub(2) {
                     break;
                 }
-                if start_filled && pen.pos == start && step == Step::Columns(0) {
-                    // Has no cell of its own to come back to.
-                    continue;
-                }
-                pen.write(cluster, mark);
-                drawn = true;
+                below += 1;
+                open.push_str("\r\n");
+                col = 0;
             }
-        }
-        pen.style(false);
-
-        self.start_col = start.col;
-        self.wrapped = start_filled && (pen.wrapped || pen.pos.row > start.row);
-        self.resized = false;
-        self.first_width = if drawn { clusters[settled].width() } else { 0 };
-        if drawn {
-            let up = pen.pos.row - start.row - usize::from(self.wrapped);
-            if up > 0 {
-                pen.out.push_str(&format!("\x1b[{up}A"));
+            if mark != marked {
+                open.push_str(if mark { self.changed_style } else { RESET });
+                marked = mark;
             }
-            self.go_to_column(&mut pen.out);
+            open.push_str(&text);
+            col += width;
         }
-        pen.out.push_str(END_FRAME);
-
-        self.text = clusters[settled..].iter().map(|c| c.to_string()).collect();
-        self.marks = marks[settled..].to_vec();
-        pen.out
-    }
-
-    /// Find the region's first cell in a window of `size`.
-    fn start_frame(&mut self, size: Size) {
-        if size.cols != self.size.cols {
-            self.resized = true;
-            self.start_col = Pos::default().after_all(&self.line, size.cols).col;
-            // The cursor went to the next row if its character no longer fits
-            // on this one.
-            self.wrapped = self.start_col + self.first_width > size.cols;
-            if self.wrapped {
-                self.start_col = size.cols;
-            }
+        if marked {
+            open.push_str(RESET);
         }
-        self.size = size;
-    }
-
-    fn go_to_column(&self, out: &mut String) {
-        let col = if self.wrapped { 0 } else { self.start_col };
-        out.push('\r');
-        if col > 0 {
-            out.push_str(&format!("\x1b[{col}C"));
+        if below > 0 {
+            // Scroll before the position is saved, not while drawing.
+            out.push_str(&NEXT_ROW.repeat(below));
+            out.push_str(&format!("\x1b[{below}A"));
         }
+        for part in [SAVE_CURSOR, WRAP_OFF, &open, WRAP_ON, RESTORE_CURSOR] {
+            out.push_str(part);
+        }
+        self.region = Region::Drawn;
     }
 }
 
-/// Add what was written to the steps of the last line.
-fn extend_line(line: &mut Vec<Step>, steps: Vec<Step>) {
-    for step in steps {
-        match step {
-            Step::Newline => line.clear(),
-            step => line.push(step),
+/// Column after characters of these widths, `cols` after a filled row.
+fn wrapped(widths: impl Iterator<Item = usize>, cols: usize) -> usize {
+    widths.fold(0, |col, width| {
+        if col + width > cols {
+            width.min(cols)
+        } else {
+            col + width
         }
+    })
+}
+
+fn column(line: &str, cols: usize) -> usize {
+    wrapped(line.graphemes(true).map(UnicodeWidthStr::width), cols)
+}
+
+/// Add a character to a line. Returns what is written for it.
+fn extend<'a>(line: &'a mut String, cluster: &str, cols: usize) -> &'a str {
+    let from = line.len();
+    let shown = shown(cluster, || column(line, cols), cols);
+    line.push_str(&shown);
+    &line[from..]
+}
+
+fn is_newline(cluster: &str) -> bool {
+    matches!(cluster, "\n" | "\r\n")
+}
+
+/// What to write for `cluster` in a column, nothing for a newline.
+fn shown(cluster: &str, col: impl FnOnce() -> usize, cols: usize) -> String {
+    match cluster {
+        "\n" | "\r\n" => String::new(),
+        // Spaces, because a tab neither wraps nor erases.
+        "\t" => {
+            let col = col();
+            let stop = ((col / TAB_STOP + 1) * TAB_STOP).min(cols);
+            " ".repeat(stop.saturating_sub(col))
+        }
+        _ => cluster.chars().map(printable).collect(),
     }
 }
 
-/// How many of `clusters` lie in the first `bytes` bytes of their text.
-fn whole_clusters(clusters: &[&str], bytes: usize) -> usize {
-    let mut end = 0;
-    clusters
-        .iter()
-        .take_while(|cluster| {
-            end += cluster.len();
-            end <= bytes
-        })
-        .count()
+/// The character to show for `c`. Control characters come from the model like
+/// any other text, so they are shown and not sent.
+fn printable(c: char) -> char {
+    match c {
+        '\0'..='\x1f' => char::from_u32(0x2400 + u32::from(c)).unwrap_or('\u{FFFD}'),
+        '\x7f' => '\u{2421}',
+        '\u{80}'..='\u{9f}' => '\u{FFFD}',
+        '\u{2028}' | '\u{2029}' => ' ',
+        c => c,
+    }
 }
 
 /// Which clusters of `after` are not in `before`: the ones outside a longest

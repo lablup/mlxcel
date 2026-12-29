@@ -113,11 +113,11 @@ mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." 
   it is final.
 - Control characters in the answer are shown as symbols such as `␛`, and tabs
   as spaces.
-- Ctrl+C removes the open block and keeps the final text.
+- Ctrl+C and Ctrl+Z remove the open block and keep the final text; `fg` draws
+  the block again.
+- Keys typed meanwhile are echoed by the terminal until the next frame.
 - When stdout is not a terminal, or `TERM=dumb`, the output is the same as
   without the flag.
-- Typing while a block is redrawn can leave stray characters on the screen,
-  because the terminal echoes them. The answer itself is not affected.
 
 ## Throughput
 

@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -181,7 +181,7 @@ fn choose_sink(
     };
     let color = !std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     let view = DenoisingView::new(color, size, echoed);
-    let display = Display::start(view, Box::new(terminal_size), out());
+    let display = Display::start(view, terminal_size, out());
     display.restore_on_signals();
     Sink::Redraw(display)
 }
@@ -217,8 +217,7 @@ struct Pending {
 
 struct Screen {
     view: DenoisingView,
-    size: Size,
-    size_now: Box<dyn Fn() -> Option<Size> + Send>,
+    size_now: fn() -> Option<Size>,
     out: Box<dyn Write + Send>,
     closed: bool,
 }
@@ -244,12 +243,11 @@ struct Display {
 impl Display {
     fn start(
         view: DenoisingView,
-        size_now: Box<dyn Fn() -> Option<Size> + Send>,
+        size_now: fn() -> Option<Size>,
         out: Box<dyn Write + Send>,
     ) -> Self {
         let shared = Arc::new(Shared {
             screen: Mutex::new(Screen {
-                size: view.size(),
                 view,
                 size_now,
                 out,
@@ -302,13 +300,14 @@ impl Display {
         if let Some(painter) = self.painter.take() {
             let _ = painter.join();
         }
-        self.shared.close(&mut lock(&self.shared.screen), own_line);
+        self.shared.close(own_line);
     }
 
-    /// Put the terminal in order before SIGINT or SIGTERM ends the process.
+    /// Put the terminal in order before SIGINT or SIGTERM ends the process
+    /// and before Ctrl+Z stops it.
     fn restore_on_signals(&self) {
         let shared = Arc::downgrade(&self.shared);
-        let (ready, registered) = std::sync::mpsc::channel();
+        let (ready, registered) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("mlxcel-denoising-signals".to_string())
             .spawn(move || {
@@ -330,6 +329,10 @@ impl Display {
 impl Drop for Display {
     fn drop(&mut self) {
         // An error or a panic left the answer unfinished.
+        if std::thread::panicking() {
+            // Its message is where the open block was.
+            lock(&self.shared.screen).view.displaced();
+        }
         self.close(true);
     }
 }
@@ -389,40 +392,38 @@ impl Shared {
     }
 
     /// Draw the final text without the open block, for good.
-    fn close(&self, screen: &mut Screen, own_line: bool) {
-        if std::mem::replace(&mut screen.closed, true) {
-            return;
+    fn close(&self, own_line: bool) {
+        let mut screen = lock(&self.screen);
+        if !std::mem::replace(&mut screen.closed, true) {
+            self.remove_open_block(&mut screen, own_line);
         }
+    }
+
+    fn remove_open_block(&self, screen: &mut Screen, own_line: bool) {
         let committed = std::mem::take(&mut lock(&self.pending).committed);
         let size = screen.measure();
         let frame = screen.view.finish(&committed, own_line, size);
         screen.write(&frame);
     }
 
-    /// [`Self::close`] from the signal thread, unless the terminal is stuck.
-    fn interrupt(&self) {
-        let give_up = Instant::now() + INTERRUPT_PATIENCE;
-        loop {
-            match self.screen.try_lock() {
-                Ok(mut screen) => return self.close(&mut screen, true),
-                Err(TryLockError::Poisoned(screen)) => {
-                    return self.close(&mut screen.into_inner(), true);
-                }
-                Err(TryLockError::WouldBlock) if Instant::now() < give_up => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(TryLockError::WouldBlock) => return,
-            }
+    /// Stop the process with the terminal in order, and draw again when it
+    /// goes on.
+    #[cfg(unix)]
+    fn suspend(&self, stop: impl FnOnce()) {
+        // Kept locked, so that nothing is drawn before the process stops.
+        let mut screen = lock(&self.screen);
+        if !screen.closed {
+            self.remove_open_block(&mut screen, true);
         }
+        stop();
+        lock(&self.pending).changed = true;
+        self.wake.notify_all();
     }
 }
 
 impl Screen {
-    fn measure(&mut self) -> Size {
-        if let Some(size) = (self.size_now)() {
-            self.size = size;
-        }
-        self.size
+    fn measure(&self) -> Size {
+        (self.size_now)().unwrap_or(self.view.size())
     }
 
     /// A terminal that is gone is no reason to stop generating.
@@ -432,38 +433,68 @@ impl Screen {
     }
 }
 
-/// Restore the display, if one is active, and die of the signal as an
-/// unhandled one would have it. Runs until then.
+/// Close the display, if it still is there, before a signal ends the process.
+/// Does not wait long for a terminal that takes no output.
+fn close_on_interrupt(shared: &Weak<Shared>) {
+    let Some(shared) = shared.upgrade() else {
+        return;
+    };
+    let (closed, wait) = mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        shared.close(true);
+        let _ = closed.send(());
+    });
+    let _ = wait.recv_timeout(INTERRUPT_PATIENCE);
+}
+
+/// Close the display and end the process by the signal, as an unhandled one
+/// does. Runs until then.
 #[cfg(unix)]
-async fn watch_signals(shared: Weak<Shared>, ready: std::sync::mpsc::Sender<()>) -> io::Result<()> {
+async fn watch_signals(shared: Weak<Shared>, ready: mpsc::Sender<()>) -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut resume = signal(SignalKind::from_raw(libc::SIGCONT))?;
+    let mut suspend = signal(SignalKind::from_raw(libc::SIGTSTP))?;
     let _ = ready.send(());
     let number = loop {
         tokio::select! {
             _ = interrupt.recv() => break SIGINT,
             _ = terminate.recv() => break libc::SIGTERM,
-            _ = resume.recv() => if let Some(shared) = shared.upgrade() {
-                // The shell wrote to the terminal while this was stopped.
-                lock(&shared.screen).view.restart();
-            },
+            _ = suspend.recv() => {
+                let shared = shared.clone();
+                // On a thread, because a stuck terminal holds it up, and
+                // Ctrl+C has to work meanwhile.
+                std::thread::spawn(move || match shared.upgrade() {
+                    Some(shared) => shared.suspend(stop_process),
+                    None => stop_process(),
+                });
+            }
         }
     };
-    if let Some(shared) = shared.upgrade() {
-        shared.interrupt();
-    }
+    close_on_interrupt(&shared);
     terminate_by_signal(number)
 }
 
+/// Do what an unhandled SIGTSTP does. Returns when the process goes on.
+#[cfg(unix)]
+fn stop_process() {
+    // SAFETY: `sigaction` gets valid pointers and puts back the handler it
+    // replaced. `raise` has no preconditions.
+    unsafe {
+        let mut handler: libc::sigaction = std::mem::zeroed();
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGTSTP, &default, &mut handler);
+        libc::raise(libc::SIGTSTP);
+        libc::sigaction(libc::SIGTSTP, &handler, std::ptr::null_mut());
+    }
+}
+
 #[cfg(not(unix))]
-async fn watch_signals(shared: Weak<Shared>, ready: std::sync::mpsc::Sender<()>) -> io::Result<()> {
+async fn watch_signals(shared: Weak<Shared>, ready: mpsc::Sender<()>) -> io::Result<()> {
     let _ = ready.send(());
     tokio::signal::ctrl_c().await?;
-    if let Some(shared) = shared.upgrade() {
-        shared.interrupt();
-    }
+    close_on_interrupt(&shared);
     terminate_by_signal(SIGINT)
 }
 

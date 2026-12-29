@@ -18,7 +18,7 @@
 //! a panic.
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::denoising_view::Size;
 
@@ -48,6 +48,11 @@ pub(crate) struct Terminal {
     col: usize,
     underlined: bool,
     colored: bool,
+    wraps: bool,
+    /// Row on the screen and column. A resize does not update it.
+    saved: (usize, usize),
+    /// Draws every character of an emoji sequence in cells of its own.
+    splits_emoji: bool,
 }
 
 impl Terminal {
@@ -60,7 +65,15 @@ impl Terminal {
             col: 0,
             underlined: false,
             colored: false,
+            wraps: true,
+            saved: (0, 0),
+            splits_emoji: false,
         }
+    }
+
+    pub(crate) fn splitting_emoji(mut self) -> Self {
+        self.splits_emoji = true;
+        self
     }
 
     pub(crate) fn feed(&mut self, output: &str) {
@@ -73,7 +86,19 @@ impl Terminal {
     }
 
     fn escape<'a>(&mut self, rest: &'a str) -> &'a str {
-        let body = rest.strip_prefix('[').expect("only CSI sequences");
+        let last_col = self.size.cols - 1;
+        let Some(body) = rest.strip_prefix('[') else {
+            match &rest[..1] {
+                "7" => self.saved = (self.row - self.top, self.col.min(last_col)),
+                "8" => (self.row, self.col) = (self.top + self.saved.0, self.saved.1),
+                "D" => {
+                    self.col = self.col.min(last_col);
+                    self.line_feed();
+                }
+                other => panic!("unexpected sequence {other}"),
+            }
+            return &rest[1..];
+        };
         let end = body
             .find(|c: char| ('\x40'..='\x7e').contains(&c))
             .expect("a complete sequence");
@@ -82,16 +107,15 @@ impl Terminal {
         match &tail[..1] {
             "A" => {
                 self.row = self.row.saturating_sub(count()).max(self.top);
-                self.col = self.col.min(self.size.cols - 1);
+                self.col = self.col.min(last_col);
             }
-            "C" => self.col = (self.col + count().max(1)).min(self.size.cols - 1),
             "J" => {
                 assert_eq!(parameters, "");
-                let col = self.col.min(self.size.cols - 1);
-                self.rows[self.row].cells.truncate(col);
+                self.rows[self.row].cells.truncate(self.col.min(last_col));
                 self.rows[self.row].wrapped = false;
                 self.rows.truncate(self.row + 1);
             }
+            "h" | "l" if parameters == "?7" => self.wraps = tail.starts_with('h'),
             "h" | "l" => assert_eq!(parameters, "?2026"),
             "m" => {
                 for parameter in parameters.split(';') {
@@ -113,20 +137,26 @@ impl Terminal {
             match cluster {
                 "\r" => self.col = 0,
                 "\n" => self.line_feed(),
+                "\x08" => self.col = self.col.saturating_sub(1),
                 "\r\n" => {
                     self.col = 0;
                     self.line_feed();
                 }
                 _ => {
                     assert!(!cluster.chars().any(char::is_control), "{cluster:?}");
-                    self.put(cluster);
+                    if self.splits_emoji {
+                        for c in cluster.chars() {
+                            self.put(c.encode_utf8(&mut [0; 4]), c.width().unwrap_or(0));
+                        }
+                    } else {
+                        self.put(cluster, cluster.width());
+                    }
                 }
             }
         }
     }
 
-    fn put(&mut self, cluster: &str) {
-        let width = cluster.width();
+    fn put(&mut self, cluster: &str, width: usize) {
         if width == 0 {
             let at = self.col.min(self.rows[self.row].cells.len());
             if let Some(cell) = self.rows[self.row].cells[..at].last_mut() {
@@ -134,7 +164,12 @@ impl Terminal {
             }
             return;
         }
-        if self.col + width > self.size.cols {
+        if self.col + width > self.size.cols && !self.wraps {
+            self.col = self.size.cols - 1;
+            if width > 1 {
+                return;
+            }
+        } else if self.col + width > self.size.cols {
             self.rows[self.row].wrapped = true;
             self.col = 0;
             self.line_feed();
@@ -272,7 +307,7 @@ impl Terminal {
         (self.row, self.col)
     }
 
-    pub(crate) fn attributes_are_reset(&self) -> bool {
-        !self.underlined && !self.colored
+    pub(crate) fn is_restored(&self) -> bool {
+        !self.underlined && !self.colored && self.wraps
     }
 }
