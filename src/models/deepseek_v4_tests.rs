@@ -711,8 +711,14 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
     put("hc.fn", &noise(24 * 4 * d, 0.1, 1), &[24, 4 * d]);
     put("hc.base", &noise(24, 4.0, 2), &[24]);
     put("hc.scale", &[0.7, 1.3, 0.9], &[3]);
-    let hc =
-        hyper::HyperConnection::from_weights(&w, "hc", d, 4, 20, 1e-6, 1e-6).expect("hc loads");
+    let load = |w: &WeightMap| {
+        hyper::HyperConnection::from_weights(w, "hc", d, 4, 20, 1e-6, 1e-6).expect("hc loads")
+    };
+    let hc = load(&w);
+    // GLM5-Next ships `fn` in bf16.
+    let narrow = mlxcel_core::astype(&w["hc.fn"], mlxcel_core::dtype::BFLOAT16);
+    w.insert("hc.fn".to_string(), narrow);
+    let narrow = load(&w);
     for (dtype, tol) in [
         (mlxcel_core::dtype::FLOAT32, 1e-5),
         (mlxcel_core::dtype::BFLOAT16, 1.6e-2),
@@ -722,16 +728,20 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
             mlxcel_core::astype(&mlxcel_core::from_slice_f32(v, shape), dtype)
         };
         let state = cast(&noise(b * l * 4 * d, 3.0, 3), &[b, l, 4, d]);
-        let (got, post, comb) = hc.forward(&state);
-        let (want, want_post, want_comb) = hc.forward_ops(&state);
-        assert_eq!(mlxcel_core::array_dtype(&got), dtype);
-        assert_eq!(mlxcel_core::array_shape(&got), [b, l, d]);
         let v =
             |a: &MlxArray| array_to_vec_f32(&mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32));
-        assert_close(&v(&got), &v(&want), tol, "collapsed");
-        assert_close(&v(&post), &v(&want_post), 1e-5, "post");
-        assert_close(&v(&comb), &v(&want_comb), 1e-5, "comb");
+        for hc in [&narrow, &hc] {
+            assert!(hc.fused_eligible(&state));
+            let (got, post, comb) = hc.forward(&state);
+            let (want, want_post, want_comb) = hc.forward_ops(&state);
+            assert_eq!(mlxcel_core::array_dtype(&got), dtype);
+            assert_eq!(mlxcel_core::array_shape(&got), [b, l, d]);
+            assert_close(&v(&got), &v(&want), tol, "collapsed");
+            assert_close(&v(&post), &v(&want_post), 1e-5, "post");
+            assert_close(&v(&comb), &v(&want_comb), 1e-5, "comb");
+        }
 
+        let (_, post, comb) = hc.forward_ops(&state);
         let out = cast(&noise(b * l * d, 2.0, 4), &[b, l, d]);
         let got = hyper::hc_expand(&out, &state, &post, &comb);
         let want = hyper::hc_expand_ops(&out, &state, &post, &comb);

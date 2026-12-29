@@ -212,11 +212,12 @@ impl HyperConnection {
         self.forward_ops(x)
     }
 
-    /// Whether `x` can take the fused collapse kernel here.
-    fn fused_eligible(&self, x: &MlxArray) -> bool {
+    /// Whether `x` can take the fused collapse kernel here. `fn` may be
+    /// narrower, as in GLM5-Next: [`Self::mixes`] multiplies it in f32.
+    pub(super) fn fused_eligible(&self, x: &MlxArray) -> bool {
         let f32 = mlxcel_core::dtype::FLOAT32;
         fused_state_eligible(x)
-            && [&self.fn_weight, &self.scale, &self.base]
+            && [&self.scale, &self.base]
                 .iter()
                 .all(|w| mlxcel_core::array_dtype(w) == f32)
     }
