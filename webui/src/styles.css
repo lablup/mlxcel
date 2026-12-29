@@ -105,6 +105,7 @@ button { cursor: pointer; }
 .surface-card { min-width: 0; padding: var(--mx-padding-6); }
 h1 { margin: 0; }
 .surface-card p { color: var(--color-text-secondary); line-height: 1.55; }
+.gallery-field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); align-items: end; gap: var(--mx-gap-3); }
 .gallery-grid { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--mx-gap-4); }
 .dense-gallery { align-items: start; }
 .truncate { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -114,7 +115,13 @@ h1 { margin: 0; }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--mx-gap-3); align-items: end; }
 .composer textarea { min-height: 88px; resize: vertical; }
 .toggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-height: 36px; color: var(--color-text-primary); }
-.toggle input { width: 24px; height: 24px; }
+/* An on/off choice is a switch: the native checkbox drawn as a track with a thumb, so state, keyboard and forced colors stay native. */
+.toggle input { appearance: none; flex: none; position: relative; width: 3rem; height: 1.75rem; margin: 0; border: 1px solid var(--mx-switch-border); border-radius: var(--mx-radius-pill); background: var(--mx-switch-track); cursor: pointer; }
+.toggle input::before { content: ''; position: absolute; inset-block: 3px; inset-inline-start: 3px; aspect-ratio: 1; border-radius: var(--mx-radius-pill); background: var(--mx-switch-border); transition: transform var(--mx-motion-fast); }
+.toggle input:checked { border-color: var(--mx-color-accent); background: var(--mx-color-accent); }
+.toggle input:checked::before { transform: translateX(1.25rem); background: var(--mx-switch-thumb-on); }
+.toggle input:disabled { cursor: not-allowed; opacity: 0.56; }
+@media (forced-colors: active) { .toggle input { border-color: ButtonText; background: ButtonFace; } .toggle input::before { background: ButtonText; } .toggle input:checked { background: Highlight; } .toggle input:checked::before { background: HighlightText; } }
 .toggle > small { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .command-section { display: grid; gap: var(--mx-gap-2); margin-top: var(--mx-gap-4); }
 .command-section h3 { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }

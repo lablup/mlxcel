@@ -31,12 +31,6 @@ export const modelStrings = [
     test_id: 'models-library-name',
   },
   {
-    key: 'models.library.all',
-    en: 'All',
-    ko: '전체',
-    test_id: 'models-library-all',
-  },
-  {
     key: 'models.library.add',
     en: 'Add Model',
     ko: '모델 추가',
@@ -450,6 +444,7 @@ export const modelStrings = [
     ko: '양자화',
     test_id: 'models-library-quantization',
   },
+  { key: 'models.library.format', en: 'Format', ko: '형식', test_id: 'models-library-format' },
   {
     key: 'models.library.tasks',
     en: 'Tasks',
@@ -708,12 +703,6 @@ export const modelStrings = [
     en: 'models',
     ko: '모델',
     test_id: 'models-summary-models',
-  },
-  {
-    key: 'models.summary.running',
-    en: 'running',
-    ko: '실행 중',
-    test_id: 'models-summary-running',
   },
   {
     key: 'models.summary.size',

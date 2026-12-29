@@ -2,7 +2,6 @@
 // Activity copy. Metric labels are keyed as activity.metric.<metric_name>; every
 // entry is mirrored in tests/fixtures/webui/strings.json.
 export const activityStrings = [
-  { key: 'activity.intro', en: 'Operations and runtime observations. Browsing never runs a model.', ko: '작업과 런타임 관측입니다. 조회는 모델을 실행하지 않습니다.', test_id: 'activity-intro' },
   { key: 'activity.session', en: 'History belongs to this server session: up to 200 terminal operations for one hour. A restart clears it; reconnect reconciles the authoritative snapshot.', ko: '기록은 서버 세션에 속합니다. 완료 작업 최대 200개를 한 시간 보관하며, 재시작 시 초기화하고 재연결 시 서버 상태와 대조합니다.', test_id: 'activity-session' },
   { key: 'activity.export', en: 'Export sanitized diagnostics', ko: '민감 정보 없는 진단 내보내기', test_id: 'activity-export' },
   { key: 'activity.refresh', en: 'Refresh observations', ko: '관측 새로고침', test_id: 'activity-refresh' },
@@ -123,7 +122,7 @@ export const activityStrings = [
   { key: 'activity.unit.percent', en: '{value}%', ko: '{value}%', test_id: 'activity-unit-percent' },
   { key: 'activity.unit.entries', en: '{value} entries', ko: '항목 {value}개', test_id: 'activity-unit-entries' },
   { key: 'activity.unit.entry_one', en: '{value} entry', ko: '항목 {value}개', test_id: 'activity-unit-entry-one' },
-  { key: 'activity.unit.tokens_per_second', en: '{value} tokens/s', ko: '초당 {value} 토큰', test_id: 'activity-unit-tokens-per-second' },
+  { key: 'activity.unit.tokens_per_second', en: '{value} tokens/s', ko: '{value} 토큰/초', test_id: 'activity-unit-tokens-per-second' },
   { key: 'activity.metric.active_requests', en: 'Active requests', ko: '활성 요청', test_id: 'activity-metric-active-requests' },
   { key: 'activity.metric.queued_requests', en: 'Queued requests', ko: '대기 요청', test_id: 'activity-metric-queued-requests' },
   { key: 'activity.metric.completed_requests_total', en: 'Total completed requests', ko: '누적 완료 요청', test_id: 'activity-metric-completed-requests-total' },

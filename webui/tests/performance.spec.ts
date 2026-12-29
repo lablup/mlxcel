@@ -170,7 +170,7 @@ async function actionToSettledPaintMs<T>(locator: Locator, action: () => Promise
       const textarea = document.querySelector(current.composerSelector);
       const transcript = document.querySelector('section[aria-label="Conversation transcript"]');
       const hasTurns = (transcript?.querySelectorAll('article.chat-turn').length ?? 0) > 0;
-      const emptyTextVisible = visible(transcript?.querySelector('.chat-empty') ?? null) && transcript?.textContent?.includes('No messages yet.') === true;
+      const emptyTextVisible = visible(byTestId('chat-greeting'));
       if (textarea instanceof HTMLTextAreaElement && !textarea.disabled && textarea.value === '' && !hasTurns && emptyTextVisible) return { composer_empty: true, transcript_empty: true };
       return null;
     };
@@ -314,7 +314,8 @@ test('navigation feedback and status updates stay responsive without layout shif
     return win.__mlxcelClsSupported;
   });
   await submitSessionKey(page, 'performance-key');
-  await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/catalog pending|카탈로그 대기/i);
+  await expect(page.getByTestId('toolbar-logout')).toBeVisible();
+  await expect(page.getByTestId('toolbar-loaded')).toHaveText(/Running models unknown|실행 중인 모델 알 수 없음/);
   api.releaseCatalog();
   await expect(page.getByTestId('models-table')).toBeVisible();
   const activityNav = page.locator('[data-testid="nav-activity"]:visible').first();
@@ -366,12 +367,12 @@ test('10000-token transcript keeps post-render controls responsive', async ({ pa
   await expect(page.getByRole('status').filter({ hasText: 'Response finished.' })).toBeVisible();
   const renderMs = Number(process.hrtime.bigint() - renderStarted) / 1_000_000;
   await expect(page.locator('section[aria-label="Conversation transcript"] article.chat-turn')).not.toHaveCount(0);
-  const newConversation = page.getByRole('button', { name: 'New conversation', exact: true });
+  const newConversation = page.getByRole('link', { name: 'New conversation', exact: true });
   const conversationTiming = await actionToSettledPaintMs(newConversation, () => newConversation.click(), { kind: 'transcript-reset', composerSelector: 'textarea[aria-label="Message"]' }, async () => {
     await expect(composer).toBeEnabled();
     await expect(composer).toHaveValue('');
     await expect(page.locator('section[aria-label="Conversation transcript"] article.chat-turn')).toHaveCount(0);
-    await expect(page.locator('section[aria-label="Conversation transcript"]')).toContainText('No messages yet.');
+    await expect(page.getByTestId('chat-greeting')).toBeVisible();
     return { composer_empty: true, transcript_empty: true };
   });
   const feedbackMs = conversationTiming.elapsedMs;

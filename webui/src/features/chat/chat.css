@@ -43,7 +43,8 @@
 
 /* Messages: the only scroller in the conversation. */
 .chat-transcript { position: relative; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr); }
-.chat-messages { min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; display: flex; flex-direction: column; gap: var(--mx-gap-6); padding-block: var(--mx-padding-6); padding-inline: max(var(--mx-padding-1), (100% - var(--mx-width-chat)) / 2); }
+/* Positioned, so the visually hidden labels inside scroll with the list instead of stretching the page under it. */
+.chat-messages { position: relative; min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; display: flex; flex-direction: column; gap: var(--mx-gap-6); padding-block: var(--mx-padding-6); padding-inline: max(var(--mx-padding-1), (100% - var(--mx-width-chat)) / 2); }
 .chat-messages:focus-visible { outline: none; box-shadow: inset var(--mx-focus-ring); }
 .chat-greeting { margin: 0 0 var(--mx-gap-6); font-size: var(--mx-font-size-display); font-weight: var(--mx-font-weight-display); line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
 .chat-jump.ds-button { position: absolute; inset-inline-start: 50%; translate: -50% 0; inset-block-end: var(--mx-gap-3); box-shadow: var(--mx-shadow-raised); background: var(--color-background-surface); }
@@ -151,7 +152,6 @@
 .chat-privacy p { margin: 0; }
 .chat-privacy .toggle, .chat-settings .toggle { min-height: 44px; }
 .chat-settings .toggle > small { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
-.chat-privacy .toggle input, .chat-settings .toggle input { flex: 0 0 24px; min-width: 24px; min-height: 24px; }
 
 /* Rendered answers (SafeMarkdown, code-highlight): the WebUI's own components on the type
    scale and the code surface (fill secondary). */
@@ -192,6 +192,8 @@
   .chat-composer-bar { flex: 1 1 0; max-width: none; justify-content: flex-end; }
   .chat-composer-picker { flex: 1 1 0; }
   .chat-footer { padding-block-end: var(--mx-padding-6); }
+  /* Room for the line about the model under the bar, which may take two lines here. */
+  .chat-footer:has(.chat-model-status:not(:empty)) { padding-block-end: calc(var(--mx-padding-8) + var(--mx-padding-4)); }
 }
 @media (max-width: 560px) and (min-width: 320px) and (min-height: 560px) {
   .chat-screen[data-empty] { padding-block-end: 0; }

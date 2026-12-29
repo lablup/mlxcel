@@ -254,7 +254,7 @@ export const entries: Entry[] = [
   { key: 'settings.reduce_transparency', en: 'Reduce transparency', ko: '투명도 줄이기', test_id: 'settings-reduce-transparency' },
   { key: 'settings.high_contrast', en: 'High contrast', ko: '고대비', test_id: 'settings-high-contrast' },
   { key: 'settings.locale', en: 'Language', ko: '언어', test_id: 'settings-locale' },
-  { key: 'settings.browser_only', en: 'Browser appearance only', ko: '브라우저 표시 설정 전용', test_id: 'settings-browser-only' },
+  { key: 'settings.browser_only', en: 'These choices are saved in this browser only.', ko: '이 선택은 이 브라우저에만 저장됩니다.', test_id: 'settings-browser-only' },
   { key: 'settings.clear_history.confirm.body', en: 'Clear only the explicit local browser history store; API keys are never persisted there.', ko: '명시적으로 켠 로컬 브라우저 기록 저장소만 지웁니다. API 키는 그곳에 저장하지 않습니다.', test_id: 'dialog-clear-history-body' },
   { key: 'state.offline.body', en: 'The shell is available, but model data waits for the local API.', ko: '셸은 사용할 수 있지만 모델 데이터는 로컬 API를 기다립니다.', test_id: 'state-offline-body' },
   { key: 'state.schema_mismatch.title', en: 'UI schema mismatch', ko: 'UI 스키마 불일치', test_id: 'state-schema-mismatch-title' },

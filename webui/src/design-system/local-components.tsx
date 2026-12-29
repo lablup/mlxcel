@@ -81,7 +81,7 @@ export function Toggle(props: { label: string; checked: boolean; onChange: (chec
   return (
     <label className="toggle" data-disabled={props.disabled || undefined}>
       {/* Named by the span, as Field is: the hint and error sit inside the label but must not join the name. */}
-      <input type="checkbox" checked={props.checked} disabled={props.disabled} aria-labelledby={labelId} aria-invalid={props.error ? 'true' : undefined} aria-describedby={describedBy} data-testid={props.testId} onChange={(event) => props.onChange(event.currentTarget.checked)} ref={props.ref} />
+      <input type="checkbox" role="switch" checked={props.checked} disabled={props.disabled} aria-labelledby={labelId} aria-invalid={props.error ? 'true' : undefined} aria-describedby={describedBy} data-testid={props.testId} onChange={(event) => props.onChange(event.currentTarget.checked)} ref={props.ref} />
       <span id={labelId}>{props.label}</span>
       {props.hint ? <small id={hintId} data-tone="hint">{props.hint}</small> : null}
       {props.error ? <small id={errorId} data-tone="error">{props.error}</small> : null}

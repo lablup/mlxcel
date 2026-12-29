@@ -1,14 +1,14 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-// The model library's search field and source, task and status filters.
-import React from 'react';
+// The model library's search field and its state, source and task filters, as chips with counts.
+import React, { useMemo } from 'react';
 import type { CatalogEntry } from '../../api/types';
-import { Field, Select } from '../../design-system/primitives';
+import { Field, FilterChips, Icon, type FilterChip } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { sourceLabel, taskLabel } from './labels';
 import { stateLabel } from './state-label';
-import type { InventoryFilter } from './policy';
+import { filterCounts, type InventoryFilter } from './policy';
 
-const LIFECYCLE_FILTERS = ['unloaded', 'loading', 'ready', 'draining', 'unloading', 'failed'] as const;
+const LIFECYCLE_FILTERS = ['ready', 'loading', 'draining', 'unloading', 'failed', 'unloaded'] as const;
 
 export type LibraryToolbarProps = {
   locale: Locale;
@@ -18,41 +18,31 @@ export type LibraryToolbarProps = {
 };
 
 export function LibraryToolbar({ locale, catalog, filter, onChange }: LibraryToolbarProps): React.JSX.Element {
+  const present = useMemo(
+    () => ({
+      status: LIFECYCLE_FILTERS.filter((value) => catalog.some((entry) => entry.lifecycle.state === value)),
+      source: [...new Set(catalog.map((entry) => entry.identity.source))].sort(),
+      task: [...new Set(catalog.flatMap((entry) => entry.capabilities.map((cap) => cap.task)))].sort(),
+    }),
+    [catalog],
+  );
+  // One value for every model filters nothing, so its chip is left out; a chosen one stays, so it can be cleared.
+  const chips = <Value extends string>(dimension: 'status' | 'source' | 'task', all: readonly Value[], label: (value: Value) => string): FilterChip[] => {
+    const chosen = filter[dimension] as Value | '';
+    const values = all.length > 1 ? [...all] : [];
+    if (chosen && !values.includes(chosen)) values.push(chosen);
+    const counts = filterCounts(catalog, filter, dimension);
+    return values.map((value) => ({ value, label: label(value), count: (counts.get(value) ?? 0).toLocaleString(locale) }));
+  };
   return (
     <div className="models-toolbar">
-      <Field label={t(locale, 'models.library.search')} value={filter.query} onChange={(query) => onChange({ query })} testId="models-search" />
-      <Select
-        locale={locale}
-        label={t(locale, 'models.library.source')}
-        value={filter.source}
-        onChange={(source) => onChange({ source })}
-        options={[
-          { value: '', label: t(locale, 'models.library.all') },
-          ...[...new Set(catalog.map((entry) => entry.identity.source))].sort().map((value) => ({ value, label: sourceLabel(locale, value) })),
-        ]}
-      />
-      <Select
-        locale={locale}
-        label={t(locale, 'models.library.task')}
-        value={filter.task}
-        onChange={(task) => onChange({ task })}
-        options={[
-          { value: '', label: t(locale, 'models.library.all') },
-          ...[...new Set(catalog.flatMap((entry) => entry.capabilities.map((cap) => cap.task)))]
-            .sort()
-            .map((value) => ({ value, label: taskLabel(locale, value) })),
-        ]}
-      />
-      <Select
-        locale={locale}
-        label={t(locale, 'models.library.status')}
-        value={filter.status}
-        onChange={(status) => onChange({ status })}
-        options={[
-          { value: '', label: t(locale, 'models.library.all') },
-          ...LIFECYCLE_FILTERS.map((value) => ({ value, label: stateLabel(locale, value) })),
-        ]}
-      />
+      <div className="ds-search">
+        <Icon name="search" />
+        <Field label={t(locale, 'models.library.search')} placeholder={t(locale, 'models.library.search')} value={filter.query} onChange={(query) => onChange({ query })} testId="models-search" />
+      </div>
+      <FilterChips label={t(locale, 'models.library.status')} chips={chips('status', present.status, (value) => stateLabel(locale, value))} value={filter.status} onChange={(status) => onChange({ status })} testId="models-filter-status" />
+      <FilterChips label={t(locale, 'models.library.source')} chips={chips('source', present.source, (value) => sourceLabel(locale, value))} value={filter.source} onChange={(source) => onChange({ source })} testId="models-filter-source" />
+      <FilterChips label={t(locale, 'models.library.task')} chips={chips('task', present.task, (value) => taskLabel(locale, value))} value={filter.task} onChange={(task) => onChange({ task })} testId="models-filter-task" />
     </div>
   );
 }

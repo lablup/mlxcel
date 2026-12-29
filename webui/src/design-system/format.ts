@@ -50,6 +50,12 @@ export function formatTokensPerSecond(value: number | null, locale: Locale): str
   return t(locale, 'status.throughput.value', { value: numberFormat(locale, 1).format(value) });
 }
 
+/** A figure split for a stat card: the number, and the unit its template puts after it. */
+export function splitUnit(text: string): { value: string; unit?: string } {
+  const match = /^([\d.,]+[KMBT만억조천]*)\s*(.+)$/u.exec(text);
+  return match === null ? { value: text } : { value: match[1], unit: match[2] };
+}
+
 const exactFormats = new Map<Locale, Intl.DateTimeFormat>();
 /** The exact form of a timestamp: the full date and time in the appearance locale. */
 export function formatExactTime(value: Date, locale: Locale): string {

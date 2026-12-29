@@ -135,19 +135,27 @@ export function inventory(
   filter: InventoryFilter,
   sort: InventorySort = DEFAULT_SORT,
 ): CatalogEntry[] {
+  return entries.filter(matches(filter)).sort(compareEntries(sort));
+}
+function matches(filter: InventoryFilter): (entry: CatalogEntry) => boolean {
   const query = filter.query.trim().toLocaleLowerCase();
-  return entries
-    .filter(
-      (entry) =>
-        (!query ||
-          [entry.identity.display_name, entry.identity.inference_id, entry.metadata.architecture ?? ''].some((text) =>
-            text.toLocaleLowerCase().includes(query),
-          )) &&
-        (!filter.source || entry.identity.source === filter.source) &&
-        (!filter.task || entry.capabilities.some((cap) => cap.task === filter.task)) &&
-        (!filter.status || entry.lifecycle.state === filter.status),
-    )
-    .sort(compareEntries(sort));
+  return (entry) =>
+    (!query ||
+      [entry.identity.display_name, entry.identity.inference_id, entry.metadata.architecture ?? ''].some((text) =>
+        text.toLocaleLowerCase().includes(query),
+      )) &&
+    (!filter.source || entry.identity.source === filter.source) &&
+    (!filter.task || entry.capabilities.some((cap) => cap.task === filter.task)) &&
+    (!filter.status || entry.lifecycle.state === filter.status);
+}
+/** How many entries each value of one filter would leave, given the search and the other filters. */
+export function filterCounts(entries: ReadonlyArray<CatalogEntry>, filter: InventoryFilter, dimension: 'source' | 'task' | 'status'): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries.filter(matches({ ...filter, [dimension]: '' }))) {
+    const values = dimension === 'source' ? [entry.identity.source] : dimension === 'status' ? [entry.lifecycle.state] : new Set(entry.capabilities.map((cap) => cap.task));
+    for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return counts;
 }
 /** Distinct capability tasks, in the order the entry declares its output tasks; any other task follows. */
 export function entryTasks(entry: CatalogEntry): TaskKind[] {

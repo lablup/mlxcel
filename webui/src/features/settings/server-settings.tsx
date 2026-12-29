@@ -20,7 +20,7 @@ import { containsRecord, hasUnknownSpelling, plainValueText, startupStringText, 
 /** The app-wide model selection, scoped here to what Settings observes. Selecting never loads. */
 function ModelSelector({ locale, target }: { locale: Locale; target: SettingsTarget }): React.JSX.Element {
   const { snapshot, actions } = target;
-  return <Select locale={locale} label={t(locale, 'settings.server.model')} value={snapshot.selectedModelId ?? ''} options={[{ value: '', label: t(locale, 'settings.server.model.none') }, ...snapshot.catalog.map((entry) => ({ value: entry.identity.id, label: `${entry.identity.display_name} · ${lifecycleLabel(locale, entry.lifecycle.state)}` }))]} onChange={(value) => actions.selectModel(value === '' ? null : value)} hint={t(locale, 'settings.server.model.hint')} testId="settings-model-selector" />;
+  return <Select locale={locale} label={t(locale, 'settings.server.model')} value={snapshot.selectedModelId ?? ''} options={[{ value: '', label: t(locale, 'settings.server.model.none') }, ...snapshot.catalog.map((entry) => ({ value: entry.identity.id, label: `${entry.identity.display_name} · ${lifecycleLabel(locale, entry.lifecycle.state)}` }))]} onChange={(value) => actions.selectModel(value === '' ? null : value)} testId="settings-model-selector" />;
 }
 
 const unavailable = (locale: Locale): React.JSX.Element => <ErrorBanner tone="warning" title={t(locale, 'settings.server.unavailable.title')} body={t(locale, 'settings.server.unavailable.body')} />;

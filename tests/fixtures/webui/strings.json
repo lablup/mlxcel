@@ -446,8 +446,8 @@
     },
     {
       "key": "settings.browser_only",
-      "en": "Browser appearance only",
-      "ko": "브라우저 표시 설정 전용",
+      "en": "These choices are saved in this browser only.",
+      "ko": "이 선택은 이 브라우저에만 저장됩니다.",
       "test_id": "settings-browser-only"
     },
     {
@@ -991,12 +991,6 @@
       "test_id": "models-library-name"
     },
     {
-      "key": "models.library.all",
-      "en": "All",
-      "ko": "전체",
-      "test_id": "models-library-all"
-    },
-    {
       "key": "models.library.add",
       "en": "Add Model",
       "ko": "모델 추가",
@@ -1411,6 +1405,12 @@
       "test_id": "models-library-quantization"
     },
     {
+      "key": "models.library.format",
+      "en": "Format",
+      "ko": "형식",
+      "test_id": "models-library-format"
+    },
+    {
       "key": "models.library.tasks",
       "en": "Tasks",
       "ko": "작업",
@@ -1681,12 +1681,6 @@
       "test_id": "models-summary-models"
     },
     {
-      "key": "models.summary.running",
-      "en": "running",
-      "ko": "실행 중",
-      "test_id": "models-summary-running"
-    },
-    {
       "key": "models.summary.size",
       "en": "on disk",
       "ko": "디스크 사용",
@@ -1940,8 +1934,8 @@
     },
     {
       "key": "chat.settings.sampling",
-      "en": "Sampling defaults are set in {link} and frozen when sending.",
-      "ko": "샘플링 기본값은 {link}에서 지정하며 전송할 때 고정됩니다.",
+      "en": "Defaults for every request are in {link}.",
+      "ko": "모든 요청의 기본값은 {link}에 있습니다.",
       "test_id": "chat-settings-sampling"
     },
     {
@@ -2366,8 +2360,8 @@
     },
     {
       "key": "chat.params.body",
-      "en": "These overrides apply once, after Send accepts a request. Blank fields inherit Settings; absent Settings fields inherit the server. Changes never affect a running turn.",
-      "ko": "이 재정의 값은 보내기로 요청이 수락된 뒤 한 번만 적용됩니다. 빈 필드는 설정 값을, 설정에 없는 필드는 서버 값을 상속합니다. 실행 중인 턴에는 영향을 주지 않습니다.",
+      "en": "Used once, for the next message. A blank field inherits.",
+      "ko": "다음 메시지에 한 번만 적용됩니다. 비워 두면 상속합니다.",
       "test_id": "chat-params-body"
     },
     {
@@ -2729,12 +2723,6 @@
       "en": "No model selected",
       "ko": "선택한 모델 없음",
       "test_id": "settings-server-model-none"
-    },
-    {
-      "key": "settings.server.model.hint",
-      "en": "Selection changes browser context only. It never runs or stops a model, or reroutes an existing request.",
-      "ko": "선택은 브라우저 문맥만 변경하며 모델을 실행하거나 중지하거나 기존 요청의 대상을 변경하지 않습니다.",
-      "test_id": "settings-server-model-hint"
     },
     {
       "key": "settings.server.context.title",
@@ -3176,21 +3164,9 @@
     },
     {
       "key": "settings.section.requests.description",
-      "en": "Defaults for the next request from this browser. Memory only; blank fields inherit.",
-      "ko": "이 브라우저에서 보내는 다음 요청의 기본값입니다. 메모리에만 유지되며 빈 필드는 상속합니다.",
+      "en": "Request defaults stay in this tab’s memory only and are gone after a reload.",
+      "ko": "요청 기본값은 이 탭의 메모리에만 남으며 새로 고치면 사라집니다.",
       "test_id": "settings-section-requests-description"
-    },
-    {
-      "key": "settings.section.model.description",
-      "en": "Next-run profile and live values for the selected model.",
-      "ko": "선택한 모델의 다음 실행 프로필과 실시간 값입니다.",
-      "test_id": "settings-section-model-description"
-    },
-    {
-      "key": "settings.section.server.description",
-      "en": "Read-only values fixed when the server started, and the observed context.",
-      "ko": "서버 시작 시 고정된 읽기 전용 값과 관측된 컨텍스트입니다.",
-      "test_id": "settings-section-server-description"
     },
     {
       "key": "settings.help.storage",
@@ -4927,12 +4903,6 @@
       "test_id": "settings-startup-serving-mode-values-router"
     },
     {
-      "key": "activity.intro",
-      "en": "Operations and runtime observations. Browsing never runs a model.",
-      "ko": "작업과 런타임 관측입니다. 조회는 모델을 실행하지 않습니다.",
-      "test_id": "activity-intro"
-    },
-    {
       "key": "activity.session",
       "en": "History belongs to this server session: up to 200 terminal operations for one hour. A restart clears it; reconnect reconciles the authoritative snapshot.",
       "ko": "기록은 서버 세션에 속합니다. 완료 작업 최대 200개를 한 시간 보관하며, 재시작 시 초기화하고 재연결 시 서버 상태와 대조합니다.",
@@ -5655,7 +5625,7 @@
     {
       "key": "activity.unit.tokens_per_second",
       "en": "{value} tokens/s",
-      "ko": "초당 {value} 토큰",
+      "ko": "{value} 토큰/초",
       "test_id": "activity-unit-tokens-per-second"
     },
     {
@@ -5829,7 +5799,7 @@
     {
       "key": "status.throughput.value",
       "en": "{value} tokens/s",
-      "ko": "초당 {value} 토큰",
+      "ko": "{value} 토큰/초",
       "test_id": "status-throughput-value"
     },
     {

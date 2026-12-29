@@ -26,10 +26,10 @@ export function SettingsSearch(props: { locale: Locale; query: string; onQuery: 
   const id = useId();
   const label = t(locale, 'settings.search.label');
   return (
-    <div className="settings-search" role="search">
+    <div className="settings-search ds-search" role="search">
       <Icon name="search" />
       <label className="ds-field settings-search-field" htmlFor={id}>
-        <span className="sr-only">{label}</span>
+        <span>{label}</span>
         <input
           id={id}
           ref={props.inputRef}

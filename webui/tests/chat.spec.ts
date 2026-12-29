@@ -78,13 +78,13 @@ for (const width of [1440, 390]) {
     await expect(page.locator('a[href^="javascript:"]')).toHaveCount(0);
     await expect(page.getByText('Reasoning is separate.',{exact:true})).toBeHidden();
     // Roles read without the text: the prompt hugs the inline end under "You", the answer
-    // starts at the inline start under the model badge, and the finished state is a label.
+    // starts at the inline start under the model's name, and the finished state is a label.
     await expect(page.locator('.chat-message--user .chat-role')).toHaveText(text('chat.message.you'));
-    await expect(page.locator('.chat-message--assistant .chat-message-meta .ds-badge').first()).toHaveText('alpha');
+    await expect(page.locator('.chat-message--assistant .chat-model-name').first()).toHaveText('alpha');
     await expect(page.locator('.chat-status')).toHaveText(text('chat.transcript.status.complete'));
     const sides = await page.evaluate(() => {
       const box = (selector: string): DOMRect => document.querySelector(selector)?.getBoundingClientRect() ?? new DOMRect();
-      const list = box('.chat-messages'); const user = box('.chat-message--user .chat-bubble'); const assistant = box('.chat-message--assistant .chat-bubble');
+      const list = box('.chat-turn'); const user = box('.chat-message--user .chat-bubble'); const assistant = box('.chat-message--assistant .chat-bubble');
       return { userEnd: list.right - user.right, userStart: user.left - list.left, assistantStart: assistant.left - list.left };
     });
     expect(sides.userEnd).toBeLessThan(32); expect(sides.userStart).toBeGreaterThan(64); expect(sides.assistantStart).toBeLessThan(32);
@@ -100,7 +100,7 @@ for (const width of [1440, 390]) {
     for (const key of ['chat.settings.summary', 'chat.params.summary']) await expect(drawer.getByRole('heading',{name:text(key),exact:true})).toBeVisible();
     await expect(drawer.getByLabel(text('chat.settings.system_prompt'),{exact:true})).toBeVisible();
     await expect(drawer.getByLabel(text('chat.params.field',{name:'max_tokens'}),{exact:true})).toBeVisible();
-    if (locale === 'ko') for (const key of ['chat.intro', 'chat.params.summary']) {
+    if (locale === 'ko') for (const key of ['chat.settings.system_prompt', 'chat.params.summary']) {
       const { shown, hidden } = localizedPair(locale, key);
       await expect(page.getByText(shown, {exact:true}).first()).toBeVisible();
       await expect(page.getByText(hidden, {exact:true})).toHaveCount(0);
@@ -114,7 +114,7 @@ for (const width of [1440, 390]) {
     const privacy = page.getByTestId('chat-privacy-dialog');
     await expect(privacy).toBeVisible(); await settled(privacy);
     await expect(privacy.getByRole('heading',{name:text('chat.privacy.summary'),exact:true})).toBeVisible();
-    await expect(privacy.getByRole('checkbox',{name:text('chat.privacy.save'),exact:true})).toBeVisible();
+    await expect(privacy.getByRole('switch',{name:text('chat.privacy.save'),exact:true})).toBeVisible();
     await expectAxeClean(page);await expectSafeLayout(page);
     await page.keyboard.press('Escape');
     await expect(privacy).toBeHidden(); await expect(privacyTool).toBeFocused();
@@ -134,31 +134,35 @@ for (const width of [1440, 390]) {
     await expect(page.getByRole('region',{name:text('chat.transcript.details'),exact:true})).toBeVisible();
     await expectAxeClean(page);await expectSafeLayout(page);
     await testInfo.attach(`chat-${width}.png`,{body:await page.screenshot({fullPage:true}),contentType:'image/png'});
-    // Conversation navigation lives in the list. A workspace shows both panes from 961 px and
-    // one at a time below it, switched from the conversation header and back on selection.
-    const listPane = page.getByRole('navigation',{name:text('chat.list.label'),exact:true});
-    if (width === 390) {
-      await expect(listPane).toBeHidden();
-      await page.getByRole('button',{name:text('chat.list.open'),exact:true}).click();
-      await expect(listPane).toBeVisible();
-      await expect(page.getByRole('textbox',{name:text('chat.composer.label'),exact:true})).toBeHidden();
-    }
-    await listPane.getByRole('button',{name:text('chat.new_conversation'),exact:true}).click();
+    // The conversations are in the sidebar, or below 1024 px in the navigation sheet, which a choice closes.
+    const nav = width === 390 ? page.getByTestId('mobile-nav-sheet') : page.locator('.desktop-sidebar');
+    const openNav = async (): Promise<void> => {
+      if (width !== 390) return;
+      await page.getByTestId('toolbar-menu').click();
+      await expect(nav).toBeVisible(); await settled(nav);
+    };
+    await openNav();
+    await nav.getByRole('link',{name:text('chat.new_conversation'),exact:true}).click();
+    if (width === 390) await expect(nav).toBeHidden();
     await expect(composer).toBeVisible();
     await expect(composer).toBeEnabled();
     await expect(page.locator('.chat-turn')).toHaveCount(0);
+    await expect(page.getByTestId('chat-greeting')).toBeVisible();
+    await openNav();
     if (width === 390) {
-      await expect(composer).toBeFocused();
-      await page.getByRole('button',{name:text('chat.list.open'),exact:true}).click();
       await expectAxeClean(page); await expectSafeLayout(page);
       await testInfo.attach('chat-390-list.png',{body:await page.screenshot(),contentType:'image/png'});
     }
-    await listPane.locator('button.chat-row-select').nth(1).click();
+    // An empty conversation is not stored, so the list holds the one that was sent.
+    const rows = nav.getByRole('list',{name:text('chat.list.label'),exact:true}).locator('button.chat-row-select');
+    await expect(rows).toHaveCount(1);
+    await rows.first().click();
     await expect(composer).toBeVisible();
     await expect(page.locator('.chat-turn')).toHaveCount(1);
-    await expect(page.locator('button.chat-row-select[aria-current="true"]')).toContainText('안녕하세요');
+    await openNav();
+    await expect(nav.locator('button.chat-row-select[aria-current="page"]')).toContainText('안녕하세요');
     // At 1440 the pointer still rests on the row it just selected: a hovered current row keeps
-    // its muted metadata readable (the hover tint must not stack on the current-row tint).
+    // its text readable (the hover tint must not stack on the current-row tint).
     await expectAxeClean(page);
   });
 }
@@ -185,18 +189,19 @@ test('chat picker lists the Ready chat model first and loads only after a confir
   await bootProduct(page, { ...productVariants[0], name: 'chat-load', width: 1440, height: 900 });
   await page.getByLabel(/Session key/i).fill('good-key');
   await page.getByRole('button', { name: /Connect/i }).click();
-  await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/catalog 2/i);
+  await expect(page.getByTestId('toolbar-logout')).toBeVisible();
+  await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
   await page.evaluate(() => { window.location.hash = 'chat'; });
   await expect(page.getByTestId('chat-title')).toBeVisible();
   posts.length = 0;
   await page.getByRole('combobox', { name: 'Model for next turn' }).click();
   const options = page.getByRole('option');
-  // The placeholder leads only while nothing is selected; the first model is the Ready one.
-  await expect(options.nth(0)).toHaveText('Select a model');
+  // The only ready model is already chosen, so no placeholder leads; the first model is the Ready one.
+  await expect(page.getByRole('option', { name: 'Select a model' })).toHaveCount(0);
   // An option is named by its label, then its state description.
-  await expect(options.nth(1)).toHaveAccessibleName('alpha Ready to chat');
-  await expect(options.nth(2)).toHaveAccessibleName('able-unloaded Not running');
-  await options.nth(2).click();
+  await expect(options.nth(0)).toHaveAccessibleName('alpha Ready to chat');
+  await expect(options.nth(1)).toHaveAccessibleName('able-unloaded Not running');
+  await options.nth(1).click();
   await expect(page.getByTestId('chat-load')).toBeVisible();
   await expect(page.getByTestId('chat-model-status')).toHaveText('Not running. Run it to chat; selecting a model never runs it.');
   expect(posts).toEqual([]);
@@ -305,7 +310,7 @@ test('regenerate re-runs an assistant turn through the same request with the sam
   await expect(discard).toBeVisible();
   await discard.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(composer).toHaveValue('Unsent draft.');
-  await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+  await page.getByRole('link', { name: 'New conversation', exact: true }).click();
   await expect(discard).toBeVisible();
   await discard.getByRole('button', { name: 'Discard draft', exact: true }).click();
   await expect(composer).toHaveValue('');
@@ -405,7 +410,8 @@ test('the capacity dialog opens its eviction select inside the modal dialog', as
   await bootProduct(page, { ...productVariants[0], name: 'chat-capacity', width: 1440, height: 900 });
   await page.getByLabel(/Session key/i).fill('good-key');
   await page.getByRole('button', { name: /Connect/i }).click();
-  await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/catalog 2/i);
+  await expect(page.getByTestId('toolbar-logout')).toBeVisible();
+  await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
   await page.evaluate(() => { window.location.hash = 'chat'; });
   await page.getByRole('combobox', { name: 'Model for next turn' }).click();
   await page.getByRole('option', { name: 'able-unloaded Not running' }).click();

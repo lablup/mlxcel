@@ -517,7 +517,7 @@ test.describe('Models row actions', () => {
     expect(api.posts.map((item) => item.path)).toEqual(['/ui-api/v1/model-actions', '/ui-api/v1/model-actions']);
   });
 
-  test('at 1440x900 at least 15 rows of a 120-entry library are in view without scrolling', async ({ page }) => {
+  test('at 1440x900 at least 10 two-line rows of a 120-entry library are in view without scrolling', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const entries = Array.from({ length: 120 }, (_, index) => ({
       ...model(),
@@ -536,8 +536,8 @@ test.describe('Models row actions', () => {
         return rect.top >= 0 && rect.bottom <= window.innerHeight;
       }).length,
     );
-    expect(inView).toBeGreaterThanOrEqual(15);
-    // The list page's top (summary, toolbar) stays in place while the main landmark scrolls the list.
+    expect(inView).toBeGreaterThanOrEqual(10);
+    // The list page's top (search field, filter chips) stays in place while the main landmark scrolls the list.
     const top = page.locator('.models-top');
     await expect(page.getByTestId('models-summary')).toHaveText(/120 models/);
     const before = await top.boundingBox();

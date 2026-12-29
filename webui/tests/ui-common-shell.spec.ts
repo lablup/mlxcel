@@ -219,8 +219,8 @@ async function expectHeaderReflows(page: Page, ids: string[]): Promise<void> {
     expect(await element.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   }
   await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
-  // The product's bold page title, not the package's light 300 weight.
-  expect(await page.getByTestId(ids[0]).evaluate((node) => Number(window.getComputedStyle(node).fontWeight))).toBeGreaterThanOrEqual(600);
+  // The product's page title at its contract weight, not the package's light 300.
+  expect(await page.getByTestId(ids[0]).evaluate((node) => Number(window.getComputedStyle(node).fontWeight))).toBe(500);
   expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
 }
 
@@ -237,15 +237,16 @@ test.describe('shared PageHeader', () => {
     await bootGallery(page, { ...compact, textScale: '200' });
     await page.evaluate(() => { window.location.hash = '#settings'; });
     await expect(page.getByTestId('settings-title')).toHaveText(text('settings.title', 'ko'));
-    await expectHeaderReflows(page, ['settings-title', 'settings-appearance']);
+    await expectHeaderReflows(page, ['settings-title', 'settings-search']);
     await expect(page.getByRole('heading', { level: 1 })).toHaveAttribute('data-testid', 'settings-title');
   });
 
-  test('390 signed-out connection surface keeps its title and prompt', async ({ page }) => {
+  test('390 signed-out connection surface shows the sign-in title and the key field', async ({ page }) => {
     await bootProduct(page, productVariants[2]);
-    await expect(page.getByTestId('models-title')).toHaveText(text('models.title', 'ko'));
-    await expectHeaderReflows(page, ['models-title', 'connection-prompt-body']);
+    await expect(page.getByTestId('login-title')).toHaveText(text('login.title', 'ko'));
+    await expectLocatorWithinViewportX(page.getByTestId('login-title'));
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
     await expectAxeClean(page);
-    await expect(page.getByRole('heading', { level: 1 })).toHaveAttribute('data-testid', 'models-title');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveAttribute('data-testid', 'login-title');
   });
 });

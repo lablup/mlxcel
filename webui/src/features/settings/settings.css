@@ -1,14 +1,14 @@
 /* Layout only: control appearance and material tokens remain shared. */
 /* The rows stack below a 38 rem panel width: a container query on the Settings panel, not a viewport breakpoint. */
-.settings-screen { container: settings-panel / inline-size; min-width: 0; }
+.settings-screen { container: settings-panel / inline-size; width: 100%; max-width: var(--mx-width-list); margin-inline: auto; min-width: 0; }
 .settings-sections { min-width: 0; overflow-wrap: anywhere; }
 .settings-tabs, .settings-level-host { min-width: 0; }
 .settings-sections p, .settings-results p { margin: 0; }
 .settings-note { margin: 0; color: var(--color-text-secondary); }
+.settings-storage-note { margin-block-start: var(--mx-gap-6); font-size: var(--text-supporting-size); }
 
 /* Search: one field above the tabs; the results replace the tabs while it holds a query. */
 .settings-search { display: flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; color: var(--color-text-secondary); }
-.settings-search > .ds-icon { flex: none; }
 .settings-search-field { flex: 1 1 auto; min-width: 0; }
 .settings-search-field input::-webkit-search-cancel-button { display: none; }
 
@@ -22,9 +22,9 @@
 /* Compact layout, below 1024 px: the help buttons beside a heading and in the header are 44 px targets, like the rest of the compact controls. */
 @media (width < 1024px) { .ds-icon-button.settings-help { min-width: 44px; min-height: 44px; } }
 
-/* Rows: one setting each, on the container surface with a hairline between rows. */
-.settings-rows { display: grid; min-width: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-lg); background: var(--color-background-card); }
-.settings-row { min-width: 0; padding: var(--mx-padding-3) var(--mx-padding-4); }
+/* Rows: one setting each, on the page with a hairline between rows. */
+.settings-rows { display: grid; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.settings-row { min-width: 0; padding: var(--mx-padding-3) 0; }
 .settings-row:not([hidden]) ~ .settings-row:not([hidden]), .settings-values + .settings-row:not([hidden]) { border-top: 1px solid var(--mx-color-border-secondary); }
 .settings-row > .setting-control { display: grid; gap: var(--mx-gap-2); min-width: 0; }
 
@@ -34,7 +34,9 @@
 :is(.settings-row, .settings-row > .setting-control) > .ds-field > :not(:first-child, small) { grid-column: 2; grid-row: 1 / span 3; min-width: 0; }
 :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="hint"], :is(.settings-row, .settings-row > .setting-control) > .toggle > small[data-tone="hint"] { grid-column: 1; grid-row: 2; margin-block-start: var(--mx-gap-1); }
 :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="error"], :is(.settings-row, .settings-row > .setting-control) > .toggle > small[data-tone="error"] { grid-column: 1; grid-row: 3; margin-block-start: var(--mx-gap-1); }
-/* A checkbox stays at the end at every width. */
+/* A row without help text centers its label on the control. */
+:is(.settings-row, .settings-row > .setting-control) > .ds-field:not(:has(> small)) > :first-child { grid-row: 1 / span 3; }
+/* A switch stays at the end at every width. */
 :is(.settings-row, .settings-row > .setting-control) > .toggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 var(--mx-gap-4); min-width: 0; min-height: 0; }
 :is(.settings-row, .settings-row > .setting-control) > .toggle > input { grid-column: 2; grid-row: 1 / span 3; margin: 0; }
 :is(.settings-row, .settings-row > .setting-control) > .toggle > span { grid-column: 1; grid-row: 1; }
@@ -56,6 +58,7 @@
   :is(.settings-row, .settings-row > .setting-control) > .ds-field > :not(:first-child, small) { grid-column: 1; grid-row: 2; margin-block-start: var(--mx-gap-2); }
   :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="hint"] { grid-row: 3; }
   :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="error"] { grid-row: 4; }
+  :is(.settings-row, .settings-row > .setting-control) > .ds-field:not(:has(> small)) > :first-child { grid-row: 1; }
   .settings-row-action { grid-template-columns: minmax(0, 1fr); }
   .settings-row-action > .settings-row-control { grid-column: 1; justify-content: start; }
   .settings-values > div { grid-template-columns: minmax(0, 1fr); }
@@ -66,14 +69,13 @@
 .setting-label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; }
 .setting-label-row > label { min-width: 0; color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; overflow-wrap: anywhere; }
 .setting-label-row .toggle { display: flex; flex-wrap: nowrap; gap: var(--mx-gap-1); min-height: 24px; font-size: var(--text-supporting-size); font-weight: 400; }
-/* .ds-field sizes every input as a text box; the label-row checkbox keeps the Toggle size. */
-.setting-label-row .toggle input { flex: none; width: 24px; height: 24px; min-width: 0; min-height: 0; margin: 0; padding: 0; }
+/* .ds-field sizes every input as a text box; the label-row switch keeps its own size. */
 /* Only the disabled control dims: its label and hint stay readable (and keep AA contrast) beside the enabled unset toggle. */
 .setting-field[data-inner-disabled="true"] > :is(input, textarea) { opacity: 0.56; cursor: not-allowed; }
 
 /* A drill row opens a level; it is one button over the whole row. */
 .settings-row-drill { padding: 0; }
-.settings-drill { display: flex; align-items: center; gap: var(--mx-gap-4); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) var(--mx-padding-4); border: 0; border-radius: inherit; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
+.settings-drill { display: flex; align-items: center; gap: var(--mx-gap-4); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) 0; border: 0; border-radius: inherit; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
 .settings-drill:hover { background: var(--color-overlay-hover); }
 .settings-drill-text { display: grid; gap: var(--mx-gap-1); flex: 1 1 auto; min-width: 0; }
 .settings-drill-label { font-weight: 500; }
@@ -83,7 +85,7 @@
 
 /* Search results: one button per matching row. */
 .settings-result-list > .settings-row { padding: 0; }
-.settings-result { display: grid; gap: var(--mx-gap-1); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) var(--mx-padding-4); border: 0; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
+.settings-result { display: grid; gap: var(--mx-gap-1); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) 0; border: 0; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
 .settings-result:hover { background: var(--color-overlay-hover); }
 .settings-result-label { font-weight: 500; }
 /* Below 1024 px every row target is at least 44 px. */
@@ -95,7 +97,7 @@
 
 /* Read-only values: one per row, the name on the start side and the value on the end. */
 .settings-values { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; }
-.settings-values > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: baseline; gap: var(--mx-gap-1) var(--mx-gap-4); min-width: 0; padding: var(--mx-padding-3) var(--mx-padding-4); }
+.settings-values > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: baseline; gap: var(--mx-gap-1) var(--mx-gap-4); min-width: 0; padding: var(--mx-padding-3) 0; }
 .settings-values > div + div { border-top: 1px solid var(--mx-color-border-secondary); }
 .settings-values dt { min-width: 0; color: var(--color-text-primary); overflow-wrap: anywhere; }
 .settings-values.settings-keys dt { font-family: ui-monospace, monospace; color: var(--color-text-secondary); }

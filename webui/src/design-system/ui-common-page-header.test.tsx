@@ -54,7 +54,8 @@ describe('PageHeader adoption', () => {
     expectPageTitle('settings-title', t('en', 'settings.title'), 'settings-appearance', t('en', 'settings.browser_only'));
     expect(document.querySelectorAll('[data-dialog-focus-fallback]')).toEqual(document.querySelectorAll('[data-testid="settings-title"]'));
     expect(byTestId('settings-title').tabIndex).toBe(-1);
-    expectSharedHeader('settings-title', 'settings-appearance');
+    expectSharedHeader('settings-title');
+    expect(document.querySelector('.ds-page-description')).toBeNull();
   });
 
   it('lands focus on the Settings title when a dialog closes after its trigger was detached', async () => {

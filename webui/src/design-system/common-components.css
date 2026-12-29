@@ -25,6 +25,9 @@
 .ds-button[data-feedback="error"]:where(.ds-button-secondary, .ds-button-ghost) .ds-icon { color: var(--color-text-error); }
 /* Danger icon button: the neutral control with the glyph in the error color. */
 .ds-icon-button.ds-icon-button-danger { color: var(--color-text-error); }
+/* Stop on a running model: outlined in the error color, so it reads apart from Run without a filled red pill. */
+.ds-button.ds-button-outline-danger { color: var(--color-text-error); background: transparent; border-color: currentColor; }
+.ds-button.ds-button-outline-danger:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-error-muted); }
 /* Primary icon button: the accent-filled round button (Send). */
 .ds-icon-button.ds-icon-button-primary { color: var(--color-on-accent); background: var(--mx-button-primary-fill); border-color: var(--mx-button-primary-border); box-shadow: var(--mx-button-primary-shadow); }
 .ds-icon-button.ds-icon-button-primary:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--mx-button-primary-fill-active); }
@@ -55,7 +58,7 @@
 .ds-tabs__list { min-width: 0; }
 .ds-tabs__list [role="tablist"] { overflow: visible; }
 .ds-tabs__list [role="tab"] { min-height: var(--mx-control-height-sm); height: auto; }
-.ds-tabs__list [role="tab"][aria-selected="true"] { color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: var(--mx-shadow-resting); }
+.ds-tabs__list [role="tab"][aria-selected="true"] { color: var(--color-text-primary); background: var(--mx-tab-selected-bg); box-shadow: var(--mx-shadow-resting); }
 .ds-tabs__list [role="tab"]:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
 .ds-tabs__list .astryx-tab-indicator { display: none; }
 .ds-tabs__panel { min-width: 0; }
@@ -64,7 +67,7 @@
 .ds-common-select .astryx-field { gap: var(--mx-gap-2); }
 .ds-common-select .ds-common-select-label { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
 /* The box is the text field's: same height, border, radius and surface, so the two line up in one row. */
-.ds-common-select .astryx-selector { box-sizing: border-box; min-width: 0; height: auto; min-height: var(--mx-field-height); border: var(--mx-field-border); border-radius: var(--mx-radius-lg); background: var(--color-background-surface); box-shadow: none; font: inherit; }
+.ds-common-select .astryx-selector { box-sizing: border-box; min-width: 0; height: auto; min-height: var(--mx-field-height); padding-block: var(--mx-padding-1); border: var(--mx-field-border); border-radius: var(--mx-radius-lg); background: var(--color-background-surface); box-shadow: none; font: inherit; }
 /* A select draws the focus ring (design-system.md, Focus) around its whole box: the trigger is a button inside it that the ring rules above do not match. */
 .ds-common-select .astryx-selector:has([role="combobox"]:focus-visible) { box-shadow: var(--mx-focus-ring); }
 /* The trigger is the box's one text line; on the 14 px root that line is 21 px, so it keeps the 24 px target floor. */
@@ -108,6 +111,7 @@
 /* In the header row a long conversation title gives way to the actions, on one line. */
 .app-header .ds-page-header-bar .uic-page-header__text { flex: 0 1 auto; }
 @media (width < 1024px) { .app-header .ds-page-header-bar .uic-page-header__text { min-width: 8.5rem; } }
+@media (width < 400px) { .app-header .ds-page-header-bar .uic-page-header__text { min-width: 3rem; } }
 .app-header .ds-page-header-bar .uic-page-header__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-base); }
 /* Beside the open sidebar the current row already names the conversation; the heading stays for a screen reader. */
 .app-shell:has(.desktop-sidebar:not([data-collapsed="true"])) .app-header .uic-page-header__title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
@@ -129,10 +133,14 @@
 .ds-page-error__detail { margin: 0; color: var(--color-text-primary); font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
 .ds-page-error > .ds-button { flex: none; max-width: 100%; }
 
-/* StatCard: labels and values wrap instead of truncating, keep their authored casing, and the non-interactive tile does not lift on hover. */
-.ds-stat-card .uic-stat-card__label, .ds-stat-card .uic-stat-card__value { min-width: 0; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+/* StatCard: a large light numeral with a small unit, on the page without a box. Labels and values wrap instead of truncating, keep their authored casing, and the non-interactive tile does not lift on hover. */
+.ds-stat-card .uic-stat-card__label, .ds-stat-card { padding: var(--mx-padding-2) 0; border: 0; background: transparent; box-shadow: none; }
+.ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: var(--mx-font-size-figure); font-weight: var(--mx-font-weight-display); letter-spacing: -0.01em; }
+.ds-stat-card .uic-stat-card__value-suffix { font-size: var(--text-supporting-size); }
 .ds-stat-card .uic-stat-card__label { color: var(--color-text-secondary); font-size: var(--text-supporting-size); letter-spacing: normal; text-transform: none; }
-.ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: var(--font-size-lg); }
+.ds-stat-card { padding: var(--mx-padding-2) 0; border: 0; background: transparent; box-shadow: none; }
+.ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: var(--mx-font-size-figure); font-weight: var(--mx-font-weight-display); letter-spacing: -0.01em; }
+.ds-stat-card .uic-stat-card__value-suffix { font-size: var(--text-supporting-size); }
 .ds-stat-card .uic-stat-card__hint { color: var(--color-text-secondary); font-size: var(--font-size-xs); }
 .ds-stat-card .uic-stat-card__hint p { margin: var(--mx-gap-1) 0 0; }
 .ds-stat-card:hover { box-shadow: none; transform: none; }
@@ -156,10 +164,10 @@
 .ds-banner .uic-error-state__title { margin: 0; color: inherit; font-size: inherit; font-weight: 700; line-height: inherit; }
 .ds-banner .uic-error-state__message { margin: 0; max-width: none; color: inherit; font-size: inherit; line-height: inherit; }
 
-/* DataTable: the product table surface over Astryx Table, in its own scroll box. */
+/* DataTable: hairline rows on the page, no box, over Astryx Table, in its own scroll box. */
 .ds-table-scroll { min-width: 0; max-width: 100%; overflow-x: auto; border-radius: var(--mx-radius-lg); }
 .ds-table-scroll:focus-visible { outline: 2px solid var(--color-text-accent); outline-offset: 2px; }
-.ds-common-table { color: var(--color-text-primary); background: var(--mx-material-content-bg); border-radius: var(--mx-radius-lg); }
+.ds-common-table { color: var(--color-text-primary); background: transparent; }
 .ds-common-table th { color: var(--color-text-secondary); font-weight: 500; }
 /* Row padding from the contract: 0.5 rem block, 1 rem inline. */
 .ds-common-table th, .ds-common-table td { padding: var(--mx-padding-2) var(--mx-padding-4); }

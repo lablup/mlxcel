@@ -35,6 +35,12 @@
   /* Every text field and select: one height and one border, so fields in a row share a baseline. */
   --mx-field-height: 2.5rem;
   --mx-field-border: 1px solid var(--color-border);
+  /* The selected tab: the raised segment of its track. */
+  --mx-tab-selected-bg: light-dark(var(--color-background-surface), rgba(255, 255, 255, 0.14));
+  /* Switch: a grey track while off (its edge and thumb hold 3:1), the accent while on. */
+  --mx-switch-track: transparent;
+  --mx-switch-border: var(--color-text-secondary);
+  --mx-switch-thumb-on: var(--color-on-accent);
   /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar, spectrum band. */
   --mx-shell-sidebar-width: 240px;
   --mx-shell-rail-width: 64px;
@@ -44,6 +50,7 @@
   /* Column widths: the conversation, lists and forms, dashboards (PageLayout), sign-in. */
   --mx-width-chat: 58rem;
   --mx-width-list: 900px;
+  --mx-width-dashboard: 1400px;
   --mx-width-form: 24rem;
   /* Display type, always at weight 300: the greeting and the figures. */
   --mx-font-size-display: clamp(1.75rem, 1.25rem + 2.4vw, 3rem);

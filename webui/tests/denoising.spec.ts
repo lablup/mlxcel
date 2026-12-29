@@ -63,7 +63,7 @@ for (const [width, locale] of [[1440, 'en'], [390, 'ko']] as const) {
     // The control sits in Conversation parameters, on by default.
     await revealHeaderActions(page);
     await page.getByRole('button', { name: text('chat.settings.title'), exact: true }).click();
-    const control = page.getByRole('checkbox', { name: text('chat.denoising.show'), exact: true });
+    const control = page.getByRole('switch', { name: text('chat.denoising.show'), exact: true });
     await expect(control).toBeChecked();
     await expect(page.getByText(text('chat.denoising.hint'), { exact: true })).toBeVisible();
     await control.scrollIntoViewIfNeeded();

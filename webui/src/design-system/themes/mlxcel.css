@@ -20,7 +20,7 @@
   --mx-shadow-card: none;
   /* The composer floats over the canvas: a soft, wide shadow. */
   --mx-shadow-composer: 0 4px 24px light-dark(rgba(40, 30, 90, 0.08), rgba(0, 0, 0, 0.32)), 0 1px 3px light-dark(rgba(40, 30, 90, 0.05), rgba(0, 0, 0, 0.24));
-    /* The spectrum: the 3 px band along the window's top edge, and the bar at the leading edge of the current sidebar row. */
+  /* The spectrum: the 3 px band along the window's top edge, and the bar at the leading edge of the current sidebar row. */
   --mx-spectrum-stops: #2f6cff, #7b61ff, #a855f7, #ec4899, #ff8a3d;
   --mx-spectrum: linear-gradient(90deg, var(--mx-spectrum-stops));
   --mx-spectrum-vertical: linear-gradient(180deg, var(--mx-spectrum-stops));

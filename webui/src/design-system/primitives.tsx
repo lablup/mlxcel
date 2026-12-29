@@ -22,6 +22,8 @@ export { notify, dismissNotice } from './notices';
 export type { Notice, NoticeTone } from './notices';
 export { Card, PageHeader, PageLayout, SmoothHeight } from './common-layout';
 export { RowButton } from './row-button';
+export { FilterChips } from './filter-chips';
+export type { FilterChip, FilterChipsProps } from './filter-chips';
 export { Icon } from './icons';
 export type { IconName } from './icons';
 export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';

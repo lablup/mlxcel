@@ -14,7 +14,7 @@ export const shellStrings = [
   { key: 'status.models.open', en: 'Open Models', ko: '모델 열기', test_id: 'status-models-open' },
   { key: 'status.model.preparing', en: 'Preparing', ko: '준비 중', test_id: 'status-model-preparing' },
   { key: 'status.throughput.label', en: 'Tokens per second', ko: '초당 토큰', test_id: 'status-throughput-label' },
-  { key: 'status.throughput.value', en: '{value} tokens/s', ko: '초당 {value} 토큰', test_id: 'status-throughput-value' },
+  { key: 'status.throughput.value', en: '{value} tokens/s', ko: '{value} 토큰/초', test_id: 'status-throughput-value' },
   { key: 'status.throughput.pending', en: 'tokens/s not yet measured', ko: '토큰/초 아직 측정되지 않음', test_id: 'status-throughput-pending' },
   { key: 'status.throughput.unobserved', en: 'The selected model is not running. Select a running model to see its tokens per second.', ko: '선택한 모델이 실행 중이 아닙니다. 실행 중인 모델을 선택하면 초당 토큰을 볼 수 있습니다.', test_id: 'status-throughput-unobserved' },
   { key: 'status.reachability.live', en: 'Server reachable', ko: '서버 응답 중', test_id: 'status-reachability-live' },
