@@ -216,8 +216,7 @@ pub(crate) struct TuneArgs {
 
     /// Search FP4 activation precision for `-m` within a quality budget. The
     /// flag itself is the consent to change arithmetic, so `--include-numeric`
-    /// is not needed. This build plans the search (`--dry-run`) but cannot run
-    /// it yet.
+    /// is not needed. Use `--dry-run` for a metadata-only plan.
     #[arg(
         long,
         requires = "model",
@@ -308,7 +307,7 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) include_numeric: bool,
 
-    /// `--serving`: relative throughput gain a value must clear to be kept.
+    /// `--serving` / `--precision`: relative objective gain a value must clear to be kept.
     #[arg(long, default_value_t = 0.015)]
     pub(crate) min_gain: f64,
 

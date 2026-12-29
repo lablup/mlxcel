@@ -605,6 +605,21 @@ fn decode(entry: &Value) -> Result<PrecisionEntry, PrecisionError> {
 }
 
 #[test]
+fn repeated_decode_shapes_consume_distinct_reference_histories() {
+    let identity = entry_for(&checkpoint(["one", "two"])).identity;
+    let mut measured = report();
+    let mut later = measured.trials[0].quality[0].clone();
+    later.nll_sum *= 2.0;
+    measured.trials[1].quality.push(later.clone());
+    let build = |report: &PrecisionReport| {
+        PrecisionEntry::from_report(identity.clone(), report, "2026-12-29")
+    };
+    assert!(build(&measured).is_err());
+    measured.trials[0].quality.push(later);
+    build(&measured).unwrap();
+}
+
+#[test]
 fn an_entry_round_trips_through_a_profile_file() {
     let dir = checkpoint(["one", "two"]);
     let out = tempfile::tempdir().unwrap();

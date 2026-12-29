@@ -140,9 +140,9 @@ fallback, unmeasured row or disagreement between loads keeps the affected
 row out of the `shortlist`. The list is input to quality evaluation only.
 The comparison writes neither a launch tactic nor a precision profile.
 
-## Planning a precision search
+## Running a precision search
 
-An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. This build plans the search and does not run it yet: without `--dry-run` it checks its inputs, reports what is missing and stops with an error. Neither form loads weights, starts a worker or writes a profile. Progress is tracked in [#4586](https://github.com/lablup/mlxcel/issues/4586).
+An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. Use `--dry-run` to inspect the plan without loading weights. Remove it to run the offline search.
 
 ```bash
 mlxcel tune --precision --dry-run -m models/gpt-oss-20b-mxfp4-q4 \
@@ -159,15 +159,45 @@ The plan names the formats and kernels that are eligible on this device and buil
 | `--max-trials N` | Most candidates to measure, 1 to 256, 16 by default. The two baselines (forced W4A16 and the unchanged default) are not counted. |
 | `--objective latency\|throughput` | What to improve. By default latency with one client and throughput with more. |
 | `--input-len`, `--output-len`, `--clients`, `--parallel`, `--prompts` | The workload, with the meaning and defaults they have for `--serving`. |
-| `--output FILE` | The profile the search would write, by default the one `--serving` and `--kernels` use for this device and checkpoint. |
+| `--output FILE` | The profile the search updates, by default the one `--serving` and `--kernels` use for this device and checkpoint. |
 
 The percent sign is required. `2` and `0.02` are both rejected, because each could be read as 2% or as something a hundred times larger or smaller. Negative, infinite and NaN budgets are rejected too.
 
 There is no default budget. In a screening run on GPT-OSS 20B, two W4A4 assignments of one checkpoint raised perplexity by 8.45% and 1.80% on the same text. That does not support one number for every checkpoint, so the amount of quality to give up is yours to state. There is no default corpus either: mlxcel ships no evaluation text, and a result on an unnamed text could not be reproduced. A run without both inputs is refused before anything is measured. A dry run accepts their absence and lists them as missing. Reports record the text's SHA-256 and size, never the text or its path.
 
+### Selection and interruption
+
+The offline worker pins TF32 and graph replay off. Use the same TF32 setting
+when looking up the profile, because arithmetic settings form part of its
+identity. Unset explicit FP4 overrides. One search targets one eligible format.
+The worker uses a counter-only CUDA trace. Full trace logging in a timed loop
+can distort the comparison.
+
+The search measures the unmodified default and a forced W4A16 reference.
+It tests prefill-only and full W4A4, with and without outer layer protection
+on deep models. With trial budget left it considers measured row buckets,
+coarse layer blocks and narrower ranges or projection groups from a promising
+policy. Each trial must pass the tuning split before timing. Only tuning text
+supplies timing inputs. Quality checks use 32 to 128 continuation tokens per
+history. Timings use the requested output length. After a warmup, the worker measures at least three
+synchronous batches, counting prefill and fixed-length batched decode. These
+are engine timings and exclude HTTP, sampling and tokenization. The objective
+must improve on the default beyond both the measured spread and
+`--min-gain` (default 0.015). A lower allocator peak breaks near ties between
+challengers.
+
+A JSON file next to the output with suffix `.precision-progress.json` records
+the search inputs, rejected trials, dispatch, timings and memory. Rerun the
+same command to resume an interrupted tuning pass. Keep this local file
+private and use a different output path for incompatible runs. The worker
+seals the search before it opens the held-out split. It checks just one
+winner, never tries a runner-up after a failure, and leaves the old profile
+untouched if the check fails or nothing beats the default. A sealed file
+cannot resume. Use fresh validation text for a new experiment.
+
 ## Precision entries
 
-A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. **No start applies one yet** (issue #4593) and no tuner writes one yet (issue #4592). What exists is the format, the identity an entry is bound to, and the lookup; `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
+A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. A successful precision search writes a measured selection. Startup application is tracked in #4593. `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
 
 A knob only changes speed, so a profile may match every checkpoint of an architecture. A precision selection changes the numbers, and its quality was measured on one set of weights, so an entry applies only where its whole identity is equal. It is looked up by that identity in every visible file, and the choice of the ordinary profile is not affected.
 
