@@ -355,3 +355,48 @@ test('forced colors still say what is selected and where the focus is', async ({
     expect(ring).toBe('solid');
   }
 });
+
+/** Bordered containers that hold another one, how many there are, and how the screen's first line of text reads. Controls and one-line tags are not containers. */
+const framing = (page: Page): Promise<{ containers: number; nested: string[]; opening: string }> => page.evaluate(() => {
+  const main = document.querySelector('.app-shell [role="main"]');
+  if (main === null) throw new Error('No main landmark.');
+  const bordered = (node: HTMLElement): boolean => {
+    if (node.matches('button, input, select, textarea, label, a, .astryx-selector')) return false;
+    const rect = node.getBoundingClientRect();
+    if (rect.width < 240 || rect.height < 48) return false;
+    const style = getComputedStyle(node);
+    return (['Top', 'Right', 'Bottom', 'Left'] as const).every((side) => Number.parseFloat(style[`border${side}Width`]) > 0 && style[`border${side}Style`] !== 'none' && !/^transparent$|^rgba\([^)]*, 0\)$|\/ 0\)$/.test(style[`border${side}Color`]));
+  };
+  const containers = Array.from(main.querySelectorAll<HTMLElement>('*')).filter((node) => node.checkVisibility({ visibilityProperty: true }) && bordered(node));
+  const nested = containers.flatMap((outer) => containers.filter((inner) => inner !== outer && outer.contains(inner)).map((inner) => `${outer.className} > ${inner.className}`));
+  const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+  let opening = '';
+  while (opening === '' && walker.nextNode()) {
+    const parent = walker.currentNode.parentElement;
+    if (parent !== null && parent.checkVisibility({ visibilityProperty: true }) && parent.getBoundingClientRect().width > 2) opening = walker.currentNode.textContent?.trim() ?? '';
+  }
+  return { containers: containers.length, nested, opening };
+});
+for (const theme of ['light', 'dark'] as const) {
+  test(`no screen nests bordered containers or opens with a sentence, and each is axe clean (${theme})`, async ({ page }) => {
+    await signedIn(page, 1440, theme);
+    let containers = 0;
+    const check = async (screen: string): Promise<void> => {
+      await settled(page);
+      const found = await framing(page);
+      containers += found.containers;
+      expect(found.nested, screen).toEqual([]);
+      expect(found.opening, screen).not.toBe('');
+      expect(found.opening, screen).not.toMatch(/\.$/);
+      await expectAxeClean(page);
+    };
+    await check('models');
+    for (const [route, ready] of [['activity', 'activity-title'], ['settings/appearance', 'settings-title'], ['settings/requests', 'settings-requests-server'], ['settings/model', 'settings-model-selector'], ['settings/server', 'settings-model-selector'], ['chat', 'chat-greeting']] as const) {
+      await go(page, route);
+      await expect(page.getByTestId(ready)).toBeVisible();
+      await check(route);
+    }
+    // The composer is a bordered bar, so a scan that counted nothing anywhere would be blind.
+    expect(containers).toBeGreaterThan(0);
+  });
+}
