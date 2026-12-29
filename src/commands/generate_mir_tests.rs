@@ -105,9 +105,15 @@ fn flags_reach_the_engine_options() {
         requested_mode(&args).unwrap(),
         Some(NldGenerationMode::Diffusion)
     );
-    let options = mir_options_from_args(&args);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion);
     assert_eq!((options.block_length, options.threshold), (16, 0.9));
     assert_eq!((options.edit_threshold, options.max_steps), (None, None));
+
+    // Self-speculation has a shorter default on Metal. A given length wins.
+    let speculative = NldGenerationMode::LinearSpeculative;
+    let metal = mlxcel_core::metal_is_available();
+    let options = mir_options_from_args(&args, speculative);
+    assert_eq!(options.block_length, if metal { 8 } else { 16 });
 
     let args = parse(
         mir.path(),
@@ -124,7 +130,8 @@ fn flags_reach_the_engine_options() {
             "7",
         ],
     );
-    let options = mir_options_from_args(&args);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion);
+    assert_eq!(mir_options_from_args(&args, speculative).block_length, 32);
     assert_eq!((options.block_length, options.threshold), (32, 0.8));
     assert_eq!(
         (options.edit_threshold, options.max_steps),

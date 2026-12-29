@@ -61,6 +61,7 @@ pub use entry::{
 pub use identity::{
     AdapterFiles, AdapterIdentity, BuildIdentity, CheckpointIdentity, ExecutionIdentity,
     IdentityError, KvStorage, PRECISION_SETTINGS, PrecisionIdentity, ProcessSetup, WeightHashing,
+    current_settings,
 };
 pub use lookup::{
     PrecisionFinding, PrecisionLookup, PrecisionRefusal, PrecisionSelection, RefusalReason,

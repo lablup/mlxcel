@@ -1555,7 +1555,7 @@ pub(crate) struct NldDiffusionCliOptions {
     pub(crate) ar_weight: Option<f32>,
 
     /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
-    /// 16 or 32 (default 16)
+    /// 16 or 32 (default 16; 8 for linear_speculative on Apple GPUs)
     #[arg(
         long = "diffusion-block-length",
         value_name = "N",

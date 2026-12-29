@@ -3175,6 +3175,25 @@ void fused_add_rms_norm(
 // The Rust helper consults this before committing to the fused path.
 bool fused_add_rms_norm_available();
 
+// Fused DeepSeek-V4 HyperConnection kernels (Metal), see
+// `src/lib/mlxcelverse/kernels/hyper_connection.h` for shapes and dtypes.
+bool hc_kernels_available();
+void hc_collapse_fused(
+    const MlxArray& x,
+    const MlxArray& mixes,
+    const MlxArray& scale,
+    const MlxArray& base,
+    int32_t sinkhorn_iters,
+    float eps,
+    std::unique_ptr<MlxArray>& collapsed_out,
+    std::unique_ptr<MlxArray>& post_out,
+    std::unique_ptr<MlxArray>& comb_out);
+std::unique_ptr<MlxArray> hc_expand_fused(
+    const MlxArray& x,
+    const MlxArray& residual,
+    const MlxArray& post,
+    const MlxArray& comb);
+
 // Fused Gemma sandwich norms (CUDA only), see
 // `src/lib/mlxcelverse/kernels/gemma_norm.cpp`. Each returns false, leaving
 // the outputs untouched, when the inputs are not eligible; the caller then

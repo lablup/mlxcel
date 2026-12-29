@@ -237,7 +237,8 @@ mod raw_ffi {
         /// GPU. Intended for an already-row-contiguous `arr` (e.g. a
         /// `fused_sample` output); a non-contiguous array falls back to the safe
         /// `array_to_raw_bytes` copy rather than reading past the allocation.
-        /// Used by: the #632 lookahead decode pipeline.
+        /// Used by: the #632 lookahead decode pipeline, and MIR block decoding
+        /// (`src/models/mir/generate.rs`).
         fn array_evaluated_bytes(arr: &MlxArray) -> Result<Vec<u8>>;
 
         /// [`array_evaluated_bytes`] as one `memcpy` into `out`, for large
@@ -2221,6 +2222,37 @@ mod raw_ffi {
         /// build and on the CPU device of a GPU build, where a custom kernel
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
+
+        /// Whether [`hc_collapse_fused`] and [`hc_expand_fused`] run here: a
+        /// Metal build with the GPU as the default device.
+        fn hc_kernels_available() -> bool;
+
+        /// DeepSeek-V4 HyperConnection gate and collapse in one kernel:
+        /// `x` `[B, L, 4, D]` (`D` divisible by 4), f32 `mixes` `[B, L, 24]`,
+        /// `scale` `[3]` and `base` `[24]` give `collapsed` `[B, L, D]` in
+        /// `x`'s dtype, f32 `post` `[B, L, 4]` and f32 `comb` `[B, L, 4, 4]`.
+        #[allow(clippy::too_many_arguments)]
+        fn hc_collapse_fused(
+            x: &MlxArray,
+            mixes: &MlxArray,
+            scale: &MlxArray,
+            base: &MlxArray,
+            sinkhorn_iters: i32,
+            eps: f32,
+            collapsed_out: &mut UniquePtr<MlxArray>,
+            post_out: &mut UniquePtr<MlxArray>,
+            comb_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<()>;
+
+        /// `post * x + comb^T @ residual` in one kernel, computed in f32 and
+        /// returned as `[B, L, 4, D]` in `x`'s dtype, which `residual` shares.
+        /// `D` is at least 8.
+        fn hc_expand_fused(
+            x: &MlxArray,
+            residual: &MlxArray,
+            post: &MlxArray,
+            comb: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
         /// `new_residual = residual + rms_norm(h, w1)` and

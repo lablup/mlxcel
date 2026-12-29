@@ -546,7 +546,7 @@ impl ModelArgs {
                 self.hidden_size, self.hc_mult
             ));
         }
-        if self.hc_sinkhorn_iters > 10_000 {
+        if self.hc_sinkhorn_iters > hyper::MAX_SINKHORN_ITERS {
             return Err(format!(
                 "DeepSeek-V4 config: hc_sinkhorn_iters ({}) is not a plausible iteration count",
                 self.hc_sinkhorn_iters
@@ -736,7 +736,7 @@ impl DeepseekV4Block {
         let prefix = format!("model.layers.{layer_idx}");
         let hidden = args.hidden_size as i32;
         let hc_mult = args.hc_mult as i32;
-        let iters = args.hc_sinkhorn_iters as i32;
+        let iters = args.hc_sinkhorn_iters;
         Ok(Self {
             attn: V4Attention::from_weights(weights, args, &format!("{prefix}.attn"), layer_idx)?,
             ffn: DeepseekV4MoE::from_weights(weights, args, &format!("{prefix}.ffn"), layer_idx)?,

@@ -364,14 +364,7 @@ impl ExecutionIdentity {
             backend: backend.to_string(),
             device,
             kv_cache: setup.kv.to_string(),
-            settings: settings_from(|name| {
-                if name == MLA_LATENT_QUANT_ENV {
-                    // A flag can set it too, so record what is in force.
-                    let option = mla_latent_quant();
-                    return option.is_explicit().then(|| option.as_str().into());
-                }
-                std::env::var_os(name)
-            })?,
+            settings: current_settings()?,
             build: BuildIdentity {
                 mlxcel_version: crate::autotune::store::mlxcel_version().to_string(),
                 mlx_commit: crate::autotune::store::mlx_commit().to_string(),
@@ -403,6 +396,21 @@ impl ExecutionIdentity {
         }
         fields
     }
+}
+
+/// The members of [`PRECISION_SETTINGS`] this process sets. Empty in a start
+/// that sets none.
+///
+/// Used by: [`ExecutionIdentity::current`], the external prefix key
+pub fn current_settings() -> Result<BTreeMap<String, String>, IdentityError> {
+    settings_from(|name| {
+        if name == MLA_LATENT_QUANT_ENV {
+            // A flag can set it too, so record what is in force.
+            let option = mla_latent_quant();
+            return option.is_explicit().then(|| option.as_str().into());
+        }
+        std::env::var_os(name)
+    })
 }
 
 /// The set members of [`PRECISION_SETTINGS`]. `auto` is what an unset FP4

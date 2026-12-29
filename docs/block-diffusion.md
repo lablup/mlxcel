@@ -82,7 +82,7 @@ and [MIR](#mir) decode modes are refused for every other model.
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
 | `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion and [MIR](#mir), whose default is `ar`. Other models refuse `diffusion` and `linear_speculative`. |
 | `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
-| `--diffusion-block-length 8\|16\|32` | 16 | MIR's `diffusion` and `linear_speculative` modes only. |
+| `--diffusion-block-length 8\|16\|32` | 16; 8 for `linear_speculative` on Apple GPUs | MIR's `diffusion` and `linear_speculative` modes only. |
 | `--diffusion-edit-threshold FLOAT` | off | MIR block diffusion only; see [MIR](#mir). |
 | `--diffusing`, `--diffusing-interval N` | off, `1` | Show the open block in the terminal; see [Watching the denoising in the terminal](#watching-the-denoising-in-the-terminal). |
 
@@ -201,7 +201,7 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
 | `--generation-mode`, `--diffusion-transfer-sampler`, `--diffusion-min-threshold`, `--diffusion-scaling-factor`, `--diffusion-num-to-transfer`, `--diffusion-max-transfer-per-step`, `--ar-weight` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion only; see [its server section](#server). |
-| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16, off | MIR only; see [MIR](#mir). |
+| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16 (8 for `linear_speculative` on Apple GPUs), off | MIR only; see [MIR](#mir). |
 | `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps, or every N rounds of MIR's self-speculation (positive integers only). |
 
 On both OpenAI endpoints, `max_denoising_steps` (positive integer),
@@ -469,8 +469,9 @@ tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
 | `diffusion` | Block diffusion. |
 | `linear_speculative` | Self-speculation: a drafted block, verified autoregressively. |
 
-Both extra modes run a block of `--diffusion-block-length` slots (16 by
-default; 8 and 32 also work) after the committed text. In a denoising pass the
+Both extra modes run a block of `--diffusion-block-length` slots (8, 16 or 32)
+after the committed text. The default is 16, and 8 for `linear_speculative` on
+Apple GPUs; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a denoising pass the
 slots see each other in both directions, the committed text inside the sliding
 window, and the compressed entries that closed before the block. Such a pass
 writes nothing to the caches. A mask id is never predicted, shown or returned.
@@ -484,10 +485,10 @@ unset, or setting it to 0, turns editing off.
 `--max-denoising-steps` caps the passes per block; the last one fills every
 slot. A finished block is written to the caches by one causal pass.
 
-**Self-speculation.** One denoising pass drafts the 15 tokens after the last
-exact one. One causal pass reads the draft and keeps the longest prefix it
-would have produced itself, plus its own next token, so a round emits 1 to 16
-tokens. Every token is the causal argmax, so the output is that of
+**Self-speculation.** One denoising pass drafts the tokens after the last exact
+one, a block less one. One causal pass reads the draft and keeps the longest
+prefix it would have produced itself, plus its own next token, so a round emits
+between 1 token and a full block. Every token is the causal argmax, so the output is that of
 `--generation-mode ar --temp 0`, except where the two best tokens are within
 floating-point rounding of each other. `--diffusion-threshold`,
 `--diffusion-edit-threshold` and `--max-denoising-steps` have no effect here.
@@ -508,6 +509,39 @@ mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 ```
 
 `--profile` prints the passes and the tokens per pass.
+
+### Speed of the MIR modes
+
+In `linear_speculative` the block length changes the speed, not the answer: a
+longer block costs more per pass and pays only when more of the draft is
+accepted. The best length therefore depends on the device and on the text.
+Measured on an M3 Ultra with the bf16 checkpoint, greedy, 128 tokens, one run
+per cell, in tokens per second:
+
+| Prompt | `ar` | Mode | block 8 | block 16 | block 32 |
+|--------|-----:|------|--------:|---------:|---------:|
+| Code | 23.5 | `linear_speculative` | 42.6 | 39.3 | 40.2 |
+| | | `diffusion` | 17.4 | 14.7 | 14.4 |
+| English | 22.3 | `linear_speculative` | 29.7 | 24.3 | 22.6 |
+| | | `diffusion` | 17.4 | 14.9 | 14.6 |
+| Korean | 23.4 | `linear_speculative` | 26.8 | 21.8 | 20.6 |
+| | | `diffusion` | 16.9 | 14.3 | 14.9 (repeats) |
+
+`linear_speculative` returned the token ids of `ar` in every cell. `diffusion`
+writes its own answer, and at the default threshold it settled about one token
+per pass, so it was slower than `ar` on all three prompts.
+
+Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
+16. To measure a device, build mlxcel for it and run:
+
+```bash
+python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
+```
+
+It times `ar`, then self-speculation and block diffusion at every block length,
+and prints the tokens per pass, whether the token ids match those of `ar`, and
+the share of distinct 4-token windows, which falls when an answer repeats
+itself.
 
 ### MIR in the server
 
@@ -531,28 +565,26 @@ before the next forward pass. Reasoning and tool calls are parsed as in `ar`.
   model, `--max-batch-size` above 1, `--no-batch`, a non-hybrid `--node-role`,
   or a non-zero `--temp`.
 
-### MIR throughput
+### Tokens per pass
 
-Decode speed of one greedy request on a Mac Studio (M3 Ultra, 512 GB), with
-the bf16 checkpoint loaded as f16, blocks of 16, a threshold of 0.9 and 512 new
-tokens (400 for the long prompt). Each cell is one run: tok/s, then tokens per
-forward pass.
+Tokens settled per forward pass for one greedy request, with the bf16
+checkpoint, blocks of 16, a threshold of 0.9 and 512 new tokens (400 for the
+long prompt). `--profile` prints this number.
 
 | Prompt | `ar` | `linear_speculative` | `diffusion` | `diffusion`, editing |
-|--------|------|----------------------|-------------|----------------------|
-| English chat | 14.20, 1.00 | 15.19, 2.15 | 7.84, 1.07 | 7.33, 1.00 |
-| Korean chat | 14.16, 1.00 | 10.90, 1.55 | 16.79, 2.31 (repeats) | 16.40, 2.26 (repeats) |
-| Python code | 14.18, 1.00 | 22.20, 3.16 | 7.72, 1.06 | 7.42, 1.02 |
-| 5615-token document | 13.85, 1.00 | 13.53, 2.00 | 13.95, 2.00 | 9.34, 1.34 |
+|--------|-----:|---------------------:|------------:|---------------------:|
+| English chat | 1.00 | 2.15 | 1.07 | 1.00 |
+| Korean chat | 1.00 | 1.55 | 2.31 (repeats) | 2.26 (repeats) |
+| Python code | 1.00 | 3.16 | 1.06 | 1.02 |
+| 5615-token document | 1.00 | 2.00 | 2.00 | 1.34 |
 
 `linear_speculative` returns the same tokens as `ar` up to near ties, so the
-choice is about speed. It is faster above about 2.1 tokens per pass, which
-`--profile` prints: well ahead on code, level on English and the document, and
-slower on Korean. Prefer it for code, and `ar` for text it drafts badly or for
-concurrent requests.
+choice is about speed: see [the measured speeds](#speed-of-the-mir-modes).
+Prefer `ar` for concurrent requests, which the canvas modes serve one at a
+time.
 
-`diffusion` was not clearly faster than `ar` on any prompt it answered
-properly: the two Korean runs were fast because they fell into a repetition
+`diffusion` settled about one token per pass on the prompts it answered
+properly: the two Korean runs reached more because they fell into a repetition
 loop. It also drops and doubles words. The model card reports
 repetition loops in chat and lower quality than `ar` for this mode too, and
 says that only `ar` is validated on the bf16 weights.

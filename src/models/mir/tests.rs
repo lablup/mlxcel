@@ -24,9 +24,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mlxcel_core::cache::LayerStateForward;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::utils::array_to_vec_f32;
+use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::generate::{Canvas, FillRule};
-use super::{MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, is_mir_checkpoint};
+use super::generate::{Best, Canvas, FillRule};
+use super::{
+    MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, default_block_length,
+    is_mir_checkpoint,
+};
 use crate::models::DeepSeekV4Model;
 use crate::models::deepseek_v4::canvas::CanvasSequence;
 use crate::models::deepseek_v4::deepseek_v4_tests::{
@@ -77,6 +81,11 @@ fn write_checkpoint(dir: &Path, model_type: &str, vocab: usize, mask_id: i32) {
     std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
 }
 
+/// `ids` as the `[1, L]` input of a causal read.
+fn row_ids(ids: &[i32]) -> UniquePtr<MlxArray> {
+    mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32])
+}
+
 #[test]
 fn mir_is_recognized_by_vocabulary_and_mask_token() {
     let recognized = |model_type, vocab, mask| {
@@ -94,6 +103,22 @@ fn mir_is_recognized_by_vocabulary_and_mask_token() {
     write_checkpoint(dir.path(), "deepseek_v4", VOCAB_SIZE, MASK_TOKEN_ID);
     std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
     assert!(!is_mir_checkpoint(dir.path()));
+}
+
+/// The short self-speculation block belongs to the Apple GPU, not to every Mac:
+/// `MLXCEL_DEVICE=cpu` keeps the length the checkpoint is served with.
+#[test]
+fn only_self_speculation_on_an_apple_gpu_defaults_to_the_short_block() {
+    let _guard = mlx_test_guard();
+    let gpu = mlxcel_core::default_device_is_gpu();
+    let speculative = || default_block_length(NldGenerationMode::LinearSpeculative);
+    let short = gpu && mlxcel_core::metal_is_available();
+    assert_eq!(speculative(), if short { 8 } else { 16 });
+    assert_eq!(default_block_length(NldGenerationMode::Diffusion), 16);
+    mlxcel_core::set_default_device(false);
+    let on_cpu = speculative();
+    mlxcel_core::set_default_device(gpu);
+    assert_eq!(on_cpu, 16);
 }
 
 // The canvas rule.
@@ -201,7 +226,7 @@ fn reads_leave_the_sequence_unchanged() {
             let mut sequence = filled(&model, &tokens);
             let before = sequence.tensors();
             mlxcel_core::eval(&model.read_block(&canvas, &sequence));
-            let (logits, rows) = model.read_causal(&canvas, &sequence);
+            let (logits, rows) = model.read_causal(&row_ids(&canvas), &sequence);
             mlxcel_core::eval(&logits);
             drop(rows);
             assert_eq!(sequence.tensors(), before, "{len} tokens");
@@ -222,7 +247,7 @@ fn a_committed_prefix_equals_an_ordinary_forward() {
         let block: Vec<i32> = (0..16).map(|v| (v * 5 + 2) % 30).collect();
         for n in [1usize, 2, 7, 16] {
             let mut read = filled(&model, &tokens);
-            let (logits, rows) = model.read_causal(&block, &read);
+            let (logits, rows) = model.read_causal(&row_ids(&block), &read);
             let mut ordinary = filled(&model, &tokens);
             let last = array_to_vec_f32(&model.append(&block[..n], &mut ordinary));
             let gap = largest_gap(&row(&logits, n as i32 - 1), &last);
@@ -248,7 +273,7 @@ fn block_slots_see_later_slots_and_causal_rows_do_not() {
 
     let first = |ids: &[i32]| row(&model.read_block(ids, &sequence), 0);
     assert!(largest_gap(&first(&block), &first(&changed)) > 1e-6);
-    let first = |ids: &[i32]| row(&model.read_causal(ids, &sequence).0, 0);
+    let first = |ids: &[i32]| row(&model.read_causal(&row_ids(ids), &sequence).0, 0);
     assert_eq!(first(&block), first(&changed));
 }
 
@@ -508,6 +533,102 @@ fn stop_ids_receivers_and_cancellation_end_a_generation() {
         assert_eq!(stats.finish_reason, NldFinishReason::Aborted);
         assert_eq!((stats.canvas_passes, stats.causal_passes), (1, 0));
         assert_eq!(previews, 1);
+    }
+}
+
+/// Self-speculation queues the verification before it reads the draft, so a
+/// round that ends on its draft leaves that pass on the GPU. The server releases
+/// the buffers of a request as soon as it ends, which frees none still in use.
+#[test]
+fn a_round_that_ends_early_leaves_no_work_on_the_gpu() {
+    let _guard = mlx_test_guard();
+    // Only a draft reads the mask ids, so only a draft scores as NaN.
+    let mut model = tiny_mir_base(RATIOS, |weights| {
+        let table = &weights["model.embed_tokens.weight"];
+        let words = mlxcel_core::utils::slice_axis(table, 0, 0, TINY_MASK);
+        let masks = mlxcel_core::utils::slice_axis(table, 0, TINY_MASK, 80);
+        let masks = mlxcel_core::multiply_scalar(&masks, f32::NAN);
+        let table = mlxcel_core::concatenate(&words, &masks, 0);
+        weights.insert("model.embed_tokens.weight".to_string(), table);
+    });
+    model.enable_mir_with(TINY_MASK, 80).unwrap();
+    let options = MirGenerateOptions {
+        block_length: 32,
+        ..options(40)
+    };
+    for _ in 0..8 {
+        let mode = NldGenerationMode::LinearSpeculative;
+        let mut taken = 0;
+        let end = model.generate_mir_streaming(&prompt(200), mode, &options, |_| {
+            taken += 1;
+            true
+        });
+        let held = mlxcel_core::memory::active_memory();
+        assert!(end.unwrap_err().contains("not finite"));
+        assert_eq!(taken, 1, "the prefill's token");
+        mlxcel_core::synchronize_default();
+        assert_eq!(held, mlxcel_core::memory::active_memory());
+    }
+}
+
+/// The draft is read while the verification queued behind it runs. A read that
+/// queues a copy of its own would come back only when both are done.
+#[test]
+fn reading_a_draft_does_not_wait_for_later_work() {
+    let _guard = mlx_test_guard();
+    let scores = mlxcel_core::from_slice_f32(&[0.5, 2.0, 1.0, 4.0, 3.0, -1.0], &[1, 2, 3]);
+    let draft = Best::new(&scores);
+    mlxcel_core::async_eval_all_or_defer(&[&draft.tokens, &draft.scores]);
+    let unit = mlxcel_core::full_f32(&[1024, 1024], 1.0 / 1024.0, mlxcel_core::dtype::FLOAT32);
+    let mut later = mlxcel_core::copy(&unit);
+    for _ in 0..200 {
+        later = mlxcel_core::matmul(&later, &unit);
+    }
+    mlxcel_core::async_eval_all_or_defer(&[&later]);
+
+    let start = std::time::Instant::now();
+    let read = draft.read().unwrap();
+    let waited = start.elapsed();
+    mlxcel_core::eval(&later);
+    let all = start.elapsed();
+    assert_eq!(read, (vec![1, 0], vec![2.0, 4.0]));
+    assert!(waited < all / 2, "read after {waited:?} of {all:?}");
+}
+
+/// With a preview due, the draft is read before its verification is built, so
+/// that it is on show meanwhile. The tokens do not depend on that order.
+#[test]
+fn previews_do_not_change_the_tokens_of_self_speculation() {
+    let _guard = mlx_test_guard();
+    let model = tiny_mir_model(RATIOS);
+    let mode = NldGenerationMode::LinearSpeculative;
+    let (expected, quiet) = run(&model, mode, &options(90));
+    for interval in [1, 2, 3] {
+        let interval = NonZeroUsize::new(interval).unwrap();
+        let mut out = Vec::new();
+        let mut drafts = 0;
+        let mut on_token = |id| {
+            out.push(id);
+            true
+        };
+        let mut on_preview = |_: &[i32]| {
+            drafts += 1;
+            true
+        };
+        let stats = model
+            .generate_mir(
+                &prompt(23),
+                mode,
+                &options(90),
+                &mut on_token,
+                Some((interval, &mut on_preview)),
+            )
+            .unwrap();
+        assert_eq!(out, expected, "interval {interval}");
+        assert_eq!(stats.blocks, quiet.blocks);
+        assert_eq!(stats.canvas_passes, quiet.canvas_passes);
+        // The draft and the verified text, except after the last round.
+        assert!(drafts >= 2 * (stats.blocks / interval) - 1, "{drafts}");
     }
 }
 
