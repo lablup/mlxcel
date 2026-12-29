@@ -81,6 +81,16 @@ impl DenseFp4Disposition {
     }
 }
 
+/// The marker keys the loaders may add beside the projection `prefix`. A
+/// strict tensor check has to accept them, because no checkpoint ships them.
+///
+/// Used by: DeepSeekV4 (`src/models/deepseek_v4_sanitize.rs`)
+pub fn dense_fp4_marker_keys(prefix: &str) -> impl Iterator<Item = String> + '_ {
+    DENSE_FP4_MARKERS
+        .iter()
+        .map(move |(_, suffix)| format!("{prefix}{suffix}"))
+}
+
 pub fn dense_fp4_marker(
     weights: &crate::weights::WeightMap,
     prefix: &str,
