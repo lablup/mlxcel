@@ -29,7 +29,7 @@
 
 use std::cell::OnceCell;
 
-use mlxcel_core::layers::{RotatingKVCache, UnifiedLinear};
+use mlxcel_core::layers::{Linear, RotatingKVCache, UnifiedLinear};
 use mlxcel_core::utils::create_sliding_window_prefill_mask;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
@@ -65,7 +65,8 @@ pub(crate) struct MirHead {
     mask_token_id: i32,
     vocab: usize,
     banned: BannedIds,
-    /// The head's weight in f32, made by the first pass that needs it.
+    /// The head's weight in f32, made by the first pass that needs it and
+    /// held beside the original from then on.
     widened: OnceCell<UniquePtr<MlxArray>>,
 }
 
@@ -88,31 +89,45 @@ impl MirHead {
         self.banned.suppress(logits)
     }
 
-    /// Logits in f32 of the f32 hidden rows `h`. The f32 copy of a plain dense
-    /// head is made only for a pass that needs it, and is evaluated here so
-    /// that no pass leaves the work behind.
+    /// Logits in f32 of the f32 hidden rows `h`. A dense head's LoRA terms and
+    /// bias are added to the same base product, so switching an adapter does
+    /// not change how the weight is read.
     pub(super) fn score(&self, head: &UnifiedLinear, h: &MlxArray) -> UniquePtr<MlxArray> {
-        let linear = match head {
-            UnifiedLinear::Regular(linear)
-                if linear.bias.is_none() && !head.has_active_runtime_lora() =>
-            {
-                linear
-            }
-            _ => return head.forward(h),
-        };
+        match head {
+            UnifiedLinear::Regular(linear) => linear.add_terms(h, self.product(&linear.weight, h)),
+            _ => head.forward(h),
+        }
+    }
+
+    /// `h @ weight^T` in f32. The f32 copy of the weight is made only for a
+    /// pass that needs it, and is evaluated here so that no pass leaves the
+    /// work behind.
+    fn product(&self, weight: &MlxArray, h: &MlxArray) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(h);
         if shape[..shape.len() - 1].iter().product::<i32>() <= UNWIDENED_ROWS
-            && let Some(logits) = mlxcel_core::row_invariant::score_f32(h, &linear.weight)
+            && let Some(logits) = mlxcel_core::row_invariant::score_f32(h, weight)
         {
             return logits;
         }
         let widened = self.widened.get_or_init(|| {
-            let widened =
-                mlxcel_core::transpose(&mlxcel_core::astype(&linear.weight, dtype::FLOAT32));
-            mlxcel_core::eval(&widened);
+            let widened = mlxcel_core::transpose(&mlxcel_core::astype(weight, dtype::FLOAT32));
+            mlxcel_core::eval_all_or_defer(&[&widened]);
             widened
         });
         mlxcel_core::matmul(h, widened)
+    }
+}
+
+/// Replace the head's weight with its f32 copy where [`MirHead::score`] cannot
+/// read the original: off Metal, or for a shape the kernel does not take.
+/// Every pass needs the copy there, and holding both would cost half as much
+/// again. The probe is only shaped, not computed.
+fn widen_unless_scored_as_is(head: &mut Linear) {
+    let k = mlxcel_core::array_shape(&head.weight)[1];
+    let probe = mlxcel_core::zeros(&[1, k], dtype::FLOAT32);
+    if mlxcel_core::row_invariant::score_f32(&probe, &head.weight).is_none() {
+        head.weight = mlxcel_core::astype(&head.weight, dtype::FLOAT32);
+        mlxcel_core::eval(&head.weight);
     }
 }
 
@@ -189,13 +204,8 @@ impl DeepSeekV4Model {
                 indexer.exact = true;
             }
         }
-        // Without the kernel every pass needs the f32 weight ([`MirHead::score`]),
-        // so it replaces the original instead of being held beside it.
-        if let Some(UnifiedLinear::Regular(head)) = &mut self.lm_head
-            && !mlxcel_core::row_invariant::available()
-        {
-            head.weight = mlxcel_core::astype(&head.weight, dtype::FLOAT32);
-            mlxcel_core::eval(&head.weight);
+        if let Some(UnifiedLinear::Regular(head)) = &mut self.lm_head {
+            widen_unless_scored_as_is(head);
         }
         self.mir = Some(MirHead::new(mask_token_id, vocab));
         Ok(())
@@ -293,24 +303,42 @@ impl DeepSeekV4Model {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::models::deepseek_v4::deepseek_v4_tests::{TINY_MASK, tiny_mir_base};
     use crate::models::embedding_test_support::mlx_test_guard;
-    use mlxcel_core::layers::Linear;
+    use mlxcel_core::memory::{active_memory, peak_memory, reset_peak_memory};
+    use mlxcel_core::runtime_lora::{PendingLoraTerm, SharedLoraScale, stage};
+    use mlxcel_core::streams::DefaultDeviceGuard;
     use mlxcel_core::utils::{array_to_vec_f32, slice_axis};
+    use mlxcel_core::weights::WeightMap;
+
+    fn wave(rows: i32, cols: i32, step: f32) -> UniquePtr<MlxArray> {
+        let data: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * step).sin()).collect();
+        mlxcel_core::from_slice_f32(&data, &[rows, cols])
+    }
+
+    fn assert_close(got: &MlxArray, want: &MlxArray) {
+        assert_eq!(mlxcel_core::array_dtype(got), dtype::FLOAT32);
+        assert_eq!(
+            mlxcel_core::array_shape(got),
+            mlxcel_core::array_shape(want)
+        );
+        for (a, b) in array_to_vec_f32(got).iter().zip(array_to_vec_f32(want)) {
+            assert!((a - b).abs() < 1e-5 * (10.0 + b.abs()), "{a} vs {b}");
+        }
+    }
 
     /// Only a pass of more than [`UNWIDENED_ROWS`] rows makes the f32 copy on
     /// Metal, and its scores are those of narrow passes.
     #[test]
     fn a_wide_pass_scores_like_narrow_ones() {
         let _guard = mlx_test_guard();
-        let wave = |rows: i32, step: f32| {
-            let data: Vec<f32> = (0..rows * 64).map(|i| (i as f32 * step).sin()).collect();
-            mlxcel_core::from_slice_f32(&data, &[rows, 64])
-        };
-        let weight = mlxcel_core::astype(&wave(600, 0.37), dtype::FLOAT16);
+        let weight = mlxcel_core::astype(&wave(600, 64, 0.37), dtype::FLOAT16);
         let head = UnifiedLinear::Regular(Linear::new(weight, None));
         let rows = UNWIDENED_ROWS + 1;
-        let h = mlxcel_core::reshape(&wave(rows, 0.11), &[1, rows, 64]);
+        let h = mlxcel_core::reshape(&wave(rows, 64, 0.11), &[1, rows, 64]);
         let mir = MirHead::new(599, 600);
 
         let narrow = mir.score(&head, &slice_axis(&h, 1, 0, UNWIDENED_ROWS));
@@ -319,12 +347,88 @@ mod tests {
         }
         let wide = mir.score(&head, &h);
         assert!(mir.widened.get().is_some());
-        for logits in [&narrow, &wide] {
-            assert_eq!(mlxcel_core::array_dtype(logits), dtype::FLOAT32);
+        assert_close(&narrow, &slice_axis(&wide, 1, 0, UNWIDENED_ROWS));
+    }
+
+    /// An adapter can be switched between any two passes. The scores are those
+    /// of a head widened at load, and a narrow pass with the adapter on does
+    /// not widen the weight for itself either.
+    #[test]
+    fn a_lora_switched_after_load_applies_to_every_pass() {
+        let _guard = mlx_test_guard();
+        let (n, k) = (2048, 1024);
+        let weight = mlxcel_core::astype(&wave(n, k, 0.37), dtype::FLOAT16);
+        mlxcel_core::eval(&weight);
+        let scale = SharedLoraScale::new(0.0);
+        let load = |dtype| {
+            stage(HashMap::from([(
+                "lm_head".to_string(),
+                vec![PendingLoraTerm {
+                    handle: scale.clone(),
+                    base_scale: 0.5,
+                    a_t: wave(k, 1, 0.21),
+                    b_t: wave(1, n, 0.13),
+                }],
+            )]));
+            let mut weights = WeightMap::new();
+            weights.insert("lm_head.weight".into(), mlxcel_core::astype(&weight, dtype));
+            UnifiedLinear::from_weights(&weights, "lm_head", 64, 4).expect("head")
+        };
+        let (head, reference) = (load(dtype::FLOAT16), load(dtype::FLOAT32));
+        let mir = MirHead::new(n - 1, n as usize);
+        let kernel = mlxcel_core::row_invariant::available();
+        let mut base = None;
+        for (rows, user) in [(8, 0.0), (8, 1.0), (17, 1.0), (17, 0.0), (8, 1.0), (8, 0.0)] {
+            scale.set(user);
+            let h = mlxcel_core::reshape(&wave(rows, k, 0.11), &[1, rows, k]);
+            mlxcel_core::eval(&h);
+            reset_peak_memory();
+            let before = active_memory();
+            let got = mir.score(&head, &h);
+            mlxcel_core::eval(&got);
+            let extra = peak_memory().saturating_sub(before);
+            if kernel && rows <= UNWIDENED_ROWS {
+                assert!(
+                    extra < (n * k * 2) as u64,
+                    "{extra} bytes, LoRA scale {user}"
+                );
+            }
+            assert_close(&got, &reference.forward(&h));
+            if rows == 8 {
+                let off = base.get_or_insert_with(|| array_to_vec_f32(&got));
+                assert_eq!(*off == array_to_vec_f32(&got), user == 0.0);
+            }
         }
-        let wide = array_to_vec_f32(&slice_axis(&wide, 1, 0, UNWIDENED_ROWS));
-        for (a, b) in array_to_vec_f32(&narrow).iter().zip(&wide) {
-            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
-        }
+    }
+
+    /// The loaded model holds one head weight: the checkpoint's own where the
+    /// kernel reads it, else the f32 copy every pass needs.
+    #[test]
+    fn a_head_the_kernel_cannot_read_is_widened_in_place() {
+        let _guard = mlx_test_guard();
+        let half = |rows, cols| mlxcel_core::astype(&wave(rows, cols, 0.37), dtype::FLOAT16);
+        let loaded = || {
+            let mut model = tiny_mir_base(&[0], |weights| {
+                let head = weights.get_mut("lm_head.weight").expect("an untied head");
+                *head = mlxcel_core::astype(head, dtype::FLOAT16);
+            });
+            model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
+            let Some(UnifiedLinear::Regular(head)) = &model.lm_head else {
+                panic!("a dense head");
+            };
+            mlxcel_core::array_dtype(&head.weight)
+        };
+        let widened = |k| {
+            let mut head = Linear::new(half(600, k), None);
+            widen_unless_scored_as_is(&mut head);
+            mlxcel_core::array_dtype(&head.weight) == dtype::FLOAT32
+        };
+        let kernel = mlxcel_core::row_invariant::available();
+        assert_eq!(loaded() == dtype::FLOAT16, kernel);
+        assert_eq!(widened(64), !kernel);
+        assert!(widened(62), "the kernel takes a multiple of 4 columns");
+        let _cpu = DefaultDeviceGuard::cpu();
+        assert_eq!(loaded(), dtype::FLOAT32);
+        assert!(widened(64));
     }
 }

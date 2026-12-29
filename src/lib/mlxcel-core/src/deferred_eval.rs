@@ -67,7 +67,8 @@ pub(crate) fn async_eval_or_defer(arr: &MlxArray) {
 /// failure is kept for the next [`try_eval`] on this thread, as in
 /// [`async_eval_or_defer`]: a cache barrier sits inside an infallible forward.
 ///
-/// Used by: DeepSeek-V4 (`models::deepseek_v4`, the cache-state barrier)
+/// Used by: DeepSeek-V4 (`models::deepseek_v4`, the cache-state barrier and
+/// the MIR head)
 pub fn eval_all_or_defer(arrays: &[&MlxArray]) {
     let pointers: Vec<*const MlxArray> = arrays.iter().map(|&a| std::ptr::from_ref(a)).collect();
     // SAFETY: `arrays` keeps every pointee borrowed past this call.

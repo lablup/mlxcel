@@ -531,6 +531,10 @@ per cell, in tokens per second:
 writes its own answer, and at the default threshold it settled about one token
 per pass, so it was slower than `ar` on all three prompts.
 
+On Apple GPUs the first pass over more than 16 tokens (a block of 32, or more
+than 16 `ar` requests in one batch) makes an f32 copy of the vocabulary matrix
+and keeps it, which adds 2.3 GB with this checkpoint.
+
 Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
 16. To measure a device, build mlxcel for it and run:
 
