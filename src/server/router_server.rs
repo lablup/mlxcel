@@ -1750,6 +1750,10 @@ pub(crate) async fn run_router_server(
     #[cfg(feature = "webui")] webui_policy: Option<super::webui::security::WebUiSecurityPolicy>,
     #[cfg(not(feature = "webui"))] _webui_policy: Option<()>,
 ) -> anyhow::Result<()> {
+    super::nld_serve::validate_router_block_length(
+        startup.nld_generation_mode.as_deref(),
+        &startup.nld_diffusion,
+    )?;
     let models_dir = startup.router_models_dir.clone();
 
     // b10621 loads INI presets per model; a parse error or untranslatable

@@ -82,7 +82,7 @@ pub const SPECULATIVE_BLOCK_LENGTHS: [usize; 4] = [6, 8, 16, 32];
 
 /// Refuse a block length `mode` does not decode in.
 ///
-/// Used by: the decode loops, `mlxcel generate` and server startup.
+/// Used by: the decode loops, `mlxcel generate`, and server and router startup.
 pub fn check_block_length(mode: NldGenerationMode, length: usize) -> Result<(), String> {
     let (lengths, names) = if mode == NldGenerationMode::LinearSpeculative {
         (&SPECULATIVE_BLOCK_LENGTHS[..], "6, 8, 16 or 32")

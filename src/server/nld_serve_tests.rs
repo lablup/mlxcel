@@ -298,6 +298,43 @@ fn mir_modes_refuse_what_they_cannot_serve() {
     validate_startup(&startup(ordinary.path(), None, &none)).unwrap();
 }
 
+/// The router itself refuses, since it starts without a model to check. Were
+/// it to go on, the missing models directory would end this test.
+#[tokio::test]
+async fn a_router_refuses_a_block_length_its_mode_does_not_take() {
+    let block = |length| NldServeOptions {
+        mir: MirServeOptions {
+            block_length: length,
+            ..MirServeOptions::default()
+        },
+        ..NldServeOptions::default()
+    };
+    for (mode, length) in [
+        (Some("linear_speculative"), Some(6)),
+        (Some("diffusion"), Some(8)),
+        (Some("diffusion"), None),
+        (Some("ar"), Some(6)),
+        (None, Some(6)),
+    ] {
+        validate_router_block_length(mode, &block(length)).unwrap();
+    }
+
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    let startup = crate::server::ServerStartupConfig {
+        router_models_dir: Some(missing),
+        nld_generation_mode: Some("diffusion".to_string()),
+        nld_diffusion: block(Some(6)),
+        ..Default::default()
+    };
+    let started =
+        crate::server::router_server::run_router_server(startup, Default::default(), None);
+    let err = started.await.expect_err("refused").to_string();
+    assert!(
+        err.contains("diffusion must be 8, 16 or 32, got 6"),
+        "{err}"
+    );
+}
+
 #[test]
 fn queueing_and_previews_follow_the_model_and_mode() {
     use crate::server::model_provider::uses_single_stream_queue_admission as single_stream;

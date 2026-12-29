@@ -26,6 +26,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::distributed::disaggregated::ServingMode;
+use crate::models::mir::check_block_length;
 use crate::models::nemotron_labs_diffusion::{
     GenerationModeFamily, NldGenerationMode, NldModeRequest, refuse_sampled_mir_mode,
     validate_mode_request,
@@ -191,6 +192,27 @@ pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
             );
         }
         refuse_sampled_mir_mode(mode, startup.temperature).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+/// Refuse at router startup a `--diffusion-block-length` that
+/// `--generation-mode` does not take. [`validate_startup`] needs a model, and
+/// a router has none yet; without this check it would load a MIR checkpoint
+/// and then fail every request.
+///
+/// Used by: `router_server::run_router_server`.
+pub(crate) fn validate_router_block_length(
+    generation_mode: Option<&str>,
+    options: &NldServeOptions,
+) -> Result<()> {
+    let mode = generation_mode
+        .map(NldGenerationMode::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?
+        .filter(|&mode| mode != NldGenerationMode::Ar);
+    if let (Some(mode), Some(length)) = (mode, options.mir.block_length) {
+        check_block_length(mode, length).map_err(anyhow::Error::msg)?;
     }
     Ok(())
 }
