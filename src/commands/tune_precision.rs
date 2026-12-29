@@ -15,11 +15,10 @@
 //! `mlxcel tune --precision`: a bounded search for FP4 activation precision
 //! within a quality budget (issue #4587, epic #4586).
 //!
-//! This module checks the request and prints the plan. Running it needs the
-//! per-phase runtime (#4589), the quality gate (#4590) and the search
-//! (#4592), so without `--dry-run` the command validates its inputs, says
-//! what is missing and stops. Neither path starts a worker, loads weights or
-//! writes a profile.
+//! Dry runs stop at metadata. The isolated worker runs the quality gate,
+//! measures the requested workload and checks its winner once on held-out data.
+
+mod search;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -390,7 +389,7 @@ impl PrecisionPlan {
         }
         writeln!(
             out,
-            "  this build can plan a precision search but not run one"
+            "  a measured search needs a quality budget and separate tuning and validation data"
         )
     }
 }
@@ -466,9 +465,7 @@ pub(crate) fn run_precision_tune(args: &TuneArgs) -> Result<()> {
             plan.model_dir.display()
         );
     }
-    bail!(
-        "--precision can plan a search but not run it yet: per-phase execution, the quality gate and the search itself are still being built (lablup/mlxcel#4586). Nothing was measured or written. Add --dry-run to see the plan"
-    )
+    search::run(args, &plan)
 }
 
 #[cfg(test)]

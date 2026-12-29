@@ -189,7 +189,8 @@ impl<'a> QualityEvaluator<'a> {
             ("MLXCEL_FP4_TRACE", "1"),
         ] {
             ensure!(
-                std::env::var(key).as_deref() == Ok(expected),
+                std::env::var(key).as_deref() == Ok(expected)
+                    || (key == "MLXCEL_FP4_TRACE" && std::env::var(key).as_deref() == Ok("mask")),
                 "start the isolated quality worker with {key}={expected}"
             );
         }

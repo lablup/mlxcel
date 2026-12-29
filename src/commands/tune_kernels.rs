@@ -425,7 +425,6 @@ mod tune_kernels_tests;
 
 /// Speed evidence supplies candidates to the offline quality search only.
 /// No launch tactic or profile is persisted by this call.
-#[allow(dead_code)] // Consumed by the quality-bounded search in #4592.
 pub(crate) fn precision_shortlist(
     args: &TuneArgs,
 ) -> Result<Vec<mlxcel_core::autotune::precision::PrecisionCandidate>> {
