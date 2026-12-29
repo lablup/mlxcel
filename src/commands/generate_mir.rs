@@ -48,6 +48,7 @@ pub(crate) fn requested_mode(args: &GenerateArgs) -> Result<Option<NldGeneration
 pub(crate) fn mir_options_from_args(
     args: &GenerateArgs,
     mode: NldGenerationMode,
+    quantized: bool,
 ) -> MirGenerateOptions {
     let diffusion = &args.generation.diffusion;
     MirGenerateOptions {
@@ -55,7 +56,7 @@ pub(crate) fn mir_options_from_args(
         block_length: diffusion
             .nld
             .diffusion_block_length
-            .unwrap_or_else(|| default_block_length(mode)),
+            .unwrap_or_else(|| default_block_length(mode, quantized)),
         threshold: diffusion.diffusion_threshold.unwrap_or(DEFAULT_THRESHOLD),
         edit_threshold: diffusion.nld.diffusion_edit_threshold,
         max_steps: diffusion.max_denoising_steps,
@@ -111,7 +112,7 @@ pub(crate) fn run_mir_generation(
     {
         bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
     }
-    let options = mir_options_from_args(args, mode);
+    let options = mir_options_from_args(args, mode, model.is_quantized());
     let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     let diffusion = &args.generation.diffusion;

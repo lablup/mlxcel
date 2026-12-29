@@ -80,6 +80,16 @@ fn flags_and_sampling_are_refused_outside_their_mode() {
     assert!(refusal(mir.path(), &block).contains("--diffusion-block-length only applies"));
     let spec = ["--generation-mode", "linear_speculative"];
     validate_generation_mode(&parse(mir.path(), &[spec, block].concat())).unwrap();
+    let six = ["--diffusion-block-length", "6"];
+    validate_generation_mode(&parse(mir.path(), &[spec, six].concat())).unwrap();
+    let err = refusal(
+        mir.path(),
+        &[["--generation-mode", "diffusion"], six].concat(),
+    );
+    assert!(
+        err.contains("diffusion must be 8, 16 or 32, got 6"),
+        "{err}"
+    );
     assert!(
         refusal(mir.path(), &[spec, edit].concat())
             .contains("--diffusion-edit-threshold only applies with --generation-mode diffusion")
@@ -105,15 +115,17 @@ fn flags_reach_the_engine_options() {
         requested_mode(&args).unwrap(),
         Some(NldGenerationMode::Diffusion)
     );
-    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true);
     assert_eq!((options.block_length, options.threshold), (16, 0.9));
     assert_eq!((options.edit_threshold, options.max_steps), (None, None));
 
     // Self-speculation has a shorter default on Metal. A given length wins.
     let speculative = NldGenerationMode::LinearSpeculative;
     let metal = mlxcel_core::metal_is_available();
-    let options = mir_options_from_args(&args, speculative);
-    assert_eq!(options.block_length, if metal { 8 } else { 16 });
+    for (quantized, short) in [(false, 8), (true, 6)] {
+        let options = mir_options_from_args(&args, speculative, quantized);
+        assert_eq!(options.block_length, if metal { short } else { 16 });
+    }
 
     let args = parse(
         mir.path(),
@@ -130,8 +142,11 @@ fn flags_reach_the_engine_options() {
             "7",
         ],
     );
-    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion);
-    assert_eq!(mir_options_from_args(&args, speculative).block_length, 32);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true);
+    assert_eq!(
+        mir_options_from_args(&args, speculative, true).block_length,
+        32
+    );
     assert_eq!((options.block_length, options.threshold), (32, 0.8));
     assert_eq!(
         (options.edit_threshold, options.max_steps),

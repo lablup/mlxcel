@@ -111,14 +111,44 @@ fn mir_is_recognized_by_vocabulary_and_mask_token() {
 fn only_self_speculation_on_an_apple_gpu_defaults_to_the_short_block() {
     let _guard = mlx_test_guard();
     let gpu = mlxcel_core::default_device_is_gpu();
-    let speculative = || default_block_length(NldGenerationMode::LinearSpeculative);
+    let speculative =
+        |quantized| default_block_length(NldGenerationMode::LinearSpeculative, quantized);
     let short = gpu && mlxcel_core::metal_is_available();
-    assert_eq!(speculative(), if short { 8 } else { 16 });
-    assert_eq!(default_block_length(NldGenerationMode::Diffusion), 16);
+    assert_eq!(speculative(false), if short { 8 } else { 16 });
+    assert_eq!(speculative(true), if short { 6 } else { 16 });
+    for quantized in [false, true] {
+        let diffusion = default_block_length(NldGenerationMode::Diffusion, quantized);
+        assert_eq!(diffusion, 16);
+    }
     mlxcel_core::set_default_device(false);
-    let on_cpu = speculative();
+    let on_cpu = [speculative(false), speculative(true)];
     mlxcel_core::set_default_device(gpu);
-    assert_eq!(on_cpu, 16);
+    assert_eq!(on_cpu, [16, 16]);
+}
+
+/// Block diffusion keeps the lengths MIR was trained with. Self-speculation
+/// also takes 6, and nothing else in between.
+#[test]
+fn a_block_of_six_is_for_self_speculation_only() {
+    use super::{check_block_length, parse_block_length};
+    let (diffusion, speculative) = (
+        NldGenerationMode::Diffusion,
+        NldGenerationMode::LinearSpeculative,
+    );
+    for length in [8, 16, 32] {
+        assert!(check_block_length(diffusion, length).is_ok());
+        assert!(check_block_length(speculative, length).is_ok());
+    }
+    assert!(check_block_length(speculative, 6).is_ok());
+    let err = check_block_length(diffusion, 6).unwrap_err();
+    assert!(err.contains("diffusion must be 8, 16 or 32"), "{err}");
+    for length in [0, 1, 4, 7, 12, 64] {
+        assert!(check_block_length(diffusion, length).is_err());
+        assert!(check_block_length(speculative, length).is_err());
+        assert!(parse_block_length(&length.to_string()).is_err());
+    }
+    assert_eq!(parse_block_length("6"), Ok(6));
+    assert!(parse_block_length("-8").is_err());
 }
 
 // The canvas rule.
@@ -354,7 +384,7 @@ fn self_speculation_equals_greedy_decoding() {
     let _guard = mlx_test_guard();
     let model = tiny_mir_model(RATIOS);
     let expected = greedy(&model, &prompt(23), 140, Some(1));
-    for block_length in [8, 16, 32] {
+    for block_length in [6, 8, 16, 32] {
         let options = MirGenerateOptions {
             block_length,
             ..options(140)
@@ -650,7 +680,12 @@ fn unusable_requests_are_refused() {
         block_length: 12,
         ..options(4)
     };
-    assert!(refuse(&model, &[1], &block).contains("8, 16 or 32"));
+    assert!(refuse(&model, &[1], &block).contains("must be 8, 16 or 32"));
+    let six = MirGenerateOptions {
+        block_length: 6,
+        ..options(4)
+    };
+    assert!(refuse(&model, &[1], &six).contains("must be 8, 16 or 32"));
     let threshold = MirGenerateOptions {
         edit_threshold: Some(1.5),
         ..options(4)

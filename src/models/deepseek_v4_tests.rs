@@ -2096,8 +2096,10 @@ fn a_quantized_mlx_vlm_conversion_loads_like_the_unprefixed_one() {
         assert!(weights.contains_key(&marked), "{marked}");
         let args: ModelArgs = serde_json::from_value(cfg).unwrap();
         let model = DeepSeekV4Model::from_weights(&weights, &args).expect("load");
+        assert!(model.is_quantized());
         array_to_vec_f32(&model.forward_with_caches(&ids, &mut model.make_internal_caches()))
     };
+    assert!(!tiny_deepseek_v4_model().is_quantized());
     let expected = logits("", "");
     assert!(expected.iter().all(|x| x.is_finite()));
     assert_eq!(logits("language_model.", "language_model."), expected);

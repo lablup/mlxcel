@@ -82,7 +82,7 @@ and [MIR](#mir) decode modes are refused for every other model.
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
 | `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion and [MIR](#mir), whose default is `ar`. Other models refuse `diffusion` and `linear_speculative`. |
 | `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
-| `--diffusion-block-length 8\|16\|32` | 16; 8 for `linear_speculative` on Apple GPUs | MIR's `diffusion` and `linear_speculative` modes only. |
+| `--diffusion-block-length 6\|8\|16\|32` | 16; for `linear_speculative` on Apple GPUs 8, or 6 when the checkpoint is quantized | MIR's `diffusion` and `linear_speculative` modes only; 6 is for `linear_speculative` only. |
 | `--diffusion-edit-threshold FLOAT` | off | MIR block diffusion only; see [MIR](#mir). |
 | `--diffusing`, `--diffusing-interval N` | off, `1` | Show the open block in the terminal; see [Watching the denoising in the terminal](#watching-the-denoising-in-the-terminal). |
 
@@ -201,7 +201,7 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
 | `--generation-mode`, `--diffusion-transfer-sampler`, `--diffusion-min-threshold`, `--diffusion-scaling-factor`, `--diffusion-num-to-transfer`, `--diffusion-max-transfer-per-step`, `--ar-weight` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion only; see [its server section](#server). |
-| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16 (8 for `linear_speculative` on Apple GPUs), off | MIR only; see [MIR](#mir). |
+| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16 (for `linear_speculative` on Apple GPUs 8, or 6 when the checkpoint is quantized), off | MIR only; see [MIR](#mir). |
 | `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps, or every N rounds of MIR's self-speculation (positive integers only). |
 
 On both OpenAI endpoints, `max_denoising_steps` (positive integer),
@@ -469,9 +469,10 @@ tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
 | `diffusion` | Block diffusion. |
 | `linear_speculative` | Self-speculation: a drafted block, verified autoregressively. |
 
-Both extra modes run a block of `--diffusion-block-length` slots (8, 16 or 32)
-after the committed text. The default is 16, and 8 for `linear_speculative` on
-Apple GPUs; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a denoising pass the
+Both extra modes run a block of `--diffusion-block-length` slots (8, 16 or 32,
+and 6 for `linear_speculative` only) after the committed text. The default is
+16; for `linear_speculative` on Apple GPUs it is 8, or 6 when the checkpoint is
+quantized; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a denoising pass the
 slots see each other in both directions, the committed text inside the sliding
 window, and the compressed entries that closed before the block. Such a pass
 writes nothing to the caches. A mask id is never predicted, shown or returned.
@@ -530,6 +531,23 @@ per cell, in tokens per second:
 `linear_speculative` returned the token ids of `ar` in every cell. `diffusion`
 writes its own answer, and at the default threshold it settled about one token
 per pass, so it was slower than `ar` on all three prompts.
+
+A block of 6 is not a length MIR was trained with, so only `linear_speculative`,
+where the verification decides every token, accepts it. On Apple GPUs it is the
+default there for a quantized checkpoint, and 8 for any other. Measured on the
+same machine over 24 other prompts (eight of each kind, greedy, 128 tokens, one
+run each), in tokens per second:
+
+| Prompts | bf16, block 8 | bf16, block 6 | 4-bit, block 8 | 4-bit, block 6 |
+|---------|--------------:|--------------:|---------------:|---------------:|
+| Code | 47.7 | 44.2 | 50.4 | 52.9 |
+| English | 28.3 | 29.5 | 30.1 | 34.4 |
+| Korean | 32.5 | 33.3 | 36.2 | 39.1 |
+| All | 34.6 | 34.8 | 37.3 | 41.0 |
+| Prompts where 6 is faster | | 13 of 24 | | 22 of 24 |
+
+The 4-bit checkpoint is an mlx-vlm conversion with MXFP4 experts and MXFP8
+attention. Other quantizations have not been measured.
 
 On Apple GPUs the first pass over more than 16 tokens (a block of 32, or more
 than 16 `ar` requests in one batch) makes an f32 copy of the vocabulary matrix

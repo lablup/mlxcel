@@ -49,7 +49,7 @@ pub(crate) fn validate_generation_mode(args: &GenerateArgs) -> Result<()> {
         &NldModeRequest {
             generation_mode: diffusion.generation_mode.as_deref(),
             sampler_flag: diffusion.nld.first_set(),
-            block_length: diffusion.nld.diffusion_block_length.is_some(),
+            block_length: diffusion.nld.diffusion_block_length,
             edit_threshold: diffusion.nld.diffusion_edit_threshold.is_some(),
             parallel: args.tensor_parallel.tp_size > 1
                 || args.pipeline_parallel.pp_size > 1

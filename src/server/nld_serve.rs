@@ -55,7 +55,7 @@ pub struct NldServeOptions {
 /// The serve-level flags of MIR's decode modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MirServeOptions {
-    /// `--diffusion-block-length`; 16 when unset.
+    /// `--diffusion-block-length`; unset takes the mode's default.
     pub block_length: Option<usize>,
     /// `--diffusion-edit-threshold`; unset turns editing off.
     pub edit_threshold: Option<f32>,
@@ -147,7 +147,7 @@ pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
         &NldModeRequest {
             generation_mode: startup.generation_mode,
             sampler_flag: startup.options.first_set(),
-            block_length: startup.options.mir.block_length.is_some(),
+            block_length: startup.options.mir.block_length,
             edit_threshold: startup.options.mir.edit_threshold.is_some(),
             parallel: startup.parallel,
             draft_model: startup.draft_model,

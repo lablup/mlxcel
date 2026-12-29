@@ -48,6 +48,7 @@ pub(super) fn mir_options_from_server(
     defaults: &DiffusionServeDefaults,
     settings: &MirServeOptions,
     config_eos: &[i32],
+    quantized: bool,
 ) -> Result<MirGenerateOptions, String> {
     let request = &options.diffusion;
     refuse_sampled_mir_mode(mode, request.temperature)?;
@@ -63,7 +64,7 @@ pub(super) fn mir_options_from_server(
         max_new_tokens: options.max_tokens,
         block_length: settings
             .block_length
-            .unwrap_or_else(|| default_block_length(mode)),
+            .unwrap_or_else(|| default_block_length(mode, quantized)),
         threshold: request
             .diffusion_threshold
             .or(defaults.threshold_override)
@@ -135,13 +136,16 @@ pub(crate) fn run_mir_worker_loop(
                 let prepared = if has_media {
                     Err("MIR is text-only; send a text-only request".to_string())
                 } else {
-                    mir_options_from_server(&options, mode, &defaults, &settings, config_eos)
-                        .and_then(|mut engine| {
-                            let prompt = encode(tokenizer, &prompt)?;
-                            let room = context_room(prompt.len(), context)?;
-                            engine.max_new_tokens = engine.max_new_tokens.min(room);
-                            Ok((engine, prompt))
-                        })
+                    let quantized = model.is_quantized();
+                    mir_options_from_server(
+                        &options, mode, &defaults, &settings, config_eos, quantized,
+                    )
+                    .and_then(|mut engine| {
+                        let prompt = encode(tokenizer, &prompt)?;
+                        let room = context_room(prompt.len(), context)?;
+                        engine.max_new_tokens = engine.max_new_tokens.min(room);
+                        Ok((engine, prompt))
+                    })
                 };
                 let (mut engine, prompt_tokens) = match prepared {
                     Ok(prepared) => prepared,

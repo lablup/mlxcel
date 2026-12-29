@@ -859,6 +859,7 @@ pub struct DeepSeekV4Model {
     sliding_window: i32,
     compress_ratios: Vec<i32>,
     eos_token_ids: Vec<i32>,
+    quantized: bool,
     /// Set for a MIR checkpoint ([`Self::enable_mir`]).
     mir: Option<canvas::MirHead>,
     /// Id-less fallback slot for bare `forward` callers (CLI, benchmarks).
@@ -941,9 +942,17 @@ impl DeepSeekV4Model {
             sliding_window,
             compress_ratios,
             eos_token_ids: args.eos_token_ids(),
+            quantized: weights.keys().any(|name| name.ends_with(".scales")),
             mir: None,
             fallback,
         })
+    }
+
+    /// Whether any weight of the checkpoint is quantized.
+    ///
+    /// Used by: the default block length of MIR self-speculation.
+    pub fn is_quantized(&self) -> bool {
+        self.quantized
     }
 
     #[cfg(test)]

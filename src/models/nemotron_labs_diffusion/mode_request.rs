@@ -58,8 +58,8 @@ pub struct NldModeRequest<'a> {
     /// command line set, as it is spelled (`--ar-weight`,
     /// `--diffusion-transfer-sampler`, ...).
     pub sampler_flag: Option<&'static str>,
-    /// Whether MIR's `--diffusion-block-length` is set.
-    pub block_length: bool,
+    /// MIR's `--diffusion-block-length`, when given.
+    pub block_length: Option<usize>,
     /// Whether MIR's `--diffusion-edit-threshold` is set.
     pub edit_threshold: bool,
     /// Whether tensor or pipeline parallelism is requested.
@@ -106,7 +106,7 @@ pub fn validate_mode_request(
         ));
     }
     let mir_flag = [
-        (request.block_length, "--diffusion-block-length"),
+        (request.block_length.is_some(), "--diffusion-block-length"),
         (request.edit_threshold, "--diffusion-edit-threshold"),
     ]
     .into_iter()
@@ -133,7 +133,7 @@ pub fn validate_mode_request(
         ));
     }
     if mode == NldGenerationMode::Ar {
-        if request.block_length {
+        if request.block_length.is_some() {
             return Err(
                 "--diffusion-block-length only applies with --generation-mode diffusion or \
                  linear_speculative"
@@ -141,6 +141,9 @@ pub fn validate_mode_request(
             );
         }
         return Ok(Some((family, mode)));
+    }
+    if let Some(length) = request.block_length {
+        mir::check_block_length(mode, length)?;
     }
     let name = mode.name();
     if request.parallel {
