@@ -50,8 +50,9 @@ pub const DEFAULT_BLOCK_LENGTH: usize = 16;
 ///
 /// The verification decides every token, so the length changes the speed only:
 /// a longer block has more tokens accepted per round, and costs more per pass.
-/// On an M3 Ultra 8 is the fastest of [`SPECULATIVE_BLOCK_LENGTHS`] on a bf16
-/// checkpoint. `scripts/bench_mir_modes.py` measures another device.
+/// On an M3 Ultra with a bf16 checkpoint 8 beats 16 and 32. It is level with 6
+/// over all prompts, and code is 7% slower at 6 (#4633).
+/// `scripts/bench_mir_modes.py` measures another device.
 pub const METAL_SPECULATIVE_BLOCK_LENGTH: usize = 8;
 /// The same for a quantized checkpoint. Reading its weights takes less of a
 /// pass, so the slots of a block weigh more and a shorter one is faster.

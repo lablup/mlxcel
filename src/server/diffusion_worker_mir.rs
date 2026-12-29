@@ -35,6 +35,18 @@ use crate::server::model_provider::{GenerateEvent, ModelRequest, context_exceede
 use crate::server::nld_serve::MirServeOptions;
 use crate::tokenizer::MlxcelTokenizer;
 
+/// The block length of every request: the serve flag's, else the default of
+/// `mode` for the loaded weights.
+fn serve_block_length(
+    settings: &MirServeOptions,
+    mode: NldGenerationMode,
+    quantized: bool,
+) -> usize {
+    settings
+        .block_length
+        .unwrap_or_else(|| default_block_length(mode, quantized))
+}
+
 /// Build the engine [`MirGenerateOptions`] for one request, or the reason it
 /// cannot be served.
 ///
@@ -62,9 +74,7 @@ pub(super) fn mir_options_from_server(
     let stop_ids = options.sampling.stop_token_ids.iter().chain(config_eos);
     Ok(MirGenerateOptions {
         max_new_tokens: options.max_tokens,
-        block_length: settings
-            .block_length
-            .unwrap_or_else(|| default_block_length(mode, quantized)),
+        block_length: serve_block_length(settings, mode, quantized),
         threshold: request
             .diffusion_threshold
             .or(defaults.threshold_override)
@@ -98,12 +108,15 @@ pub(crate) fn run_mir_worker_loop(
     context: Option<usize>,
     config_eos: &[i32],
 ) {
+    let quantized = model.is_quantized();
     tracing::info!(
-        "MIR {} worker ready (single-stream, batch-1; steps={:?}, threshold={:?}, \
-         context={context:?}, {settings:?})",
+        "MIR {} worker ready (single-stream, batch-1; block_length={}, steps={:?}, \
+         threshold={:?}, edit_threshold={:?}, context={context:?})",
         mode.name(),
+        serve_block_length(&settings, mode, quantized),
         defaults.max_denoising_steps,
         defaults.threshold_override,
+        settings.edit_threshold,
     );
 
     for request in request_rx {
@@ -136,7 +149,6 @@ pub(crate) fn run_mir_worker_loop(
                 let prepared = if has_media {
                     Err("MIR is text-only; send a text-only request".to_string())
                 } else {
-                    let quantized = model.is_quantized();
                     mir_options_from_server(
                         &options, mode, &defaults, &settings, config_eos, quantized,
                     )

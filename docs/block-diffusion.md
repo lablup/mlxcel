@@ -472,10 +472,11 @@ tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
 Both extra modes run a block of `--diffusion-block-length` slots (8, 16 or 32,
 and 6 for `linear_speculative` only) after the committed text. The default is
 16; for `linear_speculative` on Apple GPUs it is 8, or 6 when the checkpoint is
-quantized; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a denoising pass the
-slots see each other in both directions, the committed text inside the sliding
-window, and the compressed entries that closed before the block. Such a pass
-writes nothing to the caches. A mask id is never predicted, shown or returned.
+quantized; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a
+denoising pass the slots see each other in both directions, the committed text
+inside the sliding window, and the compressed entries that closed before the
+block. Such a pass writes nothing to the caches. A mask id is never predicted,
+shown or returned.
 
 **Block diffusion.** The block starts as one mask id per slot. Each pass fills
 every slot whose best token reaches `--diffusion-threshold` (0.9), and always
@@ -509,7 +510,7 @@ mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." 
 mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 ```
 
-`--profile` prints the passes and the tokens per pass.
+`--profile` prints the block length, the passes and the tokens per pass.
 
 ### Speed of the MIR modes
 
@@ -534,9 +535,9 @@ per pass, so it was slower than `ar` on all three prompts.
 
 A block of 6 is not a length MIR was trained with, so only `linear_speculative`,
 where the verification decides every token, accepts it. On Apple GPUs it is the
-default there for a quantized checkpoint, and 8 for any other. Measured on the
-same machine over 24 other prompts (eight of each kind, greedy, 128 tokens, one
-run each), in tokens per second:
+default there for a checkpoint with any quantized weight, and 8 is for any
+other. Measured on the same machine over 24 other prompts (eight of each kind,
+greedy, 128 tokens, one run each), in tokens per second:
 
 | Prompts | bf16, block 8 | bf16, block 6 | 4-bit, block 8 | 4-bit, block 6 |
 |---------|--------------:|--------------:|---------------:|---------------:|
@@ -546,8 +547,9 @@ run each), in tokens per second:
 | All | 34.6 | 34.8 | 37.3 | 41.0 |
 | Prompts where 6 is faster | | 13 of 24 | | 22 of 24 |
 
-The 4-bit checkpoint is an mlx-vlm conversion with MXFP4 experts and MXFP8
-attention. Other quantizations have not been measured.
+On bf16 the two lengths are level over all prompts and code is 7% slower at 6,
+so bf16 keeps 8. The 4-bit checkpoint is an mlx-vlm conversion with MXFP4
+experts and MXFP8 attention. Other quantizations have not been measured.
 
 On Apple GPUs the first pass over more than 16 tokens (a block of 32, or more
 than 16 `ar` requests in one batch) makes an f32 copy of the vocabulary matrix
@@ -560,10 +562,10 @@ Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
 python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
 ```
 
-It times `ar`, then self-speculation and block diffusion at every block length,
-and prints the tokens per pass, whether the token ids match those of `ar`, and
-the share of distinct 4-token windows, which falls when an answer repeats
-itself.
+It times `ar`, then self-speculation and block diffusion at every block length
+each accepts, and prints the tokens per pass, whether the token ids match those
+of `ar`, and the share of distinct 4-token windows, which falls when an answer
+repeats itself.
 
 ### Time to the first token
 
@@ -579,6 +581,7 @@ The mode is fixed at startup for every request. `ar` is batched like any text
 model. The rest of this section is about `diffusion` and `linear_speculative`,
 which serve one request at a time in arrival order. A cancelled request stops
 before the next forward pass. Reasoning and tool calls are parsed as in `ar`.
+The startup log names the block length in use.
 
 - `diffusing: true` previews the committed text followed by the model's current
   prediction for every slot of the block, so edits are visible. In

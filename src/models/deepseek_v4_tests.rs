@@ -2106,6 +2106,41 @@ fn a_quantized_mlx_vlm_conversion_loads_like_the_unprefixed_one() {
     assert_eq!(logits("language_model.", ""), expected);
 }
 
+/// One quantized module is enough, under its legacy name too. The dense model
+/// has hyper-connection `.scale` parameters, which are not quantization.
+#[test]
+fn a_checkpoint_with_one_quantized_module_is_quantized() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["hidden_size"] = 32.into();
+    cfg["quantization"] = serde_json::json!({"group_size": 32, "bits": 8});
+    let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+    let dense = tiny_weight_map(&args.clone().normalized().unwrap());
+    let quantized = |weights: &WeightMap| {
+        let model = DeepSeekV4Model::from_weights(weights, &args).expect("load");
+        model.is_quantized()
+    };
+    assert!(dense.keys().any(|name| name.ends_with(".scale")));
+    assert!(!quantized(&dense));
+
+    let packed = mlxcel_core::quantize_weights(&dense["lm_head.weight"], 32, 8);
+    for name in ["lm_head", "head"] {
+        let mut weights: WeightMap = dense
+            .iter()
+            .filter(|(k, _)| *k != "lm_head.weight")
+            .map(|(k, v)| (k.clone(), mlxcel_core::copy(v)))
+            .collect();
+        for (suffix, plane) in [
+            ("weight", mlxcel_core::quantized_weights_w(&packed)),
+            ("scales", mlxcel_core::quantized_weights_scales(&packed)),
+            ("biases", mlxcel_core::quantized_weights_biases(&packed)),
+        ] {
+            weights.insert(format!("{name}.{suffix}"), plane);
+        }
+        assert!(quantized(&weights), "{name}");
+    }
+}
+
 /// A legacy-namespace MLX quant ships `embed.{weight,scales,biases}` and
 /// `head.{weight,scales,biases}`. All six planes must reach the canonical
 /// names, with nothing left under the legacy stems (#2384,

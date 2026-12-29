@@ -618,8 +618,8 @@ impl DeepSeekV4Model {
             run.emit(&[next])?;
             loop {
                 // Slot 0 holds the last exact token, whose row is not written
-                // yet. The block keeps its trained length even when fewer
-                // tokens are wanted; `emit` cuts the surplus.
+                // yet. The block keeps its length even when fewer tokens are
+                // wanted; `emit` cuts the surplus.
                 let round = run.stats.blocks + 1;
                 let emitted = run.stats.generated_tokens;
                 let mut block =

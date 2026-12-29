@@ -261,6 +261,33 @@ fn mir_modes_refuse_what_they_cannot_serve() {
         validate_startup(&fine).unwrap();
     }
 
+    // A block of 6 is for self-speculation only, and is refused before loading.
+    let block = |length| NldServeOptions {
+        mir: MirServeOptions {
+            block_length: Some(length),
+            ..MirServeOptions::default()
+        },
+        ..NldServeOptions::default()
+    };
+    let (six, eight) = (block(6), block(8));
+    for (mode, options) in [
+        ("linear_speculative", &six),
+        ("linear_speculative", &eight),
+        ("diffusion", &eight),
+    ] {
+        validate_startup(&startup(mir.path(), Some(mode), options)).unwrap();
+    }
+    let err = refusal(&startup(mir.path(), Some("diffusion"), &six));
+    assert!(
+        err.contains("diffusion must be 8, 16 or 32, got 6"),
+        "{err}"
+    );
+    let err = refusal(&startup(mir.path(), None, &six));
+    assert!(
+        err.contains("--diffusion-block-length only applies"),
+        "{err}"
+    );
+
     let ordinary = tempfile::tempdir().unwrap();
     let config = r#"{"model_type": "deepseek_v4", "vocab_size": 129280}"#;
     std::fs::write(ordinary.path().join("config.json"), config).unwrap();

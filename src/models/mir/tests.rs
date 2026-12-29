@@ -267,15 +267,19 @@ fn reads_leave_the_sequence_unchanged() {
 }
 
 /// A causal read predicts what the ordinary forward does, and committing any
-/// prefix of it leaves the state the ordinary forward would.
+/// prefix of it leaves the state the ordinary forward would. Blocks of 6 start
+/// at every phase of a ratio-4 window and before, across and after the end of
+/// a ratio-128 one.
 #[test]
 fn a_committed_prefix_equals_an_ordinary_forward() {
     let _guard = mlx_test_guard();
     let model = tiny_mir_model(RATIOS);
-    for len in [1, 45, 125] {
+    let sixteen = [1, 45, 125].map(|len| (len, 16, &[1usize, 2, 7, 16][..]));
+    let six = [1, 45, 122, 123, 124, 125, 128].map(|len| (len, 6, &[1usize, 3, 6][..]));
+    for (len, block, commits) in sixteen.into_iter().chain(six) {
         let tokens = prompt(len);
-        let block: Vec<i32> = (0..16).map(|v| (v * 5 + 2) % 30).collect();
-        for n in [1usize, 2, 7, 16] {
+        let block: Vec<i32> = (0..block).map(|v| (v * 5 + 2) % 30).collect();
+        for &n in commits {
             let mut read = filled(&model, &tokens);
             let (logits, rows) = model.read_causal(&row_ids(&block), &read);
             let mut ordinary = filled(&model, &tokens);
@@ -315,7 +319,7 @@ fn a_block_sees_the_window_less_its_own_length() {
     let model = tiny_mir_model(&[0]);
     let (window, len) = (48usize, 60usize);
     let tokens = prompt(len as i32);
-    for block_len in [8usize, 16, 32] {
+    for block_len in [6usize, 8, 16, 32] {
         let block = vec![TINY_MASK; block_len];
         let read = |tokens: &[i32]| {
             let sequence = filled(&model, tokens);
@@ -394,6 +398,15 @@ fn self_speculation_equals_greedy_decoding() {
         assert_eq!(stats.finish_reason, NldFinishReason::Length);
         assert_eq!(stats.canvas_passes, stats.blocks);
         assert_eq!(stats.causal_passes, stats.blocks);
+    }
+    // A budget that ends anywhere in a block cuts it there.
+    for budget in 1..=13 {
+        let options = MirGenerateOptions {
+            block_length: 6,
+            ..options(budget)
+        };
+        let (out, _) = run(&model, NldGenerationMode::LinearSpeculative, &options);
+        assert_eq!(out, expected[..budget]);
     }
 }
 

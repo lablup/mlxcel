@@ -384,3 +384,25 @@ fn self_speculation_has_its_own_default_block_length() {
     };
     assert_eq!(length(&given, true), 32);
 }
+
+/// The default depends on the weights, so the startup log names the length in
+/// use and not only the flag.
+#[test]
+fn the_startup_log_names_the_block_length_in_use() {
+    let _guard = mlx_test_guard();
+    let ready = |mode| {
+        let (log, collecting) = crate::distributed::test_log::Log::collect();
+        serve(mode, Vec::new());
+        drop(collecting);
+        log.text()
+    };
+    let log = ready(NldGenerationMode::Diffusion);
+    assert!(log.contains("block_length=16"), "{log}");
+    let log = ready(NldGenerationMode::LinearSpeculative);
+    let length = if mlxcel_core::metal_is_available() {
+        8
+    } else {
+        16
+    };
+    assert!(log.contains(&format!("block_length={length}")), "{log}");
+}

@@ -60,11 +60,11 @@ def main():
     args = parser.parse_args()
     modes = {"ar": ["--generation-mode", "ar"]}
     for label, mode in (("self-speculative", "linear_speculative"), ("block diffusion", "diffusion")):
-        for block in args.blocks.split(","):
-            if mode == "diffusion" and block == "6":
+        for block in map(int, args.blocks.split(",")):
+            if mode == "diffusion" and block == 6:
                 continue
             modes[f"{label}, block {block}"] = [
-                "--generation-mode", mode, "--diffusion-block-length", block, "--profile"]
+                "--generation-mode", mode, "--diffusion-block-length", str(block), "--profile"]
     print("| prompt | mode | tok/s (median) | x ar | tokens per pass | distinct 4-grams | same as ar |")
     print("|---|---|---:|---:|---:|---:|---|")
     for name, prompt in PROMPTS.items():

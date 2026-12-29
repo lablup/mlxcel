@@ -65,7 +65,12 @@ pub(crate) fn mir_options_from_args(
     }
 }
 
-fn print_stats(stats: &MirGenerationStats, mode: NldGenerationMode, profile: bool) {
+fn print_stats(
+    stats: &MirGenerationStats,
+    mode: NldGenerationMode,
+    block_length: usize,
+    profile: bool,
+) {
     println!();
     println!();
     println!(
@@ -91,6 +96,7 @@ fn print_stats(stats: &MirGenerationStats, mode: NldGenerationMode, profile: boo
             "  {}: {}, {}: {}, {}: {}",
             names[0], stats.blocks, names[1], stats.canvas_passes, names[2], stats.causal_passes
         );
+        println!("  Block length: {block_length}");
         println!("  Tokens per pass: {:.2}", stats.tokens_per_pass());
         println!("  Finish reason: {:?}", stats.finish_reason);
     }
@@ -136,7 +142,7 @@ pub(crate) fn run_mir_generation(
         .map_err(|e| anyhow!("{e}"))?;
     output.flush();
     output.finish();
-    print_stats(&stats, mode, args.generation.profile);
+    print_stats(&stats, mode, options.block_length, args.generation.profile);
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();
     Ok(())
