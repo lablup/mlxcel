@@ -1,6 +1,6 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // Label and value pairs over ui-common MetadataList, fetched with the screens that show them (the
-// shell's connection details load it when they open). The list uses its stacked form, whose row is one element holding the term
+// shell's connection details load it after sign-in). The list uses its stacked form, whose row is one element holding the term
 // and the value, so a row keeps its own id, class and data attributes and each screen lays it out.
 import React from 'react';
 import { MetadataList, MetadataListItem } from '@lablup/ui-common/MetadataList';

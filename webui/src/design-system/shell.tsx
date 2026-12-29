@@ -12,8 +12,12 @@ import { t, testId } from '../i18n/catalog';
 
 export type { ShellLoadedModel, ShellReachability, ShellThroughput } from './status-bar';
 
-// Fetched when the connection details first open: a fresh load does not show them.
-const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata })));
+// Fetched after sign-in: a fresh load does not show the connection details. A plain list stands in for
+// a chunk that fails to arrive, as an error thrown here would unmount the whole root.
+const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata }), () => ({ default: PlainMetadata })));
+function PlainMetadata(props: { rows: ReadonlyArray<{ label: string; value: React.ReactNode }>; className?: string }): React.JSX.Element {
+  return <div className={props.className}><dl>{props.rows.map((entry) => <div key={entry.label}><dt>{entry.label}</dt><dd>{entry.value}</dd></div>)}</dl></div>;
+}
 
 export type RouteId = 'models' | 'chat' | 'activity' | 'settings' | 'gallery';
 

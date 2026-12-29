@@ -60,14 +60,23 @@ const Chat = chat.Route;
 const ActivityPage = activity.Route;
 const SettingsScreen = settings.Route;
 const DesignGallery = gallery.Route;
-// ui-common's CommandPalette does not fit the first bundle, so it is a chunk like a screen's.
-const palette = splitRoute(() => import('./command-palette').then((module) => module.CommandPalette));
+// The palette and the toast stack do not fit the first bundle either. They stand outside
+// RouteLoadBoundary, so each has a stand-in for a chunk that fails to arrive: an error thrown there
+// would unmount the whole root, and with it the conversations, which are in memory only.
+const palette = splitRoute<React.ComponentProps<typeof import('./command-palette').CommandPalette>>(() => import('./command-palette').then((module) => module.CommandPalette, () => PaletteLoadFailed));
 const CommandPalette = palette.Route;
 // The sidebar's conversations: a chunk of its own, fetched after start-up and rendered only once a conversation exists.
 const loadConversationNav = () => import('./features/chat/conversation-nav').then((module) => module.ConversationNav);
-// The toast stack (ui-common NotificationStack) is fetched the first time a notice exists, so
-// the first bundle does not carry it.
-const ToastStack = React.lazy(() => import('./design-system/common-toasts').then((module) => ({ default: module.ToastStack })));
+// The toast stack is ui-common's NotificationStack.
+const toasts = splitRoute<object>(() => import('./design-system/common-toasts').then((module) => module.ToastStack, () => () => null));
+const ToastStack = toasts.Route;
+
+function LoadFailed({ locale }: { locale: AppearancePreferences['locale'] }): React.JSX.Element {
+  return <ErrorBanner title={t(locale, 'route.load_failed.title')} body={t(locale, 'route.load_failed.body')} testId={testId('route.load_failed.title')} action={<Button onClick={() => window.location.reload()}>{t(locale, 'common.reload')}</Button>} />;
+}
+function PaletteLoadFailed(props: { open: boolean; locale: AppearancePreferences['locale']; onClose: () => void }): React.JSX.Element {
+  return <Dialog open={props.open} title={t(props.locale, 'command.title')} onClose={props.onClose} testId="command-dialog" closeLabel={t(props.locale, 'common.close')}><LoadFailed locale={props.locale} /></Dialog>;
+}
 
 // A route chunk that fails to arrive (server unreachable, or replaced under an open tab) would
 // otherwise unmount the whole root; this keeps the shell up in its place. Browsers keep a failed
@@ -79,15 +88,13 @@ class RouteLoadBoundary extends React.Component<{ locale: AppearancePreferences[
     return props.resetKey === state.resetKey ? null : { failed: false, resetKey: props.resetKey };
   }
   render(): React.ReactNode {
-    if (!this.state.failed) return this.props.children;
-    const locale = this.props.locale;
-    return <ErrorBanner title={t(locale, 'route.load_failed.title')} body={t(locale, 'route.load_failed.body')} testId={testId('route.load_failed.title')} action={<Button onClick={() => window.location.reload()}>{t(locale, 'common.reload')}</Button>} />;
+    return this.state.failed ? <LoadFailed locale={this.props.locale} /> : this.props.children;
   }
 }
 
-/** Loads every split route; a test awaits it once so later renders do not suspend. */
+/** Loads every split chunk of this module; a test awaits it once so later renders do not suspend. */
 export function preloadRoutes(): Promise<unknown> {
-  return Promise.all([palette.preload(), models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload(), loadConversationNav()]);
+  return Promise.all([palette.preload(), toasts.preload(), models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload(), loadConversationNav()]);
 }
 
 type Overlay = 'command' | 'help' | null;
