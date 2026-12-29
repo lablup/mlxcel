@@ -4167,9 +4167,35 @@ fn main() -> anyhow::Result<()> {
     // `mlxcel tune --serving`, or from the model directory, a shared catalog
     // or the built-in one). Operator-set variables win; must run before any
     // MLX op or worker thread. `tune` sets its children's knobs itself.
-    if !matches!(cli.command, Commands::Tune(_)) {
+    // The combined search checks quality under the staged tactics and knobs.
+    // Other tune commands never read a catalog entry implicitly.
+    let staged = matches!(&cli.command, Commands::Tune(args) if args.combined_profile);
+    if staged {
+        let Commands::Tune(args) = &cli.command else {
+            unreachable!()
+        };
+        let path = args
+            .output
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing staged profile"))?;
+        anyhow::ensure!(
+            std::env::var_os(mlxcel_core::autotune::catalog::TUNING_PROFILE_ENV).as_deref()
+                == Some(path.as_os_str()),
+            "mismatched staged profile"
+        );
+    }
+    if staged || !matches!(cli.command, Commands::Tune(_)) {
         let lines =
             mlxcel_core::autotune::catalog::apply_tuning_profile(cli_model_dir(&cli.command));
+        if staged {
+            anyhow::ensure!(
+                !lines.is_empty()
+                    && !lines
+                        .iter()
+                        .any(|line| line.starts_with("tuning profile: ignored")),
+                "could not load the staged profile"
+            );
+        }
         for line in lines {
             match &mut cli.command {
                 Commands::Serve(args) => args

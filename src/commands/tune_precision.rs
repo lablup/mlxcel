@@ -18,7 +18,7 @@
 //! Dry runs stop at metadata. The isolated worker runs the quality gate,
 //! measures the requested workload and checks its winner once on held-out data.
 
-mod search;
+pub(super) mod search;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ pub(crate) fn parse_ppl_budget(raw: &str) -> Result<QualityBudget, String> {
 }
 
 /// A fraction as the percentage a user would type.
-fn percent(fraction: f64) -> String {
+pub(super) fn percent(fraction: f64) -> String {
     let text = format!("{:.4}", fraction * 100.0);
     format!("{}%", text.trim_end_matches('0').trim_end_matches('.'))
 }
@@ -431,6 +431,18 @@ fn read_corpus(path: &Path) -> Result<(PathBuf, CorpusFingerprint)> {
 
 /// `mlxcel tune --precision`.
 pub(crate) fn run_precision_tune(args: &TuneArgs) -> Result<()> {
+    let plan = checked_plan(args)?;
+    if !args.dry_run {
+        search::run(args, &plan)?;
+    }
+    Ok(())
+}
+
+pub(super) fn preflight(args: &TuneArgs) -> Result<()> {
+    checked_plan(args).map(drop)
+}
+
+fn checked_plan(args: &TuneArgs) -> Result<PrecisionPlan> {
     if !args.dry_run {
         let missing: Vec<&str> = [
             (
@@ -457,7 +469,7 @@ pub(crate) fn run_precision_tune(args: &TuneArgs) -> Result<()> {
     )?;
     if args.dry_run {
         print!("{}", plan.render());
-        return Ok(());
+        return Ok(plan);
     }
     if plan.candidates.is_empty() {
         bail!(
@@ -465,7 +477,7 @@ pub(crate) fn run_precision_tune(args: &TuneArgs) -> Result<()> {
             plan.model_dir.display()
         );
     }
-    search::run(args, &plan)
+    Ok(plan)
 }
 
 #[cfg(test)]

@@ -41,12 +41,15 @@ use mlxcel_core::autotune::catalog::{
 use mlxcel_core::autotune::profile_file::{check_profile_target, read_profile, update_profile};
 
 use super::tune::TuneArgs;
+use mlxcel::tokenizer::{MlxcelTokenizer, load_tokenizer};
 
 /// One measured serving run.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ServingResult {
     pub(crate) output_tok_s: f64,
     pub(crate) mean_ttft_ms: f64,
+    pub(super) mean_total_ms: f64,
+    pub(super) complete: bool,
     pub(crate) mean_tpot_ms: f64,
     pub(crate) prompt_tokens: f64,
 }
@@ -81,6 +84,32 @@ pub(crate) fn prompt_text(seed: u64, index: u64, words: usize) -> String {
     out
 }
 
+// Clip in token space, before the clock starts. The server takes text and
+// may prepend BOS, so verify the round trip with its own encoding policy.
+pub(super) fn make_prompt(
+    tokenizer: &MlxcelTokenizer,
+    seed: u64,
+    i: u64,
+    width: usize,
+) -> Result<String> {
+    let text = prompt_text(seed, i, width + 8);
+    let ids = tokenizer.encode(&text, false)?;
+    let special = tokenizer
+        .encode_prompt(&text)?
+        .len()
+        .saturating_sub(ids.len());
+    let take = width.saturating_sub(special);
+    let clipped = tokenizer.decode(
+        ids.get(..take).context("could not fill serving prompt")?,
+        false,
+    )?;
+    anyhow::ensure!(
+        tokenizer.encode_prompt(&clipped)?.len() == width,
+        "cannot represent the requested {width}-token serving prompt"
+    );
+    Ok(clipped)
+}
+
 /// The knobs to search: the explicit `--knob` selection, or every knob that
 /// applies to this device and checkpoint (numerics-changing ones only with
 /// `--include-numeric`).
@@ -111,13 +140,16 @@ pub(crate) fn search_space<'a>(
         .collect())
 }
 
-struct ServerChild {
+pub(super) struct ServerChild {
     child: Child,
     log: PathBuf,
 }
 
 impl Drop for ServerChild {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         // SIGTERM first so the server releases the device cleanly, then make
         // sure it is gone.
         // SAFETY: plain signal to a child pid we own.
@@ -139,13 +171,13 @@ fn log_tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(15)..].join("\n")
 }
 
-fn spawn_server(
+pub(super) fn server_command(
     args: &TuneArgs,
     model: &Path,
     env: &BTreeMap<String, String>,
     port: u16,
-    log: PathBuf,
-) -> Result<ServerChild> {
+    profile: Option<&Path>,
+) -> Result<Command> {
     let exe = std::env::current_exe().context("locating the mlxcel binary")?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
@@ -155,10 +187,9 @@ fn spawn_server(
         .args(["--ctx-size", &args.ctx_size.to_string()])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(&args.serve_args);
-    // A clean slate: no catalog profile (except the kernel tactics of the
-    // profile being tuned, which every arm shares), and none of the searched
-    // knobs inherited from the shell, so every arm differs only by `env`.
-    match CHILD_PROFILE.get().and_then(Option::as_ref) {
+    // The caller chooses the entire profile explicitly for each arm.
+    // Ambient knobs must not affect comparisons.
+    match profile {
         Some(p) => cmd.env(TUNING_PROFILE_ENV, p),
         None => cmd.env(TUNING_PROFILE_ENV, "off"),
     };
@@ -166,6 +197,10 @@ fn spawn_server(
         cmd.env_remove(k.name);
     }
     cmd.envs(env);
+    Ok(cmd)
+}
+
+pub(super) fn spawn_server(mut cmd: Command, log: PathBuf) -> Result<ServerChild> {
     let out = std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
     cmd.stdout(out.try_clone()?)
         .stderr(out)
@@ -174,7 +209,11 @@ fn spawn_server(
     Ok(ServerChild { child, log })
 }
 
-async fn wait_healthy(client: &reqwest::Client, server: &mut ServerChild, port: u16) -> Result<()> {
+pub(super) async fn wait_healthy(
+    client: &reqwest::Client,
+    server: &mut ServerChild,
+    port: u16,
+) -> Result<()> {
     let url = format!("http://127.0.0.1:{port}/health");
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(1800) {
@@ -261,13 +300,14 @@ async fn one_request(
     Ok((completion, prompt_tokens, ttft.unwrap_or(total), total))
 }
 
-async fn drive(
+pub(super) async fn drive(
     client: &reqwest::Client,
     port: u16,
     model: &str,
     args: &TuneArgs,
     seed: u64,
     prompts: u32,
+    prepared: Option<std::sync::Arc<Vec<String>>>,
 ) -> Result<ServingResult> {
     let words = (args.input_len as usize * 3 / 4).max(1);
     let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -276,6 +316,7 @@ async fn drive(
     for _ in 0..args.concurrency() {
         let (client, model, next) = (client.clone(), model.to_string(), next.clone());
         let out = args.output_len;
+        let prepared = prepared.clone();
         workers.push(tokio::spawn(async move {
             let mut done = Vec::new();
             loop {
@@ -283,9 +324,11 @@ async fn drive(
                 if i >= u64::from(prompts) {
                     break;
                 }
-                done.push(
-                    one_request(&client, port, &model, prompt_text(seed, i, words), out).await?,
-                );
+                let prompt = match &prepared {
+                    Some(texts) => texts[i as usize].clone(),
+                    None => prompt_text(seed, i, words),
+                };
+                done.push(one_request(&client, port, &model, prompt, out).await?);
             }
             anyhow::Ok(done)
         }));
@@ -299,6 +342,11 @@ async fn drive(
     let tokens: u64 = all.iter().map(|r| r.0).sum();
     Ok(ServingResult {
         output_tok_s: tokens as f64 / wall,
+        mean_total_ms: all.iter().map(|r| r.3.as_secs_f64() * 1e3).sum::<f64>() / n,
+        complete: all.len() == prompts as usize
+            && all
+                .iter()
+                .all(|r| r.0 == u64::from(args.output_len) && r.1 == u64::from(args.input_len)),
         mean_ttft_ms: all.iter().map(|r| r.2.as_secs_f64() * 1e3).sum::<f64>() / n,
         mean_tpot_ms: all
             .iter()
@@ -318,10 +366,27 @@ fn measure(
     env: &BTreeMap<String, String>,
     run: u64,
     log_dir: &Path,
+    profile: Option<&Path>,
 ) -> Result<ServingResult> {
     let port = args.port;
     let log = log_dir.join(format!("run{run:03}.log"));
-    let mut server = spawn_server(args, model, env, port, log)?;
+    let cmd = server_command(args, model, env, port, profile)?;
+    let mut server = spawn_server(cmd, log)?;
+    // The standalone sweep historically estimates tokens from word count.
+    // A combined run uses identical, exact-width prompts across candidates.
+    let tokenizer = args
+        .combined_serving
+        .then(|| load_tokenizer(model))
+        .transpose()?;
+    let prepared = |seed, count| -> Result<Option<std::sync::Arc<Vec<String>>>> {
+        let Some(tok) = &tokenizer else {
+            return Ok(None);
+        };
+        let texts = (0..count)
+            .map(|i| make_prompt(tok, seed, u64::from(i), args.input_len as usize))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(texts.into()))
+    };
     let client = mlxcel::http_tls::client_builder()
         .timeout(Duration::from_secs(3600))
         .build()?;
@@ -335,10 +400,25 @@ fn measure(
             args,
             1_000_000 + run,
             args.concurrency(),
+            prepared(0, args.concurrency())?,
         )
         .await?;
         tokio::time::sleep(Duration::from_secs(2)).await;
-        drive(&client, port, &model_name, args, run, args.prompts()).await
+        let measured = drive(
+            &client,
+            port,
+            &model_name,
+            args,
+            run,
+            args.prompts(),
+            prepared(1, args.prompts())?,
+        )
+        .await?;
+        anyhow::ensure!(
+            !args.combined_serving || measured.complete,
+            "serving sweep returned a different workload"
+        );
+        Ok(measured)
     })
 }
 
@@ -374,10 +454,6 @@ fn describe(env: &BTreeMap<String, String>) -> String {
             .join(" ")
     }
 }
-
-/// Profile holding only the kernel tactics of the profile being tuned, which
-/// every serving child applies (`None`: children apply no profile).
-static CHILD_PROFILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// Where `mlxcel tune --serving` / `--kernels` write their profile.
 pub(crate) fn profile_output(
@@ -496,7 +572,6 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
         );
         Some(path)
     };
-    let _ = CHILD_PROFILE.set(child);
     println!(
         "serving tune: {} on {} ({}), {} knobs, --parallel {} c={} {} prompts {}x{}",
         model.display(),
@@ -522,7 +597,7 @@ pub(crate) fn run_serving_tune(args: &TuneArgs) -> Result<()> {
     let mut run = 0u64;
     let mut step = |env: &BTreeMap<String, String>| -> Result<ServingResult> {
         run += 1;
-        let r = measure(&rt, args, &model, env, run, &log_dir)?;
+        let r = measure(&rt, args, &model, env, run, &log_dir, child.as_deref())?;
         println!(
             "  [{run:3}] {:8.1} tok/s  ttft {:7.1} ms  tpot {:6.2} ms  prompt {:5.0} tok  ({})",
             r.output_tok_s,

@@ -61,6 +61,7 @@ mod serve;
 pub(crate) mod split_mtp;
 pub(crate) mod tag;
 pub(crate) mod tune;
+mod tune_all;
 mod tune_kernels;
 mod tune_precision;
 mod tune_serving;
