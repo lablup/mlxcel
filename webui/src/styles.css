@@ -119,8 +119,6 @@ h1 { margin: 0; }
 .dense-gallery { align-items: start; }
 .truncate { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-screen { min-height: 100%; }
-.transcript { display: grid; gap: var(--mx-gap-3); }
-.transcript :is(details, .ds-disclosure) { border: 1px solid var(--color-border); border-radius: var(--mx-radius-lg); padding: var(--mx-padding-3); }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--mx-gap-3); align-items: end; }
 .composer textarea { min-height: 88px; resize: vertical; }
 .toggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-height: max(36px, var(--mx-control-height)); color: var(--color-text-primary); }

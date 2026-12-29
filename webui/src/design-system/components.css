@@ -14,7 +14,7 @@ svg.lucide * { vector-effect: non-scaling-stroke; }
 .ds-button:hover:where(:not(:disabled, [aria-disabled="true"])), .ds-icon-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }
 .ds-button:active, .ds-icon-button:active { transform: var(--mx-button-press-transform); }
 /* Focus (#3526 decision 8): every control shows the accent ring, except text fields, which change their border color to the accent instead. */
-.ds-button:focus-visible, .ds-icon-button:focus-visible, a:focus-visible, select:focus-visible, input:is([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="button"], [type="submit"], [type="reset"]):focus-visible, [role="tab"]:focus-visible, summary:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
+.ds-button:focus-visible, .ds-icon-button:focus-visible, a:focus-visible, select:focus-visible, input:is([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="button"], [type="submit"], [type="reset"]):focus-visible, [role="tab"]:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
 input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="button"], [type="submit"], [type="reset"]):focus-visible, textarea:focus-visible { outline: none; box-shadow: none; border-color: var(--mx-color-accent); }
 .ds-button:disabled, .ds-icon-button:disabled, .ds-field[data-disabled="true"] { opacity: 0.56; cursor: not-allowed; }
 .ds-button-primary { color: var(--color-on-accent); background: var(--mx-button-primary-fill); border-color: var(--mx-button-primary-border); box-shadow: var(--mx-button-primary-shadow); }

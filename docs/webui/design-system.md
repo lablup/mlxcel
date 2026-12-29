@@ -88,7 +88,7 @@ The geometry is the same in both schemes, so each layer's color is one `light-da
 
 ## Focus
 
-A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7). `components.css` splits the two by input type: text-entry inputs and textareas change their border, and buttons, links, tabs, selects, checkboxes, radios, range and file inputs and disclosure summaries draw the ring. Controls inside the status bar draw the ring inset, so the bar's edge does not clip it.
+A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7). `components.css` splits the two by input type: text-entry inputs and textareas change their border, and buttons, links, tabs, selects, checkboxes, radios, range and file inputs and disclosure buttons draw the ring. Controls inside the status bar draw the ring inset, so the bar's edge does not clip it.
 
 ## Icons
 
