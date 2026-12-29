@@ -387,6 +387,10 @@ pub fn profile_activation_peak<M: LanguageModel + ?Sized>(model: &M, tokens: usi
         let ids: Vec<i32> = vec![0; tokens];
         let input = mlxcel_core::from_slice_i32(&ids, &[1, tokens as i32]);
         let mut caches = model.make_caches();
+        // Under a precision selection the workspace depends on the phase.
+        let _phase = mlxcel_core::fp4_runtime::enter(
+            mlxcel_core::autotune::precision::InferencePhase::Prefill,
+        );
         let logits = model.forward_last_logits(&input, &mut caches, None, tokens - 1);
         mlxcel_core::eval(&logits);
         // What is still alive here is the profile's own KV (the throwaway

@@ -1795,3 +1795,64 @@ fn model_context_window_is_read_once_across_idle_wakes() {
         assert!(!warned.load(Ordering::Relaxed));
     }
 }
+
+/// A server follows a precision entry only where every forward of the target
+/// can (issue #4593).
+#[test]
+fn a_worker_that_cannot_always_follow_a_precision_entry_never_starts_one() {
+    use super::super::super::speculative_dispatch::SpeculativeDispatch;
+    use super::precision_blocker;
+    use crate::cli::draft_block_policy::BlockSizeSource;
+    let dflash = SpeculativeDispatch::DFlash {
+        draft_model_path: "/tmp/d".into(),
+        block_size: 4,
+        block_size_source: BlockSizeSource::Override,
+        user_requested_explicit_kind: false,
+    };
+    let mtp = SpeculativeDispatch::Mtp {
+        draft_model_path: "/tmp/d".into(),
+        block_size: 4,
+        block_size_source: BlockSizeSource::Override,
+        user_requested_explicit_kind: false,
+    };
+    let lookup = SpeculativeDispatch::PromptLookup {
+        config: Default::default(),
+        max_batch: 1,
+    };
+    let none = SpeculativeDispatch::Disabled;
+    assert_eq!(precision_blocker(false, false, &none), None);
+    assert_eq!(precision_blocker(false, false, &lookup), None);
+    assert!(precision_blocker(true, false, &none).is_some());
+    assert!(precision_blocker(false, true, &none).is_some());
+    assert!(precision_blocker(false, false, &mtp).is_some());
+    assert!(precision_blocker(false, false, &dflash).is_some());
+}
+
+/// The lookup sees the adapters exactly as the load fuses them.
+#[test]
+fn precision_lookup_names_the_adapters_the_load_fuses() {
+    use crate::lora::LoraAdapterSpec;
+    let spec = |path: &str, scale, apply| LoraAdapterSpec {
+        path: path.into(),
+        scale,
+        apply,
+    };
+    let specs = [
+        spec("b", 0.5, true),
+        spec("off", 1.0, false),
+        spec("a", 2.0, true),
+    ];
+    let seen = |adapter: Option<&str>, specs: &[LoraAdapterSpec]| -> Vec<(String, f32)> {
+        super::fused_adapters(adapter.map(std::path::Path::new), specs)
+            .into_iter()
+            .map(|a| (a.path.display().to_string(), a.scale))
+            .collect()
+    };
+    assert_eq!(
+        seen(None, &specs),
+        [("b".to_string(), 0.5), ("a".to_string(), 2.0)]
+    );
+    // The single-adapter channel wins, as in the load.
+    assert_eq!(seen(Some("one"), &specs), [("one".to_string(), 1.0)]);
+    assert!(seen(None, &[]).is_empty());
+}

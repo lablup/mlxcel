@@ -735,57 +735,11 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
         None => println!("applies: none (built-in defaults)"),
     }
     if let Some(model) = model {
-        for line in precision_lines(model) {
+        for line in super::tune_show_precision::precision_lines(model) {
             println!("{line}");
         }
     }
     Ok(())
-}
-
-/// The precision entry for a start of `model` with an fp16 KV cache, no
-/// adapter and this environment, or why there is none. Reads the weights
-/// when an entry fits the checkpoint and their digests are not cached, also
-/// when it is for another KV cache, so that a start finds the digests.
-fn precision_lines(model: &Path) -> Vec<String> {
-    use mlxcel_core::autotune::precision::{
-        DigestCache, ExecutionIdentity, KvStorage, PrecisionLookup, ProcessSetup, WeightHashing,
-        lookup_precision,
-    };
-    use mlxcel_core::autotune::profile_file::printable;
-    use mlxcel_core::cache::{BatchKvQuantConfig, KVCacheMode};
-    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
-    let setup = ProcessSetup {
-        kv: KvStorage::resolve(KVCacheMode::Fp16, &BatchKvQuantConfig::default()),
-        changes_model_at_load: false,
-    };
-    let execution = match ExecutionIdentity::current(&setup) {
-        Ok(execution) => execution,
-        // Without a CUDA device there is no FP4 precision to choose.
-        Err(_) if gpu_backend_kind() != GpuBackendKind::Cuda => return Vec::new(),
-        Err(e) => return vec![format!("precision: none ({e})")],
-    };
-    const FOR: &str = "precision for fp16 KV without adapters";
-    let (mut lines, findings) = match lookup_precision(&PrecisionLookup {
-        model_dir: model,
-        adapters: &[],
-        execution: &execution,
-        digests: &DigestCache::from_cache_root(),
-        hashing: WeightHashing::HashMissing,
-    }) {
-        Ok(found) => {
-            let candidate = serde_json::to_string(&found.candidate).unwrap_or_default();
-            (
-                vec![
-                    printable(&format!("{FOR}: {candidate} from {}", found.source)),
-                    "  measured and valid here, but no start applies precision entries yet".into(),
-                ],
-                found.findings,
-            )
-        }
-        Err(refusal) => (vec![format!("{FOR}: none ({refusal})")], refusal.findings),
-    };
-    lines.extend(findings.iter().map(|f| format!("  not used: {f}")));
-    lines
 }
 
 #[cfg(test)]

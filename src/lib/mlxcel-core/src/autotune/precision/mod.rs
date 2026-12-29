@@ -64,7 +64,7 @@ pub use identity::{
 };
 pub use lookup::{
     PrecisionFinding, PrecisionLookup, PrecisionRefusal, PrecisionSelection, RefusalReason,
-    lookup_precision,
+    has_entry_for, lookup_precision,
 };
 pub use quality::{CorpusFingerprint, EvaluationSplit, QualityBudget, QualityMeasurement};
 pub use report::{

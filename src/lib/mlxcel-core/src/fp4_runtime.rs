@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Synchronous model-worker scopes. A candidate is installed for one trial
-//! (including model load), never in a global or in an async task across await.
+//! Synchronous model-worker scopes. A candidate is installed for one trial, or
+//! for the life of one model (both including model load), never in a global or
+//! in an async task across await.
 //! Projection decisions are made while constructing the lazy graph.
 
 use crate::autotune::precision::{
@@ -29,26 +30,77 @@ thread_local! {
     static CANDIDATE: RefCell<Option<PrecisionCandidate>> = const { RefCell::new(None) };
     static PHASE: Cell<InferencePhase> = const { Cell::new(InferencePhase::Unknown) };
     static ROWS: Cell<u32> = const { Cell::new(0) };
+    /// Whether the candidate stays the same for the life of the model.
+    static FIXED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Use a validated selection on the current worker. Profile lookup and
-/// precedence over legacy settings belong to the caller.
+/// The candidate a thread follows until this is dropped, which restores the
+/// outer one even on unwinding. It belongs to the thread that made it.
+#[must_use = "dropping it ends the selection"]
+pub struct InstalledCandidate {
+    outer: Option<PrecisionCandidate>,
+    outer_fixed: bool,
+    _phase: Scope,
+}
+
+impl InstalledCandidate {
+    fn new(candidate: &PrecisionCandidate, fixed: bool) -> Self {
+        Self {
+            outer: CANDIDATE.replace(Some(candidate.clone())),
+            outer_fixed: FIXED.replace(fixed),
+            _phase: Scope::replace(InferencePhase::Unknown, 0),
+        }
+    }
+}
+
+impl Drop for InstalledCandidate {
+    fn drop(&mut self) {
+        CANDIDATE.replace(self.outer.take());
+        FIXED.set(self.outer_fixed);
+    }
+}
+
+/// Follow a validated selection on this thread from before the model loads
+/// until the model is dropped (issue #4593). Profile lookup and precedence
+/// over legacy settings belong to the caller, and so does never changing the
+/// selection under a loaded model: that is what lets decode graphs replay.
+///
+/// Used by: `precision_startup::PrecisionScope` (server workers and
+/// `mlxcel generate`)
+pub fn install_selection(selection: &PrecisionSelection) -> InstalledCandidate {
+    InstalledCandidate::new(&selection.candidate, true)
+}
+
+/// Run `run` under [`install_selection`].
 pub fn with_selection<T>(selection: &PrecisionSelection, run: impl FnOnce() -> T) -> T {
-    with_candidate(&selection.candidate, run)
+    let _installed = install_selection(selection);
+    run()
 }
 
 /// Run one isolated, synchronous trial. Nesting restores the outer trial
 /// even on unwinding. No worker inherits a candidate from another thread.
 pub fn with_candidate<T>(candidate: &PrecisionCandidate, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<PrecisionCandidate>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CANDIDATE.replace(self.0.take());
-        }
-    }
-    let _restore = Restore(CANDIDATE.replace(Some(candidate.clone())));
-    let _scope = Scope::replace(InferencePhase::Unknown, 0);
+    let _installed = InstalledCandidate::new(candidate, false);
     run()
+}
+
+/// Whether a captured decode graph may answer a step of this thread.
+///
+/// A precision decision lives on the lazy nodes, which every step builds
+/// again, so replay compares it like any other parameter: another phase, row
+/// count or projection gives another graph. That covers a selection, which
+/// stays the same for the life of the model. A trial does not promise that,
+/// and `MLXCEL_FP4_TRACE=1` has to see every step reach the device, so
+/// neither replays.
+#[must_use]
+pub fn allows_replay() -> bool {
+    !active() || (FIXED.get() && !tracing())
+}
+
+/// `MLXCEL_FP4_TRACE=1`.
+fn tracing() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("MLXCEL_FP4_TRACE").as_deref() == Ok("1"))
 }
 
 pub fn active() -> bool {
@@ -182,10 +234,7 @@ impl Site {
         mode: Fp4Mode,
         plan: &crate::fp4_policy::Fp4Plan,
     ) {
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if active()
-            && *TRACE.get_or_init(|| std::env::var("MLXCEL_FP4_TRACE").as_deref() == Ok("1"))
-        {
+        if active() && tracing() {
             eprintln!(
                 "{}",
                 serde_json::json!({
@@ -312,5 +361,26 @@ mod tests {
         });
         with_candidate(&candidate(), || assert!(!graphs.replaying()));
         assert!(graphs.replaying());
+    }
+    /// Only a candidate that is fixed for the life of the model replays, and
+    /// a trial nested in one does not inherit that.
+    #[test]
+    fn an_installed_selection_replays_and_a_trial_inside_it_does_not() {
+        let graphs =
+            crate::engine::DecodeGraphs::new(crate::step_graph::DecodeGraphMode::Verify, None);
+        let installed = InstalledCandidate::new(&candidate(), true);
+        assert!(active() && graphs.replaying());
+        with_candidate(&candidate(), || {
+            assert!(active() && !graphs.replaying());
+        });
+        assert!(active() && graphs.replaying());
+        assert!(
+            std::panic::catch_unwind(|| with_candidate(&candidate(), || panic!("trial"))).is_err()
+        );
+        assert!(active() && graphs.replaying());
+        std::thread::spawn(|| assert!(!active())).join().unwrap();
+        drop(installed);
+        assert!(!active() && graphs.replaying());
+        with_candidate(&candidate(), || assert!(!graphs.replaying()));
     }
 }

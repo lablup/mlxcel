@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::digest_cache::{DigestCache, FileStamp, hash_file};
 use super::identity::{CheckpointFiles, read_adapters, settings_from};
-use super::lookup::lookup_in;
+use super::lookup::{holds_entry_for, lookup_in};
 use super::precision_tests::{candidate, report};
 use super::*;
 use crate::autotune::catalog::{
@@ -1419,4 +1419,22 @@ fn the_latent_option_in_force_is_recorded() {
     let int4 = get(MlaLatentQuant::Int4).unwrap();
     assert_eq!(int4.settings[MLA_LATENT_QUANT_ENV], "int4");
     assert_eq!(auto.differences(&int4), [MLA_LATENT_QUANT_ENV]);
+}
+
+/// A start that cannot follow any entry still says so when there is one for
+/// its checkpoint, and only then (issue #4593).
+#[test]
+fn an_entry_for_a_checkpoint_is_noticed_without_reading_its_weights() {
+    let dir = checkpoint(["one", "two"]);
+    let entry = entry_for(&dir);
+    let source = || user("a.json");
+    assert!(holds_entry_for(
+        vec![file(source(), std::slice::from_ref(&entry))],
+        dir.path()
+    ));
+    assert!(!holds_entry_for(vec![], dir.path()));
+    assert!(!holds_entry_for(vec![file(source(), &[])], dir.path()));
+    let mut other = entry;
+    other.identity.checkpoint.metadata_sha256 = "0".repeat(64);
+    assert!(!holds_entry_for(vec![file(source(), &[other])], dir.path()));
 }

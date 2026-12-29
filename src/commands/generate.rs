@@ -136,10 +136,17 @@ pub(super) fn print_runtime_setup(runtime: &RuntimeSetup) {
     }
 }
 
+/// Load the model of a run, under the measured precision entry that fits it
+/// (issue #4593). The caller keeps the returned scope while it generates.
 fn load_generation_model(
     args: &GenerateArgs,
     preflight: Option<&MemoryEstimate>,
-) -> Result<(mlxcel::LoadedModel, mlxcel::tokenizer::MlxcelTokenizer)> {
+    kv_cache_mode: KVCacheMode,
+) -> Result<(
+    mlxcel::precision_startup::PrecisionScope,
+    mlxcel::LoadedModel,
+    mlxcel::tokenizer::MlxcelTokenizer,
+)> {
     println!("Loading model from {:?}...", args.model.model);
     // Surface the backend's GPU count (epic #486, sub-issue #487). Always 1 on
     // Metal; reports the real adapter count on a CUDA multi-GPU host, which is
@@ -191,18 +198,30 @@ fn load_generation_model(
     // default features `select_backend()` folds to the MLX backend with no
     // runtime dispatch.
     let backend = select_backend();
-    let result = if shard_config.tp_size > 1 {
-        backend.load_model_with_tensor_parallel(
-            &args.model.model,
-            args.model.adapter.as_deref(),
-            &shard_config,
-        )
-    } else if let Some(ref adapter_path) = args.model.adapter {
-        println!("Loading LoRA adapter from {:?}...", adapter_path);
-        backend.load_model_with_adapter(&args.model.model, adapter_path)
-    } else {
-        backend.load_model(&args.model.model)
-    }?;
+    let load = || {
+        if shard_config.tp_size > 1 {
+            backend.load_model_with_tensor_parallel(
+                &args.model.model,
+                args.model.adapter.as_deref(),
+                &shard_config,
+            )
+        } else if let Some(ref adapter_path) = args.model.adapter {
+            println!("Loading LoRA adapter from {:?}...", adapter_path);
+            backend.load_model_with_adapter(&args.model.model, adapter_path)
+        } else {
+            backend.load_model(&args.model.model)
+        }
+    };
+    let (precision, result) = mlxcel::precision_startup::load_with_precision(
+        &precision_start(args, kv_cache_mode),
+        |notice| println!("{notice}"),
+        load,
+        |(model, _)| {
+            let mode = args.generation.diffusion.generation_mode.as_deref();
+            mlxcel::precision_startup::own_loop_reason(model, mode)
+        },
+    );
+    let (model, tokenizer) = result?;
     let load_elapsed = load_start.elapsed();
     // Issue #55: surface "resident after load" so operators (and the
     // capstone preflight #56) can see how much MLX-allocator memory the
@@ -254,7 +273,36 @@ fn load_generation_model(
     if let Some(est) = preflight {
         log_estimate_vs_actual_delta(est, &snap);
     }
-    Ok(result)
+    Ok((precision, model, tokenizer))
+}
+
+/// What `mlxcel generate` tells the precision lookup about itself (#4593).
+/// Pipeline parallelism and the OpenXLA backend never load a model here.
+fn precision_start(
+    args: &GenerateArgs,
+    kv_cache_mode: KVCacheMode,
+) -> mlxcel::precision_startup::PrecisionStart<'_> {
+    use mlxcel_core::autotune::precision::{AdapterFiles, KvStorage};
+    mlxcel::precision_startup::PrecisionStart {
+        model_dir: &args.model.model,
+        adapters: args
+            .model
+            .adapter
+            .iter()
+            .map(|path| AdapterFiles {
+                path: path.clone(),
+                scale: 1.0,
+            })
+            .collect(),
+        kv: KvStorage::resolve(kv_cache_mode, &Default::default()),
+        blocker: if args.tensor_parallel.tp_size > 1 {
+            Some(mlxcel::precision_startup::PARTIAL_MODEL)
+        } else if args.model.draft_model.is_some() {
+            Some(mlxcel::precision_startup::DRAFT_MODEL)
+        } else {
+            None
+        },
+    }
 }
 
 /// Log the delta between a pre-load `MemoryEstimate` and the
@@ -3907,7 +3955,8 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             &args,
         )?
     } else {
-        let (model, _loaded_tokenizer) = load_generation_model(&args, preflight_estimate.as_ref())?;
+        let (_precision, model, _loaded_tokenizer) =
+            load_generation_model(&args, preflight_estimate.as_ref(), kv_cache_mode)?;
         // A model that steers by reasoning effort (Raon-1 mini, #3435) takes
         // the level in its forward as well as in the rendered prompt; every
         // other model ignores it here.

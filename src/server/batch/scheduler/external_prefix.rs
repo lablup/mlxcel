@@ -28,7 +28,7 @@
 //!   into host staging and queued for the worker.
 //!
 //! [`ExternalPrefixRuntime`] outlives a scheduler: an idle-sleep rebuild
-//! reuses it, and its generation counter keeps rising, so a completion from
+//! reuses it (unless the precision selection changed), and its generation counter keeps rising, so a completion from
 //! before the rebuild can never match a request admitted after it.
 
 use super::*;
@@ -45,6 +45,16 @@ use crate::server::prompt_cache::{ApcHashAlgo, BlockHashChain, MultimodalDigest}
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
+
+/// The identity's position regime with what else changes the numbers a stored
+/// KV block holds: the precision selection the model runs under (#4593).
+/// Without one it is `regime` unchanged, so keys written before stay valid.
+fn numeric_regime(regime: String, precision: Option<&str>) -> String {
+    match precision {
+        Some(key) => format!("{regime};precision:{key}"),
+        None => regime,
+    }
+}
 
 /// Chunks one lookup may name; longer prompts ask for their first chunks.
 pub(super) const MAX_CHAIN_CHUNKS: usize = 256;
@@ -276,11 +286,13 @@ impl BatchScheduler {
     ///
     /// An error is fatal to serving: the operator asked for the tier, and
     /// silently serving without it would hide the misconfiguration.
+    /// `precision` is `PrecisionScope::cache_key` of the loaded model.
     pub(crate) fn open_external_prefix(
         &self,
         config: ExternalPrefixConfig,
         model_dir: &std::path::Path,
         adapter: Option<&std::path::Path>,
+        precision: Option<&str>,
     ) -> Result<Arc<ExternalPrefixRuntime>, String> {
         let flag = config.directory_flag();
         let geometry = self.external_prefix_geometry().map_err(|why| {
@@ -293,6 +305,7 @@ impl BatchScheduler {
             Some(rope) => format!("rope-override:{}", rope.describe()),
             None => "checkpoint".to_string(),
         };
+        let regime = numeric_regime(regime, precision);
         let started = Instant::now();
         let identity = ModelIdentity::from_model_dir(
             model_dir,
