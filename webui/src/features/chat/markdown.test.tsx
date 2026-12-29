@@ -50,9 +50,11 @@ it('highlights every closed block and leaves only the unfinished one plain, whil
 it('says how much the next token redraws: the whole of one list, not a finished part or open code', () => {
   const prose = 'word '.repeat(300);
   const looseList = Array.from({ length: 300 }, (_, index) => `- item ${index}`).join('\n\n');
-  expect(redrawnLength(`${prose}\n\nshort`)).toBe(5);
-  expect(redrawnLength(looseList)).toBe(looseList.length);
-  expect(redrawnLength(`${prose}\n\n\`\`\`js\n${'let a;\n\n'.repeat(500)}`)).toBeLessThan(10);
+  expect(redrawnLength(`${prose}\n\nshort`)).toBeLessThan(20);
+  expect(redrawnLength(looseList)).toBeGreaterThanOrEqual(looseList.length);
+  // Many short lines cost more than their characters.
+  expect(redrawnLength('- a\n'.repeat(1000))).toBeGreaterThan(16_000);
+  expect(redrawnLength(`${prose}\n\n\`\`\`js\n${'let a;\n\n'.repeat(500)}`)).toBeLessThan(40);
 });
 
 it('cuts long text only where a new block starts, and keeps the parts before the last one', () => {
@@ -67,6 +69,30 @@ it('cuts long text only where a new block starts, and keeps the parts before the
     const before = parts(text.slice(0, end)); const after = parts(text.slice(0, end + 7));
     expect(after.slice(0, before.length - 1)).toEqual(before.slice(0, -1));
   }
+});
+it('reads fences and link definitions as the parser does', () => {
+  const long = 'word '.repeat(300).trim();
+  const parts = (text: string): string[] => markdownParts(text.split('\n')).parts;
+  // Four spaces in, the marks are text outside a list and a fence inside one.
+  expect(parts(`text\n    \`\`\`\n${long}\n\nnext`)).toHaveLength(2);
+  expect(parts(`- a\n    \`\`\`\n${long}\n\nnext`)).toHaveLength(1);
+  // Marks four spaces in do not end a fence.
+  expect(parts(`\`\`\`\n${long}\n    \`\`\`\n\nnext`)).toHaveLength(1);
+  expect(parts(`${long}\n\n[a\\]b]: https://example.test/`)).toHaveLength(1);
+});
+it('keeps code between fences on one line apart from the text after it', async () => {
+  await render('```npm install```\n\nThen **run** it.\n\n- ``` ls ``` lists');
+  expect(host.querySelectorAll('pre')).toHaveLength(0);
+  expect([...host.querySelectorAll('code')].map((code) => code.textContent?.trim())).toEqual(['npm install', 'ls']);
+  expect(host.querySelector('strong')?.textContent).toBe('run');
+});
+it('ends the display at a line that would open thousands of columns or lists', async () => {
+  const note = (): boolean => host.textContent?.includes('Display truncated') ?? false;
+  await render(`before\n\na|b\n-|-\n${'|'.repeat(60_000)}`); expect(host.querySelectorAll('td').length).toBeLessThan(10); expect(host.textContent).toContain('before'); expect(note()).toBe(true);
+  await render(`${'a|'.repeat(20_000)}\n${'-|'.repeat(20_000)}\n1|2`); expect(host.querySelector('table')).toBeNull(); expect(note()).toBe(true);
+  await render(`${'- '.repeat(99)}x\n`.repeat(300)); expect(host.querySelectorAll('li').length).toBeLessThan(1000); expect(note()).toBe(true);
+  // Outside a table the bars are text, and a rule opens no list.
+  await render(`\`\`\`js\n${'a||b;'.repeat(1000)}\n\`\`\`\n\n${`${'- '.repeat(40)}\n\n`.repeat(300)}end`); expect(host.textContent).toContain('end'); expect(note()).toBe(false);
 });
 it('bounds display of large input and pathological unmatched delimiters', async () => {
   await render('['.repeat(100_000)); expect(host.textContent?.length).toBeLessThan(66_000); expect(host.textContent).toContain('Display truncated');

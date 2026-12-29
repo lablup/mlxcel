@@ -166,7 +166,7 @@
 .chat-markdown > .astryx-markdown { display: contents; font: inherit; color: inherit; }
 .chat-markdown > *, .chat-markdown > .astryx-markdown > * { min-width: 0; margin: 0; }
 .chat-markdown :is(li, blockquote) :is(p, .astryx-markdown-list, .chat-code-block) { margin-block: 0; }
-.chat-markdown :is(li, blockquote) :is(p, .astryx-markdown-list, .chat-code-block) ~ * { margin-block-start: var(--mx-gap-1); }
+.chat-markdown :is(li, blockquote) :is(p, .astryx-markdown-list, .chat-code-block, .astryx-markdown-table, .astryx-markdown-blockquote, .astryx-markdown-hr) + * { margin-block-start: var(--mx-gap-1); }
 /* A single line break in an answer is a line break on screen, as models write them. */
 .chat-markdown :is(p, li) { white-space: pre-line; }
 /* ui-common's Markdown sets its lists as rows of a control list; an answer's list is running text. */
