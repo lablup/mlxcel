@@ -52,6 +52,12 @@ export function markdownParts(lines: readonly string[]): { parts: string[]; open
   };
 }
 
+/** How many characters the next token makes the Markdown draw again: the last part, without the plain text of an open fence. */
+export function redrawnLength(text: string): number {
+  const { parts, open } = markdownParts(drawnText(text).split('\n').slice(0, MAX_LINES));
+  return parts[parts.length - 1].length - (open?.length ?? 0);
+}
+
 // ui-common's Markdown parses the answer; the parts that carry this WebUI's policy are its own.
 // Raw HTML stays text (the parser does not produce HTML), images never load, and only credential-free
 // HTTP(S) links are anchors. Code blocks are the product's, so CodeBlock, which writes a <style>

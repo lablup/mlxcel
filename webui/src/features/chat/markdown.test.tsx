@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { markdownParts, SafeMarkdown } from './markdown';
+import { markdownParts, redrawnLength, SafeMarkdown } from './markdown';
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
@@ -47,6 +47,14 @@ it('highlights every closed block and leaves only the unfinished one plain, whil
   await render(`${block}\n\n${'word '.repeat(20_000)}`); await vi.waitFor(() => expect(highlighted()).toEqual([true]));
   await render('```js\nconst x = 1;'); await vi.waitFor(() => expect(highlighted()).toEqual([true]));
 });
+it('says how much the next token redraws: the whole of one list, not a finished part or open code', () => {
+  const prose = 'word '.repeat(300);
+  const looseList = Array.from({ length: 300 }, (_, index) => `- item ${index}`).join('\n\n');
+  expect(redrawnLength(`${prose}\n\nshort`)).toBe(5);
+  expect(redrawnLength(looseList)).toBe(looseList.length);
+  expect(redrawnLength(`${prose}\n\n\`\`\`js\n${'let a;\n\n'.repeat(500)}`)).toBeLessThan(10);
+});
+
 it('cuts long text only where a new block starts, and keeps the parts before the last one', () => {
   const long = 'word '.repeat(300).trim();
   const parts = (text: string): string[] => markdownParts(text.split('\n')).parts;
