@@ -65,8 +65,8 @@ pub(crate) struct MirHead {
     mask_token_id: i32,
     vocab: usize,
     banned: BannedIds,
-    /// The head's weight in f32, made by the first pass that needs it and
-    /// held beside the original from then on.
+    /// The head's weight in f32, transposed for `matmul`. Made by the first
+    /// pass that needs it and held beside the original from then on.
     widened: OnceCell<UniquePtr<MlxArray>>,
 }
 
