@@ -476,6 +476,7 @@ impl ModelProvider {
                         let mut finish_reason = "stop";
                         let mut stop_kind = crate::server::model_provider::StopKind::Eos;
                         let mut failure = None;
+                        let slot = crate::server::model_provider::PreviewSlot::default();
                         while let Ok(step) = step_rx.recv() {
                             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                                 aborted = true;
@@ -503,6 +504,9 @@ impl ModelProvider {
                                         ..Default::default()
                                     };
                                     let _ = response_tx.send(GenerateEvent::Token(preview, meta));
+                                }
+                                ScriptedStreamStep::Preview(preview) => {
+                                    slot.offer(preview, &response_tx);
                                 }
                                 ScriptedStreamStep::Commit(committed) => {
                                     token_ids.clear();
@@ -609,6 +613,9 @@ pub(crate) enum ScriptedStreamStep {
     Token(String, Option<i32>),
     /// Replace a preview without contributing any committed tokens.
     Snapshot(String),
+    /// Offer a preview as the diffusion workers do: it replaces one that the
+    /// route has not taken yet.
+    Preview(String),
     /// End a snapshot stream with committed text carried only by Done.
     Commit(String),
     /// End the current request with a successful `Done`.
@@ -659,6 +666,12 @@ impl ScriptedStreamHandle {
         let _ = self
             .step_tx
             .send(ScriptedStreamStep::Snapshot(text.to_owned()));
+    }
+
+    pub(crate) fn preview(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Preview(text.to_owned()));
     }
 
     pub(crate) fn commit(&self, text: &str) {

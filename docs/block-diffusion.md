@@ -183,7 +183,8 @@ non-streaming requests and autoregressive models ignore it.
 
 Every preview carries the whole text so far, so the bytes sent grow with the
 square of the answer's length; raise `--diffusing-interval` to send fewer. A
-client that reads slowly receives the newest preview, not every one.
+client that reads slowly receives the newest preview, not every one: the server
+queues two, and a newer preview replaces one that is still waiting behind them.
 
 The [WebUI chat](webui/chat.md#denoising-previews) asks for previews when the
 model supports them, and marks what changed in each one.

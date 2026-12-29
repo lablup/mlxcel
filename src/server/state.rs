@@ -591,6 +591,8 @@ pub struct AppState {
     pub media_support: ModelMediaSupport,
     /// Whether this server answers `"diffusing": true` with replacement
     /// previews, resolved once from the model and `--generation-mode`.
+    ///
+    /// Used by: the WebUI catalog and the queue of a streaming response.
     pub denoising_previews: bool,
     /// `MLXCEL_VIDEO_DIR_ALLOWLIST`, canonicalized once at startup (issue
     /// #1766).

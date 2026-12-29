@@ -42,7 +42,7 @@ use crate::server::request_options::{
     RequestOptionOverrides, build_server_generate_options_with_live,
 };
 use crate::server::stream_session::{PendingStream, StreamOwner};
-use crate::server::streaming::{sse_channel_resumable, sse_response};
+use crate::server::streaming::{sse_channel_resumable, sse_queue_events, sse_response};
 use crate::server::structured::{
     StructuredOutputConstraint, StructuredOutputError, build_constraint_from_response_format,
     build_lark_constraint,
@@ -1637,8 +1637,9 @@ async fn stream_chat_completion(
     // SSE comment events. This prevents proxy/client idle-timeout disconnects
     // during long prefill phases (32k+ token prompts) where no token event is
     // emitted until the first generated token arrives.
+    let queue = sse_queue_events(state.denoising_previews && request.params.diffusion.diffusing);
     let (events, stream, cancelled, keepalive) =
-        sse_channel_resumable(100, state.config.sse_ping_interval, session);
+        sse_channel_resumable(queue, state.config.sse_ping_interval, session);
 
     // Clone for the spawned task
     let request_id_clone = request_id.clone();

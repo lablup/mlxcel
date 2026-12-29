@@ -33,7 +33,7 @@ use crate::server::batch::RequestPriority;
 use crate::server::config::ReasoningBudgetOverride;
 use crate::server::media::MediaRequestMetadata;
 use crate::server::request_options::resolve_server_max_tokens_with_live;
-use crate::server::streaming::{sse_channel_resumable, sse_response};
+use crate::server::streaming::{sse_channel_resumable, sse_queue_events, sse_response};
 use crate::server::structured::build_constraint_from_response_format;
 use crate::server::thinking_budget::{pick_budget_alias, resolve_request_budget};
 use crate::server::types::response::CompletionLogprobs;
@@ -498,8 +498,9 @@ async fn stream_completion(
     // sse_channel also returns an SseKeepAlive that sends periodic
     // SSE comment events to prevent proxy/client idle-timeout disconnects
     // during long prefill phases.
+    let queue = sse_queue_events(state.denoising_previews && request.params.diffusion.diffusing);
     let (events, stream, cancelled, keepalive) =
-        sse_channel_resumable(100, state.config.sse_ping_interval, session);
+        sse_channel_resumable(queue, state.config.sse_ping_interval, session);
 
     // Clone for the spawned task
     let request_id_clone = request_id.clone();

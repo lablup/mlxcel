@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{collect_body, scripted_app};
+use super::{collect_body, scripted_app, scripted_app_with_state};
 use crate::server::ServerConfig;
 use crate::server::model_provider::ScriptedStreamHandle;
 
@@ -247,4 +247,42 @@ async fn diffusing_gemma_tool_call_matches_nonstreaming_without_leaking_syntax()
     assert_eq!(arguments, expected["arguments"]);
     let args: Value = serde_json::from_str(&arguments).unwrap();
     assert_eq!(args, json!({"city":"Paris"}));
+}
+
+/// A client that does not read gets a few drafts and the answer, not the whole
+/// text once per step: the previews it has not taken replace each other.
+#[tokio::test]
+async fn an_unread_preview_stream_queues_only_a_few_drafts() {
+    for (path, mut body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+        ),
+        ("/v1/completions", json!({"prompt":"hi"})),
+    ] {
+        let (_, handle, _options, mut state) = scripted_app_with_state(ServerConfig::default());
+        state.denoising_previews = true;
+        body["model"] = "route-test-model".into();
+        body["stream"] = true.into();
+        body["diffusing"] = true.into();
+        let response = crate::server::create_app(state)
+            .oneshot(request(path, &body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for step in 0..40 {
+            handle.preview(&format!("draft {step}"));
+            // Long enough for the route to take each one it has room for.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        handle.commit("answer");
+        let text = String::from_utf8(collect_body(response).await).unwrap();
+        let drafts = text.matches("draft ").count();
+        // Two queued, one the route waits to queue, one in the slot; a chat
+        // chunk names its text once, and the role chunk takes a place.
+        assert!((1..=4).contains(&drafts), "{path}: {drafts} drafts\n{text}");
+        assert!(text.contains("draft 39"), "{path}: the newest is kept");
+        assert!(text.contains("answer"), "{path}");
+        assert!(text.trim_end().ends_with("[DONE]"), "{path}");
+    }
 }
