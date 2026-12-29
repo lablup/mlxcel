@@ -250,6 +250,7 @@ pub(crate) fn validate_weight_coverage(
         for suffix in ["weight", "scales", "biases", "bias"] {
             allowed.insert(format!("{base}.{suffix}"));
         }
+        allowed.extend(mlxcel_core::layers::dense_fp4_marker_keys(base));
     }
 
     fn plain(name: String, required: &mut HashSet<String>, allowed: &mut HashSet<String>) {
