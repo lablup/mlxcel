@@ -16,19 +16,18 @@
 //!
 //! MIR is a DeepSeek-V4 checkpoint and decodes autoregressively through the
 //! ordinary engine by default. The two other modes route the prompt to
-//! [`DeepSeekV4Model::generate_mir_streaming`].
-
-use std::io::{self, Write};
+//! [`DeepSeekV4Model::generate_mir`].
 
 use anyhow::{Result, anyhow, bail};
 use mlxcel::models::DeepSeekV4Model;
+use mlxcel::models::diffusion_gemma::SnapshotCallback;
 use mlxcel::models::mir::{
     DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, MirGenerateOptions, MirGenerationStats,
 };
 use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
-use mlxcel::server::model_provider::model_worker::StreamingDecodeState;
 use mlxcel::tokenizer::MlxcelTokenizer;
 
+use super::denoising_output::BlockOutput;
 use super::generate::{print_generation_preamble, print_token_ids_if_requested};
 use crate::GenerateArgs;
 
@@ -110,25 +109,29 @@ pub(crate) fn run_mir_generation(
         bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
     }
     let options = mir_options_from_args(args);
-    print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
+    let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
-    let mut decode_state = StreamingDecodeState::new(tokenizer, prompt_tokens);
+    let diffusion = &args.generation.diffusion;
+    let output = BlockOutput::stdout(diffusion, tokenizer, prompt_tokens, &echoed);
     let mut generated: Vec<i32> = Vec::new();
-    let mut stdout = io::stdout();
+    let mut on_token = |token_id| {
+        generated.push(token_id);
+        output.on_token(token_id);
+        true
+    };
+    let mut on_snapshot = |snapshot: &[i32]| {
+        output.on_snapshot(snapshot);
+        true
+    };
+    let snapshots = output.wants_snapshots().then_some((
+        diffusion.diffusing_interval,
+        &mut on_snapshot as SnapshotCallback<'_>,
+    ));
     let stats = model
-        .generate_mir_streaming(prompt_tokens, mode, &options, |token_id| {
-            generated.push(token_id);
-            if let Some(text) = decode_state.on_token(token_id, tokenizer) {
-                print!("{text}");
-                let _ = stdout.flush();
-            }
-            true
-        })
+        .generate_mir(prompt_tokens, mode, &options, &mut on_token, snapshots)
         .map_err(|e| anyhow!("{e}"))?;
-    if let Some(tail) = decode_state.flush(tokenizer) {
-        print!("{tail}");
-        let _ = io::stdout().flush();
-    }
+    output.flush();
+    output.finish();
     print_stats(&stats, mode, args.generation.profile);
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();

@@ -48,6 +48,8 @@ Sampling flags map to the server options of the same name, such as `--temp`, `--
 
 `generate` is the raw-completion client of the same batch-native engine (`mlxcel_core::engine::DirectEngine`). The rendered prompt goes straight to prefill and decode, with the same sampler, finish step and lookahead pipeline as the server's single-sequence row. `MLXCEL_FORCE_SYNC` turns the pipeline off.
 
+On DiffusionGemma and in MIR's `diffusion` and `linear_speculative` modes, `--diffusing` redraws the block being denoised in place, and `--diffusing-interval N` updates it every N steps. `mlxcel run -p` takes both flags too. See [Watching the denoising in the terminal](block-diffusion.md#watching-the-denoising-in-the-terminal).
+
 ## Speculative decoding
 
 | Command | Flag | Drafts with |

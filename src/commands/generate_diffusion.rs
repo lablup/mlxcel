@@ -15,23 +15,22 @@
 //! CLI driver for block-diffusion text generation (issue #217, phases 1-2).
 //!
 //! Thin bridge between the parsed [`crate::GenerateArgs`] flag surface and
-//! [`DiffusionGemmaModel::generate_diffusion_streaming`]: resolves the
+//! [`DiffusionGemmaModel::generate_diffusion_with_snapshots`]: resolves the
 //! diffusion options, seeds the RNG, optionally preprocesses image input and
 //! expands the prompt with image tokens, streams decoded text through the
 //! shared incremental detokenizer, and prints the generation stats.
 
 use anyhow::{Result, anyhow};
-use std::io::{self, Write as IoWrite};
 use std::path::Path;
 
 use mlxcel::models::DiffusionGemmaModel;
 use mlxcel::models::diffusion_gemma::{
     DiffusionGenerateOptions, DiffusionGenerationStats, DiffusionSamplerKind,
-    DiffusionVisionPrefill, PreparedDiffusionImagePrompt,
+    DiffusionVisionPrefill, PreparedDiffusionImagePrompt, SnapshotCallback,
 };
-use mlxcel::server::model_provider::model_worker::StreamingDecodeState;
 use mlxcel::tokenizer::MlxcelTokenizer;
 
+use super::denoising_output::BlockOutput;
 use super::generate::print_generation_preamble;
 use crate::GenerateArgs;
 
@@ -176,26 +175,38 @@ pub(crate) fn run_diffusion_generation(
             None => (prompt_tokens, None),
         };
 
-    print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
+    let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     // Stream through the shared incremental detokenizer (byte-fallback
     // safe); raw ids are collected in parallel so any held-back tail bytes
     // can be flushed from a byte-exact full decode afterward.
-    let mut decode_state = StreamingDecodeState::new(tokenizer, engine_prompt_tokens);
+    let diffusion = &args.generation.diffusion;
+    let output = BlockOutput::stdout(diffusion, tokenizer, engine_prompt_tokens, &echoed);
     let mut generated_ids: Vec<u32> = Vec::with_capacity(options.max_new_tokens);
     let mut streamed = String::new();
-    let mut stdout = io::stdout();
-
+    let on_token = |token_id: i32| {
+        generated_ids.push(token_id as u32);
+        if let Some(text) = output.on_token(token_id) {
+            streamed.push_str(&text);
+        }
+        true
+    };
+    let mut on_snapshot = |snapshot: &[i32]| {
+        output.on_snapshot(snapshot);
+        true
+    };
+    let snapshots = output.wants_snapshots().then_some((
+        diffusion.diffusing_interval,
+        &mut on_snapshot as SnapshotCallback<'_>,
+    ));
     let stats = model
-        .generate_diffusion_streaming(engine_prompt_tokens, &options, vision_prefill, |token_id| {
-            generated_ids.push(token_id as u32);
-            if let Some(text) = decode_state.on_token(token_id, tokenizer) {
-                print!("{text}");
-                let _ = stdout.flush();
-                streamed.push_str(&text);
-            }
-            true
-        })
+        .generate_diffusion_with_snapshots(
+            engine_prompt_tokens,
+            &options,
+            vision_prefill,
+            on_token,
+            snapshots,
+        )
         .map_err(|e| anyhow!("{e}"))?;
 
     // Flush any tail the streaming view held back (e.g. a multi-byte char
@@ -204,9 +215,9 @@ pub(crate) fn run_diffusion_generation(
     if let Some(tail) = full_text.strip_prefix(&streamed)
         && !tail.is_empty()
     {
-        print!("{tail}");
-        let _ = stdout.flush();
+        output.write(tail);
     }
+    output.finish();
 
     print_diffusion_stats(&stats, args.generation.profile);
 

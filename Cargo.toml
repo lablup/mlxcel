@@ -227,6 +227,12 @@ clap = { version = "4.6.1", features = ["derive", "env"] }
 # offline CLI REPL uses it; the server is unaffected. Default features pull
 # in the terminal backend so arrow-key history works out of the box.
 rustyline = "19"
+# The in-place denoising view of `mlxcel generate --diffusing` (#4606): window
+# size, display width and grapheme clusters. All three are already in the graph
+# through indicatif, tokenizers and rustyline.
+console = { version = "0.16", default-features = false, features = ["std"] }
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 
 # Image processing (for VLM)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

@@ -324,3 +324,16 @@ fn self_speculative_and_sampler_flags_follow_the_block_diffusion_rules() {
         assert!(message.contains(flags[0]), "{message}");
     }
 }
+
+#[test]
+fn the_denoising_view_reaches_the_generate_flow() {
+    let mut argv = vec!["mlxcel", "run", "m", "-p", "x"];
+    argv.extend(["--generation-mode", "diffusion"]);
+    argv.extend(["--diffusing", "--diffusing-interval", "2"]);
+    let args = parse_run(&argv);
+    let model = std::path::Path::new("/nonexistent/model");
+    assert!(super::one_shot_stays_on_generate(&args.generation, model));
+    let diffusion = args.into_generate_args().generation.diffusion;
+    assert!(diffusion.diffusing);
+    assert_eq!(diffusion.diffusing_interval.get(), 2);
+}

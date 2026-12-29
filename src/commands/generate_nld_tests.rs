@@ -50,7 +50,7 @@ pub(crate) fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
     try_parse(argv).expect("generate args parse")
 }
 
-fn try_parse(argv: Vec<String>) -> Result<crate::GenerateArgs, String> {
+pub(crate) fn try_parse(argv: Vec<String>) -> Result<crate::GenerateArgs, String> {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
