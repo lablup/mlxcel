@@ -103,20 +103,26 @@ array mlxcel_fused_moe_nvfp4(
     const array& gs_down,
     const array& in13,
     const array& in2,
-    int activation,
+    int activation, const std::string& phase,
     StreamOrDevice s);
 // Defined in the mlxcel overlay backend/cuda/quantized/mxfp4_grouped.cpp.
+array mlxcel_trace_gather(array, const std::string&);
+array mlxcel_precision_qmm(const array&, const array&, const array&, bool, bool, const std::string&);
 bool mlxcel_grouped_mxfp4_qmm_available();
 array mlxcel_grouped_mxfp4_qmm(
     const array& x,
     const array& sorted_ids,
     const array& weight,
-    const array& scales,
+    const array& scales, const std::string& phase,
     StreamOrDevice s);
 } // namespace mlx::core
 #endif
 
 namespace mlx_cxx {
+// Called only while constructing the graph. The primitive retains the phase
+// for tracing on the evaluation worker.
+rust::Str fp4_trial_phase() noexcept;
+
 
 using namespace mlx::core;
 
@@ -3253,7 +3259,7 @@ std::unique_ptr<MlxArray> fused_moe_nvfp4(
     return std::make_unique<MlxArray>(::mlx::core::mlxcel_fused_moe_nvfp4(
         x.inner, topk_ids.inner, topk_weights.inner, w_gate.inner, w_gate_scales.inner, w_up.inner,
         w_up_scales.inner, w_down.inner, w_down_scales.inner, gs_gate.inner, gs_up.inner, gs_down.inner,
-        in13.inner, in2.inner, static_cast<int>(activation), {}));
+        in13.inner, in2.inner, static_cast<int>(activation), std::string(fp4_trial_phase()), {}));
 #else
     (void)x; (void)topk_ids; (void)topk_weights; (void)w_gate; (void)w_gate_scales; (void)w_up;
     (void)w_up_scales; (void)w_down; (void)w_down_scales; (void)gs_gate; (void)gs_up; (void)gs_down;
@@ -3274,6 +3280,19 @@ bool fused_moe_nvfp4_available() {
 #endif
 }
 
+std::unique_ptr<MlxArray> precision_qmm(
+    const MlxArray& x, const MlxArray& weight, const MlxArray& scales,
+    bool mx, bool enabled, rust::Str phase) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_precision_qmm(
+        x.inner, weight.inner, scales.inner, mx, enabled,
+        std::string(phase.data(), phase.size())));
+#else
+    (void)x; (void)weight; (void)scales; (void)mx; (void)enabled; (void)phase;
+    throw std::runtime_error("precision_qmm needs the CUDA backend");
+#endif
+}
+
 std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
     const MlxArray& x,
     const MlxArray& sorted_ids,
@@ -3281,7 +3300,7 @@ std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
     const MlxArray& scales) {
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     return std::make_unique<MlxArray>(::mlx::core::mlxcel_grouped_mxfp4_qmm(
-        x.inner, sorted_ids.inner, weight.inner, scales.inner, {}));
+        x.inner, sorted_ids.inner, weight.inner, scales.inner, std::string(fp4_trial_phase()), {}));
 #else
     (void)x; (void)sorted_ids; (void)weight; (void)scales;
     throw std::runtime_error("grouped_mxfp4_qmm needs the CUDA backend");
@@ -4292,11 +4311,20 @@ std::unique_ptr<MlxArray> gather_qmm(
             std::optional<int>(group_size), std::optional<int>(bits),
             "affine", gs_opt, sorted_indices));
     }
-    return std::make_unique<MlxArray>(mlx::core::gather_qmm(
+    auto result = mlx::core::gather_qmm(
         x.inner, w.inner, scales.inner, biases_opt,
         lhs_opt, rhs_opt, transpose,
         std::optional<int>(group_size), std::optional<int>(bits),
-        std::string(mode.data(), mode.size()), gs_opt, sorted_indices));
+        std::string(mode.data(), mode.size()), gs_opt, sorted_indices);
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    if (bits == 4) {
+        auto phase = fp4_trial_phase();
+        if (phase.size()) {
+            result = mlx::core::mlxcel_trace_gather(std::move(result), std::string(phase));
+        }
+    }
+#endif
+    return std::make_unique<MlxArray>(std::move(result));
 }
 
 std::unique_ptr<MlxArray> quantized_matmul(

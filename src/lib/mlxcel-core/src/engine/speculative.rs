@@ -58,6 +58,9 @@ impl<M: LanguageModel> Engine<M> {
         id: SequenceId,
         input: &MlxArray,
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let _phase = crate::fp4_runtime::enter(
+            crate::autotune::precision::InferencePhase::SpeculativeVerify,
+        );
         let logits = {
             let _speculative = DecodeLookaheadAppendScope::enter();
             let _decode_rows = DecodeRowsScope::enter(input);

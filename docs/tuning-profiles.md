@@ -353,3 +353,34 @@ choice. Explicit parallel and batch limits take precedence.
 To roll back, set `MLXCEL_TUNING_PROFILE=off` and restart. Use
 `--parallel 4 --kv-unified` to pin the slot count while retaining
 unified KV.
+
+### Running an isolated precision trial
+
+On the synchronous model worker, wrap model loading and inference in
+`mlxcel_core::fp4_runtime::with_selection(&selection, || ...)`. This uses
+`PrecisionSelection::candidate`. A search worker can use `with_candidate`
+before it has a measured selection. Each worker must install its own scope.
+Do not hold a scope across an async suspension. Ending a scope restores the
+previous selection, including when the callback unwinds. No environment
+setting changes. Automatic selection at startup is tracked in #4593.
+
+The engine labels prefill, chunked prefill, decode and speculative verification
+at forward time. Separate forwards within one scheduler tick keep their own
+phases. For a single launch sharing rows of different phases, wrap the call
+in `fp4_runtime::enter(InferencePhase::MixedBatch)` and keep the guard alive
+through graph construction. Unknown phases use W4A16. Trials bypass decode
+graph replay. Dense operations count input rows and routed operations count
+tokens before top-k expansion. Protecting any constituent of a fused block
+prevents that block from using W4A4. Checkpoint exclusions, incompatible
+layouts, missing scales and unsupported kernels still take precedence.
+
+For a teacher-forced comparison, save the candidate object alone as
+`candidate.json`. The phase flag labels the measured forward explicitly.
+It does not simulate a server workload. Run the same width with a phase
+that requests W4A16 as a negative control.
+
+```sh
+MLXCEL_FP4_TRACE=1 MLX_ENABLE_TF32=0 cargo run --profile test-fast --features cuda \
+  --example logit_trace -- --precision-candidate candidate.json --phase prefill \
+  models/gpt-oss-20b-mxfp4 README.md 512 2 8 > prefill.jsonl 2> prefill.trace
+```

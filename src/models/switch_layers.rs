@@ -296,6 +296,13 @@ pub(crate) fn fused_moe_nvfp4_mode_with_global(
 /// The environment settings are read once. Device and backend capability are
 /// intentionally resolved separately on every call.
 pub(crate) fn fused_moe_nvfp4_mode() -> FusedMoeNvfp4Mode {
+    if mlxcel_core::fp4_runtime::prepare_nvfp4() {
+        return FusedMoeNvfp4Mode::W4a4;
+    }
+    process_nvfp4_mode()
+}
+
+fn process_nvfp4_mode() -> FusedMoeNvfp4Mode {
     static MODE: std::sync::OnceLock<FusedMoeNvfp4Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("MLXCEL_FUSED_MOE_NVFP4").ok();
@@ -438,6 +445,7 @@ impl RoutedNvfp4Activation {
 /// this adapter owns only the two layer activation scales and the semantic
 /// activation selector.
 pub(crate) struct RoutedNvfp4Adapter {
+    site: mlxcel_core::fp4_runtime::Site,
     in13: UniquePtr<MlxArray>,
     in2: UniquePtr<MlxArray>,
     activation: RoutedNvfp4Activation,
@@ -479,8 +487,16 @@ impl RoutedNvfp4Adapter {
         if !down_scale_multiplier.is_finite() || down_scale_multiplier <= 0.0 {
             return None;
         }
-        for projection in projections {
-            projection.nvfp4_expert_plane()?;
+        for (prefix, projection) in prefixes.into_iter().zip(projections) {
+            let plane = projection.nvfp4_expert_plane()?;
+            let count = mlxcel_core::array_shape(plane.weight)[0];
+            if matches!(
+                expert_bank_disposition(weights, prefix, count).ok()?,
+                mlxcel_core::layers::DenseFp4Disposition::Excluded
+                    | mlxcel_core::layers::DenseFp4Disposition::Incompatible
+            ) {
+                return None;
+            }
         }
         let [gate_prefix, up_prefix, down_prefix] = prefixes;
         let (in13, in2) = routed_activation_scales(
@@ -490,6 +506,7 @@ impl RoutedNvfp4Adapter {
             down_scale_multiplier,
         )?;
         Some(Self {
+            site: mlxcel_core::fp4_runtime::Site::new(gate_prefix),
             in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
             in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
             activation,
@@ -505,6 +522,15 @@ impl RoutedNvfp4Adapter {
         indices: &MlxArray,
         routing_weights: &MlxArray,
     ) -> Option<Result<UniquePtr<MlxArray>, String>> {
+        if !mlxcel_core::fp4_runtime::active() && process_nvfp4_mode() == FusedMoeNvfp4Mode::Off {
+            return None;
+        }
+        if !self
+            .site
+            .fused_nv_allowed(mlxcel_core::fp4_policy::Fp4Operation::RoutedMoe, x)
+        {
+            return None;
+        }
         let [gate, up, down] = projections.map(SwitchLinear::nvfp4_expert_plane);
         let (gate, up, down) = (gate?, up?, down?);
         Some(
@@ -576,6 +602,8 @@ fn routed_input_scale(weights: &WeightMap, prefix: &str) -> Option<f32> {
 /// Borrowed group-32 MXFP4 expert projection shared by the generic
 /// `SwitchLinear` and GPT-OSS's bias-carrying custom `ExpertLinear`.
 pub(crate) struct Mxfp4ExpertPlane<'a> {
+    disposition: mlxcel_core::layers::DenseFp4Disposition,
+    site: mlxcel_core::fp4_runtime::Site,
     weight: &'a MlxArray,
     scales: &'a MlxArray,
 }
@@ -592,8 +620,23 @@ impl<'a> Mxfp4ExpertPlane<'a> {
         if quant_biases_present || group_size != 32 || bits != 4 || mode != "mxfp4" {
             return None;
         }
-        let plane = Self { weight, scales };
+        let plane = Self {
+            weight,
+            scales,
+            disposition: mlxcel_core::layers::DenseFp4Disposition::Legacy,
+            site: mlxcel_core::fp4_runtime::Site::UNKNOWN,
+        };
         plane.valid_shape().then_some(plane)
+    }
+
+    pub(crate) fn at(
+        mut self,
+        site: mlxcel_core::fp4_runtime::Site,
+        disposition: mlxcel_core::layers::DenseFp4Disposition,
+    ) -> Self {
+        self.site = site;
+        self.disposition = disposition;
+        self
     }
 
     fn valid_shape(&self) -> bool {
@@ -625,33 +668,51 @@ impl<'a> Mxfp4ExpertPlane<'a> {
             Fp4Operation, Fp4Precision, Fp4Projection, resolve_fp4_plan,
         };
 
-        if !kernel_available {
-            return false;
-        }
         let capability = Fp4KernelCapability {
             weight_format: Fp4Format::MxFp4,
             activation_format: Fp4Format::MxFp4,
             activation_kind: Fp4ActivationKind::Dynamic,
             operation: Fp4Operation::RoutedMoe,
         };
-        resolve_fp4_plan(
+        let plan = resolve_fp4_plan(
             setting,
             Fp4Projection {
-                compatible: true,
+                compatible: self.disposition.permits_dynamic_w4a4(),
                 weight_format: Some(Fp4Format::MxFp4),
-                activation: Fp4ActivationScheme::WeightOnly,
+                activation: if self.disposition == mlxcel_core::layers::DenseFp4Disposition::Dynamic
+                {
+                    Fp4ActivationScheme::Dynamic(Fp4Format::MxFp4)
+                } else {
+                    Fp4ActivationScheme::WeightOnly
+                },
                 operation: Fp4Operation::RoutedMoe,
-                exclusion: Fp4Exclusion::Included,
+                exclusion: if self.disposition == mlxcel_core::layers::DenseFp4Disposition::Excluded
+                {
+                    Fp4Exclusion::Excluded
+                } else {
+                    Fp4Exclusion::Included
+                },
             },
-            &[capability],
-        )
-        .precision
-            == Fp4Precision::W4a4
+            if kernel_available {
+                std::slice::from_ref(&capability)
+            } else {
+                &[]
+            },
+        );
+        self.site.trace_plan(
+            Fp4Format::MxFp4,
+            Fp4Operation::RoutedMoe,
+            mlxcel_core::fp4_runtime::Site::token_rows(),
+            setting.mode,
+            &plan,
+        );
+        plan.precision == Fp4Precision::W4a4
     }
 
     pub(crate) fn uses_grouped_w4a4(&self) -> bool {
         self.uses_grouped_w4a4_with(
-            mlxcel_core::fp4_policy::fp4_mode(),
+            self.site
+                .routed_setting(mlxcel_core::fp4_policy::Fp4Format::MxFp4),
             mlxcel_core::fp4_capability::current_variant_available(
                 mlxcel_core::fp4_capability::Fp4KernelVariant::MxGroupedMoeBlackwellCutlass,
             ) && mlxcel_core::grouped_mxfp4_qmm_available(),
@@ -1010,6 +1071,10 @@ pub(crate) const HOSTILE_QUANT_MODES: [&str; 7] =
 pub enum SwitchLinear {
     /// Quantized path: uses gather_qmm
     Quantized {
+        mx_site: Option<(
+            mlxcel_core::fp4_runtime::Site,
+            mlxcel_core::layers::DenseFp4Disposition,
+        )>,
         weight: UniquePtr<MlxArray>,
         scales: UniquePtr<MlxArray>,
         biases: Option<UniquePtr<MlxArray>>,
@@ -1048,6 +1113,36 @@ pub enum SwitchLinear {
     Regular { weight: UniquePtr<MlxArray> },
 }
 
+// Some loaders assemble a bank after checkpoint annotation. A refusal on
+// any constituent must survive stacking, even with a forced global mode.
+fn expert_bank_disposition(
+    weights: &WeightMap,
+    prefix: &str,
+    count: i32,
+) -> Result<mlxcel_core::layers::DenseFp4Disposition, String> {
+    use mlxcel_core::layers::{DenseFp4Disposition, dense_fp4_marker};
+    let bank = dense_fp4_marker(weights, prefix)?;
+    if bank != DenseFp4Disposition::Legacy || weights.contains_key(&format!("{prefix}.weight")) {
+        return Ok(bank);
+    }
+    let Some((root, proj)) = mlxcel_model_spec::expert_layout::split_switch_mlp_prefix(prefix)
+    else {
+        return Ok(bank);
+    };
+    let mut common = None;
+    for i in 0..count {
+        let d = dense_fp4_marker(weights, &format!("{root}.experts.{i}.{proj}"))?;
+        if !d.permits_dynamic_w4a4() {
+            return Ok(d);
+        }
+        if common.is_some_and(|first| first != d) {
+            return Ok(DenseFp4Disposition::Incompatible);
+        }
+        common = Some(d);
+    }
+    Ok(common.unwrap_or(bank))
+}
+
 impl SwitchLinear {
     /// Gathered expert matmul for `indices` (the per-token expert ids), with
     /// MLX's default `lhs_indices`.
@@ -1080,6 +1175,7 @@ impl SwitchLinear {
                 mode,
                 inv_global_scale: Some(global_scale),
                 native_global_scale: None,
+                ..
             } if mode == "nvfp4" => Some(Nvfp4ExpertPlane {
                 weight,
                 scales,
@@ -1097,6 +1193,7 @@ impl SwitchLinear {
     pub(crate) fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
         match self {
             Self::Quantized {
+                mx_site: Some((site, disposition)),
                 weight,
                 scales,
                 biases,
@@ -1112,7 +1209,8 @@ impl SwitchLinear {
                 *group_size,
                 *bits,
                 mode,
-            ),
+            )
+            .map(|p| p.at(*site, *disposition)),
             _ => None,
         }
     }
@@ -1174,6 +1272,7 @@ impl SwitchLinear {
                 mode,
                 inv_global_scale,
                 native_global_scale,
+                ..
             } => {
                 if sorted
                     && let Some(plane) = self.mxfp4_expert_plane()
@@ -1264,6 +1363,7 @@ impl SwitchLinear {
                 // scale, so a plane that carries one must stay on `forward`.
                 inv_global_scale: None,
                 native_global_scale: None,
+                ..
             } => Some(QuantizedSwitchLinearRef {
                 weight,
                 scales,
@@ -1452,7 +1552,7 @@ impl SwitchLinear {
             };
             refuse_unstacked_expert_sidecars(weights, prefix, &parts)?;
             let (mode, group_size) = resolve_mode(mode, &parts, group_size);
-            return Self::from_stacked_parts(prefix, parts, group_size, bits, mode);
+            return Self::from_stacked_parts(weights, prefix, parts, group_size, bits, mode);
         }
 
         // Per-expert layout: `{root}.experts.{idx}.{proj}.{weight,scales,biases}`.
@@ -1467,7 +1567,7 @@ impl SwitchLinear {
         if let Some(parts) = stack_individual_expert_parts(weights, prefix)? {
             refuse_unstacked_expert_sidecars(weights, prefix, &parts)?;
             let (mode, group_size) = resolve_mode(mode, &parts, group_size);
-            return Self::from_stacked_parts(prefix, parts, group_size, bits, mode);
+            return Self::from_stacked_parts(weights, prefix, parts, group_size, bits, mode);
         }
 
         Err(format!("Missing weight: {}", prefix))
@@ -1490,6 +1590,7 @@ impl SwitchLinear {
     /// reason (issue #973): `SwitchLinear::from_weights` hardcodes `"affine"`,
     /// but `from_weights_with_mode` is `pub` and takes an unbounded `&str`.
     fn from_stacked_parts(
+        weights: &WeightMap,
         prefix: &str,
         parts: StackedParts,
         group_size: i32,
@@ -1660,6 +1761,14 @@ impl SwitchLinear {
                 };
 
                 Ok(Self::Quantized {
+                    mx_site: if mode == "mxfp4" {
+                        Some((
+                            mlxcel_core::fp4_runtime::Site::new(prefix),
+                            expert_bank_disposition(weights, prefix, w_shape[0])?,
+                        ))
+                    } else {
+                        None
+                    },
                     weight,
                     scales,
                     biases,
@@ -2807,6 +2916,7 @@ impl SwitchGLU {
         let n_tokens = indices_shape[0];
         let top_k = indices_shape[1];
         let total = n_tokens * top_k;
+        let _rows = mlxcel_core::fp4_runtime::routed_rows(n_tokens);
         let do_sort = total >= 64 || self.uses_grouped_mxfp4_w4a4();
 
         // `[..., d]` -> `[..., 1, 1, d]` as one ExpandDims node.

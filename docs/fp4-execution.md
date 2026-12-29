@@ -131,3 +131,15 @@ done
 For routed validation, use `OP=routed_moe` on each exact target under test (SM100a, SM103a, SM110a, SM120a or SM121a). A dense or gated trace does not prove that the grouped expert kernel ran. Do not substitute one operation's record for another.
 
 Freeze the arithmetic tolerance above and the decision margin (`2.0` logits here) before running. Every comparison must report zero non-finite NLL/logit values. Preserve the report's decided-position disagreement, largest disagreement margin, reference-choice logit-error p50/p90/p99/max and perplexity change; those measure the user-visible W4A4 tradeoff and are not substitutes for the arithmetic oracle. A downstream kernel or default-enablement PR must state its acceptance threshold for those quality metrics before evaluating its candidate. Report an unavailable checkpoint, unsupported device or missing kernel as skipped, never passed.
+
+### Trial diagnostics
+
+[Scoped precision trials](tuning-profiles.md#running-an-isolated-precision-trial)
+can change precision between forwards. With `MLXCEL_FP4_TRACE=1`, dense and
+grouped MXFP4 decisions emit `stage=plan` records with logical rows, phase,
+layer, projection, requested mode, planned mode and resolver reason. Inspect
+`stage=execution` to confirm the actual kernel. Phase-tagged dispatches are
+reported on each use, so trial logs can grow with sequence length. Routed
+gather fallbacks report W4A16 with the phase of the calling forward. A single excluded
+expert keeps its entire stacked projection on W4A16 even under a forced
+W4A4 request.

@@ -476,3 +476,50 @@ fn padded_prefill_keeps_snapshot_reuse() {
     );
     assert_eq!(store.stats().snapshot_hits, 1);
 }
+
+#[test]
+fn fp4_trial_interleaved_decode_and_chunk_restore_worker_phase() {
+    use mlxcel_core::autotune::precision::{InferencePhase, PrecisionCandidate};
+    use mlxcel_core::fp4_policy::Fp4Format;
+    use mlxcel_core::fp4_runtime::{active, phase, with_candidate};
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut sched = scheduler(16, DecodeStorageBackend::Dense);
+    let mut receivers = Vec::new();
+    let candidate = PrecisionCandidate::w4a16(Fp4Format::NvFp4);
+    with_candidate(&candidate, || {
+        for len in [5, 37] {
+            let (tx, rx) = mpsc::channel();
+            receivers.push(rx);
+            sched.enqueue_request(
+                "prompt".into(),
+                Some(vec![3; len]),
+                options(6),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+                true,
+            );
+            let id = sched.prefill_queue.dequeue().unwrap();
+            let seq_id = id.seq_id;
+            sched
+                .prefill_queue
+                .enqueue_front(id)
+                .unwrap_or_else(|_| panic!("requeue"));
+            sched.execute_prefill(seq_id);
+            assert_eq!(phase(), InferencePhase::Unknown);
+        }
+        assert!(sched.chunked_prefill_seq.is_some());
+        let ids = sched.active_batch.sequence_ids();
+        assert_eq!(ids.len(), 1);
+        // MixedStep launches decode and the next prompt piece separately.
+        sched.execute_decode_step(&ids);
+        assert_eq!(phase(), InferencePhase::Unknown);
+        assert!(sched.continue_chunked_prefill());
+        assert_eq!(phase(), InferencePhase::Unknown);
+        assert!(active());
+    });
+    assert!(!active());
+}

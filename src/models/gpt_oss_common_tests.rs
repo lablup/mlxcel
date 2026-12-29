@@ -106,6 +106,7 @@ fn factor_one_disables_the_attention_scale() {
 fn expert_linear_bias_follows_repeated_expert_ids() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let experts = ExpertLinear::Quantized {
+        mx_site: None,
         weight: mlxcel_core::zeros(&[3, 3, 4], mlxcel_core::dtype::UINT32),
         scales: mlxcel_core::zeros(&[3, 3, 1], mlxcel_core::dtype::UINT8),
         quant_biases: None,

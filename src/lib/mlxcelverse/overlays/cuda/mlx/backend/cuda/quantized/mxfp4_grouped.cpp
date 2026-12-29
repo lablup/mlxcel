@@ -131,7 +131,8 @@ array cached_tiled_scales(
 
 class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {
  public:
-  explicit MlxcelGroupedMxfp4Qmm(Stream stream) : UnaryPrimitive(stream) {}
+  MlxcelGroupedMxfp4Qmm(Stream stream, const std::string& phase)
+      : UnaryPrimitive(stream), phase_(phase) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(std::string(kOp) + "CUDA only");
@@ -209,7 +210,9 @@ class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {
           encoder.device().compute_capability_minor(),
           "mxfp4_cutlass_grouped_gemm",
           "w4a4",
-          nullptr);
+          nullptr,
+          phase_.empty() ? nullptr : phase_.c_str(),
+          phase_.empty() ? nullptr : "w4a4");
     }
   }
 
@@ -220,6 +223,8 @@ class MlxcelGroupedMxfp4Qmm : public UnaryPrimitive {
   bool is_equivalent(const Primitive&) const override {
     return true;
   }
+ private:
+  std::string phase_;
 };
 
 } // namespace
@@ -241,7 +246,7 @@ MLX_API array mlxcel_grouped_mxfp4_qmm(
     const array& sorted_ids,
     const array& weight,
     const array& scales,
-    StreamOrDevice stream_or_device) {
+    const std::string& phase, StreamOrDevice stream_or_device) {
   const ShapeInfo shape = check_inputs(x, sorted_ids, weight, scales);
   if (!mlxcel_mxfp4_grouped_compiled()) {
     throw std::runtime_error(std::string(kOp) + "this build has no grouped MXFP4 kernel");
@@ -255,7 +260,7 @@ MLX_API array mlxcel_grouped_mxfp4_qmm(
   return array(
       {shape.pairs, shape.output},
       x.dtype(),
-      std::make_shared<MlxcelGroupedMxfp4Qmm>(stream),
+      std::make_shared<MlxcelGroupedMxfp4Qmm>(stream, phase),
       {x, sorted_ids, weight, scales});
 }
 

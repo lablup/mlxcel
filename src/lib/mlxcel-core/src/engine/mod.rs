@@ -591,6 +591,7 @@ impl<M: LanguageModel> Engine<M> {
     /// The forward for `batch`: `[B, 1, vocab]` lazy logits, with each row's
     /// model-owned storage mirrored into the pool afterwards.
     fn forward(&mut self, batch: &StepBatch<'_>) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let _phase = crate::fp4_runtime::enter(crate::autotune::precision::InferencePhase::Decode);
         let logits = self.forward_rows(batch)?;
         for &id in batch.seq_ids {
             self.sync_sequence_storage(id);

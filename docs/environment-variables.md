@@ -1048,6 +1048,8 @@ The shared dense layer also enforces each checkpoint projection's normalized met
 
 For example, to revert a serving deployment to higher precision activations, restart it with `MLXCEL_FP4_MODE=w4a16`. See the [FP4 consumer inventory](fp4-execution.md) for the current boundaries.
 
+Scoped [precision trials](tuning-profiles.md#running-an-isolated-precision-trial) also report planning decisions and repeat phase-tagged execution records on each use.
+
 `MLXCEL_FP4_TRACE=1` reports the dispatch site that actually enqueues the operation. The load-time plan and the execution trace are intentionally separate: a selected W4A4 plan can still reach a W4A16 record with `fallback_reason=w4a4_path_unavailable`, and only an execution record with `effective_mode=w4a4` and a null fallback proves W4A4 ran. The trace is emitted at most once per format/kernel pair, so its shape is the first shape that reached that pair in the process.
 
 ## Block-diffusion diagnostic variables

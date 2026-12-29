@@ -25,6 +25,10 @@ mod metal_backend_build_policy;
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "mlx_cxx")]
 mod raw_ffi {
+    extern "Rust" {
+        fn fp4_trial_phase() -> &'static str;
+    }
+
     // Opaque types - these are defined in C++ and we just hold pointers to them
     unsafe extern "C++" {
         include!("mlx_cxx_bridge.h");
@@ -1263,6 +1267,15 @@ mod raw_ffi {
         /// True when this build carries the fused MoE kernels and the
         /// default GPU is compute capability 12.x. Always false off CUDA.
         fn fused_moe_nvfp4_available() -> bool;
+
+        fn precision_qmm(
+            x: &MlxArray,
+            weight: &MlxArray,
+            scales: &MlxArray,
+            mx: bool,
+            enabled: bool,
+            phase: &str,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Sorted MXFP4 expert projection with group-32 dynamic activation
         /// quantization and native block-scaled grouped GEMM. `x` is `[P, K]`,
@@ -5702,6 +5715,15 @@ pub mod rocm_arch;
 // Unified NVFP4 and MXFP4 activation-precision policy (#4535). The environment
 // parser is process-wide; checkpoint, layer and backend facts stay per call.
 pub mod fp4_policy;
+pub mod fp4_runtime;
+
+fn fp4_trial_phase() -> &'static str {
+    if fp4_runtime::active() {
+        fp4_runtime::phase().as_str()
+    } else {
+        ""
+    }
+}
 
 // Per-device FP4 kernel capability registry and exact target dispatch (#4537).
 pub mod fp4_capability;
