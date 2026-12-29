@@ -249,40 +249,121 @@ async fn diffusing_gemma_tool_call_matches_nonstreaming_without_leaking_syntax()
     assert_eq!(args, json!({"city":"Paris"}));
 }
 
+/// Stream `body` from a server that previews, offer 40 drafts while the client
+/// reads nothing, end the generation with `end`, then read the whole response.
+async fn read_late(path: &str, mut body: Value, end: impl FnOnce(&ScriptedStreamHandle)) -> String {
+    let (_, handle, _options, mut state) = scripted_app_with_state(ServerConfig::default());
+    state.denoising_previews = true;
+    body["model"] = "route-test-model".into();
+    body["stream"] = true.into();
+    body["diffusing"] = true.into();
+    body["stream_options"] = json!({"include_usage":true});
+    let response = crate::server::create_app(state)
+        .oneshot(request(path, &body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for step in 0..40 {
+        handle.preview(&format!("draft {step}"));
+        // Long enough for the route to take each one it has room for.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    end(&handle);
+    String::from_utf8(collect_body(response).await).unwrap()
+}
+
+/// The frames of a response, which must end in `[DONE]`.
+fn frames_before_done(text: &str) -> Vec<Value> {
+    let mut events: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .collect();
+    assert_eq!(events.pop(), Some("[DONE]"), "{text}");
+    events
+        .into_iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect()
+}
+
 /// A client that does not read gets a few drafts and the answer, not the whole
 /// text once per step: the previews it has not taken replace each other.
 #[tokio::test]
 async fn an_unread_preview_stream_queues_only_a_few_drafts() {
-    for (path, mut body) in [
+    for (path, body) in [
         (
             "/v1/chat/completions",
             json!({"messages":[{"role":"user","content":"hi"}]}),
         ),
         ("/v1/completions", json!({"prompt":"hi"})),
     ] {
-        let (_, handle, _options, mut state) = scripted_app_with_state(ServerConfig::default());
-        state.denoising_previews = true;
-        body["model"] = "route-test-model".into();
-        body["stream"] = true.into();
-        body["diffusing"] = true.into();
-        let response = crate::server::create_app(state)
-            .oneshot(request(path, &body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        for step in 0..40 {
-            handle.preview(&format!("draft {step}"));
-            // Long enough for the route to take each one it has room for.
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        handle.commit("answer");
-        let text = String::from_utf8(collect_body(response).await).unwrap();
+        let text = read_late(path, body, |handle| handle.commit("answer")).await;
         let drafts = text.matches("draft ").count();
         // Two queued, one the route waits to queue, one in the slot; a chat
         // chunk names its text once, and the role chunk takes a place.
         assert!((1..=4).contains(&drafts), "{path}: {drafts} drafts\n{text}");
         assert!(text.contains("draft 39"), "{path}: the newest is kept");
-        assert!(text.contains("answer"), "{path}");
-        assert!(text.trim_end().ends_with("[DONE]"), "{path}");
+        let frames = frames_before_done(&text);
+        let [.., finish, usage] = frames.as_slice() else {
+            panic!("{path}: {text}");
+        };
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop", "{path}");
+        assert!(finish.to_string().contains("answer"), "{path}");
+        assert_eq!(usage["usage"]["completion_tokens"], 1, "{path}");
+    }
+}
+
+/// Only previews give way on the short queue: the tool calls, the finish chunk
+/// and the usage chunk of the answer all arrive, in that order.
+#[tokio::test]
+async fn an_unread_preview_stream_keeps_tool_calls_finish_and_usage() {
+    let body = json!({
+        "messages":[{"role":"user","content":"What is the weather?"}],
+        "tools":[{"type":"function","function":{
+            "name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}
+        }}]
+    });
+    let committed =
+        r#"Looking it up.<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>"#;
+    let text = read_late("/v1/chat/completions", body, |handle| {
+        handle.commit(committed)
+    })
+    .await;
+    let frames = frames_before_done(&text);
+    let calls: Vec<_> = (0..frames.len())
+        .filter(|&at| frames[at]["choices"][0]["delta"]["tool_calls"].is_array())
+        .collect();
+    let finish = frames.len() - 2;
+    assert!(!calls.is_empty(), "{text}");
+    assert!(calls.iter().all(|&at| at < finish), "{text}");
+    let newest = frames
+        .iter()
+        .position(|frame| frame["choices"][0]["delta"]["content"] == "draft 39")
+        .expect("the newest draft");
+    assert!(newest < calls[0], "{text}");
+    let choice = &frames[finish]["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["delta"]["content"], "Looking it up.");
+    assert_eq!(frames[finish + 1]["usage"]["completion_tokens"], 1);
+}
+
+/// A generation that fails behind a full queue still reports the error, after
+/// the newest draft and ahead of the finish chunk.
+#[tokio::test]
+async fn an_unread_preview_stream_keeps_the_error_and_finish_frames() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+        ),
+        ("/v1/completions", json!({"prompt":"hi"})),
+    ] {
+        let text = read_late(path, body, |handle| handle.fail("the model failed")).await;
+        let frames = frames_before_done(&text);
+        let [.., draft, error, finish] = frames.as_slice() else {
+            panic!("{path}: {text}");
+        };
+        assert!(draft.to_string().contains("draft 39"), "{path}: {text}");
+        assert!(error["error"].is_object(), "{path}: {text}");
+        assert_eq!(finish["choices"][0]["finish_reason"], "error", "{path}");
     }
 }

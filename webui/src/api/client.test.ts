@@ -93,6 +93,17 @@ describe('WebUI API client', () => {
     expect(received).toBeGreaterThan(0); expect(received).toBeLessThan(200);
   });
 
+  it('delivers every frame in order across those pauses', async () => {
+    // One read far larger than what is parsed between two looks at the clock.
+    const frames = Array.from({ length: 100 }, (_, index) => `data: ${JSON.stringify({ index, text: '안녕'.repeat(500) })}\n\n`);
+    const client = new WebUiApiClient({ fetchImpl: async () => new Response(`${frames.join('')}data: [DONE]\n\n`, { status: 200 }) });
+    const received: number[] = [];
+    let done = 0;
+    await client.chatCompletions('m', {}, { onFrame: (frame) => { received.push((JSON.parse(frame.data) as { index: number }).index); const until = performance.now() + 1; while (performance.now() < until) { /* The work of a frame. */ } }, onDone: () => { done++; } });
+    expect(received).toEqual(frames.map((_, index) => index));
+    expect(done).toBe(1);
+  });
+
   // A denoising preview repeats the whole answer; no other stream needs a frame past 1 MiB.
   it('accepts a large frame from chat completions only', async () => {
     const stream = (bytes: number): typeof fetch => async () => new Response(`data: "${'x'.repeat(bytes)}"\n\ndata: [DONE]\n\n`, { status: 200 });
