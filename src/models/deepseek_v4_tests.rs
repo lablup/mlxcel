@@ -731,9 +731,9 @@ fn window_bands_cover_every_query_and_its_window() {
 
 /// A long prefill chunk is scored in bands (#4628), which must return what
 /// one pass over all of the keys returns: for a window narrower and wider than
-/// a band and at both ends of the accepted range, fresh and continued, a last
-/// band of one to eight rows, two sequences, and pooled rows that are absent,
-/// attended densely, or picked by `index_topk`.
+/// a band and at both ends of the accepted range, fresh and continued, last
+/// bands from one row to a full band, two sequences, and pooled rows that are
+/// absent, attended densely, or picked by `index_topk`.
 #[test]
 fn banded_attention_matches_one_pass_over_all_keys() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
