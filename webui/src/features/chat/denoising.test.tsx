@@ -165,6 +165,31 @@ describe('Show denoising', () => {
     expect(host.querySelector('[data-testid="chat-denoising-text"]')?.textContent).toBe('x'.repeat(65_535));
     expect(host.querySelector('.chat-denoising .chat-markdown-note')?.textContent).toBe(t('en', 'chat.denoising.truncated'));
   });
+  it('draws markup, links and images in a draft as text', async () => {
+    mount([chat, previews]);
+    await send();
+    const hostile = '<img src=x onerror=alert(1)><script>alert(1)</script>\n[a](https://example.com) ![b](https://example.com/b.png) [c](javascript:alert(1))\n\u202Eltr\u0000';
+    await snapshot(hostile, hostile); await snapshot(`${hostile} more`, `${hostile} more`);
+    expect([...host.querySelectorAll('[data-testid="chat-denoising-text"]')].map((node) => node.textContent)).toEqual([`${hostile} more`, `${hostile} more`]);
+    expect([...host.querySelectorAll('[data-testid="chat-denoising-text"] *')].map((node) => node.localName).filter((name) => name !== 'span' && name !== 'mark')).toEqual([]);
+    expect([...host.querySelectorAll('[data-testid="chat-denoising-text"] *')].flatMap((node) => node.getAttributeNames()).filter((name) => name !== 'class')).toEqual([]);
+  });
+  it.each(['stop', 'error', 'leaving'] as const)('leaves no timer behind after %s, and ignores later snapshots', async (end) => {
+    document.documentElement.dataset.reduceMotion = 'true';
+    mount([chat, previews]);
+    const idle = vi.getTimerCount();
+    await send();
+    // The redraw under reduced motion is still waiting when the turn ends.
+    await snapshot('Draft', '', null, 0);
+    expect(vi.getTimerCount()).toBeGreaterThan(idle);
+    if (end === 'stop') await act(async () => named('Stop').click()); else if (end === 'error') await act(async () => stream?.fail()); else await act(async () => root.render(<></>));
+    // Dialogs return focus in a timer of no delay when they close with the page.
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(idle);
+    await snapshot('Late draft', '', null, 1_000);
+    if (end === 'leaving') await act(async () => root.render(<Chat locale="en" />));
+    expect(host.textContent).not.toContain('Late draft');
+  });
   it('shows no reasoning section for a thinking block that holds only line breaks', async () => {
     mount([chat, previews]);
     await send();

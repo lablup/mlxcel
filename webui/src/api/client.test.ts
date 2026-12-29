@@ -75,6 +75,24 @@ describe('WebUI API client', () => {
     expect(frames[1]).toMatchObject({ usage: { total_tokens: 3 } });
   });
 
+  // A server that sends faster than the page works must leave room for Stop, input and drawing.
+  it.each([['one frame per read', 1], ['every frame in one read', 200]])('lets the page run while frames wait: %s', async (_, together) => {
+    const frame = `data: "${'x'.repeat(2_000)}"\n\n`;
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({ pull: (controller) => {
+      if (sent === 200) { controller.close(); return; }
+      sent += together; controller.enqueue(new TextEncoder().encode(frame.repeat(together)));
+    } });
+    let received = 0;
+    const controller = new AbortController();
+    const stop = setTimeout(() => controller.abort(), 30);
+    const busy = (): void => { received++; const until = performance.now() + 2; while (performance.now() < until) { /* The work of a frame. */ } };
+    const client = new WebUiApiClient({ fetchImpl: async () => new Response(body, { status: 200 }) });
+    await expect(client.chatCompletions('m', {}, { onFrame: busy }, controller.signal)).rejects.toThrow(/abort/i);
+    clearTimeout(stop);
+    expect(received).toBeGreaterThan(0); expect(received).toBeLessThan(200);
+  });
+
   // A denoising preview repeats the whole answer; no other stream needs a frame past 1 MiB.
   it('accepts a large frame from chat completions only', async () => {
     const stream = (bytes: number): typeof fetch => async () => new Response(`data: "${'x'.repeat(bytes)}"\n\ndata: [DONE]\n\n`, { status: 200 });

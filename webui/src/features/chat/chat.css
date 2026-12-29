@@ -172,6 +172,7 @@
    tint and an underline, so it does not depend on color, and nothing that moves the text. */
 .chat-denoising { margin: 0; line-height: 1.5715; }
 .chat-denoising-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-denoising-block { display: block; }
 .chat-denoising-text mark { color: var(--color-text-primary); background: var(--color-accent-muted); text-decoration: underline; text-decoration-color: var(--color-accent); text-underline-offset: 0.2em; }
 .chat-denoising .chat-markdown-note, .chat-reasoning-text .chat-markdown-note { display: block; margin-top: var(--mx-gap-2); }
 .chat-not-final { margin: var(--mx-gap-2) 0 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }

@@ -30,7 +30,11 @@ While previews arrive the state label reads Denoising, and the snapshot is plain
 
 Stop, an error, or a stream that ends without a committed answer keeps the last snapshot on screen under a note that it is not final, without marks, and so does leaving Chat. It never becomes the turn's text: Copy response is disabled, and saved history, exports and the next request leave it out, so after a reload such a turn is empty.
 
-The display limits below apply to snapshots as well. Because each one repeats the whole text, the browser accepts chat stream frames up to 4 MiB; other streams keep the 1 MiB limit. A draft longer than 65,536 characters shows its beginning and says so. The browser test draws a 57,000-character answer refined every 25 ms; on an M3 Ultra no frame took longer than 17 ms.
+The display limits below apply to snapshots as well. Because each one repeats the whole text, the browser accepts chat stream frames up to 4 MiB; other streams keep the 1 MiB limit. The limit counts each frame on its own, however many arrive in one read. A draft longer than 65,536 characters shows its beginning and says so.
+
+A draft is drawn in blocks of whole lines of about 1,000 characters (`lineBlocks` in `denoising-diff.ts`), so the browser lays out only the blocks that changed. The browser test draws answers of 57,000 characters in Latin and 60,000 in Hebrew, refined every 25 ms; on an M3 Ultra no frame took longer than 17 ms. A draft that is one long line is one block, and a pathological one, such as 65,000 characters of direction overrides, can take about a second to lay out. The same text costs about as much in an ordinary streaming answer.
+
+Reading a stream gives the page a turn every 16 ms (`nextTurn` in `api/client.ts`), so Stop, input and drawing keep working when a server sends faster than the page can process.
 
 ## Interaction and cancellation
 

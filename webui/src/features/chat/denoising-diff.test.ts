@@ -1,6 +1,6 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
 import { describe, expect, it, vi } from 'vitest';
-import { changedSegments } from './denoising-diff';
+import { changedSegments, lineBlocks } from './denoising-diff';
 
 const joined = (previous: string, next: string): string => changedSegments(previous, next).map((segment) => segment.text).join('');
 const marked = (previous: string, next: string): string[] => changedSegments(previous, next).filter((segment) => segment.changed).map((segment) => segment.text);
@@ -68,5 +68,29 @@ describe('changedSegments', () => {
       expect(runs.filter((run) => run.changed).map((run) => run.text)).toEqual(['😁', '는']);
       expect(runs.map((run) => run.text).join('')).toBe('ok 😁 오늘 날씨는');
     } finally { vi.unstubAllGlobals(); vi.resetModules(); }
+  });
+});
+
+describe('lineBlocks', () => {
+  const text = (blocks: ReturnType<typeof lineBlocks>): string[] => blocks.map((block) => block.map((run) => run.text).join(''));
+  it('cuts a long text after whole lines and keeps every character and mark', () => {
+    const settled = Array.from({ length: 200 }, (_, line) => `Line ${line} ${'שלום '.repeat(20)}`).join('\n');
+    const runs = changedSegments(`${settled}\nold end`, `${settled}\nnew\n\nend\n`);
+    const blocks = lineBlocks(runs);
+    expect(text(blocks).join('')).toBe(`${settled}\nnew\n\nend\n`);
+    expect(blocks.length).toBeGreaterThan(10);
+    for (const block of text(blocks).slice(0, -1)) { expect(block.endsWith('\n')).toBe(true); expect(block.length).toBeGreaterThan(1_024); expect(block.length).toBeLessThan(1_300); }
+    expect(blocks.flat().filter((run) => run.changed).map((run) => run.text).join('|')).toBe(runs.filter((run) => run.changed).map((run) => run.text).join('|'));
+  });
+  it('leaves the blocks before a change as they were', () => {
+    const settled = 'one line of text\n'.repeat(500);
+    const [first, second] = ['a draft', 'another\nlonger draft'].map((end) => text(lineBlocks([{ text: settled, changed: false }, { text: end, changed: true }])));
+    expect(second.slice(0, -1)).toEqual(first.slice(0, -1));
+    expect(first.length).toBeGreaterThan(5);
+  });
+  it('makes few blocks of any text, and one of a text without line breaks', () => {
+    expect(lineBlocks([])).toEqual([]);
+    expect(text(lineBlocks([{ text: 'x'.repeat(65_536), changed: true }]))).toHaveLength(1);
+    expect(lineBlocks(Array.from({ length: 1_000 }, (_, index) => ({ text: '\n'.repeat(65), changed: index % 2 === 0 }))).length).toBeLessThanOrEqual(64);
   });
 });

@@ -4,7 +4,7 @@
 // so half-formed syntax never moves the layout.
 import React, { memo, useMemo, useState } from 'react';
 import { t, type Locale } from '../../i18n/catalog';
-import { changedSegments } from './denoising-diff';
+import { changedSegments, lineBlocks } from './denoising-diff';
 import type { ChatTurn } from './history';
 import { drawnText } from './markdown';
 
@@ -16,9 +16,9 @@ export const DenoisingText = memo(function DenoisingText({ snapshot, channel, li
   // only the other channel must clear them.
   const [pair, setPair] = useState({ snapshot, previous: '', shown });
   if (pair.snapshot !== snapshot) setPair({ snapshot, previous: pair.shown, shown });
-  const segments = useMemo(() => live ? changedSegments(pair.previous, pair.shown) : [{ text: pair.shown, changed: false }], [live, pair]);
+  const blocks = useMemo(() => lineBlocks(live ? changedSegments(pair.previous, pair.shown) : [{ text: pair.shown, changed: false }]), [live, pair]);
   return <>
-    <span className="chat-denoising-text" data-testid="chat-denoising-text">{segments.map((segment, index) => segment.changed ? <mark key={index}>{segment.text}</mark> : <React.Fragment key={index}>{segment.text}</React.Fragment>)}</span>
+    <span className="chat-denoising-text" data-testid="chat-denoising-text">{blocks.map((runs, block) => <span key={block} className="chat-denoising-block">{runs.map((run, index) => run.changed ? <mark key={index}>{run.text}</mark> : <React.Fragment key={index}>{run.text}</React.Fragment>)}</span>)}</span>
     {shown.length < snapshot[channel].length ? <span className="chat-markdown-note">{t(locale, 'chat.denoising.truncated')}</span> : null}
   </>;
 });

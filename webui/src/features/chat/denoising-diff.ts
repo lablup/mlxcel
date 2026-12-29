@@ -150,3 +150,31 @@ export function changedSegments(previous: string, next: string): Segment[] {
   ];
   return merge(merge(runs).flatMap(withoutOuterSpace));
 }
+
+/** Where a block may end: its first line break after this many characters. */
+const BLOCK_CHARACTERS = 1_024;
+
+/**
+ * The runs cut into blocks of whole lines, whose text joined is the text of the runs. A snapshot
+ * replaces the whole text, and a browser lays out a whole block again when anything in it changes:
+ * drawn as one, a long draft in Hebrew or Japanese took longer to lay out than the time between two
+ * snapshots. Blocks are counted from the start, so the text already settled keeps its blocks.
+ */
+export function lineBlocks(runs: readonly Segment[]): Segment[][] {
+  const blocks: Segment[][] = [];
+  let block: Segment[] = [];
+  let length = 0;
+  for (const { text, changed } of runs) {
+    let start = 0;
+    while (start < text.length) {
+      const lineEnd = text.indexOf('\n', start + Math.max(0, BLOCK_CHARACTERS - length));
+      const stop = lineEnd === -1 ? text.length : lineEnd + 1;
+      block.push({ text: text.slice(start, stop), changed });
+      length += stop - start;
+      start = stop;
+      if (lineEnd !== -1) { blocks.push(block); block = []; length = 0; }
+    }
+  }
+  if (block.length > 0) blocks.push(block);
+  return blocks;
+}

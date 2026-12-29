@@ -49,6 +49,18 @@ const maxJsonBytes = 2 * 1024 * 1024;
 // twice, so a frame can be far larger than one delta; chat bounds the text it shows (chat/stream.ts).
 export const MAX_CHAT_FRAME_BYTES = 4 * 1024 * 1024;
 
+/** How long a stream may keep the page's thread before timers, drawing and clicks get their turn. */
+const STREAM_SLICE_MS = 16;
+const STREAM_PART_BYTES = 64 * 1024;
+/** One turn of the event loop. A message, not a timer: browsers slow the timers of a hidden page to one a second or less. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); resolve(); };
+    port2.postMessage(null);
+  });
+}
+
 export class WebUiApiClient {
   readonly apiBase: string;
   private readonly fetchImpl: typeof fetch;
@@ -188,11 +200,18 @@ export class WebUiApiClient {
       if (response.body === null) throw new Error('WebUI event stream response has no body.');
       const parser = new SseParser({ maxFrameBytes, onDone: handlers.onDone, onMessage: handlers.onFrame });
       const reader = response.body.getReader();
+      let sliceEnd = performance.now() + STREAM_SLICE_MS;
       try {
         for (;;) {
           const read = await readWithAbort(reader, fetched.signal);
           if (read.done) break;
-          parser.push(read.value);
+          // A read that has data waiting settles without leaving the microtask queue, and one read
+          // can hold everything that arrived while the page was busy. Without a pause, a server
+          // that sends faster than the page works would never let Stop through.
+          for (let start = 0; start < read.value.length && !fetched.signal.aborted; start += STREAM_PART_BYTES) {
+            parser.push(read.value.subarray(start, start + STREAM_PART_BYTES));
+            if (performance.now() >= sliceEnd) { await nextTurn(); sliceEnd = performance.now() + STREAM_SLICE_MS; }
+          }
         }
         parser.close();
         if (!parser.done && fetched.signal.aborted !== true) throw new Error('WebUI event stream ended before a DONE frame.');
