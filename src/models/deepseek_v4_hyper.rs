@@ -46,6 +46,14 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::get_weight_copy;
 
+/// The most Sinkhorn rounds a config may ask for; released checkpoints use 20.
+///
+/// The count is the loop bound of a Metal kernel, so an unchecked one from a
+/// config would hold the GPU, which every process on the host shares.
+///
+/// Used by: [`HyperConnection::from_weights`], DeepSeek-V4's config check
+pub(crate) const MAX_SINKHORN_ITERS: usize = 10_000;
+
 /// Per-sublayer hyper connection (`attn_hc` / `ffn_hc`).
 ///
 /// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_block.rs`,
@@ -92,10 +100,15 @@ impl HyperConnection {
         prefix: &str,
         hidden_size: i32,
         hc_mult: i32,
-        sinkhorn_iters: i32,
+        sinkhorn_iters: usize,
         hc_eps: f32,
         norm_eps: f32,
     ) -> Result<Self, String> {
+        if sinkhorn_iters > MAX_SINKHORN_ITERS {
+            return Err(format!(
+                "{prefix}: hc_sinkhorn_iters ({sinkhorn_iters}) exceeds {MAX_SINKHORN_ITERS}"
+            ));
+        }
         let mix = (2 + hc_mult) * hc_mult;
         Ok(Self {
             fn_weight: expect_shape(
@@ -106,7 +119,7 @@ impl HyperConnection {
             base: expect_shape(weights, &format!("{prefix}.base"), &[mix])?,
             scale: expect_shape(weights, &format!("{prefix}.scale"), &[3])?,
             hc_mult,
-            sinkhorn_iters,
+            sinkhorn_iters: sinkhorn_iters as i32,
             hc_eps,
             norm_eps,
         })
@@ -245,15 +258,22 @@ impl HyperConnection {
 
 /// Whether a widened `[B, L, hc, D]` state fits the fused kernels here: a
 /// Metal GPU, a width of 4 and at least two whole float4 columns, the least
-/// `hc_expand_fused` takes.
+/// `hc_expand_fused` takes. The kernels launch up to 256 threads per token and
+/// index the state in 32 bits, which bounds the tokens of one pass (524,287 at
+/// `D` 4096).
 pub(super) fn fused_state_eligible(state: &MlxArray) -> bool {
     use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
     let shape = mlxcel_core::array_shape(state);
+    let fits = |b: i32, l: i32, d: i32| {
+        let tokens = i64::from(b) * i64::from(l);
+        tokens.saturating_mul(i64::from(d.max(256))) <= i64::from(i32::MAX)
+    };
     shape.len() == 4
         && shape.iter().all(|&n| n > 0)
         && shape[2] == 4
         && shape[3] % 4 == 0
         && shape[3] >= 8
+        && fits(shape[0], shape[1], shape[3])
         && [BFLOAT16, FLOAT16, FLOAT32].contains(&mlxcel_core::array_dtype(state))
         && mlxcel_core::hc_kernels_available()
 }

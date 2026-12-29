@@ -237,7 +237,8 @@ mod raw_ffi {
         /// GPU. Intended for an already-row-contiguous `arr` (e.g. a
         /// `fused_sample` output); a non-contiguous array falls back to the safe
         /// `array_to_raw_bytes` copy rather than reading past the allocation.
-        /// Used by: the #632 lookahead decode pipeline.
+        /// Used by: the #632 lookahead decode pipeline, and MIR block decoding
+        /// (`src/models/mir/generate.rs`).
         fn array_evaluated_bytes(arr: &MlxArray) -> Result<Vec<u8>>;
 
         /// [`array_evaluated_bytes`] as one `memcpy` into `out`, for large

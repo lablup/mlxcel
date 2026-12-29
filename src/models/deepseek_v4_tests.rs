@@ -711,6 +711,56 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
     assert!(!hyper::fused_state_eligible(&narrow));
 }
 
+/// The kernels launch 256 threads per token and index the state in 32 bits. A
+/// pass past either limit would wrap, so it keeps the graph ops, and the
+/// launchers refuse it. The states here are shapes only, never evaluated.
+#[test]
+fn a_state_too_large_for_one_launch_keeps_the_graph_ops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::hc_kernels_available() {
+        eprintln!("skipped: no fused HyperConnection kernel on this backend");
+        return;
+    }
+    let zeros = |shape: &[i32]| mlxcel_core::zeros(shape, mlxcel_core::dtype::FLOAT32);
+    let (scale, base) = (zeros(&[3]), zeros(&[24]));
+    for (d, most) in [(8, (1 << 23) - 1), (4096, (1 << 19) - 1)] {
+        for (l, fits) in [(most, true), (most + 1, false), (i32::MAX, false)] {
+            let state = zeros(&[1, l, 4, d]);
+            assert_eq!(hyper::fused_state_eligible(&state), fits, "{l} x {d}");
+            let mut out = [UniquePtr::null(), UniquePtr::null(), UniquePtr::null()];
+            let [collapsed, post, comb] = &mut out;
+            let mixes = zeros(&[1, l, 24]);
+            let collapse = mlxcel_core::hc_collapse_fused(
+                &state, &mixes, &scale, &base, 20, 1e-6, collapsed, post, comb,
+            );
+            assert_eq!(collapse.is_ok(), fits, "collapse {l} x {d}");
+            let (x, post, comb) = (zeros(&[1, l, d]), zeros(&[1, l, 4]), zeros(&[1, l, 4, 4]));
+            let expand = mlxcel_core::hc_expand_fused(&x, &state, &post, &comb);
+            assert_eq!(expand.is_ok(), fits, "expand {l} x {d}");
+        }
+    }
+}
+
+/// The round count of a config is a loop bound on the GPU. GLM5-Next and
+/// DeepSeek-V4.1 do not check it themselves, and a count past 32 bits used to
+/// be cut to its low half.
+#[test]
+fn an_implausible_sinkhorn_round_count_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let weights = hc_fixture_weights();
+    let load = |iters| {
+        hyper::HyperConnection::from_weights(&weights, "hc", 2, 4, iters, 1e-6, 1e-6).map(|_| ())
+    };
+    assert_eq!(load(hyper::MAX_SINKHORN_ITERS), Ok(()));
+    for iters in [hyper::MAX_SINKHORN_ITERS + 1, (1 << 32) + 20] {
+        let err = load(iters).unwrap_err();
+        assert!(
+            err.contains(&format!("hc_sinkhorn_iters ({iters})")),
+            "{err}"
+        );
+    }
+}
+
 fn check_fused_hyper_connection(b: i32, l: i32, d: i32, eps: f32) {
     let noise = |n: i32, scale: f32, seed: u32| -> Vec<f32> {
         let unit = noise(n as usize, seed);

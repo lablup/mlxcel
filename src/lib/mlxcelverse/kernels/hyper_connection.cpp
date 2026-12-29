@@ -24,6 +24,9 @@
 
 #include "kernel_port.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -38,6 +41,8 @@ namespace {
 constexpr int HC = 4;
 constexpr int MIX = (2 + HC) * HC;
 constexpr int COLLAPSE_THREADS = 256;
+constexpr const char* TOO_LARGE =
+    "[hyper_connection] the state has too many tokens for one launch";
 
 // One threadgroup per token. SIMD group 0 computes the gate: lane `i` holds
 // row `i` of the 4x4 matrix, so a row sum is a horizontal add and a column sum
@@ -174,6 +179,13 @@ void require(bool ok, const char* message) {
     }
 }
 
+// The grid is an `int` count of threads, and the kernels index a state's
+// `[B, L, 4, D]` as `B * L * D` vectors in 32 bits.
+bool fits_launch(int b, int l, int d) {
+    return static_cast<int64_t>(b) * l <=
+        std::numeric_limits<int>::max() / std::max(d, COLLAPSE_THREADS);
+}
+
 } // namespace
 
 bool hc_kernels_available() {
@@ -197,6 +209,7 @@ std::vector<mlx::core::array> hc_collapse(
             issubdtype(x.dtype(), floating) && x.size() > 0,
         "[hc_collapse] x must be a non-empty floating [B, L, 4, D] with D divisible by 4");
     const int B = x.shape(0), L = x.shape(1), D = x.shape(3);
+    require(fits_launch(B, L, D), TOO_LARGE);
     require(
         mixes.shape() == Shape{B, L, MIX} && mixes.dtype() == float32 &&
             scale.shape() == Shape{3} && scale.dtype() == float32 &&
@@ -233,6 +246,7 @@ mlx::core::array hc_expand(
         "[hc_expand] x must be a non-empty floating [B, L, D] with D divisible by 4 and "
         "at least 8");
     const int B = x.shape(0), L = x.shape(1), D = x.shape(2);
+    require(fits_launch(B, L, D), TOO_LARGE);
     require(
         residual.shape() == Shape{B, L, HC, D} && residual.dtype() == x.dtype() &&
             post.shape() == Shape{B, L, HC} && post.dtype() == float32 &&

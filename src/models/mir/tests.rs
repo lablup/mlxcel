@@ -26,7 +26,7 @@ use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::generate::{Canvas, FillRule};
+use super::generate::{Best, Canvas, FillRule};
 use super::{
     MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, default_block_length,
     is_mir_checkpoint,
@@ -533,6 +533,102 @@ fn stop_ids_receivers_and_cancellation_end_a_generation() {
         assert_eq!(stats.finish_reason, NldFinishReason::Aborted);
         assert_eq!((stats.canvas_passes, stats.causal_passes), (1, 0));
         assert_eq!(previews, 1);
+    }
+}
+
+/// Self-speculation queues the verification before it reads the draft, so a
+/// round that ends on its draft leaves that pass on the GPU. The server releases
+/// the buffers of a request as soon as it ends, which frees none still in use.
+#[test]
+fn a_round_that_ends_early_leaves_no_work_on_the_gpu() {
+    let _guard = mlx_test_guard();
+    // Only a draft reads the mask ids, so only a draft scores as NaN.
+    let mut model = tiny_mir_base(RATIOS, |weights| {
+        let table = &weights["model.embed_tokens.weight"];
+        let words = mlxcel_core::utils::slice_axis(table, 0, 0, TINY_MASK);
+        let masks = mlxcel_core::utils::slice_axis(table, 0, TINY_MASK, 80);
+        let masks = mlxcel_core::multiply_scalar(&masks, f32::NAN);
+        let table = mlxcel_core::concatenate(&words, &masks, 0);
+        weights.insert("model.embed_tokens.weight".to_string(), table);
+    });
+    model.enable_mir_with(TINY_MASK, 80).unwrap();
+    let options = MirGenerateOptions {
+        block_length: 32,
+        ..options(40)
+    };
+    for _ in 0..8 {
+        let mode = NldGenerationMode::LinearSpeculative;
+        let mut taken = 0;
+        let end = model.generate_mir_streaming(&prompt(200), mode, &options, |_| {
+            taken += 1;
+            true
+        });
+        let held = mlxcel_core::memory::active_memory();
+        assert!(end.unwrap_err().contains("not finite"));
+        assert_eq!(taken, 1, "the prefill's token");
+        mlxcel_core::synchronize_default();
+        assert_eq!(held, mlxcel_core::memory::active_memory());
+    }
+}
+
+/// The draft is read while the verification queued behind it runs. A read that
+/// queues a copy of its own would come back only when both are done.
+#[test]
+fn reading_a_draft_does_not_wait_for_later_work() {
+    let _guard = mlx_test_guard();
+    let scores = mlxcel_core::from_slice_f32(&[0.5, 2.0, 1.0, 4.0, 3.0, -1.0], &[1, 2, 3]);
+    let draft = Best::new(&scores);
+    mlxcel_core::async_eval_all_or_defer(&[&draft.tokens, &draft.scores]);
+    let unit = mlxcel_core::full_f32(&[1024, 1024], 1.0 / 1024.0, mlxcel_core::dtype::FLOAT32);
+    let mut later = mlxcel_core::copy(&unit);
+    for _ in 0..200 {
+        later = mlxcel_core::matmul(&later, &unit);
+    }
+    mlxcel_core::async_eval_all_or_defer(&[&later]);
+
+    let start = std::time::Instant::now();
+    let read = draft.read().unwrap();
+    let waited = start.elapsed();
+    mlxcel_core::eval(&later);
+    let all = start.elapsed();
+    assert_eq!(read, (vec![1, 0], vec![2.0, 4.0]));
+    assert!(waited < all / 2, "read after {waited:?} of {all:?}");
+}
+
+/// With a preview due, the draft is read before its verification is built, so
+/// that it is on show meanwhile. The tokens do not depend on that order.
+#[test]
+fn previews_do_not_change_the_tokens_of_self_speculation() {
+    let _guard = mlx_test_guard();
+    let model = tiny_mir_model(RATIOS);
+    let mode = NldGenerationMode::LinearSpeculative;
+    let (expected, quiet) = run(&model, mode, &options(90));
+    for interval in [1, 2, 3] {
+        let interval = NonZeroUsize::new(interval).unwrap();
+        let mut out = Vec::new();
+        let mut drafts = 0;
+        let mut on_token = |id| {
+            out.push(id);
+            true
+        };
+        let mut on_preview = |_: &[i32]| {
+            drafts += 1;
+            true
+        };
+        let stats = model
+            .generate_mir(
+                &prompt(23),
+                mode,
+                &options(90),
+                &mut on_token,
+                Some((interval, &mut on_preview)),
+            )
+            .unwrap();
+        assert_eq!(out, expected, "interval {interval}");
+        assert_eq!(stats.blocks, quiet.blocks);
+        assert_eq!(stats.canvas_passes, quiet.canvas_passes);
+        // The draft and the verified text, except after the last round.
+        assert!(drafts >= 2 * (stats.blocks / interval) - 1, "{drafts}");
     }
 }
 

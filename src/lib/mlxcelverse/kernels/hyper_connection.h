@@ -40,6 +40,8 @@ namespace mlxcel::turbo {
 // device.
 bool hc_kernels_available();
 
+// Both throw when `B * L * max(D, 256)` exceeds `INT_MAX`.
+//
 // Inputs: `x` `[B, L, 4, D]` floating with `D` divisible by 4, `mixes`
 // `[B, L, 24]` f32, `scale` `[3]` f32 and `base` `[24]` f32.
 // Outputs: `collapsed` `[B, L, D]` in `x`'s dtype, `post` `[B, L, 4]` f32 and
