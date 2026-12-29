@@ -18,7 +18,7 @@
 //! the scope routes [`dense`] as documented.
 
 use super::*;
-use crate::dtype::{BFLOAT16, FLOAT32};
+use crate::dtype::{BFLOAT16, FLOAT16, FLOAT32};
 use crate::utils::array_to_vec_f32;
 
 fn values(count: usize, seed: u64) -> Vec<f32> {
@@ -42,18 +42,21 @@ fn bytes(x: &MlxArray) -> Vec<u8> {
     crate::array_to_raw_bytes(x)
 }
 
-fn check(n: i32, k: i32, dt: i32) {
-    let w = array(n, k, 11, dt);
+/// Every row count of `x` in `dt` against `w` in `weight_dt`, scored in `dt`.
+fn check(n: i32, k: i32, dt: i32, weight_dt: i32) {
+    let w = array(n, k, 11, weight_dt);
     let x = array(MAX_ROWS, k, 5, dt);
     let wf = array_to_vec_f32(&crate::astype(&w, FLOAT32));
     let xf = array_to_vec_f32(&crate::astype(&x, FLOAT32));
-    for rows in [2, 5, 8, MAX_ROWS] {
+    let alone: Vec<Vec<u8>> = (0..MAX_ROWS)
+        .map(|r| bytes(&matvec(&crate::utils::slice_axis(&x, 0, r, r + 1), &w, dt).unwrap()))
+        .collect();
+    for rows in 2..=MAX_ROWS {
         let block = crate::utils::slice_axis(&x, 0, 0, rows);
         let full = matvec(&block, &w, dt).expect("kernel runs on Metal");
-        for r in 0..rows {
-            let one = matvec(&crate::utils::slice_axis(&x, 0, r, r + 1), &w, dt).unwrap();
+        for (r, one) in (0..rows).zip(&alone) {
             let row = crate::utils::slice_axis(&full, 0, r, r + 1);
-            assert_eq!(bytes(&row), bytes(&one), "n {n} k {k} rows {rows} row {r}");
+            assert_eq!(&bytes(&row), one, "n {n} k {k} rows {rows} row {r}");
         }
         let got = array_to_vec_f32(&crate::astype(&full, FLOAT32));
         let tol = if dt == FLOAT32 { 1e-4 } else { 2e-2 };
@@ -77,7 +80,7 @@ fn check(n: i32, k: i32, dt: i32) {
 /// and the values match `matmul` with a widened weight.
 #[test]
 fn f32_scores_need_no_widened_weight() {
-    let w = array(1030, 64, 3, crate::dtype::FLOAT16);
+    let w = array(1030, 64, 3, FLOAT16);
     if !available() {
         assert!(score_f32(&array(1, 64, 7, FLOAT32), &w).is_none());
         return;
@@ -100,6 +103,13 @@ fn f32_scores_need_no_widened_weight() {
             assert!((got - want).abs() < 1e-4, "{got} vs {want}");
         }
     }
+    let none = crate::zeros(&[1, 0, 64], FLOAT32);
+    assert!(score_f32(&none, &w).is_none(), "no rows");
+    let odd = array(1030, 62, 3, FLOAT16);
+    assert!(
+        score_f32(&array(9, 62, 7, FLOAT32), &odd).is_none(),
+        "K % 4"
+    );
 }
 
 #[test]
@@ -109,11 +119,16 @@ fn every_row_matches_its_one_row_product() {
         return;
     }
     // Narrow (split K) variant, including K below one 128-wide stride.
-    check(24, 64, FLOAT32);
-    check(130, 520, BFLOAT16);
-    // Wide variant.
-    check(600, 256, FLOAT32);
-    check(1030, 132, BFLOAT16);
+    check(24, 64, FLOAT32, FLOAT32);
+    check(130, 520, BFLOAT16, BFLOAT16);
+    check(511, 64, FLOAT32, FLOAT16);
+    // Wide variant. 4 to 8 f32 rows take the columns in tiles of four, and
+    // these widths leave 0 to 3 columns for the last tile.
+    check(512, 64, FLOAT32, BFLOAT16);
+    check(601, 256, FLOAT32, FLOAT32);
+    check(1030, 132, FLOAT32, FLOAT16);
+    check(1031, 132, FLOAT32, FLOAT16);
+    check(1030, 132, BFLOAT16, BFLOAT16);
 }
 
 #[test]
