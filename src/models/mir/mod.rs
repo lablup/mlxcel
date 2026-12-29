@@ -50,22 +50,66 @@ pub const DEFAULT_BLOCK_LENGTH: usize = 16;
 ///
 /// The verification decides every token, so the length changes the speed only:
 /// a longer block has more tokens accepted per round, and costs more per pass.
-/// On an M3 Ultra 8 is the fastest of [`BLOCK_LENGTHS`] on code, English and
-/// Korean. `scripts/bench_mir_modes.py` measures another device.
+/// On an M3 Ultra with a bf16 checkpoint 8 beats 16 and 32. It is level with 6
+/// over all prompts, and code is 7% slower at 6 (#4633).
+/// `scripts/bench_mir_modes.py` measures another device.
 pub const METAL_SPECULATIVE_BLOCK_LENGTH: usize = 8;
+/// The same for a quantized checkpoint. Reading its weights takes less of a
+/// pass, so the slots of a block weigh more and a shorter one is faster.
+pub const METAL_QUANTIZED_SPECULATIVE_BLOCK_LENGTH: usize = 6;
 
 /// The block length `mode` uses on this device when none is asked for.
-pub fn default_block_length(mode: NldGenerationMode) -> usize {
+/// `quantized` is [`DeepSeekV4Model::is_quantized`].
+///
+/// [`DeepSeekV4Model::is_quantized`]: crate::models::deepseek_v4::DeepSeekV4Model::is_quantized
+pub fn default_block_length(mode: NldGenerationMode, quantized: bool) -> usize {
     let apple_gpu = mlxcel_core::metal_is_available() && mlxcel_core::default_device_is_gpu();
-    if mode == NldGenerationMode::LinearSpeculative && apple_gpu {
-        METAL_SPECULATIVE_BLOCK_LENGTH
-    } else {
+    if mode != NldGenerationMode::LinearSpeculative || !apple_gpu {
         DEFAULT_BLOCK_LENGTH
+    } else if quantized {
+        METAL_QUANTIZED_SPECULATIVE_BLOCK_LENGTH
+    } else {
+        METAL_SPECULATIVE_BLOCK_LENGTH
     }
 }
 
-/// The block lengths the diffusion mode accepts.
+/// The block lengths of the diffusion mode: those MIR was trained with, since
+/// a block's tokens are the answer.
 pub const BLOCK_LENGTHS: [usize; 3] = [8, 16, 32];
+/// The block lengths of self-speculation. The verification decides every
+/// token, so a length MIR was not trained with is safe too.
+pub const SPECULATIVE_BLOCK_LENGTHS: [usize; 4] = [6, 8, 16, 32];
+
+/// Refuse a block length `mode` does not decode in.
+///
+/// Used by: the decode loops, `mlxcel generate`, and server and router startup.
+pub fn check_block_length(mode: NldGenerationMode, length: usize) -> Result<(), String> {
+    let (lengths, names) = if mode == NldGenerationMode::LinearSpeculative {
+        (&SPECULATIVE_BLOCK_LENGTHS[..], "6, 8, 16 or 32")
+    } else {
+        (&BLOCK_LENGTHS[..], "8, 16 or 32")
+    };
+    if lengths.contains(&length) {
+        return Ok(());
+    }
+    Err(format!(
+        "MIR: the block length of --generation-mode {} must be {names}, got {length}",
+        mode.name()
+    ))
+}
+
+/// Parse `--diffusion-block-length`. The mode is not known yet, so this takes
+/// every length some mode decodes in; [`check_block_length`] does the rest.
+///
+/// Used by: `mlxcel generate`, `mlxcel serve`, `mlxcel-server`.
+pub fn parse_block_length(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|length| SPECULATIVE_BLOCK_LENGTHS.contains(length))
+        .ok_or_else(|| "must be 6 (linear_speculative only), 8, 16 or 32".to_string())
+}
+
 /// The longest block, and the number of per-slot mask ids.
 pub const MAX_BLOCK_LENGTH: usize = 32;
 /// Default confidence at which a denoising pass fills a slot.

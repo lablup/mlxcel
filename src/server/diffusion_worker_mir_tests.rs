@@ -54,6 +54,7 @@ fn engine_options(
         defaults,
         settings,
         &[7, 8],
+        false,
     )
 }
 
@@ -361,25 +362,47 @@ fn media_and_constrained_output_are_refused() {
 
 #[test]
 fn self_speculation_has_its_own_default_block_length() {
-    let length = |settings: &MirServeOptions| {
+    let length = |settings: &MirServeOptions, quantized: bool| {
         mir_options_from_server(
             &server_options(json!({})),
             NldGenerationMode::LinearSpeculative,
             &DiffusionServeDefaults::default(),
             settings,
             &[],
+            quantized,
         )
         .unwrap()
         .block_length
     };
     let metal = mlxcel_core::metal_is_available();
-    assert_eq!(
-        length(&MirServeOptions::default()),
-        if metal { 8 } else { 16 }
-    );
+    let unset = MirServeOptions::default();
+    assert_eq!(length(&unset, false), if metal { 8 } else { 16 });
+    assert_eq!(length(&unset, true), if metal { 6 } else { 16 });
     let given = MirServeOptions {
         block_length: Some(32),
         ..MirServeOptions::default()
     };
-    assert_eq!(length(&given), 32);
+    assert_eq!(length(&given, true), 32);
+}
+
+/// The default depends on the weights, so the startup log names the length in
+/// use and not only the flag.
+#[test]
+fn the_startup_log_names_the_block_length_in_use() {
+    let _guard = mlx_test_guard();
+    let ready = |mode| {
+        let (log, collecting) = crate::distributed::test_log::Log::collect();
+        serve(mode, Vec::new());
+        drop(collecting);
+        log.text()
+    };
+    let log = ready(NldGenerationMode::Diffusion);
+    assert!(log.contains("block_length=16"), "{log}");
+    let log = ready(NldGenerationMode::LinearSpeculative);
+    let length = if mlxcel_core::metal_is_available() {
+        8
+    } else {
+        16
+    };
+    assert!(log.contains(&format!("block_length={length}")), "{log}");
 }

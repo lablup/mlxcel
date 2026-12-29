@@ -48,6 +48,7 @@ pub(crate) fn requested_mode(args: &GenerateArgs) -> Result<Option<NldGeneration
 pub(crate) fn mir_options_from_args(
     args: &GenerateArgs,
     mode: NldGenerationMode,
+    quantized: bool,
 ) -> MirGenerateOptions {
     let diffusion = &args.generation.diffusion;
     MirGenerateOptions {
@@ -55,7 +56,7 @@ pub(crate) fn mir_options_from_args(
         block_length: diffusion
             .nld
             .diffusion_block_length
-            .unwrap_or_else(|| default_block_length(mode)),
+            .unwrap_or_else(|| default_block_length(mode, quantized)),
         threshold: diffusion.diffusion_threshold.unwrap_or(DEFAULT_THRESHOLD),
         edit_threshold: diffusion.nld.diffusion_edit_threshold,
         max_steps: diffusion.max_denoising_steps,
@@ -64,7 +65,12 @@ pub(crate) fn mir_options_from_args(
     }
 }
 
-fn print_stats(stats: &MirGenerationStats, mode: NldGenerationMode, profile: bool) {
+fn print_stats(
+    stats: &MirGenerationStats,
+    mode: NldGenerationMode,
+    block_length: usize,
+    profile: bool,
+) {
     println!();
     println!();
     println!(
@@ -90,6 +96,7 @@ fn print_stats(stats: &MirGenerationStats, mode: NldGenerationMode, profile: boo
             "  {}: {}, {}: {}, {}: {}",
             names[0], stats.blocks, names[1], stats.canvas_passes, names[2], stats.causal_passes
         );
+        println!("  Block length: {block_length}");
         println!("  Tokens per pass: {:.2}", stats.tokens_per_pass());
         println!("  Finish reason: {:?}", stats.finish_reason);
     }
@@ -111,7 +118,7 @@ pub(crate) fn run_mir_generation(
     {
         bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
     }
-    let options = mir_options_from_args(args, mode);
+    let options = mir_options_from_args(args, mode, model.is_quantized());
     let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     let diffusion = &args.generation.diffusion;
@@ -135,7 +142,7 @@ pub(crate) fn run_mir_generation(
         .map_err(|e| anyhow!("{e}"))?;
     output.flush();
     output.finish();
-    print_stats(&stats, mode, args.generation.profile);
+    print_stats(&stats, mode, options.block_length, args.generation.profile);
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();
     Ok(())

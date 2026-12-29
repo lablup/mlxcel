@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Time MIR's decode modes and self-speculation block lengths on this device.
 
-usage: bench_mir_modes.py MLXCEL_BINARY MODEL_DIR [--tokens 128] [--reps 1] [--blocks 8,16,32]
+usage: bench_mir_modes.py MLXCEL_BINARY MODEL_DIR [--tokens 128] [--reps 1] [--blocks 6,8,16,32]
+
+Block diffusion skips a block length of 6, which only self-speculation takes.
 
 Self-speculation returns the answer of `ar`. Block diffusion does not: it writes
 its own, so read its speed together with `distinct 4-grams`, which drops when
@@ -54,13 +56,15 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--reps", type=int, default=1)
-    parser.add_argument("--blocks", default="8,16,32")
+    parser.add_argument("--blocks", default="6,8,16,32")
     args = parser.parse_args()
     modes = {"ar": ["--generation-mode", "ar"]}
     for label, mode in (("self-speculative", "linear_speculative"), ("block diffusion", "diffusion")):
-        for block in args.blocks.split(","):
+        for block in map(int, args.blocks.split(",")):
+            if mode == "diffusion" and block == 6:
+                continue
             modes[f"{label}, block {block}"] = [
-                "--generation-mode", mode, "--diffusion-block-length", block, "--profile"]
+                "--generation-mode", mode, "--diffusion-block-length", str(block), "--profile"]
     print("| prompt | mode | tok/s (median) | x ar | tokens per pass | distinct 4-grams | same as ar |")
     print("|---|---|---:|---:|---:|---:|---|")
     for name, prompt in PROMPTS.items():

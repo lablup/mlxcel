@@ -1555,11 +1555,12 @@ pub(crate) struct NldDiffusionCliOptions {
     pub(crate) ar_weight: Option<f32>,
 
     /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
-    /// 16 or 32 (default 16; 8 for linear_speculative on Apple GPUs)
+    /// 16 or 32, and 6 for linear_speculative only (default 16; for
+    /// linear_speculative on Apple GPUs 8, or 6 when the model is quantized)
     #[arg(
         long = "diffusion-block-length",
         value_name = "N",
-        value_parser = parse_mir_block_length
+        value_parser = mlxcel::models::mir::parse_block_length
     )]
     pub(crate) diffusion_block_length: Option<usize>,
 
@@ -1620,16 +1621,6 @@ impl NldDiffusionCliOptions {
         .into_iter()
         .find_map(|(set, flag)| set.then_some(flag))
     }
-}
-
-/// Validate `--diffusion-block-length` at parse time against the block
-/// lengths MIR decodes in.
-fn parse_mir_block_length(s: &str) -> Result<usize, String> {
-    let lengths = mlxcel::models::mir::BLOCK_LENGTHS;
-    s.parse()
-        .ok()
-        .filter(|length| lengths.contains(length))
-        .ok_or_else(|| "must be 8, 16 or 32".to_string())
 }
 
 /// Validate `--diffusion-transfer-sampler` at parse time against the

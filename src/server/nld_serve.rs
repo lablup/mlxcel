@@ -26,6 +26,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::distributed::disaggregated::ServingMode;
+use crate::models::mir::check_block_length;
 use crate::models::nemotron_labs_diffusion::{
     GenerationModeFamily, NldGenerationMode, NldModeRequest, refuse_sampled_mir_mode,
     validate_mode_request,
@@ -55,7 +56,7 @@ pub struct NldServeOptions {
 /// The serve-level flags of MIR's decode modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MirServeOptions {
-    /// `--diffusion-block-length`; 16 when unset.
+    /// `--diffusion-block-length`; unset takes the mode's default.
     pub block_length: Option<usize>,
     /// `--diffusion-edit-threshold`; unset turns editing off.
     pub edit_threshold: Option<f32>,
@@ -147,7 +148,7 @@ pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
         &NldModeRequest {
             generation_mode: startup.generation_mode,
             sampler_flag: startup.options.first_set(),
-            block_length: startup.options.mir.block_length.is_some(),
+            block_length: startup.options.mir.block_length,
             edit_threshold: startup.options.mir.edit_threshold.is_some(),
             parallel: startup.parallel,
             draft_model: startup.draft_model,
@@ -191,6 +192,27 @@ pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
             );
         }
         refuse_sampled_mir_mode(mode, startup.temperature).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+/// Refuse at router startup a `--diffusion-block-length` that
+/// `--generation-mode` does not take. [`validate_startup`] needs a model, and
+/// a router has none yet; without this check it would load a MIR checkpoint
+/// and then fail every request.
+///
+/// Used by: `router_server::run_router_server`.
+pub(crate) fn validate_router_block_length(
+    generation_mode: Option<&str>,
+    options: &NldServeOptions,
+) -> Result<()> {
+    let mode = generation_mode
+        .map(NldGenerationMode::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?
+        .filter(|&mode| mode != NldGenerationMode::Ar);
+    if let (Some(mode), Some(length)) = (mode, options.mir.block_length) {
+        check_block_length(mode, length).map_err(anyhow::Error::msg)?;
     }
     Ok(())
 }

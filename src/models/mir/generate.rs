@@ -47,6 +47,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{
     BLOCK_LENGTHS, DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, EDIT_PASSES, MAX_BLOCK_LENGTH,
+    SPECULATIVE_BLOCK_LENGTHS, check_block_length,
 };
 use crate::models::DeepSeekV4Model;
 use crate::models::deepseek_v4::canvas::{BannedIds, CanvasSequence};
@@ -59,7 +60,7 @@ use crate::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode}
 #[derive(Debug, Clone)]
 pub struct MirGenerateOptions {
     pub max_new_tokens: usize,
-    /// Slots per block; one of [`BLOCK_LENGTHS`].
+    /// Slots per block; [`check_block_length`] knows which a mode takes.
     pub block_length: usize,
     /// Confidence in `[0, 1]` at which a denoising pass fills a slot.
     pub threshold: f32,
@@ -460,7 +461,7 @@ impl DeepSeekV4Model {
         snapshots: Option<(NonZeroUsize, SnapshotCallback<'_>)>,
         on_step: &mut dyn FnMut(MirStepTrace),
     ) -> Result<MirGenerationStats, String> {
-        let vocab = self.validate_mir_request(prompt_tokens, options)?;
+        let vocab = self.validate_mir_request(prompt_tokens, mode, options)?;
         let mut eos = self.eos_token_ids();
         eos.extend(&options.extra_eos_token_ids);
         // A cache write after the last read of an earlier generation may have
@@ -515,6 +516,7 @@ impl DeepSeekV4Model {
     fn validate_mir_request(
         &self,
         prompt_tokens: &[i32],
+        mode: NldGenerationMode,
         options: &MirGenerateOptions,
     ) -> Result<usize, String> {
         let (_, vocab) = self.mir_vocabulary().ok_or(
@@ -530,12 +532,7 @@ impl DeepSeekV4Model {
         {
             return Err(format!("MIR: prompt token {id} is outside the vocabulary"));
         }
-        if !BLOCK_LENGTHS.contains(&options.block_length) {
-            return Err(format!(
-                "MIR: block length must be 8, 16 or 32, got {}",
-                options.block_length
-            ));
-        }
+        check_block_length(mode, options.block_length)?;
         for (name, value) in [
             ("diffusion threshold", Some(options.threshold)),
             ("diffusion edit threshold", options.edit_threshold),
@@ -621,8 +618,8 @@ impl DeepSeekV4Model {
             run.emit(&[next])?;
             loop {
                 // Slot 0 holds the last exact token, whose row is not written
-                // yet. The block keeps its trained length even when fewer
-                // tokens are wanted; `emit` cuts the surplus.
+                // yet. The block keeps its length even when fewer tokens are
+                // wanted; `emit` cuts the surplus.
                 let round = run.stats.blocks + 1;
                 let emitted = run.stats.generated_tokens;
                 let mut block =
@@ -677,4 +674,7 @@ impl DeepSeekV4Model {
     }
 }
 
-const _: () = assert!(BLOCK_LENGTHS[BLOCK_LENGTHS.len() - 1] == MAX_BLOCK_LENGTH);
+const _: () = assert!(
+    BLOCK_LENGTHS[BLOCK_LENGTHS.len() - 1] == MAX_BLOCK_LENGTH
+        && SPECULATIVE_BLOCK_LENGTHS[SPECULATIVE_BLOCK_LENGTHS.len() - 1] == MAX_BLOCK_LENGTH
+);
