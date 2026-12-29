@@ -4,9 +4,6 @@ import { IconButton } from './common-adapters';
 import { SHELL_COMPACT_QUERY, ShellFrame, ShellMenuToggle, ShellNavItem, ShellNavSection, ShellNavSheet, ShellSideNav } from './common-app-shell';
 import { PageLayout } from './common-layout';
 import { Dialog } from './local-components';
-
-// MetadataList does not fit the first bundle beside the sign-in form; the connection details are behind it.
-const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata })));
 import { PageHeaderSlotContext, type PageHeaderSlot } from './shell-header';
 import { STATUS_BAR_MODEL_LIMIT, StatusBar, type ShellLoadedModel, type ShellReachability, type ShellThroughput, type StatusBarStrings } from './status-bar';
 import type { StringKey, Locale } from '../i18n/catalog';
@@ -14,6 +11,9 @@ import type { ModelId } from '../api/types';
 import { t, testId } from '../i18n/catalog';
 
 export type { ShellLoadedModel, ShellReachability, ShellThroughput } from './status-bar';
+
+// Fetched when the connection details first open: a fresh load does not show them.
+const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata })));
 
 export type RouteId = 'models' | 'chat' | 'activity' | 'settings' | 'gallery';
 
