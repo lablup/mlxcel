@@ -240,6 +240,9 @@ fn main() {
         // treats this directory as in-scope. Forwards
         // `mlxcel::turbo::fused_gelu_tanh_f32` into the cxx-bridge ABI.
         .file("../mlxcelverse/kernels/gelu_tanh_f32.cpp")
+        // Fused DeepSeek-V4 HyperConnection gate, collapse and expand, Metal
+        // only.
+        .file("../mlxcelverse/kernels/hyper_connection.cpp")
         // Fused absorbed-MLA single-query decode attention (#3121), Metal
         // only. Forwards `mlxcel::turbo::mla_absorbed_decode` into the
         // cxx-bridge ABI.
@@ -620,6 +623,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_rejection_hip.h");
     // Fused residual-add RMSNorm and fused RoPE + KV-append kernel launchers (#905).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/hyper_connection.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/hyper_connection.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/head_norm_rope.cpp");

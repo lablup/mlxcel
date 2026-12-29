@@ -1057,7 +1057,7 @@ impl DecoderLayer {
                 &format!("{prefix}.{site}"),
                 config.hidden_size as i32,
                 config.hc_mult as i32,
-                config.hc_sinkhorn_iters as i32,
+                config.hc_sinkhorn_iters,
                 config.hc_eps,
                 config.rms_norm_eps,
             )

@@ -22,7 +22,7 @@ use anyhow::{Result, anyhow, bail};
 use mlxcel::models::DeepSeekV4Model;
 use mlxcel::models::diffusion_gemma::SnapshotCallback;
 use mlxcel::models::mir::{
-    DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, MirGenerateOptions, MirGenerationStats,
+    DEFAULT_THRESHOLD, MirGenerateOptions, MirGenerationStats, default_block_length,
 };
 use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
 use mlxcel::tokenizer::MlxcelTokenizer;
@@ -45,14 +45,17 @@ pub(crate) fn requested_mode(args: &GenerateArgs) -> Result<Option<NldGeneration
     Ok(mode.filter(|&mode| mode != NldGenerationMode::Ar))
 }
 
-pub(crate) fn mir_options_from_args(args: &GenerateArgs) -> MirGenerateOptions {
+pub(crate) fn mir_options_from_args(
+    args: &GenerateArgs,
+    mode: NldGenerationMode,
+) -> MirGenerateOptions {
     let diffusion = &args.generation.diffusion;
     MirGenerateOptions {
         max_new_tokens: args.generation.max_tokens,
         block_length: diffusion
             .nld
             .diffusion_block_length
-            .unwrap_or(DEFAULT_BLOCK_LENGTH),
+            .unwrap_or_else(|| default_block_length(mode)),
         threshold: diffusion.diffusion_threshold.unwrap_or(DEFAULT_THRESHOLD),
         edit_threshold: diffusion.nld.diffusion_edit_threshold,
         max_steps: diffusion.max_denoising_steps,
@@ -108,7 +111,7 @@ pub(crate) fn run_mir_generation(
     {
         bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
     }
-    let options = mir_options_from_args(args);
+    let options = mir_options_from_args(args, mode);
     let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     let diffusion = &args.generation.diffusion;

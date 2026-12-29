@@ -34,6 +34,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::nemotron_labs_diffusion::NldGenerationMode;
+
 pub use generate::{MirGenerateOptions, MirGenerationStats, MirStepTrace};
 
 /// `[MASK]` in MIR's tokenizer. Block slot `k` is masked with the id `1 + k`
@@ -44,6 +46,24 @@ pub const MASK_TOKEN_ID: i32 = 151_669;
 pub const VOCAB_SIZE: usize = 151_936;
 /// Block length the checkpoint is served with.
 pub const DEFAULT_BLOCK_LENGTH: usize = 16;
+/// Default block length of self-speculation on Metal.
+///
+/// The verification decides every token, so the length changes the speed only:
+/// a longer block has more tokens accepted per round, and costs more per pass.
+/// On an M3 Ultra 8 is the fastest of [`BLOCK_LENGTHS`] on code, English and
+/// Korean. `scripts/bench_mir_modes.py` measures another device.
+pub const METAL_SPECULATIVE_BLOCK_LENGTH: usize = 8;
+
+/// The block length `mode` uses on this device when none is asked for.
+pub fn default_block_length(mode: NldGenerationMode) -> usize {
+    let apple_gpu = mlxcel_core::metal_is_available() && mlxcel_core::default_device_is_gpu();
+    if mode == NldGenerationMode::LinearSpeculative && apple_gpu {
+        METAL_SPECULATIVE_BLOCK_LENGTH
+    } else {
+        DEFAULT_BLOCK_LENGTH
+    }
+}
+
 /// The block lengths the diffusion mode accepts.
 pub const BLOCK_LENGTHS: [usize; 3] = [8, 16, 32];
 /// The longest block, and the number of per-slot mask ids.

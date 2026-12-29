@@ -195,14 +195,16 @@ impl DeepSeekV4Model {
     /// slot sees every other slot, the committed rows still inside the
     /// sliding window, and the pooled rows closed before the block starts.
     pub(crate) fn read_block(&self, ids: &[i32], sequence: &CanvasSequence) -> UniquePtr<MlxArray> {
-        self.read(ids, sequence, ReadPass::Block).0
+        let ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
+        self.read(&ids, sequence, ReadPass::Block).0
     }
 
     /// Logits `[1, L, vocab]` of `ids` as an ordinary continuation of
-    /// `sequence`, with the rows [`Self::commit`] can append.
+    /// `sequence`, with the rows [`Self::commit`] can append. `ids` is
+    /// `[1, L]` int32 and may still be unevaluated.
     pub(crate) fn read_causal(
         &self,
-        ids: &[i32],
+        ids: &MlxArray,
         sequence: &CanvasSequence,
     ) -> (UniquePtr<MlxArray>, StagedRows) {
         self.read(ids, sequence, ReadPass::Causal)
@@ -210,20 +212,19 @@ impl DeepSeekV4Model {
 
     fn read(
         &self,
-        ids: &[i32],
+        ids: &MlxArray,
         sequence: &CanvasSequence,
         pass: ReadPass,
     ) -> (UniquePtr<MlxArray>, StagedRows) {
-        let l = ids.len() as i32;
-        let input = mlxcel_core::from_slice_i32(ids, &[1, l]);
+        let l = mlxcel_core::array_shape(ids)[1];
         let mask = (pass == ReadPass::Causal && l > 1).then(|| {
             let offset = sequence.caches.first().map_or(0, |c| c.local.offset);
             create_sliding_window_prefill_mask(l, offset, self.sliding_window)
         });
-        let mut h = self.embed_widened(&input);
+        let mut h = self.embed_widened(ids);
         let mut staged = Vec::with_capacity(self.layers.len());
         for (layer, cache) in self.layers.iter().zip(&sequence.caches) {
-            h = layer.forward_attn_with(&h, &input, |x| {
+            h = layer.forward_attn_with(&h, ids, |x| {
                 let (out, rows) = layer
                     .attn
                     .forward_read_only(x, mask.as_deref(), cache, pass);
@@ -234,7 +235,8 @@ impl DeepSeekV4Model {
         (self.project_logits(&h, None), StagedRows(staged))
     }
 
-    /// Append the first `n` rows of a causal read to the sequence it read.
+    /// Append the first `n` rows of a causal read to the sequence it read,
+    /// without waiting for the writes.
     pub(crate) fn commit(&self, rows: StagedRows, n: usize, sequence: &mut CanvasSequence) {
         for ((layer, staged), cache) in self
             .layers
@@ -244,6 +246,6 @@ impl DeepSeekV4Model {
         {
             layer.attn.commit(staged, n as i32, cache);
         }
-        eval_cache_state(&sequence.caches, false);
+        eval_cache_state(&sequence.caches, true);
     }
 }
