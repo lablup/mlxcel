@@ -217,11 +217,18 @@ impl PrecisionEntry {
 /// entry that fails here was accepted by no gate.
 fn pooled_ppl_increase(winner: &Trial, reference: &Trial, split: EvaluationSplit) -> Option<f64> {
     let (mut delta, mut tokens) = (0.0, 0.0);
+    // Different histories can reach the same decode shape. Pair repeated
+    // shapes in observation order, consuming each control exactly once.
+    let mut controls: Vec<_> = reference
+        .quality
+        .iter()
+        .filter(|q| q.split == split)
+        .collect();
     for q in winner.quality.iter().filter(|q| q.split == split) {
-        let r = reference
-            .quality
+        let index = controls
             .iter()
-            .find(|r| q.ppl_increase_over(r).is_some())?;
+            .position(|r| q.ppl_increase_over(r).is_some())?;
+        let r = controls.remove(index);
         delta += q.nll_sum - r.nll_sum;
         tokens += q.scored_tokens as f64;
     }

@@ -32,7 +32,10 @@ use mlxcel_core::autotune::profile_file::{check_profile_target, update_profile};
 use mlxcel_core::autotune::rocm_qmm::{QmmProfile, Shape};
 use serde_json::Value;
 
+#[path = "tune_fp4_crossover.rs"]
+mod crossover;
 use super::tune::TuneArgs;
+
 use super::tune_serving::profile_output;
 
 /// What the kernels of `config` launch: attention layer types, the fused
@@ -305,6 +308,9 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let config_text = std::fs::read_to_string(model.join("config.json"))
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let config: Value = serde_json::from_str(&mlxcel::models::sanitize_config_json(&config_text))?;
+    if args.fp4_crossover {
+        return crossover::run(args, &model, &config);
+    }
     if args.rocm_qmm {
         return tune_rocm_qmm(args, &model, &config);
     }
@@ -416,3 +422,11 @@ fn write_tactics(
 #[cfg(test)]
 #[path = "tune_kernels_tests.rs"]
 mod tune_kernels_tests;
+
+/// Speed evidence supplies candidates to the offline quality search only.
+/// No launch tactic or profile is persisted by this call.
+pub(crate) fn precision_shortlist(
+    args: &TuneArgs,
+) -> Result<Vec<mlxcel_core::autotune::precision::PrecisionCandidate>> {
+    crossover::shortlist(args)
+}

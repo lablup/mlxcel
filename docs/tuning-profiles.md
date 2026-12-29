@@ -101,9 +101,48 @@ mlxcel tune --kernels -m models/<model> --parallel 64
 
 measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), the Gemma norms at the hidden width, and, for an affine 4-bit checkpoint, the affine tensor-core kernel at each dense projection shape (q, k/v, o, gate/up, down, vocabulary), for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The affine layout is the exception: every layout sums the same products in fp32 in another order, so none is bit-identical to another, and a layout is admitted when each output is within one bf16 rounding step (2^-7 relative, plus 1e-4 of the largest output) of the rule's. One layout serves all row counts, so a candidate is timed over the whole decode bucket set at once, one launch of each row count per sample. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.
 
-## Planning a precision search
+### FP4 kernel crossover measurements
 
-An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. This build plans the search and does not run it yet: without `--dry-run` it checks its inputs, reports what is missing and stops with an error. Neither form loads weights, starts a worker or writes a profile. Progress is tracked in [#4586](https://github.com/lablup/mlxcel/issues/4586).
+On a supported CUDA device, compare W4A16 and W4A4 at the packed projection
+sizes found in a local checkpoint. Add `--dry-run` to list the cells without
+allocating synthetic operands. The explicit `--fp4-crossover` flag chooses
+this comparison. Ordinary `--kernels`, including `--include-numeric`, keeps
+its existing tactic search.
+
+```bash
+mlxcel tune --kernels --fp4-crossover -m models/gpt-oss-20b-mxfp4 \
+  --parallel 4 --input-len 512 --quick > crossover.json
+```
+
+The command reads SafeTensors headers and eligibility metadata. It replays
+BF16 inputs and synthetic packed values and scales through a dense projection
+or a complete routed SwiGLU block. A bank must have compatible gate, up and
+down projections and a known expert count per token. Missing calibration,
+unsupported kernels and excluded expert planes cannot authorize a comparison.
+The sweep includes activation quantization, the route-dependent sort, scale
+handling, scatter and weighted combine. The replay plan supplies equally
+distributed and concentrated expert IDs and their per-expert counts without
+reading counters back from a running model.
+
+Decode covers powers of two up to the requested concurrency and its exact
+endpoint. Verification uses four rows per sequence. Whole and chunked
+prefill use the requested prompt size and half that size rounded up. Mixed
+cells combine one prompt with the remaining decode rows. These are isolated
+projection timings, so they do not measure server throughput or model quality.
+
+Leave `MLXCEL_FP4_TRACE` unset. An untimed child checks actual CUDA dispatch
+and records resident and additional peak MLX allocator bytes for each arm.
+The timing process warms each arm and interleaves repetitions using the
+kernel profiler's median, spread and minimum improvement rule. In the JSON,
+`comparisons` identifies the GPU, layout, shape, phase, expert load and actual
+kernel names. The two arms are ordered W4A16 then W4A4. A missing kernel,
+fallback, unmeasured row or disagreement between loads keeps the affected
+row out of the `shortlist`. The list is input to quality evaluation only.
+The comparison writes neither a launch tactic nor a precision profile.
+
+## Running a precision search
+
+An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. Use `--dry-run` to inspect the plan without loading weights. Remove it to run the offline search.
 
 ```bash
 mlxcel tune --precision --dry-run -m models/gpt-oss-20b-mxfp4-q4 \
@@ -120,15 +159,45 @@ The plan names the formats and kernels that are eligible on this device and buil
 | `--max-trials N` | Most candidates to measure, 1 to 256, 16 by default. The two baselines (forced W4A16 and the unchanged default) are not counted. |
 | `--objective latency\|throughput` | What to improve. By default latency with one client and throughput with more. |
 | `--input-len`, `--output-len`, `--clients`, `--parallel`, `--prompts` | The workload, with the meaning and defaults they have for `--serving`. |
-| `--output FILE` | The profile the search would write, by default the one `--serving` and `--kernels` use for this device and checkpoint. |
+| `--output FILE` | The profile the search updates, by default the one `--serving` and `--kernels` use for this device and checkpoint. |
 
 The percent sign is required. `2` and `0.02` are both rejected, because each could be read as 2% or as something a hundred times larger or smaller. Negative, infinite and NaN budgets are rejected too.
 
 There is no default budget. In a screening run on GPT-OSS 20B, two W4A4 assignments of one checkpoint raised perplexity by 8.45% and 1.80% on the same text. That does not support one number for every checkpoint, so the amount of quality to give up is yours to state. There is no default corpus either: mlxcel ships no evaluation text, and a result on an unnamed text could not be reproduced. A run without both inputs is refused before anything is measured. A dry run accepts their absence and lists them as missing. Reports record the text's SHA-256 and size, never the text or its path.
 
+### Selection and interruption
+
+The offline worker pins TF32 and graph replay off. Use the same TF32 setting
+when looking up the profile, because arithmetic settings form part of its
+identity. Unset explicit FP4 overrides. One search targets one eligible format.
+The worker uses a counter-only CUDA trace. Full trace logging in a timed loop
+can distort the comparison.
+
+The search measures the unmodified default and a forced W4A16 reference.
+It tests prefill-only and full W4A4, with and without outer layer protection
+on deep models. With trial budget left it considers measured row buckets,
+coarse layer blocks and narrower ranges or projection groups from a promising
+policy. Each trial must pass the tuning split before timing. Only tuning text
+supplies timing inputs. Quality checks use 32 to 128 continuation tokens per
+history. Timings use the requested output length. After a warmup, the worker measures at least three
+synchronous batches, counting prefill and fixed-length batched decode. These
+are engine timings and exclude HTTP, sampling and tokenization. The objective
+must improve on the default beyond both the measured spread and
+`--min-gain` (default 0.015). A lower allocator peak breaks near ties between
+challengers.
+
+A JSON file next to the output with suffix `.precision-progress.json` records
+the search inputs, rejected trials, dispatch, timings and memory. Rerun the
+same command to resume an interrupted tuning pass. Keep this local file
+private and use a different output path for incompatible runs. The worker
+seals the search before it opens the held-out split. It checks just one
+winner, never tries a runner-up after a failure, and leaves the old profile
+untouched if the check fails or nothing beats the default. A sealed file
+cannot resume. Use fresh validation text for a new experiment.
+
 ## Precision entries
 
-A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. **No start applies one yet** (issue #4593) and no tuner writes one yet (issue #4592). What exists is the format, the identity an entry is bound to, and the lookup; `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
+A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. A successful precision search writes a measured selection. Startup application is tracked in #4593. `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
 
 A knob only changes speed, so a profile may match every checkpoint of an architecture. A precision selection changes the numbers, and its quality was measured on one set of weights, so an entry applies only where its whole identity is equal. It is looked up by that identity in every visible file, and the choice of the ordinary profile is not affected.
 
@@ -384,3 +453,52 @@ MLXCEL_FP4_TRACE=1 MLX_ENABLE_TF32=0 cargo run --profile test-fast --features cu
   --example logit_trace -- --precision-candidate candidate.json --phase prefill \
   models/gpt-oss-20b-mxfp4 README.md 512 2 8 > prefill.jsonl 2> prefill.trace
 ```
+
+### Measuring a candidate with retained KV
+
+Use the `precision_quality` example in a fresh CUDA process with exclusive
+access to the model and its dispatch counters. Supply a candidate JSON object
+as in the trial above. The fourth argument is the allowed fractional increase
+in perplexity, so `0.02` here has the same meaning as `--max-ppl-increase 2%`
+in the tuner. Leave the global FP4 and legacy route overrides unset.
+
+```sh
+cargo build --features cuda --profile test-fast --example precision_quality
+MLX_ENABLE_TF32=0 MLXCEL_DECODE_GRAPHS=0 MLXCEL_FP4_TRACE=1 \
+  target/test-fast/examples/precision_quality models/gpt-oss-20b-mxfp4 \
+  README.md candidate.json 0.02 tuning > quality.json 2> quality.trace
+```
+
+Use `held_out` in place of `tuning` only after choosing a finalist. A rejected
+candidate writes its measurements and reason to stdout and exits with an
+error. A worker failure or missing evidence also exits with an error. No
+profile is written. On a shared GB10 run the command under `gpu-lock`.
+
+The worker encodes the corpus once without special tokens, splits the token
+sequence in half and uses nonoverlapping histories from each half. With the
+default plan, provide at least 1,252 tokens. Each history starts with the
+tokenizer's BOS when defined. The report records the BOS, corpus and scored
+history fingerprints, logits dtype, plan and tolerances. Only the tuning
+half supplies ranking prompts. Keep the checkpoint, tokenizer and plan fixed
+when comparing reports.
+
+Each arm starts with a fresh cache for each history. One prompt is 32 tokens
+and one is 512 tokens in chunks of 128. Each prompt feeds 32 single-token
+decode steps and two four-token verification forwards. These continuations
+reuse the exact KV state that arm produced, including the last chunk. The
+worker scores the final logit row of every prompt piece and all continuation
+rows against the next corpus token. The W4A16 control, its repeat, the
+unmodified default and the candidate see the same histories. Full vocabulary
+logits supply the per-forward p99 and maximum absolute errors.
+
+The gate pools negative log likelihood by token count and compares perplexity
+with forced W4A16. It also reports the change from the unmodified default.
+The fixed thresholds require at least eight reference positions with a
+top-two gap of 2.0 or more, zero flips at those positions, exact W4A16
+repeatability and no non-finite logits or losses. Missing dispatch evidence,
+a requested phase falling back entirely to W4A16 or unexpected W4A4 also
+disqualifies the trial. The per-forward mask identifies kernel sites, so a
+guarded projection alongside an eligible W4A4 projection is allowed.
+Inspect the execution trace for individual backend names and fallback
+details. This check measures numerical quality. Run latency trials separately
+with verbose tracing off.

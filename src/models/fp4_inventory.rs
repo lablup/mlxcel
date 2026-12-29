@@ -121,6 +121,16 @@ pub fn fp4_inventory(
     build: Fp4BuildCapabilities,
     device: Option<Fp4DeviceCapabilities>,
 ) -> Result<Vec<Fp4Group>, String> {
+    inspect(model_dir, config, build, device, |_| {})
+}
+
+fn inspect(
+    model_dir: &Path,
+    config: &Value,
+    build: Fp4BuildCapabilities,
+    device: Option<Fp4DeviceCapabilities>,
+    visit: impl FnOnce(&[Entry<'_>]),
+) -> Result<Vec<Fp4Group>, String> {
     let metadata = fp4_execution_metadata(Some(config), Some(model_dir))?;
     let tensors: BTreeMap<String, SafetensorsTensorMeta> =
         safetensors_metas_from_dir(model_dir, |name| {
@@ -196,7 +206,23 @@ pub fn fp4_inventory(
             }
             _ => Err(Fp4Ineligible::PackedLayout),
         };
+        let experts = match weight.shape.as_deref() {
+            Some([n, _, _]) => u32::try_from(*n).ok(),
+            Some([_, _]) => Some(1),
+            _ => None,
+        };
+        let verdict = if routed
+            && metadata.excludes_bank(
+                prefix,
+                experts.and_then(|n| i32::try_from(n).ok()).unwrap_or(0),
+            ) {
+            Err(Fp4Ineligible::Policy(Fp4PlanReason::Excluded))
+        } else {
+            verdict
+        };
         entries.push(Entry {
+            dims: packed.shape.map(|(_, dims)| dims),
+            experts,
             prefix,
             format,
             operation,
@@ -204,10 +230,13 @@ pub fn fp4_inventory(
         });
     }
     decline_incomplete_experts(&mut entries);
+    visit(&entries);
     Ok(group(&entries))
 }
 
 struct Entry<'a> {
+    dims: Option<(u32, u32)>,
+    experts: Option<u32>,
     prefix: &'a str,
     format: Fp4Format,
     operation: Fp4Operation,
@@ -436,3 +465,7 @@ fn layer_index(prefix: &str) -> Option<u32> {
 #[cfg(test)]
 #[path = "fp4_inventory_tests.rs"]
 mod tests;
+
+#[path = "fp4_probe_shapes.rs"]
+mod probe_shapes;
+pub use probe_shapes::{Fp4ProbeShape, fp4_probe_shapes};
