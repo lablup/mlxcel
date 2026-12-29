@@ -14,7 +14,7 @@
 
 //! `denoising_view` drawn into a small terminal model.
 
-use super::super::denoising_test_terminal::Terminal;
+use super::super::denoising_test_terminal::{Emoji, Terminal};
 use super::*;
 
 const NARROW: Size = Size { rows: 6, cols: 10 };
@@ -122,15 +122,11 @@ fn a_block_taller_than_the_window_leaves_nothing_provisional_behind() {
     let size = Size { rows: 4, cols: 10 };
     let mut session = Session::new(size);
     session.step("start\n", &"draft\n".repeat(20));
-    assert_eq!(
-        session.terminal.all_rows(),
-        ["start", "draft", "draft", "draft"]
-    );
+    assert_eq!(session.terminal.all_rows(), ["start", "draft", "draft"]);
     session.step("", &"other\n".repeat(20));
-    assert_eq!(
-        session.terminal.all_rows(),
-        ["start", "other", "other", "other"]
-    );
+    assert_eq!(session.terminal.all_rows(), ["start", "other", "other"]);
+    // The block does not start on the first row of the window.
+    assert!(session.terminal.scrolled_away().is_empty());
     let last: String = (0..20).map(|n| format!("line {n}\n")).collect();
     session.step(&last, "");
     session.finish("", false);
@@ -277,22 +273,25 @@ fn a_block_starts_where_the_prompt_ended() {
 #[test]
 fn the_final_text_survives_emoji_of_another_width() {
     let text = "👨\u{200d}💻 ok 👍🏽 no";
-    let terminal = Terminal::new(NARROW.rows, NARROW.cols).splitting_emoji();
-    let mut session = Session::on(terminal, NARROW, "");
-    session.step("", "👩\u{200d}🚀👩\u{200d}🚀👩\u{200d}🚀 a draft");
-    session.step(text, "👩\u{200d}🚀👩\u{200d}🚀 b");
-    session.step("", "c");
-    session.finish(" end", false);
-    let terminal = Terminal::new(NARROW.rows, NARROW.cols).splitting_emoji();
-    let want = printed_on(terminal, &format!("{text} end"));
-    assert_eq!(session.terminal.all_rows(), want.all_rows());
-    assert_eq!(session.terminal.cursor(), want.cursor());
+    for emoji in [Emoji::Whole, Emoji::Split, Emoji::Widened] {
+        let terminal = || Terminal::new(NARROW.rows, NARROW.cols).drawing_emoji(emoji);
+        let mut session = Session::on(terminal(), NARROW, "");
+        session.step("", "👩\u{200d}🚀👩\u{200d}🚀👩\u{200d}🚀 a draft");
+        session.step(text, "👩\u{200d}🚀👩\u{200d}🚀 b");
+        session.step("", "c");
+        session.finish(" end", false);
+        let want = printed_on(terminal(), &format!("{text} end"));
+        assert_eq!(session.terminal.all_rows(), want.all_rows(), "{emoji:?}");
+        assert_eq!(session.terminal.cursor(), want.cursor(), "{emoji:?}");
+    }
 }
 
 /// The terminal echoes keys at the cursor, `^C` before the signal comes.
 #[test]
 fn typed_keys_leave_no_trace() {
-    for final_text in [
+    // The line is the last one of the window, where a line feed scrolls.
+    let before = "above\n".repeat(NARROW.rows);
+    for line in [
         "",
         "12345678",
         "123456789",
@@ -300,20 +299,21 @@ fn typed_keys_leave_no_trace() {
         "12345678901",
         "1\n",
     ] {
-        for typed in ["^C", "abc", "\r\n", "\r\n\r\n^[[A"] {
+        for typed in ["^C", "abc", "^[[A\r\n"] {
             for ends in [false, true] {
+                let final_text = format!("{before}{line}");
                 let mut session = Session::new(NARROW);
-                session.step(final_text, "an open block of text");
-                session.terminal.feed(&typed.replace("^[", "␛"));
+                session.step(&final_text, "open");
+                session.terminal.feed(typed);
                 if !ends {
                     session.step("", "changed");
                     let want = printed(NARROW, &format!("{final_text}changed"));
                     assert_eq!(session.terminal.all_rows(), want.all_rows(), "{typed:?}");
                 }
                 session.finish("", true);
-                let want = printed(NARROW, final_text).text();
+                let want = printed(NARROW, &final_text).text();
                 assert_eq!(session.terminal.text(), want, "{typed:?}");
-                assert_eq!(session.terminal.cursor().1, 0, "{final_text:?}");
+                assert_eq!(session.terminal.cursor().1, 0, "{line:?}");
             }
         }
     }
@@ -369,9 +369,9 @@ fn a_tiny_window_shows_only_final_text() {
     assert_eq!(session.terminal.all_rows(), ["abcd", "efg"]);
 }
 
-/// Random blocks and commits, half of the runs with resizes and a quarter on a
-/// terminal that splits emoji. Whatever happened, the terminal ends up as if
-/// the final text had been printed at once.
+/// Random blocks and commits, half of the runs with resizes and the others on
+/// terminals that draw emoji in different ways. Whatever happened, the
+/// terminal ends up as if the final text had been printed at once.
 #[test]
 fn random_runs_end_like_plain_output() {
     const PIECES: [&str; 16] = [
@@ -406,11 +406,12 @@ fn random_runs_end_like_plain_output() {
             cols: 8 + random(16),
         };
         let terminal = |size: Size| {
-            let terminal = Terminal::new(size.rows, size.cols);
-            match run % 4 {
-                2 => terminal.splitting_emoji(),
-                _ => terminal,
-            }
+            let emoji = match run % 8 {
+                2 => Emoji::Split,
+                6 => Emoji::Widened,
+                _ => Emoji::Whole,
+            };
+            Terminal::new(size.rows, size.cols).drawing_emoji(emoji)
         };
         let mut session = Session::on(terminal(size), size, "");
         let mut all = String::new();

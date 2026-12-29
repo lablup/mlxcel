@@ -117,6 +117,16 @@ fn run_with(sink: Sink, tokenizer: &MlxcelTokenizer) -> String {
     decode(BlockOutput::new(tokenizer, &ids("? "), sink))
 }
 
+fn choose(
+    diffusion: &DiffusionCliOptions,
+    is_terminal: bool,
+    term: Option<&str>,
+    out: &Captured,
+) -> Sink {
+    let out = Box::new(out.clone());
+    choose_sink(diffusion, is_terminal, term, || Some(SIZE), "", out)
+}
+
 #[test]
 fn output_that_cannot_be_redrawn_is_the_same_with_and_without_the_flag() {
     let tokenizer = byte_tokenizer();
@@ -131,9 +141,7 @@ fn output_that_cannot_be_redrawn_is_the_same_with_and_without_the_flag() {
             (true, Some("")),
         ] {
             let captured = Captured::default();
-            let sink = choose_sink(&diffusion, is_terminal, term, "", || {
-                Box::new(captured.clone())
-            });
+            let sink = choose(&diffusion, is_terminal, term, &captured);
             assert!(matches!(sink, Sink::Append(_)));
             let text = run_with(sink, &tokenizer);
             assert_eq!(captured.text(), text);
@@ -143,6 +151,13 @@ fn output_that_cannot_be_redrawn_is_the_same_with_and_without_the_flag() {
     assert_eq!(outputs.len(), 8);
     outputs.dedup();
     assert_eq!(outputs.len(), 1);
+
+    // On a terminal the flag alone decides.
+    for (flags, redraws) in [(&[][..], false), (&["--diffusing"][..], true)] {
+        let diffusion = parse(model, flags).generation.diffusion;
+        let sink = choose(&diffusion, true, Some("xterm"), &Captured::default());
+        assert_eq!(matches!(sink, Sink::Redraw(_)), redraws);
+    }
 }
 
 #[test]
@@ -177,6 +192,18 @@ fn a_preview_leaves_out_an_incomplete_character() {
 }
 
 #[test]
+fn text_that_becomes_final_leaves_the_open_block() {
+    let display = display(Box::new(Captured::default()));
+    let open = || lock(&display.shared.pending).open.clone();
+    display.show("one two");
+    display.commit("one ");
+    assert_eq!(open(), "two");
+    // Not what the block showed, so the rest of it is out of date.
+    display.commit("three");
+    assert_eq!(open(), "");
+}
+
+#[test]
 fn an_error_or_an_interrupt_restores_the_terminal() {
     for interrupted in [false, true] {
         let captured = Captured::default();
@@ -193,6 +220,7 @@ fn an_error_or_an_interrupt_restores_the_terminal() {
             // Nothing is drawn after the signal.
             let before = captured.text();
             display.show("late");
+            std::thread::sleep(FRAME_INTERVAL * 2);
             drop(display);
             assert_eq!(captured.text(), before);
         } else {

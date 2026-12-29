@@ -31,9 +31,9 @@
 //!   other output, and is never written again. Its last character stays in the
 //!   region until the next one is known, because a combining mark may still
 //!   join it.
-//! * The region is at most one row shorter than the window. The rest of a
-//!   taller block is not drawn until it is final, so no provisional text
-//!   reaches the scrollback.
+//! * The region never starts on the window's first row, because tmux moves a
+//!   screen that is erased from there to the scrollback. The rest of a taller
+//!   block is not drawn until it is final.
 //! * The cursor is never hidden, and a frame leaves no attribute or mode
 //!   behind, so there is nothing to restore if the process is killed.
 
@@ -246,9 +246,16 @@ impl DenoisingView {
                 extend(&mut line, cluster, cols);
             }
         }
-        // Some terminals draw an emoji sequence as its separate characters.
-        let by_char = wrapped(line.chars().filter_map(UnicodeWidthChar::width), cols);
-        cols < MIN_COLUMNS || column(&line, cols).max(by_char) + 1 < cols
+        // Some terminals draw an emoji sequence as its separate characters,
+        // and tmux wraps it by the width of the first one.
+        let width = |c: char| c.width().unwrap_or(0);
+        let by_char = wrapped(line.chars().map(|c| (width(c), width(c))), cols);
+        let by_first = wrapped(
+            line.graphemes(true)
+                .map(|c| (c.chars().next().map_or(0, width), c.width())),
+            cols,
+        );
+        cols < MIN_COLUMNS || column(&line, cols).max(by_char).max(by_first) + 1 < cols
     }
 
     /// Draw the open block and put the cursor back on its first cell.
@@ -275,7 +282,8 @@ impl DenoisingView {
             let text = shown(cluster, || col, cols);
             let width = text.width();
             if is_newline(cluster) || col + width > cols {
-                if below == rows.saturating_sub(2) {
+                // A row above the region and one below it stay free.
+                if below == rows.saturating_sub(3) {
                     break;
                 }
                 below += 1;
@@ -292,11 +300,11 @@ impl DenoisingView {
         if marked {
             open.push_str(RESET);
         }
-        if below > 0 {
-            // Scroll before the position is saved, not while drawing.
-            out.push_str(&NEXT_ROW.repeat(below));
-            out.push_str(&format!("\x1b[{below}A"));
-        }
+        // Scroll before the position is saved and not after it, by one row
+        // more than the region needs for the echo of Enter.
+        let room = below + 1;
+        out.push_str(&NEXT_ROW.repeat(room));
+        out.push_str(&format!("\x1b[{room}A"));
         for part in [SAVE_CURSOR, WRAP_OFF, &open, WRAP_ON, RESTORE_CURSOR] {
             out.push_str(part);
         }
@@ -304,19 +312,17 @@ impl DenoisingView {
     }
 }
 
-/// Column after characters of these widths, `cols` after a filled row.
-fn wrapped(widths: impl Iterator<Item = usize>, cols: usize) -> usize {
-    widths.fold(0, |col, width| {
-        if col + width > cols {
-            width.min(cols)
-        } else {
-            col + width
-        }
+/// Column after characters of the given widths, `cols` after a filled row.
+/// The first width of each says whether it still fits on the row.
+fn wrapped(widths: impl Iterator<Item = (usize, usize)>, cols: usize) -> usize {
+    widths.fold(0, |col, (first, width)| {
+        let start = if col + first > cols { 0 } else { col };
+        (start + width).min(cols)
     })
 }
 
 fn column(line: &str, cols: usize) -> usize {
-    wrapped(line.graphemes(true).map(UnicodeWidthStr::width), cols)
+    wrapped(line.graphemes(true).map(|c| (c.width(), c.width())), cols)
 }
 
 /// Add a character to a line. Returns what is written for it.

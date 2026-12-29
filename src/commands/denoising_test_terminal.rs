@@ -37,6 +37,17 @@ struct Row {
     wrapped: bool,
 }
 
+/// How a terminal draws an emoji sequence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Emoji {
+    /// As one character of two columns.
+    Whole,
+    /// As its separate characters.
+    Split,
+    /// As one character that wraps by the width of its first part, like tmux.
+    Widened,
+}
+
 pub(crate) struct Terminal {
     size: Size,
     /// Rows that scrolled away, then the ones on the screen.
@@ -51,8 +62,7 @@ pub(crate) struct Terminal {
     wraps: bool,
     /// Row on the screen and column. A resize does not update it.
     saved: (usize, usize),
-    /// Draws every character of an emoji sequence in cells of its own.
-    splits_emoji: bool,
+    emoji: Emoji,
 }
 
 impl Terminal {
@@ -67,12 +77,12 @@ impl Terminal {
             colored: false,
             wraps: true,
             saved: (0, 0),
-            splits_emoji: false,
+            emoji: Emoji::Whole,
         }
     }
 
-    pub(crate) fn splitting_emoji(mut self) -> Self {
-        self.splits_emoji = true;
+    pub(crate) fn drawing_emoji(mut self, emoji: Emoji) -> Self {
+        self.emoji = emoji;
         self
     }
 
@@ -144,19 +154,26 @@ impl Terminal {
                 }
                 _ => {
                     assert!(!cluster.chars().any(char::is_control), "{cluster:?}");
-                    if self.splits_emoji {
-                        for c in cluster.chars() {
-                            self.put(c.encode_utf8(&mut [0; 4]), c.width().unwrap_or(0));
+                    let width = |c: char| c.width().unwrap_or(0);
+                    match self.emoji {
+                        Emoji::Whole => self.put(cluster, cluster.width(), cluster.width()),
+                        Emoji::Split => {
+                            for c in cluster.chars() {
+                                self.put(c.encode_utf8(&mut [0; 4]), width(c), width(c));
+                            }
                         }
-                    } else {
-                        self.put(cluster, cluster.width());
+                        Emoji::Widened => {
+                            let first = cluster.chars().next().map_or(0, width);
+                            self.put(cluster, first, cluster.width());
+                        }
                     }
                 }
             }
         }
     }
 
-    fn put(&mut self, cluster: &str, width: usize) {
+    /// `first` columns have to fit on the row, or the cluster wraps.
+    fn put(&mut self, cluster: &str, first: usize, width: usize) {
         if width == 0 {
             let at = self.col.min(self.rows[self.row].cells.len());
             if let Some(cell) = self.rows[self.row].cells[..at].last_mut() {
@@ -164,12 +181,12 @@ impl Terminal {
             }
             return;
         }
-        if self.col + width > self.size.cols && !self.wraps {
+        if self.col + first > self.size.cols && !self.wraps {
             self.col = self.size.cols - 1;
             if width > 1 {
                 return;
             }
-        } else if self.col + width > self.size.cols {
+        } else if self.col + first > self.size.cols {
             self.rows[self.row].wrapped = true;
             self.col = 0;
             self.line_feed();
@@ -179,7 +196,7 @@ impl Terminal {
             underlined: self.underlined,
             colored: self.colored,
         };
-        for _ in 0..width {
+        for _ in 0..width.min(self.size.cols - self.col) {
             self.set(cell.clone());
             cell.text.clear();
         }
@@ -265,9 +282,14 @@ impl Terminal {
             .collect()
     }
 
-    /// Everything that was printed, by window row.
+    /// Everything that was printed, by window row, without empty rows below
+    /// the cursor.
     pub(crate) fn all_rows(&self) -> Vec<String> {
-        Self::lines(&self.rows)
+        let mut rows = Self::lines(&self.rows);
+        while rows.len() > self.row + 1 && rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
     }
 
     pub(crate) fn scrolled_away(&self) -> Vec<String> {

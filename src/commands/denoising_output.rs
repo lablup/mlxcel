@@ -94,9 +94,13 @@ impl<'t> BlockOutput<'t> {
             diffusion,
             io::stdout().is_terminal(),
             std::env::var("TERM").ok().as_deref(),
+            terminal_size,
             echoed,
-            || Box::new(io::stdout()),
+            Box::new(io::stdout()),
         );
+        if let Sink::Redraw(display) = &sink {
+            display.restore_on_signals();
+        }
         Self::new(tokenizer, prompt_tokens, sink)
     }
 
@@ -172,18 +176,17 @@ fn choose_sink(
     diffusion: &DiffusionCliOptions,
     is_terminal: bool,
     term: Option<&str>,
+    size_now: fn() -> Option<Size>,
     echoed: &str,
-    out: impl FnOnce() -> Box<dyn Write + Send>,
+    out: Box<dyn Write + Send>,
 ) -> Sink {
     let redraws = diffusion.diffusing && can_redraw(is_terminal, term);
-    let Some(size) = redraws.then(terminal_size).flatten() else {
-        return Sink::Append(RefCell::new(out()));
+    let Some(size) = redraws.then(size_now).flatten() else {
+        return Sink::Append(RefCell::new(out));
     };
     let color = !std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     let view = DenoisingView::new(color, size, echoed);
-    let display = Display::start(view, terminal_size, out());
-    display.restore_on_signals();
-    Sink::Redraw(display)
+    Sink::Redraw(Display::start(view, size_now, out))
 }
 
 /// Whether stdout is a terminal that understands cursor movement.
