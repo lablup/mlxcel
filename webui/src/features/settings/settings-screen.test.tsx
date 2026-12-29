@@ -242,6 +242,12 @@ describe('Settings saves browser-local values on choice', () => {
     expect(field('top_p').value).toBe('2');
     await typeInto(field('top_p'), '');
     expect(error('top_p')).toBeUndefined();
+    // A text that is no number stays as typed and saves nothing; a native number input reports it as '', which cleared the saved default.
+    await typeInto(field('temperature'), '0.5e');
+    expect(field('temperature').value).toBe('0.5e');
+    expect(error('temperature')).toBe(t('en', 'settings.requests.not_saved'));
+    expect(hint('temperature')).toContain('Next request: 0.5 (session default)');
+    await typeInto(field('temperature'), '0.5');
     // The session default survives leaving the tab: it lives in the session store, not the form.
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());

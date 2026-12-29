@@ -68,21 +68,13 @@
   .settings-values dd { text-align: start; }
 }
 
-/* A field whose label row also holds a toggle: the label keeps the Field typography. */
-.setting-label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; }
-.setting-label-row > label { min-width: 0; color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; overflow-wrap: anywhere; }
-.setting-label-row .toggle { display: flex; flex-wrap: nowrap; gap: var(--mx-gap-1); min-height: 24px; font-size: var(--text-supporting-size); font-weight: 400; }
-/* .ds-field sizes every input as a text box; the label-row switch keeps its own size. */
-/* Only the disabled control dims: its label and hint stay readable (and keep AA contrast) beside the enabled unset toggle. */
-.setting-field[data-inner-disabled="true"] > :is(input, .astryx-field) { opacity: 0.56; cursor: not-allowed; }
-
 /* A drill row opens a level; its one list row is a button over the whole row. */
 .settings-row-drill { padding: 0; }
 .settings-row-drill > ul { margin: 0; padding: 0; }
 .settings-drill, .settings-result { min-width: 0; min-height: var(--mx-control-height); margin: 0; padding: 0; gap: var(--mx-gap-4); border-radius: 0; color: var(--color-text-primary); }
 .settings-drill > button, .settings-result > button { align-self: stretch; min-height: var(--mx-control-height); padding-block: var(--mx-padding-3); }
 .settings-drill-label, .settings-result-label { font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
-.settings-drill small, .settings-result small { display: block; color: var(--color-text-secondary); font-size: var(--text-supporting-size); white-space: normal; overflow-wrap: anywhere; }
+.settings-drill small, .settings-result small { display: block; margin-block-start: var(--mx-gap-1); color: var(--color-text-secondary); font-size: var(--text-supporting-size); white-space: normal; overflow-wrap: anywhere; }
 .settings-drill .ds-icon { flex: none; color: var(--color-text-secondary); }
 .settings-level-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; }
 

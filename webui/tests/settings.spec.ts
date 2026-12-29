@@ -87,10 +87,10 @@ for (const width of [390, 1440]) {
     await expectAxeClean(page); await expectSafeLayout(page);
     await tab(page, 'Requests').click();
     await expect(page.getByTestId('settings-requests-server')).toHaveText(fixtureString('en', 'settings.requests.server_from', { model: entry.identity.display_name }));
-    await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.8 (server default)');
+    await expect(page.locator('.ds-field').filter({ has: page.getByTestId('settings-request-temperature') })).toContainText('Next request: 0.8 (server default)');
     // Choosing is saving: there is no Save button for browser-local values.
     await page.getByLabel('Temperature', { exact: true }).fill('0.5');
-    await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.5 (session default)');
+    await expect(page.locator('.ds-field').filter({ has: page.getByTestId('settings-request-temperature') })).toContainText('Next request: 0.5 (session default)');
     await expect(page.getByRole('button', { name: /save/i })).toHaveCount(0);
     const observation = calls.filter((call) => call.path === '/props' || call.path === '/settings' || call.path === '/ui-api/v1/runtime');
     expect(observation.length).toBeGreaterThanOrEqual(2); expect(observation.every((call) => call.autoload === 'false' && call.method === 'GET')).toBe(true);

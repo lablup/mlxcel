@@ -8,13 +8,10 @@ import { Switch } from '@lablup/ui-common/Switch';
 import { Slider } from '@lablup/ui-common/Slider';
 import { FileInput } from '@lablup/ui-common/FileInput';
 import { ToggleButton, ToggleButtonGroup } from '@lablup/ui-common/ToggleButton';
+import { FieldFrame, fieldAria, type FieldText } from './common-input';
 import { Icon } from './icons';
 
-export interface TextAreaFieldProps {
-  readonly label: string;
-  /** The id of a label the caller renders itself (a row that also holds a switch); `id` then names the textarea. */
-  readonly labelledBy?: string;
-  readonly id?: string;
+export interface TextAreaFieldProps extends FieldText {
   readonly value: string;
   readonly onChange: (value: string) => void;
   readonly onBlur?: (value: string) => void;
@@ -22,20 +19,19 @@ export interface TextAreaFieldProps {
   readonly maxLength?: number;
   readonly spellCheck?: boolean;
   readonly disabled?: boolean;
-  readonly invalid?: boolean;
+  /** The id of a further description the caller shows itself (an alert under the field). */
   readonly describedBy?: string;
   readonly testId?: string;
 }
 
 export function TextAreaField(props: TextAreaFieldProps): React.JSX.Element {
-  const generated = useId();
-  const id = props.id ?? generated;
-  const labelId = props.labelledBy ?? `${id}-label`;
-  // As in Field: Astryx's maxLength is a counter, so the native limit is set on the element.
-  const limit = React.useCallback((element: HTMLTextAreaElement | null) => { if (element && props.maxLength !== undefined) element.maxLength = props.maxLength; }, [props.maxLength]);
-  const control = <TextArea id={id} ref={limit} data-testid={props.testId} aria-labelledby={labelId} aria-describedby={props.describedBy} value={props.value} rows={props.rows} hasSpellCheck={props.spellCheck} disabled={props.disabled} status={props.invalid ? 'error' : ''} onBlur={props.onBlur ? (event: React.FocusEvent<HTMLTextAreaElement>) => props.onBlur?.(event.currentTarget.value) : undefined} onChange={(value: string) => props.onChange(value)} />;
-  if (props.labelledBy !== undefined) return control;
-  return <div className="ds-field" data-disabled={props.disabled || undefined}><label id={labelId} htmlFor={id}>{props.label}</label>{control}</div>;
+  const id = useId();
+  const aria = fieldAria(id, props);
+  return (
+    <FieldFrame id={id} label={props.label} aside={props.aside} hint={props.hint} error={props.error} disabled={props.disabled}>
+      <TextArea {...aria} aria-describedby={[aria['aria-describedby'], props.describedBy].filter(Boolean).join(' ') || undefined} id={id} data-testid={props.testId} value={props.value} rows={props.rows} htmlMaxLength={props.maxLength} hasSpellCheck={props.spellCheck} disabled={props.disabled} status={props.error ? 'error' : ''} onBlur={(event: React.FocusEvent<HTMLTextAreaElement>) => props.onBlur?.(event.currentTarget.value)} onChange={(value: string) => props.onChange(value)} />
+    </FieldFrame>
+  );
 }
 
 /** A labelled switch. The label text alone is its accessible name; the hint and error describe it. */
@@ -79,7 +75,7 @@ export function FileField(props: { label: string; accept: string; disabled?: boo
       <FileInput ref={input} aria-label={props.label} accept={props.accept} disabled={props.disabled} value={null} onChange={(files: File | File[] | null) => {
         const file = Array.isArray(files) ? files[0] : files;
         // The visible button, not the hidden input, is what a caller returns focus to.
-        const trigger = input.current?.parentElement?.querySelector('button');
+        const trigger = input.current?.closest('.ds-file')?.querySelector('button') ?? input.current;
         if (file && trigger) props.onSelect(file, trigger);
       }} />
     </div>

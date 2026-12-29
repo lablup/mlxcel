@@ -45,6 +45,27 @@ test.describe('Korean composition in the shared text fields', () => {
     await expect(field).toBeFocused();
   });
 
+  test('session key, which stays masked and does not submit', async ({ page }) => {
+    await installMockApi(page);
+    const variant = productVariants[0];
+    await bootProduct(page, { ...variant, appearance: { ...variant.appearance, locale: 'ko' } });
+    const field = page.getByLabel(t('login.token.label'), { exact: true });
+    await composeKorean(page, field);
+    await expect(field).toHaveValue('한글');
+    await expect(field).toBeFocused();
+    await expect(field).toHaveAttribute('type', 'password');
+  });
+
+  test('a number field keeps the text and refuses it', async ({ page }) => {
+    await open(page, 'settings/requests');
+    const field = page.getByTestId('settings-request-temperature');
+    await composeKorean(page, field);
+    await expect(field).toHaveValue('한글');
+    await expect(field).toBeFocused();
+    await expect(field).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.locator('.ds-field').filter({ has: field })).toContainText(t('settings.requests.not_saved'));
+  });
+
   test('command palette input keeps the palette open', async ({ page }) => {
     await open(page, 'models');
     await page.keyboard.press('Control+k');
