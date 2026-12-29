@@ -43,9 +43,23 @@ DeepSeek-V4와 MIR의 두 로드 경로는 같은 sanitizer를 거친다. DeepSe
 
 테스트는 작은 모델을 비양자화와 양자화 상태로 만들어 두 가지 이름 표기의 logit을 비교하고, 세 가지 거부 조건과 접두사가 붙은 MTP 텐서의 제거를 확인한다. `deepseek-v4-flash-4bit`와 `DeepSeek-V4.1-Flash-MLX-2bit`는 구현 검토 때 로드해 답변을 확인했다.
 
+### mlx-vlm 양자화 변환본
+
+`lablup/MIR-11B-preview`를 mlx-vlm 0.8.6으로 로컬에서 변환했다(`mlx_vlm convert -q --q-bits 4 --q-group-size 64`). 이 명령에는 mlx-vlm의 DeepSeek-V4 레시피가 적용된다. routed expert는 MXFP4, shared expert와 어텐션은 MXFP8(둘 다 group size 32)이고, 나머지는 group size 64의 affine 4-bit다. 결과물은 가중치당 평균 6.77비트, 약 10GB이며, 설정 파일에는 모든 레이어별 설정이 `language_model.model.layers.N...` 아래에 적혀 있다. `2dcc896e9`로 빌드한 바이너리가 이 변환본을 로드해(상주 메모리 9.34GB) 세 모드 모두에서 답변한다. 체크포인트는 로컬에만 있고 공개하지 않았다.
+
+M3 Ultra에서 `scripts/bench_mir_modes.py`의 프롬프트로 128토큰을 생성한 디코드 속도는 다음과 같다.
+
+| `ar`, tok/s | 코드 | 영어 | 한국어 |
+|---|---:|---:|---:|
+| 4-bit | 37.5 | 37.1 | 37.5 |
+| BF16 | 23.2 | 23.4 | 22.5 |
+
+- `linear_speculative`는 코드와 한국어 프롬프트에서 `ar`와 같은 토큰 ID를 냈고, 영어 프롬프트에서는 107번째 토큰부터 달라졌다. 원인은 확인하지 않았다.
+- 블록 디퓨전은 코드 프롬프트에서 반복 루프에 빠졌다. 서로 다른 4-gram의 비율이 BF16은 90%인데 4-bit는 24%였다.
+
 ## 5. 한계와 남은 점
 
-- mlx-vlm으로 양자화 변환한 DeepSeek-V4나 MIR은 실제 체크포인트로 시험하지 않았다. 양자화한 경우는 작은 모델 테스트로만 확인했다.
+- 양자화 변환본의 logit은 레퍼런스와 비교하지 않았다. 이 변환본에서 `linear_speculative`가 갈라진 원인과 블록 디퓨전의 반복 루프는 규명하지 않았다.
 - mlx-vlm은 DeepSeek-V4.1의 override 경로를 `layers.N.ffn...` 형태로 쓰는데, V4.1 로더는 이 경로를 찾지 않는다.
 - CUDA와 ROCm에서는 실행하지 않았다.
 - 이전부터 있었고 이번에 바꾸지 않은 점: 0차원이거나 shape가 잘못된 레거시 `.scale` 또는 전문가 plane은 DeepSeek-V4의 이름 변환 중에 여전히 프로세스를 abort시킬 수 있다. DSpark drafter 로더와 DeepSeek-V4.1의 오프로드 engram 테이블은 이름이 겹치면 여전히 둘 중 하나만 남긴다.

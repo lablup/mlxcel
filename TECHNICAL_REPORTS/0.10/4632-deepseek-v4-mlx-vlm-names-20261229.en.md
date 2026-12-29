@@ -43,9 +43,23 @@ With the published conversion on an M3 Ultra:
 
 Tests compare the logits of a small model, plain and quantized, under both spellings of the names, and cover the three refusals and the dropping of prefixed MTP tensors. `deepseek-v4-flash-4bit` and `DeepSeek-V4.1-Flash-MLX-2bit` were loaded and answered during the implementation review.
 
+### A quantized mlx-vlm conversion
+
+`lablup/MIR-11B-preview` was converted locally with mlx-vlm 0.8.6 (`mlx_vlm convert -q --q-bits 4 --q-group-size 64`), which applies its DeepSeek-V4 recipe: MXFP4 routed experts and MXFP8 shared experts and attention (both at group size 32), and affine 4-bit at group size 64 for everything else. The result averages 6.77 bits per weight, about 10 GB, and its config lists every per-layer setting under `language_model.model.layers.N...`. A binary built from `2dcc896e9` loads it (9.34 GB resident) and answers in all three modes. The checkpoint is local and not published.
+
+Decode speed on an M3 Ultra, 128 tokens, with the prompts of `scripts/bench_mir_modes.py`:
+
+| `ar`, tok/s | Code | English | Korean |
+|---|---:|---:|---:|
+| 4-bit | 37.5 | 37.1 | 37.5 |
+| BF16 | 23.2 | 23.4 | 22.5 |
+
+- `linear_speculative` returned the token IDs of `ar` for the code and Korean prompts, and differed from token 107 on the English prompt. The cause was not examined.
+- Block diffusion fell into a repetition loop on the code prompt: 24% of its 4-grams were distinct, against 90% for BF16.
+
 ## 5. Limits and Open Points
 
-- No quantized DeepSeek-V4 or MIR conversion from mlx-vlm was tried on a real checkpoint. The quantized case is covered by a small-model test.
+- The quantized conversion was not compared logit by logit with a reference. The `linear_speculative` divergence and the block diffusion loop on it are unexplained.
 - mlx-vlm writes DeepSeek-V4.1 override paths as `layers.N.ffn...`, which the V4.1 loader does not look up.
 - CUDA and ROCm were not run.
 - Older and unchanged: a 0-dimensional or misshapen legacy `.scale` or expert plane can still abort the process during the DeepSeek-V4 renames, and the DSpark drafter loader and the offloaded engram table of DeepSeek-V4.1 still keep one of two colliding names.
