@@ -106,14 +106,16 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if (element.matches('.ds-notice .astryx-banner > div:last-child, .ds-toast-stack .astryx-banner > div:last-child')) return onlyCustom();
       // CountBadge's overlay (ui-common): its corner offset, as its own custom properties.
       if (element.matches('.ds-count-badge .uic-count-badge__overlay')) return properties.some((key) => !key.startsWith('--count-badge-offset-'));
-      // Shared SmoothHeight: the measured content height while active. Scoped to the product
-      // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
       // Switch (ui-common): the hit-area input is centred over the track through `--x-transform`.
       if (element.matches('.toggle .astryx-switch-field input[role="switch"]')) return properties.some((key) => key !== '--x-transform');
-      // Markdown (ui-common), an answer in the transcript: its measure and its table's scroll state.
-      if (element.matches('.chat-markdown :is(.astryx-markdown-list, .astryx-markdown-table, .astryx-markdown-blockquote, .astryx-table-header-cell)')) return properties.some((key) => !['--x-maxWidth', '--x-minWidth'].includes(key));
+      // Markdown (ui-common), an answer in the transcript: a header cell's minimum width, the first number of a list that does not start at one, a task's check mark, and the table's scroll state.
+      if (element.matches('.chat-markdown .astryx-table-header-cell')) return properties.some((key) => key !== '--x-minWidth');
+      if (element.matches('.chat-markdown ol.astryx-list')) return properties.some((key) => key !== '--x-counterReset');
+      if (element.matches('.chat-markdown .astryx-checkbox-input input[aria-readonly="true"]')) return properties.some((key) => key !== '--x-transform');
       if (element.matches('.chat-markdown .astryx-table-scroll-wrapper')) return properties.some((key) => !['--x-overflowX', '--x-overflowY', 'overscroll-behavior-x'].includes(key));
       if (element.matches('.chat-markdown [data-scroll-content]')) return element.style.cssText !== 'overflow: visible;';
+      // Shared SmoothHeight: the measured content height while active. Scoped to the product
+      // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
       if (element.matches('.uic-smooth-height.ds-smooth-height')) return properties.join(',') !== 'height' || !/^\d+px$/.test(element.style.height);
       return true;
     }).map((element) => `${element.outerHTML.slice(0, 120)} [style: ${element.getAttribute('style')}]`),
@@ -123,6 +125,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if ((rect.width === 0 && rect.height === 0) || style.visibility === 'hidden' || style.display === 'none') return false;
       // FileInput (ui-common) keeps its file input out of reach; the button over the box is the target.
       if (element.matches('.ds-file input[type="file"][aria-hidden="true"][tabindex="-1"]')) return false;
+      // A task in an answer (ui-common Markdown) shows a read-only check box: a press does nothing there, so it is no target.
+      if (element.matches('.chat-markdown input[type="checkbox"][aria-readonly="true"]')) return false;
       // AppShell's skip link is visually hidden until it has focus.
       if (element.matches('[data-testid="skip-to-content"]:not(:focus)')) return false;
       return rect.width < 24 || rect.height < 24;

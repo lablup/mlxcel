@@ -14,12 +14,12 @@ interface FieldBox { readonly top: number; readonly height: number; readonly bor
 
 /** Every visible text field and select trigger under the root, with the text baseline measured by a probe in the same font box. */
 async function fields(page: Page, root: string): Promise<FieldBox[]> {
-  return page.locator(root).evaluate((element) => Array.from(element.querySelectorAll<HTMLElement>('.ds-field > input, .ds-field .astryx-text-input, .ds-common-select .astryx-selector'))
+  return page.locator(root).evaluate((element) => Array.from(element.querySelectorAll<HTMLElement>('.ds-field .astryx-text-input, .ds-common-select .astryx-selector'))
     .filter((node) => node.getBoundingClientRect().height > 0)
     .map((node) => {
       const rect = node.getBoundingClientRect();
       const style = window.getComputedStyle(node);
-      const text = node instanceof HTMLInputElement ? node : node.querySelector<HTMLElement>('[role="combobox"], input') ?? node;
+      const text = node.querySelector<HTMLElement>('[role="combobox"], input') ?? node;
       const font = window.getComputedStyle(text);
       // Both controls center one line of text, so the baseline follows from the box's middle and the font's own metrics.
       const context = document.createElement('canvas').getContext('2d');
@@ -63,6 +63,30 @@ for (const theme of ['light', 'dark'] as const) {
     expect(new Set(settings.map((box) => `${Math.round(box.height)} ${box.border} ${box.radius}`)).size).toBe(1);
   });
 }
+
+test('the shared file field, disabled field and command palette stand on the same edges and surfaces as the product ones', async ({ page }) => {
+  await bootGallery(page, { name: 'edges', width: 1440, height: 900, tab: 'controls', appearance: appearance('dark') });
+  // The field dims as a whole; the box inside it must not dim a second time.
+  const disabled = page.locator('.ds-field[data-disabled="true"]').first();
+  await expect(disabled).toHaveCSS('opacity', '0.56');
+  await expect(disabled.locator('.astryx-text-input')).toHaveCSS('opacity', '1');
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await bootProduct(page, { name: 'edges', width: 1440, height: 900, signedIn: false, appearance: appearance('dark') });
+  await loginWithMockApi(page);
+  await page.evaluate(() => { window.location.hash = 'chat'; });
+  const edge = (selector: string): Promise<string> => page.locator(selector).first().evaluate((element) => { const style = window.getComputedStyle(element); return [style.border, style.borderRadius, style.backgroundColor].join(' '); });
+  await page.getByRole('button', { name: fixtureString('en', 'chat.settings.title'), exact: true }).click();
+  const field = await edge('[data-testid="chat-settings-drawer"] .astryx-text-input');
+  const dialog = await edge('[data-testid="chat-settings-drawer"]');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: fixtureString('en', 'chat.privacy.summary'), exact: true }).click();
+  expect(await edge('[data-testid="chat-privacy-dialog"] .astryx-file-input')).toBe(field);
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('chat-privacy-dialog')).toBeHidden();
+  await page.getByRole('button', { name: fixtureString('en', 'toolbar.command'), exact: true }).click();
+  await expect(page.getByTestId('command-dialog')).toBeVisible();
+  expect(await edge('[data-testid="command-dialog"]')).toBe(dialog);
+});
 
 test('one running model needs no selection: type and press Enter', async ({ page }) => {
   await installMockApi(page, 'happy', { catalog: readyCatalog });

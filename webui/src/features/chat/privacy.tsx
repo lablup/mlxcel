@@ -109,7 +109,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
     <Toggle label={t(locale, 'chat.privacy.save')} checked={enabled} disabled={busy || pending} ref={saveToggle} onChange={(checked) => { if (saveToggle.current) void toggle(checked, saveToggle.current); }} />
     <Toggle label={t(locale, 'chat.privacy.include_images')} checked={includeImages} disabled={busy || pending} onChange={setIncludeImages} />
     <p>{t(locale, 'chat.privacy.note')}</p>
-    <div className="chat-toolbar"><Button disabled={busy || pending} onClick={() => {
+    <div className="control-row"><Button disabled={busy || pending} onClick={() => {
       try {
         const blob = new Blob([exportConversations(conversations, { includeImages })], { type: 'application/json' });
         const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'mlxcel-conversations.json'; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);

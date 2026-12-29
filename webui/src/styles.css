@@ -145,9 +145,6 @@ h1 { margin: 0; }
 @media (forced-colors: active) { .toggle .astryx-switch { border-color: ButtonText; background: ButtonFace; } .toggle .astryx-switch-thumb { background: ButtonText; } .toggle .astryx-switch[data-checked] { background: Highlight; } .toggle .astryx-switch-thumb[data-checked] { background: HighlightText; } }
 .toggle .astryx-switch-label { color: var(--color-text-primary); font: inherit; overflow-wrap: anywhere; }
 .toggle > small { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
-.command-section { display: grid; gap: var(--mx-gap-2); margin-top: var(--mx-gap-4); }
-.command-section h3 { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
-.command-list { display: grid; gap: var(--mx-gap-2); }
 .shortcut-list { display: grid; gap: var(--mx-gap-2); padding-left: var(--mx-padding-6); }
 .shortcut-keys { margin-inline-end: var(--mx-gap-2); white-space: nowrap; }
 kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: var(--mx-radius-md); background: var(--color-background-muted); }

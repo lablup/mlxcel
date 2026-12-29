@@ -79,8 +79,8 @@ describe('navigation sheet adoption', () => {
     act(() => { link.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })); });
     act(() => { link.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true })); });
     await frames();
-    expect(document.querySelector('[data-testid="command-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
-    expect(document.querySelector('[data-testid="help-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
+    // The sheet is still the only open dialog.
+    expect(document.querySelectorAll('dialog[open]')).toHaveLength(1);
     expectSharedSheet();
   });
 

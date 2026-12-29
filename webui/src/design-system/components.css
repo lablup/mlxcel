@@ -20,17 +20,28 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-button-primary { color: var(--color-on-accent); background: var(--mx-button-primary-fill); border-color: var(--mx-button-primary-border); box-shadow: var(--mx-button-primary-shadow); }
 .ds-button-danger { color: white; background: var(--mx-button-danger-fill); border-color: var(--mx-button-danger-border); box-shadow: var(--mx-button-danger-shadow); }
 .ds-button-ghost { background: transparent; }
-.ds-field { display: grid; gap: var(--mx-gap-2); color: var(--color-text-secondary); }
+/* Beside a taller field in one row, a field keeps its own rows together at the top. */
+.ds-field { display: grid; align-content: start; gap: var(--mx-gap-2); color: var(--color-text-secondary); }
 .ds-field > :is(label, span) { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
 /* Text fields and selects share one height, one border and one radius (common-components.css, Select), on the container surface. A ui-common field draws them on the box around its input. */
-.ds-field input[type="number"], textarea:where(:not(.astryx-text-area textarea)), .ds-field :is(.astryx-text-input, .astryx-text-area) { box-sizing: border-box; width: 100%; min-width: 0; height: auto; min-height: var(--mx-field-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-lg); border: var(--mx-field-border); color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: none; overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
+textarea:where(:not(.astryx-text-area textarea)), .ds-field :is(.astryx-text-input, .astryx-text-area, .astryx-file-input) { box-sizing: border-box; width: 100%; min-width: 0; height: auto; min-height: var(--mx-field-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-lg); border: var(--mx-field-border); color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: none; overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
 .ds-field .astryx-field { width: 100%; min-width: 0; }
-.ds-field :is(.astryx-text-input, .astryx-text-area):focus-within { outline: none; box-shadow: none; border-color: var(--mx-color-accent); }
+/* A label that shares its row with a switch keeps the label type; while the field is disabled only its control dims, so its label and hint stay readable (and keep AA contrast) beside the switch in use. */
+.ds-field__label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; }
+.ds-field__label-row > label { min-width: 0; color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; overflow-wrap: anywhere; }
+.ds-field__label-row .toggle { display: flex; flex-wrap: nowrap; gap: var(--mx-gap-1); min-height: 24px; font-size: var(--text-supporting-size); font-weight: 400; }
+.ds-field[data-inner-disabled="true"] > .astryx-field { opacity: 0.56; cursor: not-allowed; }
+.ds-field :is(.astryx-text-input, .astryx-text-area, .astryx-file-input):focus-within { outline: none; box-shadow: none; border-color: var(--mx-color-accent); }
 .ds-field :is(.astryx-text-input input, .astryx-text-area textarea) { width: 100%; min-width: 0; min-height: 24px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
 /* The input reaches over the box's border, so the whole box (44 px in the compact layout) is its target. */
+/* A disabled field is dimmed once, by the field; the package dims the box as well. */
+.ds-field :is(.astryx-text-input, .astryx-text-area, .astryx-file-input) { opacity: 1; }
+/* The text area's own edge is the box's edge, so its resize handle is in the corner. */
+.ds-field .astryx-text-area { padding: 0; }
+.ds-field .astryx-text-area textarea { display: block; padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: inherit; }
 .ds-field .astryx-text-input { padding-block: 0; }
 .ds-field .astryx-text-input input { align-self: stretch; min-height: var(--mx-field-height); margin-block: -1px; }
-.ds-field input[type="number"][aria-invalid="true"], .ds-field :is(.astryx-text-input, .astryx-text-area):has([aria-invalid="true"]) { border-color: var(--color-error); }
+.ds-field :is(.astryx-text-input, .astryx-text-area):has([aria-invalid="true"]) { border-color: var(--color-error); }
 .ds-field small { font-size: var(--font-size-xs); }
 .ds-field small[data-tone="error"] { color: var(--color-text-error); }
 .ds-field small[data-tone="hint"] { color: var(--color-text-secondary); }
@@ -76,11 +87,15 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-tabs [aria-selected="true"] { color: var(--color-text-primary); background: var(--mx-tab-selected-bg); box-shadow: inset 0 0 0 1px var(--color-border); }
 /* A search field: the icon inside the field's leading edge; the placeholder says what it searches, the label stays for a screen reader. */
 .ds-search { position: relative; min-width: 0; }
+.ds-search .astryx-text-input { gap: var(--mx-gap-3); }
+.ds-search .astryx-text-input .ds-icon { color: var(--color-text-secondary); }
 .ds-search .astryx-text-input input { text-overflow: ellipsis; }
 .ds-chips { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
-.ds-chip { min-height: var(--mx-control-height-sm); display: inline-flex; align-items: center; gap: var(--mx-gap-2); padding: 0 var(--mx-padding-3); border: 1px solid transparent; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; cursor: pointer; }
+.ds-chip { height: auto; min-height: var(--mx-control-height-sm); display: inline-flex; align-items: center; gap: var(--mx-gap-2); padding: 0 var(--mx-padding-3); border: 1px solid transparent; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; cursor: pointer; }
 .ds-chip:hover { background: var(--color-overlay-hover); }
 .ds-chip[aria-pressed="true"] { color: var(--color-text-accent); background: var(--color-accent-muted); }
+/* The check keeps its own size; the button's icon box is smaller. */
+.ds-chip span:has(> .ds-icon) { inline-size: auto; block-size: auto; }
 .ds-chip span { font-weight: var(--font-weight-normal); }
 .ds-chip__count { margin-inline-start: var(--mx-gap-1); color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
 .ds-chip[aria-pressed="true"] .ds-chip__count { color: inherit; }
@@ -103,10 +118,12 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 /* Label and value rows (ui-common MetadataList): each screen lays its rows out; this removes the list's own spacing and type. */
 .ds-metadata { min-width: 0; }
 .ds-metadata > dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; }
-.ds-metadata > dl > div > :is(dt, dd) { margin: 0; min-width: 0; font: inherit; overflow-wrap: anywhere; }
+.ds-metadata > dl > div > :is(dt, dd) { display: block; margin: 0; min-width: 0; font: inherit; overflow-wrap: anywhere; }
 /* A disclosure: the chevron and its label as one button at the start. */
 .ds-disclosure { min-width: 0; }
-.ds-disclosure > button { display: flex; align-items: center; justify-content: flex-start; gap: var(--mx-gap-2); width: 100%; min-width: 0; min-height: 24px; padding: var(--mx-padding-1) 0; color: inherit; font: inherit; text-align: start; border-radius: var(--mx-radius-md); overflow-wrap: anywhere; cursor: pointer; }
+.ds-disclosure > button { display: flex; align-items: center; justify-content: flex-start; gap: var(--mx-gap-1); width: 100%; min-width: 0; min-height: calc(1lh + 2 * var(--mx-padding-1)); padding: var(--mx-padding-1) 0; color: inherit; font: inherit; text-align: start; border-radius: var(--mx-radius-md); overflow-wrap: anywhere; cursor: pointer; }
+/* The chevron is narrow in its square box, so the box reaches out to put the chevron near the edge. */
+.ds-disclosure > button > .astryx-icon:first-child { margin-inline: calc(-1 * var(--mx-gap-1)) 0; }
 .ds-disclosure > button:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
 @media (width < 1024px), (pointer: coarse) { .ds-disclosure > button { min-height: 44px; } }
 

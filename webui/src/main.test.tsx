@@ -53,6 +53,8 @@ function keydown(key: string, init: KeyboardEventInit = {}): KeyboardEvent {
   return event;
 }
 
+const openDialogs = (): Array<string | null> => Array.from(document.querySelectorAll('dialog[open]')).map((dialog) => dialog.getAttribute('data-testid'));
+
 function goTo(route: string): void {
   act(() => { window.history.replaceState(null, '', `#${route}`); window.dispatchEvent(new HashChangeEvent('hashchange')); });
 }
@@ -89,8 +91,7 @@ describe('mlxcel WebUI shell', () => {
     expect(document.querySelector('[data-testid="command-dialog"]')?.hasAttribute('open')).toBe(true);
     await new Promise((resolve) => window.setTimeout(resolve, 0));
     act(() => keydown('?'));
-    expect(document.querySelector('[data-testid="command-dialog"]')?.hasAttribute('open')).toBe(true);
-    expect(document.querySelector('[data-testid="help-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
+    expect(openDialogs()).toEqual(['command-dialog']);
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="command-dialog"] [data-testid="dialog-close"]')?.click());
     await new Promise((resolve) => window.setTimeout(resolve, 0));
     document.body.focus();
@@ -98,8 +99,7 @@ describe('mlxcel WebUI shell', () => {
     await new Promise((resolve) => window.setTimeout(resolve, 0));
     expect(document.querySelector('[data-testid="help-dialog"]')?.hasAttribute('open')).toBe(true);
     act(() => keydown('k', { metaKey: true }));
-    expect(document.querySelector('[data-testid="help-dialog"]')?.hasAttribute('open')).toBe(true);
-    expect(document.querySelector('[data-testid="command-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
+    expect(openDialogs()).toEqual(['help-dialog']);
   });
 
   it('moves navigation with brackets only when the sidebar owns focus', () => {
@@ -122,10 +122,10 @@ describe('mlxcel WebUI shell', () => {
     const select = document.querySelector<HTMLButtonElement>('[data-testid="settings-theme"] [role="combobox"]');
     select?.focus();
     act(() => keydown('k', { metaKey: true }));
-    expect(document.querySelector('[data-testid="command-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
+    expect(openDialogs()).toEqual([]);
     act(() => keydown('?', { isComposing: true }));
     act(() => keydown('?', { altKey: true }));
-    expect(document.querySelector('[data-testid="help-dialog"]')?.hasAttribute('open') ?? false).toBe(false);
+    expect(openDialogs()).toEqual([]);
   });
 
   it('applies appearance through data attributes without inline style', () => {

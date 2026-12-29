@@ -86,6 +86,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
   return (
     <SharedPalette<PaletteItem>
       key={generation}
+      className="ds-palette"
       isOpen={open}
       onOpenChange={(next: boolean) => { if (!next) actions.current.onClose(); }}
       searchSource={source}
