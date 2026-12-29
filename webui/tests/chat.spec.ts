@@ -172,6 +172,48 @@ for (const width of [1440, 390]) {
   });
 }
 
+// Each of these once took the layout seconds, or ended the tab: a table of thousands of columns, lists 99 deep, thousands of inline elements.
+test('a malformed answer leaves the page responsive', async ({ page }) => {
+  const answers = [`${'a|'.repeat(27_000)}\n${'-|'.repeat(1000)}\n${'|\n'.repeat(4000)}`, `a|b\n-|-\n${'|'.repeat(60_000)}`, `${'- '.repeat(99)}x\n`.repeat(300), '*a* '.repeat(15_000)];
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await runtimeRoute(page);
+  let reply = 0;
+  await page.route('**/v1/chat/completions?autoload=false', (route) => route.fulfill({ status: 200, contentType: 'text/event-stream', body: shortReply(answers[reply++]) }));
+  await openChat(page, 1440);
+  await page.getByRole('combobox', { name: 'Model for next turn' }).click();
+  await page.getByRole('option', { name: 'alpha Ready to chat', exact: true }).click();
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  for (let turn = 1; turn <= answers.length; turn++) {
+    await composer.fill(`Prompt ${turn}`);
+    await composer.press('Enter');
+    await expect(page.locator('.chat-status')).toHaveCount(turn);
+    await expect(composer).toBeEnabled();
+  }
+  await expect(page.locator('.chat-markdown-note')).toHaveCount(3);
+  // The time one more layout of all four takes, far from what any of them cost.
+  const layout = await page.evaluate(() => { const start = performance.now(); const list = document.querySelector<HTMLElement>('.chat-messages'); if (list) { list.style.width = '700px'; void list.offsetHeight; list.style.width = ''; } return performance.now() - start; });
+  expect(layout).toBeLessThan(1500);
+});
+
+test('a history file dropped on the import field is read, and never replaces the page', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await openChat(page, 1440);
+  await page.getByRole('button', { name: fixtureString('en', 'chat.privacy.summary'), exact: true }).click();
+  const field = page.getByTestId('chat-privacy-dialog').locator('.ds-file');
+  const drop = (name: string, type: string): Promise<boolean> => field.evaluate((element, file) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(['{'], file.name, { type: file.type }));
+    const target = element.querySelector('button') ?? element;
+    target.dispatchEvent(new DragEvent('dragover', { dataTransfer, bubbles: true, cancelable: true }));
+    return !target.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+  }, { name, type });
+  // A refused type is said by the field, an unreadable file by the dialog; both drops are taken from the browser.
+  expect(await drop('page.html', 'text/html')).toBe(true);
+  await expect(field).toContainText('page.html');
+  expect(await drop('history.json', 'application/json')).toBe(true);
+  await expect(page.getByText(fixtureString('en', 'chat.privacy.import_rejected'), { exact: true })).toBeVisible();
+});
+
 test('chat picker lists the Ready chat model first and loads only after a confirmation', async ({ page }) => {
   // alpha is Ready. The unloaded model is a second entry (the fixture's running operation
   // names alpha as its eviction target, so alpha itself could not load), and its name sorts

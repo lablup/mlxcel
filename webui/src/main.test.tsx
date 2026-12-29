@@ -185,6 +185,15 @@ describe('mlxcel WebUI shell', () => {
     expect(document.body.textContent).toContain('Denied');
   });
 
+  it('masks the next session key again after Clear key', () => {
+    act(() => root?.render(<LoginView title="Login" tokenLabel="Session key" tokenHelp="Memory only" showTokenLabel="Show key" hideTokenLabel="Hide key" submitLabel="Connect" logoutLabel="Clear" error="Denied" onSubmit={() => undefined} onLogout={() => undefined} testId="login-view" />));
+    const field = (): HTMLInputElement | null => document.querySelector<HTMLInputElement>('[data-testid="login-view"] input');
+    act(() => document.querySelector<HTMLButtonElement>('button[aria-label="Show key"]')?.click());
+    expect(field()?.type).toBe('text');
+    act(() => Array.from(document.querySelectorAll('button')).find((button) => button.textContent === 'Clear')?.click());
+    expect(field()?.type).toBe('password'); expect(field()?.value).toBe('');
+  });
+
   it('blocks programmatic LoginView submits while busy even with a buffered token', () => {
     const submitted: string[] = [];
     const renderLogin = (busy: boolean) => root?.render(<LoginView title="Login" tokenLabel="Session key" tokenHelp="Memory only" showTokenLabel="Show key" hideTokenLabel="Hide key" submitLabel="Connect" busy={busy} onSubmit={(token) => submitted.push(token)} testId="login-view" />);

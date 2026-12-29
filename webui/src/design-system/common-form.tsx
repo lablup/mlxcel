@@ -66,11 +66,25 @@ export function SliderField(props: { label: string; value: number; onChange: (va
   );
 }
 
-/** A file picker that hands the chosen file over and holds none itself, so the same file can be chosen again. */
+/**
+ * A file picker that hands the chosen file over and holds none itself, so the same file can be chosen again.
+ * A file dropped on it is a chosen one. Left to the browser, the drop would open the file in place of the page.
+ */
 export function FileField(props: { label: string; accept: string; disabled?: boolean; onSelect: (file: File, trigger: HTMLElement) => void }): React.JSX.Element {
   const input = React.useRef<HTMLInputElement>(null);
+  const handleDragOver = (event: React.DragEvent): void => {
+    event.preventDefault();
+    if (props.disabled) event.dataTransfer.dropEffect = 'none';
+  };
+  const handleDrop = (event: React.DragEvent): void => {
+    event.preventDefault();
+    if (props.disabled || !input.current || event.dataTransfer.files.length === 0) return;
+    // Through the input, so that FileInput checks the type and says when it is refused.
+    input.current.files = event.dataTransfer.files;
+    input.current.dispatchEvent(new Event('change', { bubbles: true }));
+  };
   return (
-    <div className="ds-field ds-file" data-disabled={props.disabled || undefined}>
+    <div className="ds-field ds-file" data-disabled={props.disabled || undefined} onDragOver={handleDragOver} onDrop={handleDrop}>
       <span aria-hidden="true">{props.label}</span>
       <FileInput ref={input} aria-label={props.label} accept={props.accept} disabled={props.disabled} value={null} onChange={(files: File | File[] | null) => {
         const file = Array.isArray(files) ? files[0] : files;

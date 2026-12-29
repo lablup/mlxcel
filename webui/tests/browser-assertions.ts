@@ -62,6 +62,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       // it; not evidence that production CSP permits it (playwright.csp.config.ts checks that).
       const properties = Array.from(element.style);
       const onlyCustom = (): boolean => properties.some((key) => !key.startsWith('--'));
+      // Each property the library writes, with the shape of its value.
+      const other = (allowed: Record<string, RegExp>): boolean => properties.some((key) => allowed[key]?.test(element.style.getPropertyValue(key).trim()) !== true);
       // ProgressBar fill: since Astryx 0.7.11 its percentage, motion and indeterminate pulse travel
       // as the bar's own `--_progress-bar-*` custom properties instead of an inline width.
       // The same bar inside a toast (ui-common NotificationStack) reports a task's progress.
@@ -75,7 +77,7 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       // Astryx's text-size probe (theme/dynamicType, 0.7.17): one hidden, empty 1em box on <body>, only where `font: -apple-system-body` is supported (WebKit).
       if (element.matches('body > span[data-astryx-text-size-probe][aria-hidden="true"]:empty')) return element.style.visibility !== 'hidden' || element.style.position !== 'fixed' || element.style.pointerEvents !== 'none' || element.style.inlineSize !== '1em' || element.style.blockSize !== '1em';
       // Slider (ui-common, the glass intensity): thumb and fill positions as its own custom properties. Ahead of the anchor-marker rule, which its empty decorative span also matches.
-      if (element.matches('.ds-slider .astryx-slider *')) return properties.some((key) => !key.startsWith('--_slider-'));
+      if (element.matches('.ds-slider .astryx-slider *')) return properties.some((key) => !(/^--_slider-(?:progress|fill-start|fill-end)$/.test(key) ? /^[\d.]+$/ : /^--_slider-hit-(?:top|bottom|start|end)$/.test(key) ? /^-?[\d.]+px$/ : /^$/).test(element.style.getPropertyValue(key).trim()));
       // A layer's anchor marker: a decorative box placed for CSS anchor positioning. Since Astryx
       // 0.7.11 it carries its `anchor-name` only while its layer is shown.
       if (element.matches('span[aria-hidden="true"]:empty')) {
@@ -107,12 +109,12 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       // CountBadge's overlay (ui-common): its corner offset, as its own custom properties.
       if (element.matches('.ds-count-badge .uic-count-badge__overlay')) return properties.some((key) => !key.startsWith('--count-badge-offset-'));
       // Switch (ui-common): the hit-area input is centred over the track through `--x-transform`.
-      if (element.matches('.toggle .astryx-switch-field input[role="switch"]')) return properties.some((key) => key !== '--x-transform');
+      if (element.matches('.toggle .astryx-switch-field input[role="switch"]')) return other({ '--x-transform': /^translate\(-?50%, -50%\)$/ });
       // Markdown (ui-common), an answer in the transcript: a header cell's minimum width, the first number of a list that does not start at one, a task's check mark, and the table's scroll state.
-      if (element.matches('.chat-markdown .astryx-table-header-cell')) return properties.some((key) => key !== '--x-minWidth');
-      if (element.matches('.chat-markdown ol.astryx-list')) return properties.some((key) => key !== '--x-counterReset');
-      if (element.matches('.chat-markdown .astryx-checkbox-input input[aria-readonly="true"]')) return properties.some((key) => key !== '--x-transform');
-      if (element.matches('.chat-markdown .astryx-table-scroll-wrapper')) return properties.some((key) => !['--x-overflowX', '--x-overflowY', 'overscroll-behavior-x'].includes(key));
+      if (element.matches('.chat-markdown .astryx-table-header-cell')) return other({ '--x-minWidth': /^\d+ch$/ });
+      if (element.matches('.chat-markdown ol.astryx-list')) return other({ '--x-counterReset': /^astryx-list -?\d+$/ });
+      if (element.matches('.chat-markdown .astryx-checkbox-input input[aria-readonly="true"]')) return other({ '--x-transform': /^translate\(-?50%, -50%\)$/ });
+      if (element.matches('.chat-markdown .astryx-table-scroll-wrapper')) return other({ '--x-overflowX': /^(?:auto|clip)$/, '--x-overflowY': /^(?:hidden|clip)$/, 'overscroll-behavior-x': /^(?:auto|contain)$/ });
       if (element.matches('.chat-markdown [data-scroll-content]')) return element.style.cssText !== 'overflow: visible;';
       // Shared SmoothHeight: the measured content height while active. Scoped to the product
       // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
