@@ -58,6 +58,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
 - WebUI Chat shows the denoising process of diffusion models (DiffusionGemma, and MIR in its two diffusion modes): the draft is refined in place with the changed characters highlighted, and the committed answer replaces it. **Show denoising** in Conversation parameters turns it off. The catalog reports support as the new `denoising_preview` capability (#4602).
 - `mlxcel generate --diffusing`, and one-shot `mlxcel run --diffusing`, show the denoising in the terminal: the open block of DiffusionGemma, or of MIR in its two diffusion modes, is redrawn in place with the changed characters underlined. `--diffusing-interval N` updates it every N steps (#4606).
+- DeepSeek-V4 and MIR checkpoints saved by mlx-vlm, which names every tensor `language_model.*`, now load, for example `kwonhan/MIR-11B-preview-MLX-BF16`.
 
 ### Changed
 

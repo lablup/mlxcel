@@ -362,7 +362,10 @@ impl ModelArgs {
     /// The explicit per-module-path quantization override for `path`, if the
     /// config declares one (object-valued entries only).
     pub fn quantization_override(&self, path: &str) -> Option<QuantOverride> {
-        let value = self.quantization_block()?.overrides.get(path)?;
+        let overrides = &self.quantization_block()?.overrides;
+        let value = overrides
+            .get(path)
+            .or_else(|| overrides.get(&format!("{}{path}", sanitize::MLX_VLM_PREFIX)))?;
         serde_json::from_value(value.clone()).ok()
     }
 

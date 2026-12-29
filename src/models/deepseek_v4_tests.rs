@@ -1705,6 +1705,47 @@ fn sanitize_maps_legacy_plane_onto_canonical_names() {
     assert_eq!(mlxcel_core::array_shape(stacked), vec![4, 8, 8]);
 }
 
+/// mlx-vlm saves every name, and every quantization path, under
+/// `language_model.` (kwonhan/MIR-11B-preview-MLX-BF16).
+#[test]
+fn mlx_vlm_names_load_like_the_unprefixed_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let plain = tiny_weight_map(&args);
+    let mut prefixed = WeightMap::new();
+    for (k, v) in &plain {
+        prefixed.insert(format!("language_model.{k}"), mlxcel_core::copy(v));
+    }
+    let ids = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let logits = |weights: &WeightMap| {
+        let model = DeepSeekV4Model::from_weights(weights, &args).expect("load");
+        let logits = model.forward_with_caches(&ids, &mut model.make_internal_caches());
+        mlxcel_core::utils::array_to_vec_f32(&logits)
+    };
+    assert_eq!(logits(&plain), logits(&prefixed));
+
+    let (k, v) = plain.iter().next().unwrap();
+    prefixed.insert(k.clone(), mlxcel_core::copy(v));
+    let err = sanitize::sanitize_weights(&prefixed, &args)
+        .err()
+        .expect("refused");
+    assert!(err.contains("both with and without"), "{err}");
+}
+
+#[test]
+fn mlx_vlm_quantization_paths_reach_their_modules() {
+    let mut args = tiny_args();
+    let block = serde_json::json!({
+        "group_size": 64, "bits": 4,
+        "language_model.model.layers.0.ffn.switch_mlp.up_proj": {"group_size": 32, "bits": 8}
+    });
+    args.quantization = Some(serde_json::from_value(block).unwrap());
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let found = args.quantization_override(path).expect("override");
+    assert_eq!((found.group_size, found.bits), (32, 8));
+    assert!(args.quantization_override("lm_head").is_none());
+}
+
 /// A legacy-namespace MLX quant ships `embed.{weight,scales,biases}` and
 /// `head.{weight,scales,biases}`. All six planes must reach the canonical
 /// names, with nothing left under the legacy stems (#2384,

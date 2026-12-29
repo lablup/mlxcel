@@ -14,7 +14,8 @@
 
 //! DeepSeek-V4 weight sanitization and load-parity validation.
 //!
-//! Two tensor-name planes exist in the wild and both must load:
+//! Two tensor-name planes exist in the wild and both must load, with or
+//! without the `language_model.` prefix that mlx-vlm saves every name under:
 //!
 //! * The mlx-community plane (the real `DeepSeek-V4-Flash-4bit` ships this):
 //!   `model.layers.N.attn.wq_a`, `model.layers.N.ffn.switch_mlp.gate_proj`,
@@ -55,9 +56,28 @@ fn rename_legacy_embed_or_head(key: &str) -> Option<String> {
     None
 }
 
+/// What mlx-vlm puts before every tensor name and quantization path of a
+/// checkpoint it converts.
+pub(super) const MLX_VLM_PREFIX: &str = "language_model.";
+
+/// The map with [`MLX_VLM_PREFIX`] removed from its names.
+fn strip_mlx_vlm_prefix(weights: &WeightMap) -> Result<WeightMap, String> {
+    let mut out = WeightMap::new();
+    for (k, v) in weights {
+        let name = k.strip_prefix(MLX_VLM_PREFIX).unwrap_or(k);
+        if out.insert(name.to_string(), mlxcel_core::copy(v)).is_some() {
+            return Err(format!(
+                "DeepSeek-V4 checkpoint ships `{name}` both with and without `{MLX_VLM_PREFIX}`"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Remap a checkpoint weight map onto the canonical module names.
 pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
     let n_layers = args.num_hidden_layers;
+    let weights = &strip_mlx_vlm_prefix(weights)?;
 
     // Pass 1: drop MTP tensors, extra layers, and rope frequency caches.
     let keep = |k: &str| -> bool {
