@@ -15,9 +15,10 @@
 //! The router's image-selection contract: `bias_vl` steers expert selection
 //! only at image positions, and the routing weights stay unbiased.
 
-use super::{Router, ScoringFunc};
+use super::{ModelArgs, Router, ScoringFunc, V41Moe};
 use crate::models::embedding_test_support::mlx_test_guard;
 use mlxcel_core::utils::array_to_vec_f32;
+use mlxcel_core::weights::WeightMap;
 
 /// Four experts with strictly increasing logits for `x = [1, 1]`, top-2, no
 /// renormalization. `bias_vl` is huge for experts 0 and 1, so an image position
@@ -80,4 +81,39 @@ fn routing_weights_round_inside_each_expert_activation() {
         array_to_vec_f32(&h),
         [1.125, 1.125, 1.125, 0.3125, 0.3125, 0.3125]
     );
+}
+
+/// 32/8 describes as many packed bits as 64/4, so only the input width shows
+/// that the declared layout does not fit the plane. `gather_qmm` would abort
+/// on it.
+#[test]
+fn an_expert_layout_of_another_width_is_refused_at_load() {
+    let _guard = mlx_test_guard();
+    let mut weights = WeightMap::new();
+    let plane = mlxcel_core::from_slice_f32(&[1.0; 2 * 64 * 64], &[2, 64, 64]);
+    for name in ["gate_proj", "up_proj", "down_proj"] {
+        let packed = mlxcel_core::quantize_weights(&plane, 64, 4);
+        for (suffix, value) in [
+            ("weight", mlxcel_core::quantized_weights_w(&packed)),
+            ("scales", mlxcel_core::quantized_weights_scales(&packed)),
+            ("biases", mlxcel_core::quantized_weights_biases(&packed)),
+        ] {
+            weights.insert(format!("mlp.switch_mlp.{name}.{suffix}"), value);
+        }
+    }
+    let load = |group_size: i32, bits: i32| {
+        let block = serde_json::json!({"group_size": group_size, "bits": bits});
+        let args = ModelArgs {
+            hidden_size: 64,
+            moe_intermediate_size: 64,
+            quantization: Some(serde_json::from_value(block).unwrap()),
+            ..ModelArgs::default()
+        };
+        V41Moe::from_weights(&weights, &args, "mlp").err().unwrap()
+    };
+    // The layout that was saved gets as far as the router, which is not here.
+    let saved = load(64, 4);
+    assert!(saved.contains("mlp.gate"), "{saved}");
+    let other = load(32, 8);
+    assert!(other.contains("input width"), "{other}");
 }

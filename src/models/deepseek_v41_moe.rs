@@ -253,14 +253,16 @@ impl V41Moe {
         let down_proj = projs.pop().expect("three projections");
         let up_proj = projs.pop().expect("three projections");
         let gate_proj = projs.pop().expect("three projections");
+        let switch_mlp = LimitedSwitchGlu {
+            gate_proj,
+            up_proj,
+            down_proj,
+            limit: args.swiglu_limit,
+        };
+        switch_mlp.check_input_widths(&experts, args.hidden_size, args.moe_intermediate_size)?;
         Ok(Self {
             router: Router::from_weights(weights, args, &format!("{prefix}.gate"))?,
-            switch_mlp: LimitedSwitchGlu {
-                gate_proj,
-                up_proj,
-                down_proj,
-                limit: args.swiglu_limit,
-            },
+            switch_mlp,
             shared: SharedMlp::from_weights(weights, args, &format!("{prefix}.shared_experts"))?,
             dim: args.hidden_size as i32,
         })

@@ -1833,32 +1833,275 @@ fn sanitize_maps_legacy_plane_onto_canonical_names() {
             20 + e,
         );
     }
-    let out = sanitize::sanitize_weights(&legacy, &args).expect("sanitize");
-    for key in [
-        "model.embed_tokens.weight",
-        "model.norm.weight",
-        "lm_head.weight",
-        "model.hc_head.fn",
-        "model.layers.0.attn_hc.fn",
-        "model.layers.0.ffn_hc.scale",
-        "model.layers.0.ffn.gate.e_score_correction_bias",
-        "model.layers.0.ffn.shared_experts.gate_proj.weight",
-        "model.layers.0.ffn.switch_mlp.down_proj.weight",
-    ] {
-        assert!(out.contains_key(key), "missing canonical key {key}");
+    for prefix in ["", "language_model."] {
+        let weights = legacy
+            .iter()
+            .map(|(k, v)| (format!("{prefix}{k}"), mlxcel_core::copy(v)))
+            .collect();
+        let out = sanitize::sanitize_weights(&weights, &args).expect("sanitize");
+        for key in [
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+            "model.hc_head.fn",
+            "model.layers.0.attn_hc.fn",
+            "model.layers.0.ffn_hc.scale",
+            "model.layers.0.ffn.gate.e_score_correction_bias",
+            "model.layers.0.ffn.shared_experts.gate_proj.weight",
+            "model.layers.0.ffn.switch_mlp.down_proj.weight",
+        ] {
+            assert!(out.contains_key(key), "missing canonical key {key}");
+        }
+        assert!(
+            !out.keys().any(|k| k.starts_with("mtp.")),
+            "mtp.* must be dropped"
+        );
+        assert!(
+            !out.keys().any(|k| k.contains("layers.7")),
+            "layers beyond num_hidden_layers must be dropped"
+        );
+        let stacked = out
+            .get("model.layers.0.ffn.switch_mlp.down_proj.weight")
+            .expect("stacked experts");
+        assert_eq!(mlxcel_core::array_shape(stacked), vec![4, 8, 8]);
     }
-    assert!(
-        !out.keys().any(|k| k.starts_with("mtp.")),
-        "mtp.* must be dropped"
+}
+
+/// mlx-vlm saves every name, and every quantization path, under
+/// `language_model.` (kwonhan/MIR-11B-preview-MLX-BF16).
+#[test]
+fn mlx_vlm_names_load_like_the_unprefixed_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let plain = tiny_weight_map(&args);
+    let mut prefixed = WeightMap::new();
+    for (k, v) in &plain {
+        prefixed.insert(format!("language_model.{k}"), mlxcel_core::copy(v));
+    }
+    let ids = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let logits = |weights: &WeightMap| {
+        let model = DeepSeekV4Model::from_weights(weights, &args).expect("load");
+        let logits = model.forward_with_caches(&ids, &mut model.make_internal_caches());
+        mlxcel_core::utils::array_to_vec_f32(&logits)
+    };
+    assert_eq!(logits(&plain), logits(&prefixed));
+}
+
+/// Two names can become one at any step of the renaming. The order of a hash
+/// map would then decide which tensor is served.
+#[test]
+fn two_tensors_for_one_name_are_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let refused = |names: &[String], what: &str| {
+        let mut weights = WeightMap::new();
+        for name in names {
+            put(&mut weights, name, &[8, 8], 1);
+            if name.ends_with(".wq_a.weight") {
+                let packed = mlxcel_core::astype(&weights[name], mlxcel_core::dtype::UINT8);
+                weights.insert(name.clone(), packed);
+            }
+        }
+        let err = sanitize::sanitize_weights(&weights, &args)
+            .err()
+            .unwrap_or_else(|| panic!("{names:?} loaded"));
+        assert!(err.contains(&format!("two tensors for `{what}`")), "{err}");
+    };
+    for (first, second, what) in [
+        // Equal without the prefix.
+        ("norm.weight", "language_model.norm.weight", "norm.weight"),
+        // Equal after the renames.
+        ("model.norm.weight", "norm.weight", "model.norm.weight"),
+        (
+            "model.norm.weight",
+            "language_model.norm.weight",
+            "model.norm.weight",
+        ),
+        (
+            "head.weight",
+            "language_model.lm_head.weight",
+            "lm_head.weight",
+        ),
+    ] {
+        refused(&[first.to_string(), second.to_string()], what);
+    }
+    // Equal once the experts are stacked.
+    let stacked = "model.layers.0.ffn.switch_mlp.gate_proj.weight";
+    for prefix in ["", "language_model."] {
+        let mut names: Vec<String> = (0..4)
+            .map(|e| format!("layers.0.ffn.experts.{e}.w1.weight"))
+            .collect();
+        names.push(format!("{prefix}{stacked}"));
+        refused(&names, stacked);
+    }
+    // Equal once `.scale` is spelled `.scales`.
+    let stem = "model.layers.0.attn.wq_a";
+    let names = ["scale", "scales", "weight"].map(|suffix| format!("{stem}.{suffix}"));
+    refused(&names, &format!("{stem}.scales"));
+}
+
+/// The names come from the checkpoint, so an error may not repeat a control
+/// character or an unbounded string.
+#[test]
+fn a_refused_tensor_name_is_printed_escaped_and_short() {
+    let name = format!("a\n\u{202e}{}", "b".repeat(5000));
+    let mut weights = WeightMap::new();
+    put(&mut weights, &name, &[1], 1);
+    put(&mut weights, &format!("language_model.{name}"), &[1], 2);
+    let err = sanitize::sanitize_weights(&weights, &tiny_args())
+        .err()
+        .expect("refused");
+    assert!(err.contains("two tensors for `a"), "{err}");
+    assert!(err.len() < 300, "{} bytes", err.len());
+    assert!(!err.contains(['\n', '\u{202e}']), "{err:?}");
+}
+
+#[test]
+fn mlx_vlm_quantization_paths_reach_their_modules() {
+    let mut args = tiny_args();
+    let block = serde_json::json!({
+        "group_size": 64, "bits": 4,
+        "language_model.model.layers.0.ffn.switch_mlp.up_proj": {"group_size": 32, "bits": 8}
+    });
+    args.quantization = Some(serde_json::from_value(block).unwrap());
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let found = args.quantization_override(path).expect("override");
+    assert_eq!((found.group_size, found.bits), (32, 8));
+    assert!(args.quantization_override("lm_head").is_none());
+}
+
+/// A conversion can list one module under both spellings. `true` only says
+/// that the module is quantized, and two sets of parameters have to agree.
+#[test]
+fn a_module_listed_under_both_quantization_paths_has_one_meaning() {
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let args = |plain: serde_json::Value, prefixed: serde_json::Value| {
+        let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+        cfg["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
+        cfg["quantization"][path] = plain;
+        cfg["quantization"][format!("language_model.{path}")] = prefixed;
+        serde_json::from_value::<ModelArgs>(cfg).unwrap()
+    };
+    let wide = serde_json::json!({"group_size": 32, "bits": 8});
+    let affine = serde_json::json!({"group_size": 32, "bits": 8, "mode": "affine"});
+    for (plain, prefixed) in [
+        (true.into(), wide.clone()),
+        (wide.clone(), true.into()),
+        (wide.clone(), affine),
+    ] {
+        let args = args(plain, prefixed).normalized().expect("valid");
+        assert_eq!(args.expert_quantization(path), (32, 8, "affine".into()));
+    }
+    let other = serde_json::json!({"group_size": 64, "bits": 8});
+    let err = args(wide, other).normalized().expect_err("refused");
+    assert!(err.contains("different parameters"), "{err}");
+}
+
+/// 32/8 describes as many packed bits as 64/4, so only the input width shows
+/// that the override does not fit the plane. `gather_qmm` would abort on it.
+#[test]
+fn an_expert_override_of_another_width_is_refused_at_load() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["hidden_size"] = 64.into();
+    cfg["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
+    let args: ModelArgs = serde_json::from_value(cfg.clone()).unwrap();
+    let mut weights = tiny_weight_map(&args.clone().normalized().unwrap());
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let key = format!("{path}.weight");
+    let packed = mlxcel_core::quantize_weights(&weights[&key], 64, 4);
+    weights.insert(key, mlxcel_core::quantized_weights_w(&packed));
+    weights.insert(
+        format!("{path}.scales"),
+        mlxcel_core::quantized_weights_scales(&packed),
     );
-    assert!(
-        !out.keys().any(|k| k.contains("layers.7")),
-        "layers beyond num_hidden_layers must be dropped"
+    weights.insert(
+        format!("{path}.biases"),
+        mlxcel_core::quantized_weights_biases(&packed),
     );
-    let stacked = out
-        .get("model.layers.0.ffn.switch_mlp.down_proj.weight")
-        .expect("stacked experts");
-    assert_eq!(mlxcel_core::array_shape(stacked), vec![4, 8, 8]);
+    DeepSeekV4Model::from_weights(&weights, &args).expect("the layout that was saved");
+
+    cfg["quantization"][format!("language_model.{path}")] =
+        serde_json::json!({"group_size": 32, "bits": 8});
+    let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+    let err = DeepSeekV4Model::from_weights(&weights, &args)
+        .err()
+        .expect("refused");
+    assert!(err.contains("input width"), "{err}");
+}
+
+/// The block-float recipe mlx-vlm quantizes DeepSeek-V4 with: MXFP4 routed
+/// experts, MXFP8 shared experts and attention projections, and an affine
+/// default. The FP4 marks go on before the names change, and the expert mode
+/// comes from the override table, so both have to follow the prefix. The
+/// config of a conversion that kept its quantization still lists the paths
+/// without it.
+#[test]
+fn a_quantized_mlx_vlm_conversion_loads_like_the_unprefixed_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    for (key, value) in [
+        ("hidden_size", 32),
+        ("moe_intermediate_size", 32),
+        ("head_dim", 32),
+        ("q_lora_rank", 32),
+        ("o_lora_rank", 16),
+    ] {
+        cfg[key] = value.into();
+    }
+    let args: ModelArgs = serde_json::from_value(cfg.clone()).unwrap();
+    let mut plain = tiny_weight_map(&args.normalized().unwrap());
+    let mut modes = Vec::new();
+    for name in plain.keys() {
+        let Some(path) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if path.contains(".ffn.switch_mlp.") {
+            modes.push((path.to_string(), 4, "mxfp4"));
+        } else if [".ffn.shared_experts.", ".attn.w", ".attn.indexer.wq"]
+            .iter()
+            .any(|part| path.contains(part))
+        {
+            modes.push((path.to_string(), 8, "mxfp8"));
+        }
+    }
+    for (path, bits, mode) in &modes {
+        let key = format!("{path}.weight");
+        let packed = mlxcel_core::quantize_weights_with_mode(&plain[&key], 32, *bits, mode);
+        plain.insert(key, mlxcel_core::quantized_weights_w(&packed));
+        plain.insert(
+            format!("{path}.scales"),
+            mlxcel_core::quantized_weights_scales(&packed),
+        );
+    }
+
+    let ids = mlxcel_core::from_slice_i32(&(0..26).collect::<Vec<i32>>(), &[1, 26]);
+    let logits = |weight_prefix: &str, path_prefix: &str| {
+        let mut quantization = serde_json::json!({"group_size": 64, "bits": 8, "mode": "affine"});
+        for (path, bits, mode) in &modes {
+            quantization[format!("{path_prefix}{path}")] =
+                serde_json::json!({"group_size": 32, "bits": bits, "mode": mode});
+        }
+        let mut cfg = cfg.clone();
+        cfg["quantization"] = quantization;
+        let mut weights: WeightMap = plain
+            .iter()
+            .map(|(k, v)| (format!("{weight_prefix}{k}"), mlxcel_core::copy(v)))
+            .collect();
+        crate::models::annotate_dense_fp4_execution(&mut weights, Some(&cfg), None).unwrap();
+        let marked = format!(
+            "{weight_prefix}model.layers.0.ffn.switch_mlp.up_proj{}",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+        );
+        assert!(weights.contains_key(&marked), "{marked}");
+        let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+        let model = DeepSeekV4Model::from_weights(&weights, &args).expect("load");
+        array_to_vec_f32(&model.forward_with_caches(&ids, &mut model.make_internal_caches()))
+    };
+    let expected = logits("", "");
+    assert!(expected.iter().all(|x| x.is_finite()));
+    assert_eq!(logits("language_model.", "language_model."), expected);
+    assert_eq!(logits("language_model.", ""), expected);
 }
 
 /// A legacy-namespace MLX quant ships `embed.{weight,scales,biases}` and
