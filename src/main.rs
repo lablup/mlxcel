@@ -1479,8 +1479,9 @@ pub(crate) struct DiffusionCliOptions {
 
     /// Show the block being denoised in the terminal, redrawn in place with
     /// the changed characters underlined (DiffusionGemma, and MIR's
-    /// diffusion and linear_speculative modes; other models generate as
-    /// usual). No effect when stdout is not a terminal
+    /// diffusion and linear_speculative modes; other models and interactive
+    /// chat print a notice and run as usual). No effect when stdout is not a
+    /// terminal or TERM=dumb
     #[arg(long = "diffusing", default_value_t = false)]
     pub(crate) diffusing: bool,
 

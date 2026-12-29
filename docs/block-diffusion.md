@@ -103,18 +103,23 @@ mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." 
 | DiffusionGemma | the canvas after each denoising step |
 | MIR, `--generation-mode diffusion` | the block after each denoising step |
 | MIR, `--generation-mode linear_speculative` | the draft of each round, then its verified tokens |
-| MIR in `ar`, Nemotron-Labs-Diffusion, LLaDA-2 MoE, autoregressive models | a notice on stderr, then ordinary output |
+| MIR in `ar`, Nemotron-Labs-Diffusion, LLaDA-2 MoE, autoregressive models, interactive chat | a notice on stderr, then ordinary output |
 
 - `--diffusing-interval N` updates the block every N denoising steps, or every
   N rounds of self-speculation, like the server option of the same name.
 - At most about 30 frames per second are drawn. States in between are skipped,
   so a slow terminal does not slow generation.
 - A block taller than the window shows the rows that fit. The rest appears once
-  it is final.
+  it is final. In a window of one row, or of fewer than 8 columns, only final
+  text is printed.
 - Control characters in the answer are shown as symbols such as `␛`, and tabs
   as spaces.
-- Ctrl+C and Ctrl+Z remove the open block and keep the final text; `fg` draws
-  the block again. After `bg` only final text is printed, as without the flag.
+- Ctrl+C, SIGTERM and Ctrl+Z remove the open block and keep the final text;
+  `fg` draws the block again. After `bg` only final text is printed, as without
+  the flag.
+- Where Ctrl+Z cannot stop the process, for example when it is the only process
+  of an `ssh` or container session, it leaves one line break in the answer on
+  the screen.
 - Keys typed meanwhile are echoed by the terminal until the next frame.
 - When stdout is not a terminal, or `TERM=dumb`, the output is the same as
   without the flag.

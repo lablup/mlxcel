@@ -192,6 +192,36 @@ fn a_preview_leaves_out_an_incomplete_character() {
 }
 
 #[test]
+fn no_color_counts_only_when_it_is_not_empty() {
+    assert!(wants_color(None));
+    assert!(wants_color(Some(OsStr::new(""))));
+    for value in ["1", "0"] {
+        assert!(!wants_color(Some(OsStr::new(value))), "{value}");
+    }
+}
+
+#[test]
+fn frames_are_drawn_at_most_once_per_interval() {
+    let captured = Captured::default();
+    let display = display(Box::new(captured.clone()));
+    let start = Instant::now();
+    let mut snapshots = 0;
+    while start.elapsed() < FRAME_INTERVAL * 6 {
+        display.show(&format!("snapshot {snapshots}"));
+        snapshots += 1;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    captured.wait_for(END_OF_FRAME);
+    let frames = captured.text().matches("\x1b[?2026h").count() as u128;
+    // One at once, then one for each interval that has passed.
+    let limit = start.elapsed().as_nanos() / FRAME_INTERVAL.as_nanos() + 1;
+    assert!(
+        frames <= limit,
+        "{frames} frames for {snapshots} snapshots, at most {limit} are due"
+    );
+}
+
+#[test]
 fn text_that_becomes_final_leaves_the_open_block() {
     let display = display(Box::new(Captured::default()));
     let open = || lock(&display.shared.pending).open.clone();
