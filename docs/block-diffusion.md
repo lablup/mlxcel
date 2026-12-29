@@ -543,6 +543,14 @@ and prints the tokens per pass, whether the token ids match those of `ar`, and
 the share of distinct 4-token windows, which falls when an answer repeats
 itself.
 
+### Time to the first token
+
+Every mode reads the prompt causally, so a long prompt takes the same time in
+all three: 4.5 s for 3,643 tokens on an M3 Ultra. `ar` and
+`linear_speculative` then show the first token at once. `diffusion` has to
+settle its first block, which takes about one second more; with `diffusing`
+the draft of that block is visible earlier.
+
 ### MIR in the server
 
 The mode is fixed at startup for every request. `ar` is batched like any text

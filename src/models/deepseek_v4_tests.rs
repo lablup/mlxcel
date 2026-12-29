@@ -691,6 +691,74 @@ fn single_routed_expert_matches_the_gated_path() {
     assert!(moe.routed_both_ways(&x, &ids).0.is_none());
 }
 
+#[test]
+fn window_bands_cover_every_query_and_its_window() {
+    for (length, history, window, rows) in [
+        (1, 0, 4, 2),
+        (300, 0, 32, 128),
+        (257, 31, 32, 128),
+        (128, 5, 256, 128),
+    ] {
+        let mut next = 0;
+        for (start, end, first) in super::window_bands(length, history, window, rows) {
+            assert_eq!(start, next);
+            assert!(end > start && end - start <= rows);
+            assert_eq!(first, (history + start + 1 - window).max(0));
+            next = end;
+        }
+        assert_eq!(next, length);
+    }
+}
+
+/// A long prefill chunk is scored in bands (#4628), which must return what
+/// one pass over all of the keys returns: for a fresh and a continued window,
+/// a last band of one row, two sequences, and pooled rows that are absent,
+/// attended densely, or picked by `index_topk`.
+#[test]
+fn banded_attention_matches_one_pass_over_all_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let window = args.sliding_window as i32;
+    for layer in 0..3 {
+        let prefix = format!("model.layers.{layer}.attn");
+        let attn = V4Attention::from_weights(&weights, &args, &prefix, layer).expect("attn");
+        for (b, l, history) in [(1, 129, 0), (2, 300, 5), (1, 256, window - 1)] {
+            let normal = |shape: &[i32], seed| {
+                let n: i32 = shape.iter().product();
+                mlxcel_core::from_slice_f32(&noise(n as usize, seed), shape)
+            };
+            let q = normal(&[b, 2, l, 8], 11);
+            let kv = normal(&[b, 1, history + l, 8], 12);
+            let mask = mlxcel_core::utils::create_sliding_window_prefill_mask(l, history, window);
+            for np in if layer == 0 { [0, 0] } else { [3, 20] } {
+                let pooled = (np > 0).then(|| normal(&[b, np, 8], 13));
+                let k = np.min(args.index_topk as i32);
+                let topk = (layer == 2).then(|| {
+                    let picks: Vec<i32> = (0..b * l)
+                        .flat_map(|row| (0..k).map(move |i| (row + i) % np))
+                        .collect();
+                    mlxcel_core::from_slice_i32(&picks, &[b, l, k])
+                });
+                let pool_mask = super::compress::pool_mask_additive(l, 16, 8, np);
+                let run = |banded: bool| {
+                    let (mask, pooled) = (Some(&*mask), pooled.as_deref());
+                    let (topk, pool_mask) = (topk.as_deref(), pool_mask.as_deref());
+                    let out = if banded {
+                        attn.attend(&q, &kv, mask, pooled, topk, pool_mask)
+                    } else {
+                        attn.attend_rows(&q, &kv, mask, pooled, topk, pool_mask)
+                    };
+                    assert_eq!(mlxcel_core::array_shape(&out), [b, 2, l, 8]);
+                    array_to_vec_f32(&out)
+                };
+                let what = format!("layer {layer}, {b} x {l} after {history}, {np} pooled");
+                assert_close(&run(true), &run(false), 1e-5, &what);
+            }
+        }
+    }
+}
+
 /// The fused kernels against the graph ops at the real iteration count: for
 /// several rows and more channels than one threadgroup has threads, for a
 /// single narrow row, whose `post` MLX passes in another address space, and
