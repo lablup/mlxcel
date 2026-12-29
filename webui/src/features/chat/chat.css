@@ -70,7 +70,7 @@
 .chat-turn-error { margin-block: var(--mx-gap-2) 0; color: var(--color-text-error); }
 .chat-bubble > .chat-retry { margin-block-start: var(--mx-gap-3); }
 .chat-reasoning { margin-block: 0 var(--mx-gap-3); }
-.chat-reasoning.ds-disclosure > button { gap: var(--mx-gap-1); color: var(--color-text-secondary); }
+.chat-reasoning.ds-disclosure > button { color: var(--color-text-secondary); }
 .chat-reasoning-text { margin: var(--mx-gap-1) 0 0; padding-inline-start: var(--mx-padding-3); border-inline-start: 3px solid var(--color-border); color: var(--color-text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-tool { margin-block: var(--mx-gap-2); padding: var(--mx-padding-2) var(--mx-padding-3); border-radius: var(--mx-radius-lg); background: var(--color-background-muted); }
 .chat-tool-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-1) var(--mx-gap-2); font-size: var(--text-supporting-size); }
@@ -120,26 +120,25 @@
    with the row's menu on hover, on focus and always on touch. */
 .chat-nav { min-width: 0; display: grid; gap: 2px; }
 .chat-list-rows { min-width: 0; margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; }
-.chat-row { position: relative; min-width: 0; min-height: 32px; display: flex; align-items: center; border-radius: var(--mx-radius-pill); color: var(--color-text-secondary); }
-.chat-row { gap: 0; margin: 0; padding: 0; }
+.chat-row { position: relative; min-width: 0; min-height: 32px; margin: 0; padding: 0; display: flex; align-items: center; gap: 0; border-radius: var(--mx-radius-pill); color: var(--color-text-secondary); }
 .chat-row > button { flex: 1 1 auto; min-width: 0; min-height: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-block: 0; padding-inline: calc(var(--mx-padding-6) + 18px + var(--mx-padding-2)) var(--mx-padding-3); color: inherit; border-radius: inherit; font: inherit; text-align: start; }
 .chat-row > button > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: inherit; color: inherit; }
 .chat-row:not([data-current]):hover, .chat-list-more:hover { background: var(--color-overlay-hover); }
 .chat-row > button:focus-visible { outline: none; box-shadow: inset var(--mx-focus-ring); }
 .chat-row[data-disabled], .chat-row > button[aria-disabled="true"] { cursor: not-allowed; opacity: 0.56; }
-.chat-list-more { width: 100%; justify-content: flex-start; padding-inline-start: calc(var(--mx-padding-6) + 18px + var(--mx-padding-2)); border-radius: var(--mx-radius-pill); background: transparent; color: var(--color-text-secondary); font-weight: 400; }
+.chat-list-more { width: 100%; justify-content: flex-start; padding-inline-start: calc(var(--mx-padding-6) + 18px + var(--mx-padding-2)); border-radius: var(--mx-radius-pill); background: transparent; color: var(--color-text-secondary); font-size: var(--text-supporting-size); font-weight: 400; }
 .chat-row .ds-icon-button { flex: none; min-width: 28px; min-height: 28px; margin-inline-end: var(--mx-gap-1); background: transparent; }
 @media (hover: hover) and (pointer: fine) {
   .chat-row .ds-icon-button.ds-icon-button { opacity: 0; }
   .chat-row:is(:hover, :focus-within) .ds-icon-button.ds-icon-button:not(:disabled, [aria-disabled="true"]), .chat-row .ds-icon-button.ds-icon-button[aria-expanded="true"] { opacity: 1; }
 }
 .chat-row-rename { flex: 1 1 auto; min-width: 0; margin-inline: calc(var(--mx-gap-6) + 18px) var(--mx-gap-1); }
-.chat-row-rename .astryx-text-input { min-height: 32px; padding-block: 0; padding-inline: var(--mx-padding-2); }
-.chat-list-more { color: var(--color-text-secondary); border-radius: var(--mx-radius-pill); font-size: var(--text-supporting-size); }
+.chat-row .chat-row-rename .astryx-text-input { min-height: 32px; padding-inline: var(--mx-padding-2); }
+.chat-row .chat-row-rename .astryx-text-input input { min-height: 32px; }
 .chat-list-limit { margin: 0; padding: var(--mx-padding-2) var(--mx-padding-3) var(--mx-padding-2) var(--mx-padding-6); color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 /* In the drawer every row is a 44 px target. */
 @media (width < 1024px), (pointer: coarse) {
-  .chat-row, .chat-row > button, .chat-row-rename .astryx-text-input { min-height: 44px; }
+  .chat-row, .chat-row > button, .chat-row .chat-row-rename .astryx-text-input, .chat-row .chat-row-rename .astryx-text-input input { min-height: 44px; }
   .chat-row .ds-icon-button { min-width: 44px; min-height: 44px; }
 }
 
@@ -160,13 +159,23 @@
 .chat-privacy .toggle, .chat-settings .toggle { min-height: 44px; }
 .chat-settings .toggle > small { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
-/* Rendered answers (SafeMarkdown, code-highlight): the WebUI's own components on the type
-   scale and the code surface (fill secondary). */
+/* Rendered answers (SafeMarkdown, code-highlight): ui-common's Markdown on the type scale and the
+   code surface (fill secondary). A long answer is drawn in parts, whose roots leave no box, so every
+   block is spaced by the one gap. */
 .chat-markdown { min-width: 0; display: grid; gap: var(--mx-gap-2); line-height: 1.5715; }
-.chat-markdown > * { margin: 0; }
+.chat-markdown > .astryx-markdown { display: contents; font: inherit; color: inherit; }
+.chat-markdown > *, .chat-markdown > .astryx-markdown > * { min-width: 0; margin: 0; }
+.chat-markdown :is(li, blockquote) :is(p, .astryx-markdown-list, .chat-code-block) { margin-block: 0; }
+.chat-markdown :is(li, blockquote) :is(p, .astryx-markdown-list, .chat-code-block) ~ * { margin-block-start: var(--mx-gap-1); }
+/* A single line break in an answer is a line break on screen, as models write them. */
+.chat-markdown :is(p, li) { white-space: pre-line; }
 /* ui-common's Markdown sets its lists as rows of a control list; an answer's list is running text. */
-.chat-markdown .astryx-markdown-list { max-width: none; }
 .chat-markdown :is(ul, ol) .astryx-list-item { min-height: 0; padding-block: 0; }
+.chat-markdown .astryx-list { gap: 0; }
+.chat-markdown :is(.astryx-list-item, .astryx-link) span { font: inherit; }
+/* The marker stands on the item's first line. */
+.chat-markdown .astryx-list-item > span:first-child { height: 1lh; margin-block: 0; align-self: flex-start; }
+.chat-markdown ul .astryx-list-item > span:first-child > span:empty { width: 5px; height: 5px; }
 .chat-markdown-heading { font-size: var(--font-size-base); }
 .chat-markdown-note { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 .chat-markdown code { font-family: var(--font-family-code); font-size: 0.9em; } /* design-token-allow: inline code scales with the text around it (a heading, a list item or a paragraph), which a fixed scale token cannot */

@@ -2,17 +2,29 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { SafeMarkdown } from './markdown';
+import { markdownParts, SafeMarkdown } from './markdown';
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
 async function render(text: string, streaming = false) { await act(async () => { root.render(<SafeMarkdown text={text} streaming={streaming} locale="en" />); }); }
 it('keeps hostile HTML inert, blocks every image scheme and permits only credential-free HTTP(S) links', async () => {
-  await render('<img src=x onerror=alert(1)>\n![remote](https://tracker.test/image) ![inline](data:image/png;base64,eA==)\n[bad](javascript:alert) [file](file:///etc/passwd) [relative](/x) [credentials](https://user:secret@example.test) [good](https://example.test/a)');
-  expect(host.querySelectorAll('img,script,iframe,svg')).toHaveLength(0);
+  await render('<img src=x onerror=alert(1)>\n![remote](https://tracker.test/image) ![inline](data:image/png;base64,eA==)\n[bad](javascript:alert) [data](data:text/html,x) [file](file:///etc/passwd) [relative](/x) [credentials](https://user:secret@example.test) [mail](mailto:a@example.test) [good](https://example.test/a)\n\n[defined][1]\n\n[1]: javascript:alert(1)');
+  expect(host.querySelectorAll('img,script,iframe,svg,[src],[style*="url"]')).toHaveLength(0);
   expect(host.textContent).toContain('<img src=x onerror=alert(1)>'); expect(host.textContent).toContain('Image omitted: remote');
-  const links = host.querySelectorAll('a'); expect(links).toHaveLength(1); expect(links[0].href).toBe('https://example.test/a'); expect(links[0].rel).toBe('noopener noreferrer');
+  const links = host.querySelectorAll('a'); expect(links).toHaveLength(1); expect(links[0].href).toBe('https://example.test/a'); expect(links[0].rel).toBe('noopener noreferrer'); expect(links[0].target).toBe('_blank');
+});
+it('gives a message no document role and breaks its lines where the model did', async () => {
+  await render('one\ntwo\n\nthree');
+  expect(host.querySelector('[role="document"]')).toBeNull();
+  expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['one\ntwo', 'three']);
+});
+it('draws a task list with check boxes that name their item and cannot be changed', async () => {
+  await render('- [x] done\n- [ ] open');
+  const boxes = [...host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+  expect(boxes.map((box) => [box.checked, box.getAttribute('aria-readonly'), document.getElementById(box.getAttribute('aria-labelledby') ?? '')?.textContent])).toEqual([[true, 'true', 'done'], [false, 'true', 'open']]);
+  await act(async () => { boxes[0].click(); });
+  expect(boxes[0].checked).toBe(true);
 });
 it('renders the documented text subset without overriding page heading hierarchy', async () => {
   await render('# Heading\n**bold** *emphasis* `code`\n- one\n- two');
@@ -25,6 +37,28 @@ it('leaves unfinished streaming code plain and copies via the shared ui-common b
   expect(host.querySelector('pre code')?.textContent).toBe('const x = "<script>";'); expect(host.querySelectorAll('pre span')).toHaveLength(0);
   const button = host.querySelector('button'); if (!button) throw new Error('Missing copy button'); expect(button.classList.contains('astryx-button')).toBe(true);
   await act(async () => { button.click(); await Promise.resolve(); await Promise.resolve(); }); expect(writeText).toHaveBeenCalledWith('const x = "<script>";'); expect(button.textContent).toBe('Copy code'); expect(button.getAttribute('data-feedback')).toBe('success');
+});
+it('highlights every closed block and leaves only the unfinished one plain, while streaming and when truncated', async () => {
+  const block = '```js\nconst x = 1;\n```';
+  const highlighted = (): boolean[] => [...host.querySelectorAll('pre code')].map((code) => code.querySelector('span') !== null);
+  // The unfinished block holds the same code as the closed one above it.
+  await render(`${block}\n\ntext\n\n${block}\n\n\`\`\`js\nconst y`, true); await vi.waitFor(() => expect(highlighted()).toEqual([true, true, false]));
+  await render(`${block}\n\n- item\n  \`\`\`js\n  const x = 2;`, true); await vi.waitFor(() => expect(highlighted()).toEqual([true, false]));
+  await render(`${block}\n\n${'word '.repeat(20_000)}`); await vi.waitFor(() => expect(highlighted()).toEqual([true]));
+  await render('```js\nconst x = 1;'); await vi.waitFor(() => expect(highlighted()).toEqual([true]));
+});
+it('cuts long text only where a new block starts, and keeps the parts before the last one', () => {
+  const long = 'word '.repeat(300).trim();
+  const parts = (text: string): string[] => markdownParts(text.split('\n')).parts;
+  expect(parts(`${long}\n\nnext\n\nsame part`)).toEqual([`${long}\n`, 'next\n\nsame part']);
+  // A list goes on after a blank line, also while its next marker is still arriving; a fence holds blank lines.
+  for (const text of [`- ${long}\n\n- b`, `1. ${long}\n\n2`, `1. ${long}\n\n   more`, `- ${long}\n\n*`, `\`\`\`\n${long}\n\nx\n\`\`\``, `${long}\n\n[a]: https://example.test/`]) expect(parts(text)).toEqual([text]);
+  expect(parts(`- ${long}\n\n**bold**`)).toHaveLength(2);
+  const text = `${long}\n\n1. a\n\n2. b\n\n${long}\n\n\`\`\`\ncode\n\n\`\`\`\n\n${long}\n\nend`;
+  for (let end = 0; end < text.length; end += 7) {
+    const before = parts(text.slice(0, end)); const after = parts(text.slice(0, end + 7));
+    expect(after.slice(0, before.length - 1)).toEqual(before.slice(0, -1));
+  }
 });
 it('bounds display of large input and pathological unmatched delimiters', async () => {
   await render('['.repeat(100_000)); expect(host.textContent?.length).toBeLessThan(66_000); expect(host.textContent).toContain('Display truncated');

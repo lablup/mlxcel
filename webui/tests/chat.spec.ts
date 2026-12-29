@@ -44,7 +44,7 @@ for (const width of [1440, 390]) {
     page.on('request', (request) => { if (request.url().startsWith('https://untrusted.invalid')) remoteRequests++; });
     await page.route('**/v1/chat/completions?autoload=false', async (route) => {
       const body: unknown = route.request().postDataJSON(); requests.push(body);
-      const content = '<script>window.chatXss=true</script>\n\n![blocked](https://untrusted.invalid/track.png)\n\n[bad](javascript:alert(1))\n\n```js\nconst value = 42;\n```\n\n- one\n- two\n\n1. first\n\n| a | b |\n|---|---|\n| <i>x</i> | 2 |\n\n> quoted\n\n' + 'token '.repeat(10000);
+      const content = '<script>window.chatXss=true</script>\n\n![blocked](https://untrusted.invalid/track.png)\n\n[bad](javascript:alert(1))\n\n```js\nconst value = 42;\n```\n\n- one\n- two\n\n1. first\n\n| a | b |\n|---|---|\n| <i>x</i> | 2 |\n\n> quoted\n\n---\n\n3. third\n\n**Tasks**\n\n- [x] done\n- [ ] open\n\n' + 'token '.repeat(10000);
       const frames = [
         {choices:[{index:0,delta:{reasoning_content:'Reasoning is separate.'},finish_reason:null}]},
         {choices:[{index:0,delta:{content},finish_reason:null}]},
@@ -76,7 +76,8 @@ for (const width of [1440, 390]) {
     expect(remoteRequests).toBe(0);expect(await page.evaluate(()=>Object.hasOwn(window,'chatXss'))).toBe(false);
     await expect(page.locator('.chat-turn img')).toHaveCount(0);
     // ui-common's Markdown draws the blocks; code stays the product's block, highlighted once complete.
-    await expect(page.locator('.chat-markdown ul > li')).toHaveCount(2);
+    await expect(page.locator('.chat-markdown ul > li')).toHaveCount(4);
+    await expect(page.locator('.chat-markdown').getByRole('checkbox',{name:'done',exact:true})).toBeChecked();
     await expect(page.locator('.chat-markdown table td').first()).toHaveText('<i>x</i>');
     await expect(page.locator('.chat-markdown .chat-code-keyword')).toHaveText('const');
     await expect(page.locator('a[href^="javascript:"]')).toHaveCount(0);
