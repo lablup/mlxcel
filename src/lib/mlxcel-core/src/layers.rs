@@ -2582,8 +2582,16 @@ impl Linear {
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         // Transpose weight from [out, in] to [in, out]
         let wt = ffi::transpose(&self.weight);
-        let mut result = ffi::matmul(x, &wt);
+        self.add_terms(x, ffi::matmul(x, &wt))
+    }
 
+    /// The rest of [`Self::forward`] once `result` holds the base product
+    /// `x @ W.T`: every LoRA term that applies now, then the bias. For a caller
+    /// that forms the base product its own way.
+    ///
+    /// Used by: [`Self::forward`] and `models::deepseek_v4` (the MIR head)
+    #[must_use]
+    pub fn add_terms(&self, x: &MlxArray, mut result: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
         // Apply runtime LoRA: result += (x @ A.T) @ B.T * scale
         if let Some(index) = self.active_lora.get()
             && let Some(lora) = self.loras.get(index)
