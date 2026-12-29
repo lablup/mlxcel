@@ -98,7 +98,7 @@ export function Operations({ operations, names, locale, stale, now }: Operations
     <div className="activity-section-head">
       <h2 id={headingId}>{t(locale, 'activity.operations')}</h2>
       <p className="activity-counts" role="status" aria-live="polite">{counts}</p>
-      {rows.length > 0 ? <Tooltip content={t(locale, 'activity.session')}><IconButton icon="help" label={t(locale, 'activity.session_help')} /></Tooltip> : null}
+      {rows.length > 0 ? <Tooltip content={t(locale, 'activity.session')}><IconButton icon="help" className="ds-help" label={t(locale, 'activity.session_help')} /></Tooltip> : null}
     </div>
     <SmoothHeight animate={rows.some(({ operation }) => !isTerminal(operation))}>{rows.length === 0
       ? <EmptyState title={t(locale, 'activity.operations.empty.title')} body={t(locale, 'activity.session')} />

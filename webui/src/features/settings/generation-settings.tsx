@@ -64,9 +64,11 @@ export function GenerationSettings({ locale }: { locale: Locale }): React.JSX.El
   const row = (name: GenerationField, hidden: boolean): React.JSX.Element => {
     const resolved = resolveEffectiveParameter(name, undefined, defaults[name], server?.[name]);
     const { label } = settingLabel(locale, `default_${name}`);
+    // While no server default can be read, the status line above says so once for every field.
+    const next = resolved.source === 'unknown' && read.state !== 'ready' ? null : t(locale, 'settings.requests.effective', { value: describeEffectiveParameter(locale, resolved, name) });
     return (
       <SettingRow key={name} anchor={`requests.${name}`} hidden={hidden}>
-        <NumberField label={label} value={text[name] ?? ''} step={INTEGER_GENERATION_FIELDS.has(name) ? '1' : 'any'} min={0} onChange={(value) => commit(name, value)} hint={`${name} · ${t(locale, 'settings.requests.effective', { value: describeEffectiveParameter(locale, resolved) })}`} error={errors[name]} testId={`settings-request-${name}`} />
+        <NumberField label={label} value={text[name] ?? ''} step={INTEGER_GENERATION_FIELDS.has(name) ? '1' : 'any'} min={0} onChange={(value) => commit(name, value)} hint={next === null ? name : `${name} · ${next}`} error={errors[name]} testId={`settings-request-${name}`} />
       </SettingRow>
     );
   };

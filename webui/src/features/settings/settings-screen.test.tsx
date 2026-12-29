@@ -48,12 +48,13 @@ describe('Settings route sections', () => {
     expect(routeFromHash('')).toEqual({ route: 'models', section: 'appearance' });
   });
 
-  it('renders the four tabs, opens #settings/server directly and names the section in the one PageHeader', async () => {
+  it('renders the four tabs, opens #settings/server directly under the one page title', async () => {
     await renderAt('#settings/server');
     expect([...host.querySelectorAll('[role="tab"]')].map((tab) => visibleText(tab))).toEqual(['Appearance', 'Requests', 'Model', 'Server']);
     expect(activeTab()).toBe('Server');
     expect(host.querySelectorAll('h1')).toHaveLength(1);
-    expect(description()).toBe(t('en', 'settings.section.server.description'));
+    expect(description()).toBeUndefined();
+    expect(host.querySelector('.settings-storage-note')).toBeNull();
     // Signed out: the server tab explains itself instead of reading anything.
     expect(host.textContent).toContain(t('en', 'settings.server.unavailable.title'));
   });
@@ -61,7 +62,9 @@ describe('Settings route sections', () => {
   it('switches tabs by replacing the hash, so Back leaves Settings instead of stepping through tabs', async () => {
     await renderAt('#settings');
     expect(activeTab()).toBe('Appearance');
-    expect(description()).toBe(t('en', 'settings.browser_only'));
+    expect(description()).toBeUndefined();
+    // Where the choices are kept is said under them.
+    expect(host.querySelector('.settings-storage-note')?.textContent).toBe(t('en', 'settings.browser_only'));
     const depth = window.history.length;
     const push = vi.spyOn(window.history, 'pushState');
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Model')?.click());
@@ -69,6 +72,7 @@ describe('Settings route sections', () => {
     expect(activeTab()).toBe('Model');
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
     expect(window.location.hash).toBe('#settings/requests');
+    expect(host.querySelector('.settings-storage-note')?.textContent).toBe(t('en', 'settings.section.requests.description'));
     expect(window.history.length).toBe(depth);
     expect(push).not.toHaveBeenCalled();
   });
@@ -232,7 +236,9 @@ describe('Settings saves browser-local values on choice', () => {
     expect(error('temperature')).toBeUndefined();
     await typeInto(field('top_p'), '2');
     expect(error('top_p')).toBe(t('en', 'settings.requests.not_saved'));
-    expect(hint('top_p')).toContain(t('en', 'settings.requests.unknown'));
+    // Nothing can be read here: the line above the fields says so once, and a field repeats only its name.
+    expect(host.querySelector('[data-testid="settings-requests-server"]')?.textContent).toBe(t('en', 'settings.requests.server_offline'));
+    expect(hint('top_p')).toBe('top_p');
     expect(field('top_p').value).toBe('2');
     await typeInto(field('top_p'), '');
     expect(error('top_p')).toBeUndefined();

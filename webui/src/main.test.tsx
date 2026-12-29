@@ -6,7 +6,7 @@ import { App, preloadRoutes } from './app';
 import { LoginView, SchemaMismatchView } from './design-system/primitives';
 import { DEFAULT_APPEARANCE, applyAppearance, loadAppearance, saveAppearance } from './design-system/preferences';
 import { globalShortcuts } from './design-system/shell';
-import { consumeNewConversationRequest } from './features/chat/session';
+import { consumeChatRequest } from './features/chat/session';
 import { entries, t } from './i18n/catalog';
 import { WebUiProvider } from './state';
 import { isDisabled } from './design-system/disabled';
@@ -107,6 +107,9 @@ describe('mlxcel WebUI shell', () => {
     const navModels = document.querySelector<HTMLAnchorElement>('[data-testid="nav-models"]');
     navModels?.focus();
     act(() => navModels?.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true })));
+    expect(window.location.hash).toBe('#activity');
+    act(() => navModels?.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true })));
+    act(() => navModels?.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true })));
     expect(window.location.hash).toBe('#chat');
     document.querySelector<HTMLButtonElement>('[data-testid="toolbar-command"]')?.focus();
     act(() => keydown(']'));
@@ -148,7 +151,7 @@ describe('mlxcel WebUI shell', () => {
 
   it('submits LoginView tokens without persisting them and clears recovery state', () => {
     const submitted: string[] = [];
-    act(() => root?.render(<><LoginView title="Login" body="Use local key" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" logoutLabel="Clear" onSubmit={(token) => submitted.push(token)} onLogout={() => submitted.push('logout')} testId="login-view" /><SchemaMismatchView title="Mismatch" body="Update required" actionLabel="Reload" onRecover={() => submitted.push('recover')} /></>));
+    act(() => root?.render(<><LoginView title="Login" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" logoutLabel="Clear" error="Denied" onSubmit={(token) => submitted.push(token)} onLogout={() => submitted.push('logout')} testId="login-view" /><SchemaMismatchView title="Mismatch" body="Update required" actionLabel="Reload" onRecover={() => submitted.push('recover')} /></>));
     const form = document.querySelector<HTMLFormElement>('[data-testid="login-view"]');
     const input = document.querySelector<HTMLInputElement>('input[type="password"]');
     expect(form).not.toBeNull();
@@ -171,7 +174,7 @@ describe('mlxcel WebUI shell', () => {
     expect(submitted).toContain('logout');
     act(() => document.querySelectorAll('button')[2]?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(submitted).toContain('recover');
-    act(() => root?.render(<LoginView title="Login" body="Use local key" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" error="Denied" busy onSubmit={(token) => submitted.push(token)} testId="login-view" />));
+    act(() => root?.render(<LoginView title="Login" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" error="Denied" busy onSubmit={(token) => submitted.push(token)} testId="login-view" />));
     const busyInput = document.querySelector<HTMLInputElement>('input[type="password"]');
     expect(busyInput && isDisabled(busyInput)).toBe(true);
     expect(busyInput?.getAttribute('aria-invalid')).toBe('true');
@@ -183,7 +186,7 @@ describe('mlxcel WebUI shell', () => {
 
   it('blocks programmatic LoginView submits while busy even with a buffered token', () => {
     const submitted: string[] = [];
-    const renderLogin = (busy: boolean) => root?.render(<LoginView title="Login" body="Use local key" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" busy={busy} onSubmit={(token) => submitted.push(token)} testId="login-view" />);
+    const renderLogin = (busy: boolean) => root?.render(<LoginView title="Login" tokenLabel="Session key" tokenHelp="Memory only" submitLabel="Connect" busy={busy} onSubmit={(token) => submitted.push(token)} testId="login-view" />);
     act(() => renderLogin(false));
     const input = document.querySelector<HTMLInputElement>('input[type="password"]');
     const form = document.querySelector<HTMLFormElement>('[data-testid="login-view"]');
@@ -218,7 +221,7 @@ describe('mlxcel WebUI shell', () => {
       expect(event?.defaultPrevented).toBe(true);
       expect(window.location.hash).toBe('#chat');
       // Signed out, Chat renders the connection surface; no request is left pending for a later mount.
-      expect(consumeNewConversationRequest()).toBe(false);
+      expect(consumeChatRequest()).toBeNull();
     }
   });
 
@@ -230,7 +233,7 @@ describe('mlxcel WebUI shell', () => {
     act(() => { event = keydown('n', { metaKey: true, repeat: true }); });
     expect(event?.defaultPrevented).toBe(true);
     expect(window.location.hash).toBe('#models');
-    expect(consumeNewConversationRequest()).toBe(false);
+    expect(consumeChatRequest()).toBeNull();
     act(() => { event = keydown('n', { metaKey: true }); });
     expect(event?.defaultPrevented).toBe(true);
     expect(window.location.hash).toBe('#chat');
@@ -267,16 +270,16 @@ describe('mlxcel WebUI shell', () => {
     act(() => { keydown('?'); });
     await settle();
     const items = Array.from(document.querySelectorAll<HTMLLIElement>('[data-testid="help-shortcuts"] > li'));
-    expect(globalShortcuts).toHaveLength(6);
+    expect(globalShortcuts).toHaveLength(7);
     expect(items).toHaveLength(globalShortcuts.length);
     expect(items.map((item) => item.dataset.testid)).toEqual(globalShortcuts.map((shortcut) => `help-shortcut-${shortcut.id}`));
-    expect(globalShortcuts.map((shortcut) => shortcut.id)).toEqual(['command', 'new-chat', 'send', 'escape', 'navigate', 'help']);
+    expect(globalShortcuts.map((shortcut) => shortcut.id)).toEqual(['command', 'new-chat', 'send', 'line', 'escape', 'navigate', 'help']);
     items.forEach((item, index) => {
       const shortcut = globalShortcuts[index];
       expect(Array.from(item.querySelectorAll('kbd')).map((kbd) => kbd.textContent)).toEqual([...shortcut.keys]);
       expect(item.textContent).toContain(t(locale, shortcut.key));
     });
-    expect(items[4].textContent).toContain('[ / ]');
+    expect(items[5].textContent).toContain('[ / ]');
     expect(items[0].textContent).toContain('⌘/Ctrl + K');
   });
 
@@ -307,18 +310,19 @@ describe('mlxcel WebUI shell', () => {
     expect(labels()).toHaveLength(5);
   });
 
-  it.each([['models', 'models-title'], ['chat', 'chat-title'], ['activity', 'activity-title'], ['settings', 'settings-title'], ['gallery', 'gallery-title']])('gives the signed-out %s route exactly one dialog focus fallback, its PageHeader title', (route, titleId) => {
+  it.each([['models', 'login-title'], ['chat', 'login-title'], ['activity', 'login-title'], ['settings', 'settings-title'], ['gallery', 'gallery-title']])('gives the signed-out %s route exactly one dialog focus fallback, its heading', (route, titleId) => {
     window.history.replaceState(null, '', `/webui/#${route}`);
     renderApp();
     const fallbacks = document.querySelectorAll<HTMLElement>('[data-dialog-focus-fallback]');
     expect(fallbacks).toHaveLength(1);
     expect(fallbacks[0].dataset.testid).toBe(titleId);
-    // The title is the route's h1, sent to the shell header by its PageHeader.
-    expect(fallbacks[0].matches('.app-header .ds-page-header-bar h1.uic-page-header__title')).toBe(true);
+    // The heading is the route's one h1, in the content column.
+    expect(document.querySelectorAll('h1')).toHaveLength(1);
+    expect(fallbacks[0].matches('[role="main"] h1')).toBe(true);
     expect(fallbacks[0].tabIndex).toBe(-1);
   });
 
-  it('lands focus on the route PageHeader title in the shell header when a dialog closes after its trigger was detached', async () => {
+  it('lands focus on the route heading when a dialog closes after its trigger was detached', async () => {
     renderApp();
     const trigger = document.createElement('button');
     trigger.textContent = 'Temporary trigger';
@@ -330,10 +334,9 @@ describe('mlxcel WebUI shell', () => {
     trigger.remove();
     act(() => { element('[data-testid="command-dialog"] [data-testid="dialog-close"]').click(); });
     await settle();
-    const title = element('[data-testid="models-title"]');
+    const title = element('[data-testid="login-title"]');
     expect(document.activeElement).toBe(title);
     expect(title.hasAttribute('data-dialog-focus-fallback')).toBe(true);
-    expect(title.closest('.app-header .app-header-page')).not.toBeNull();
-    expect(document.querySelector('.app-content.uic-page-layout .ds-page-header')).not.toBeNull();
+    expect(title.closest('.app-content.uic-page-layout')).not.toBeNull();
   });
 });

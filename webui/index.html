@@ -10,6 +10,8 @@
     <!-- Astryx's popover slide rules, shipped as a file: the CSP forbids the <style> element Astryx would insert. -->
     <link vite-ignore id="astryx-layer-slide-rules" rel="stylesheet" href="./astryx-layer-slide-rules.css" />
     <script vite-ignore src="./theme-bootstrap.js"></script>
+    <!-- The Latin text font, on every screen; the other font files load when a page needs them (src/design-system/fonts/fonts.css). -->
+    <link rel="preload" href="./src/design-system/fonts/ubuntu-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
   </head>
   <body>
     <div id="root"></div>

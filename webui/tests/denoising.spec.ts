@@ -63,7 +63,7 @@ for (const [width, locale] of [[1440, 'en'], [390, 'ko']] as const) {
     // The control sits in Conversation parameters, on by default.
     await revealHeaderActions(page);
     await page.getByRole('button', { name: text('chat.settings.title'), exact: true }).click();
-    const control = page.getByRole('checkbox', { name: text('chat.denoising.show'), exact: true });
+    const control = page.getByRole('switch', { name: text('chat.denoising.show'), exact: true });
     await expect(control).toBeChecked();
     await expect(page.getByText(text('chat.denoising.hint'), { exact: true })).toBeVisible();
     await control.scrollIntoViewIfNeeded();
@@ -96,6 +96,13 @@ for (const [width, locale] of [[1440, 'en'], [390, 'ko']] as const) {
       await expect(page.locator('.chat-reasoning, .chat-markdown')).toHaveCount(0);
     }
     await expect(page.locator('.chat-status')).toContainText(text('chat.transcript.status.denoising'));
+    // The notice stands in the middle of the room between the composer and the status bar.
+    const room = await page.evaluate(() => {
+      const notice = document.querySelector('.chat-announcement'); const range = document.createRange(); if (notice) range.selectNodeContents(notice);
+      const line = range.getBoundingClientRect();
+      return { above: line.top - (document.querySelector('.chat-composer-box')?.getBoundingClientRect().bottom ?? 0), below: (document.querySelector('[data-testid="status-bar"]')?.getBoundingClientRect().top ?? 0) - line.bottom };
+    });
+    expect(room.above).toBeGreaterThanOrEqual(6); expect(Math.abs(room.above - room.below)).toBeLessThanOrEqual(2);
     // The change is underlined as well as tinted.
     expect(await marks.first().evaluate((node) => { const style = getComputedStyle(node); return [style.textDecorationLine, style.backgroundColor !== 'rgba(0, 0, 0, 0)']; })).toEqual(['underline', true]);
     await expectAxeClean(page); await expectSafeLayout(page);

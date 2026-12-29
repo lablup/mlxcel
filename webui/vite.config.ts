@@ -16,6 +16,8 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     assetsDir: 'assets',
+    // The served CSP allows fonts from this origin only (font-src 'self'), so a small one is never inlined as a data: URI.
+    assetsInlineLimit: (file) => (file.endsWith('.woff2') ? false : undefined),
     manifest: false,
     modulePreload: { polyfill: false },
     rollupOptions: {

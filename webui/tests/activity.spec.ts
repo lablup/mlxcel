@@ -37,7 +37,7 @@ test('Activity renders catalog copy in Korean', async ({ page }) => {
   await page.evaluate(() => { location.hash = '#activity'; });
   await expect(page.getByTestId('activity-page')).toBeVisible();
   await expect(page.getByRole('heading', { name: localizedPair('ko', 'activity.title').shown, exact: true })).toBeVisible();
-  await expect(page.getByTestId('activity-intro')).toContainText(localizedPair('ko', 'activity.intro').shown);
+  await expect(page.getByTestId('activity-updated')).toBeVisible();
   await revealHeaderActions(page);
   for (const key of ['activity.export', 'activity.operations', 'activity.kind.model_load', 'activity.state.running', 'activity.target.unknown_model', 'activity.details']) {
     const { shown, hidden } = localizedPair('ko', key);
@@ -90,7 +90,7 @@ async function openStatusPage(page: Page, width: number, locale: FixtureLocale =
   await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // Wait for measured values, not labels: the waiting tiles already show the labels.
-  await expect(page.getByTestId('runtime-summary')).toContainText(fixtureString(locale, 'activity.unit.tokens', { value: '42' }));
+  await expect(page.getByTestId('runtime-summary')).toContainText(fixtureString(locale, 'activity.unit.tokens', { value: '42' }).replace(' ', ''));
   await expect(page.getByTestId('activity-slot-table').getByText(idleOccupancy(locale), { exact: true })).toHaveCount(slotCount);
   return mock.calls;
 }
@@ -213,9 +213,10 @@ test('Activity and the status bar read one runtime source, without a selection',
   await bootProduct(page, { ...productVariants[1], width: 1440, height: 900, appearance: { ...productVariants[1].appearance, theme: 'light', locale: 'en' } });
   await loginWithMockApi(page);
   await page.evaluate(() => { location.hash = '#activity'; });
-  const rate = page.getByTestId('activity-rate').locator('.uic-stat-card__value');
+  // The figure and its small unit are two elements with a gap drawn between them.
+  const rate = page.getByTestId('activity-rate').locator('.uic-stat-card__value-row');
   const bar = page.getByTestId('status-bar-throughput');
-  await expect(rate).toHaveText('40 tokens/s', { timeout: 10_000 });
+  await expect(rate).toHaveText('40tokens/s', { timeout: 10_000 });
   await expect(bar).toHaveText('40 tokens/s');
   await expect(bar).toHaveAttribute('data-busy', 'true');
   await expect(page.getByTestId('status-bar')).toHaveAttribute('data-state', 'ready');
@@ -223,11 +224,13 @@ test('Activity and the status bar read one runtime source, without a selection',
   await expect(page.locator('.app-content').getByRole('combobox')).toContainText(fixtureString('en', 'activity.auto', { name: modelName }));
   // The slot occupancy comes from the same sample as the card.
   await expect(page.getByTestId('activity-slot-table').getByText(fixtureString('en', 'activity.slot_progress', { used: '512', total: '40,960' }), { exact: true })).toHaveCount(1);
+  // An empty bar shows no fill, not even a speck.
+  expect(await page.getByTestId('activity-slot-table').locator('[aria-valuenow="0"] .astryx-progress-bar-fill').evaluateAll((fills) => fills.map((fill) => fill.checkVisibility({ visibilityProperty: true })).filter(Boolean))).toEqual([]);
   // Selecting the observed model keeps its samples: the rate stays instead of starting over.
   await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   await expect(bar).toHaveText('40 tokens/s');
-  await expect(rate).toHaveText('40 tokens/s');
+  await expect(rate).toHaveText('40tokens/s');
   // Dashboard: the header is the shell's fixed header and the main landmark is the one scroller.
   const main = page.locator('.app-shell [role="main"]');
   const header = await page.locator('.app-header').boundingBox();

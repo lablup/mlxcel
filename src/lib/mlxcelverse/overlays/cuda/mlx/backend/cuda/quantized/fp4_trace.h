@@ -51,10 +51,20 @@ enum Site : uint64_t {
   kGroupedMxW4a4 = uint64_t{1} << 19,
 };
 
+// Offline tuning needs dispatch evidence without printing one JSON record
+// per projection in the measured loop.
+inline bool mask_only() {
+  static const bool value = [] {
+    const char* raw = std::getenv("MLXCEL_FP4_TRACE");
+    return raw && std::string_view(raw) == "mask";
+  }();
+  return value;
+}
+
 inline bool enabled() {
   static const bool value = [] {
     const char* raw = std::getenv("MLXCEL_FP4_TRACE");
-    return raw && raw[0] == '1' && raw[1] == '\0';
+    return mask_only() || (raw && raw[0] == '1' && raw[1] == '\0');
   }();
   return value;
 }
@@ -147,7 +157,8 @@ inline void execution_once(
     site <<= 32;
   }
   // A precision trial can change the request at the same kernel site.
-  if ((execution_sites().fetch_or(site, std::memory_order_relaxed) & site) && !phase) {
+  auto seen = execution_sites().fetch_or(site, std::memory_order_relaxed);
+  if (mask_only() || ((seen & site) && !phase)) {
     return;
   }
   std::fprintf(

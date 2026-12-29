@@ -33,6 +33,7 @@ pub mod lora;
 pub mod models;
 pub mod multimodal;
 pub mod musicgen;
+pub mod precision_quality;
 pub mod precision_startup;
 pub mod reasoning_display;
 pub mod rerank;

@@ -32,6 +32,11 @@ function numberFormat(locale: Locale, maximumFractionDigits: number): Intl.Numbe
   return cached(numberFormats, `${locale}:${maximumFractionDigits}`, () => new Intl.NumberFormat(localeTag(locale), { maximumFractionDigits }));
 }
 
+/** A number as copy: grouped digits in the reader's locale. One in exponent form (1e-25) stays as it is, or it would read as 0. Values that are read back (inputs, wire spellings) stay plain. */
+export function formatNumber(value: number, locale: Locale): string {
+  return String(value).includes('e') ? String(value) : numberFormat(locale, 20).format(value);
+}
+
 export function formatBytes(bytes: number, locale: Locale): string {
   if (!Number.isFinite(bytes) || bytes < 0) return t(locale, 'format.unknown');
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -48,6 +53,12 @@ export function formatBytes(bytes: number, locale: Locale): string {
 export function formatTokensPerSecond(value: number | null, locale: Locale): string {
   if (value === null) return t(locale, 'format.not_measured');
   return t(locale, 'status.throughput.value', { value: numberFormat(locale, 1).format(value) });
+}
+
+/** A figure split for a stat card: the number, and the unit its template puts after it. */
+export function splitUnit(text: string): { value: string; unit?: string } {
+  const match = /^([\d.,]+[KMBT만억조천]*)\s*(.+)$/u.exec(text);
+  return match === null ? { value: text } : { value: match[1], unit: match[2] };
 }
 
 const exactFormats = new Map<Locale, Intl.DateTimeFormat>();

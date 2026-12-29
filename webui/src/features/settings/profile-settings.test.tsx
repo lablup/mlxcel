@@ -48,7 +48,7 @@ describe('profile saves on choice', () => {
   it('stores a valid value as it is typed, keeps an out-of-range one unsaved, and opens the CLI flags in a dialog', async () => {
     await render();
     expect(button('Save pending profile')).toBeUndefined();
-    await type(field('Context size (1–262144)'), '4096');
+    await type(field('Context size (1–262,144)'), '4096');
     expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });
     await type(field('Parallel slots (1–32)'), '64');
     expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });

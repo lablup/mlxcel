@@ -388,15 +388,19 @@ describe('reviewed asynchronous recovery paths', () => {
     expect(actions.refresh).toHaveBeenCalledTimes(2);
     expect(host.querySelectorAll('.ds-banner')).toHaveLength(1);
   });
-  it('sums the library in one line: models, running models and their size on disk', () => {
+  it('sums the list in one line under it: models and their size on disk', () => {
     const running = { ...model(), identity: { ...model().identity, id: 'id_running', display_name: 'running-one' }, lifecycle: { ...model().lifecycle, state: 'ready' as const }, metadata: { ...model().metadata, disk_bytes: 2048 } };
     state = { ...state, catalog: [{ ...model(), metadata: { ...model().metadata, disk_bytes: 1024 } }, running] };
     render();
     const summary = requireValue(host.querySelector<HTMLElement>('[data-testid="models-summary"]'));
     expect(summary.getAttribute('aria-label')).toBe(t('en', 'models.summary.label'));
-    expect(summary.textContent).toBe('2 models1 running3 KiB on disk');
-    // It sits above the toolbar, in the list page's top.
-    expect(summary.parentElement?.classList.contains('models-top')).toBe(true);
+    expect(summary.textContent).toBe('2 models3 KiB on disk');
+    expect(summary.parentElement?.classList.contains('models-foot')).toBe(true);
+    // How many run is the count on the Running chip.
+    const states = [...host.querySelectorAll('[data-testid="models-filter-status"] .ds-chip')].map((chip) => chip.textContent);
+    expect(states).toContain('Running 1');
+    // One page has no pager.
+    expect(host.querySelector('.models-pagination')).toBeNull();
     state = { ...state, catalog: [model()] };
     render();
     expect(host.querySelector('[data-testid="models-summary"]')?.textContent).toContain('1 model');
@@ -541,6 +545,21 @@ describe('library row actions', () => {
     expect(detail()).toBeNull();
   });
 
+  it('says in the Stop dialog what is left to finish, only while something is, and the name once', async () => {
+    const dialog = (): string => document.querySelector('[data-testid="models-confirm"] .models-wrap')?.textContent ?? '';
+    const running = (activeRequests: number): ReturnType<typeof model> => { const entry = ready(model()); return { ...entry, lifecycle: { ...entry.lifecycle, active_requests: activeRequests } }; };
+    state = { ...state, catalog: [running(0)], selectedModelId: null };
+    render();
+    await act(async () => inRow('alpha', 'models-row-unload')?.click());
+    expect(dialog()).toBe(t('en', 'models.library.unload_body'));
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="models-confirm"] button')].find((item) => item.textContent === t('en', 'models.library.cancel'));
+    await act(async () => cancel?.click());
+    state = { ...state, catalog: [running(3)] };
+    render();
+    await act(async () => inRow('alpha', 'models-row-unload')?.click());
+    expect(dialog()).toBe(`${t('en', 'models.library.unload_active', { count: '3' })} ${t('en', 'models.library.unload_body')}`);
+  });
+
   it('keeps a loading row in place with Load disabled, and hides lifecycle controls in single-model mode', () => {
     const loading = { ...model(), lifecycle: { ...model().lifecycle, state: 'loading' as const, busy: true } };
     state = { ...state, catalog: [loading], selectedModelId: null };
@@ -663,37 +682,55 @@ describe('library row actions', () => {
     expect(header('name').getAttribute('aria-sort')).toBe('ascending');
     expect(names()).toEqual(['d-ready', 'e-loading', 'a-small', 'b-unknown', 'c-big']);
     // The separate Sort select is gone; the headers are the only sort control.
-    expect(host.querySelectorAll('.models-toolbar .ds-common-select')).toHaveLength(3);
+    expect(host.querySelectorAll('.models-toolbar .ds-common-select')).toHaveLength(0);
   });
 
   it('labels the source and task filters instead of printing enum values', async () => {
     const speech = { ...model(), identity: { ...model().identity, id: 'id_speech', display_name: 'speech', source: 'models_dir' as const }, capabilities: [{ task: 'audio_transcription' as const, phase: 'pre_load' as const, available: true, reason: null }] };
     state = { ...state, catalog: [model(), speech] };
-    // jsdom has no scrollIntoView; the open listbox scrolls its active option into view.
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
     render();
-    const optionsOf = async (index: number): Promise<string[]> => {
-      const trigger = requireValue(host.querySelectorAll<HTMLElement>('.models-toolbar [role="combobox"]')[index] ?? null);
-      await act(async () => trigger.click());
-      const list = requireValue(document.getElementById(trigger.getAttribute('aria-controls') ?? ''));
-      const labels = [...list.querySelectorAll('[role="option"]')].map((node) => node.textContent?.trim() ?? '');
-      await act(async () => requireValue(host.querySelectorAll<HTMLElement>('.models-toolbar [role="combobox"]')[index] ?? null).click());
-      return labels;
-    };
-    expect(await optionsOf(0)).toEqual(['All', t('en', 'models.source.cache'), t('en', 'models.source.models_dir')]);
-    const tasks = await optionsOf(1);
-    expect(tasks).toContain(t('en', 'models.task.audio_transcription'));
-    expect(tasks.join(' ')).not.toMatch(/audio_transcription|models_dir/);
-    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    const chips = (filter: string): string[] => [...host.querySelectorAll(`[data-testid="models-filter-${filter}"] .ds-chip`)].map((chip) => chip.textContent ?? '');
+    expect(chips('source')).toEqual([`${t('en', 'models.source.cache')} 1`, `${t('en', 'models.source.models_dir')} 1`]);
+    expect(chips('task').join(' ')).toContain(t('en', 'models.task.audio_transcription'));
+    expect(chips('task').join(' ')).not.toMatch(/audio_transcription|models_dir/);
+    // Both models are stopped, so a state filter would change nothing and is not offered.
+    expect(chips('status')).toEqual([]);
+    // One task, but not every model has it: the chip leaves the model without one out.
+    const chat = { ...model(), capabilities: model().capabilities.filter((cap) => cap.task === 'chat') };
+    state = { ...state, catalog: [chat, { ...speech, capabilities: [] }] };
+    render();
+    expect(chips('task')).toEqual([`${t('en', 'models.task.chat')} 1`]);
+    state = { ...state, catalog: [chat] };
+    render();
+    expect(chips('task')).toEqual([]);
   });
 
-  it('falls back to the weight dtype in the Quantization column when no quantization is declared', () => {
+  it('filters by one chip at a time, counts what each would leave, and clears a chosen chip', async () => {
+    const make = (name: string, state: 'ready' | 'unloaded', source: 'cache' | 'models_dir') => ({ ...model(), identity: { ...model().identity, id: `id_${name}`, display_name: name, source }, lifecycle: { ...model().lifecycle, state } });
+    state = { ...state, selectedModelId: null, catalog: [make('a', 'ready', 'cache'), make('b', 'unloaded', 'cache'), make('c', 'unloaded', 'models_dir')] };
+    render();
+    const chip = (filter: string, value: string): HTMLButtonElement => requireValue(host.querySelector<HTMLButtonElement>(`[data-testid="models-filter-${filter}"] [data-value="${value}"]`));
+    const names = (): string[] => [...host.querySelectorAll('[data-testid="models-table"] tbody tr .truncate')].map((node) => node.textContent ?? '');
+    expect(chip('status', 'ready').closest('[role="group"]')?.getAttribute('aria-label')).toBe(t('en', 'models.library.status'));
+    await act(async () => chip('source', 'cache').click());
+    expect(names()).toEqual(['a', 'b']);
+    expect(chip('source', 'cache').getAttribute('aria-pressed')).toBe('true');
+    // The other groups count within the choice; the chosen group keeps counting its alternatives.
+    expect(chip('status', 'unloaded').textContent).toBe(`${t('en', 'models.state.stopped')} 1`);
+    expect(chip('source', 'models_dir').textContent).toBe(`${t('en', 'models.source.models_dir')} 1`);
+    await act(async () => chip('source', 'models_dir').click());
+    expect(names()).toEqual(['c']);
+    await act(async () => chip('source', 'models_dir').click());
+    expect(names()).toEqual(['a', 'b', 'c']);
+  });
+
+  it('falls back to the weight dtype in the Format column when no quantization is declared', () => {
     const dtypeOnly = { ...model(), identity: { ...model().identity, id: 'id_dtype', display_name: 'dtype-only' }, metadata: { ...model().metadata, quantization: null, dtype: 'bf16' } };
     const neither = { ...model(), identity: { ...model().identity, id: 'id_neither', display_name: 'neither' }, metadata: { ...model().metadata, quantization: null, dtype: null } };
     state = { ...state, catalog: [dtypeOnly, neither], selectedModelId: null };
     render();
-    expect(row('dtype-only').querySelector('.models-col-quantization')?.textContent).toBe('bf16');
-    expect(row('neither').querySelector('.models-col-quantization')?.textContent).toBe(t('en', 'models.library.unknown'));
+    expect(row('dtype-only').querySelector('.models-col-quantization .ds-badge')?.textContent).toBe('bf16');
+    expect(row('neither').querySelector('.models-col-quantization .ds-badge')?.textContent).toBe(t('en', 'models.library.unknown'));
   });
 
   it('shows download pseudo-rows for in-flight and failed downloads only, keyed apart from catalog rows', () => {
@@ -742,7 +779,7 @@ describe('library rows and view state', () => {
   const row = (name: string): HTMLTableRowElement =>
     requireValue([...host.querySelectorAll<HTMLTableRowElement>('[data-testid="models-table"] tbody tr')].find((item) => item.querySelector('.truncate')?.textContent === name) ?? null);
   const inRow = (name: string, id: string): HTMLButtonElement | null => row(name).querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
-  const pager = (): string => host.querySelector('.models-pagination [role="status"]:not(button [role="status"])')?.textContent ?? '';
+  const pager = (): string => host.querySelector('.models-foot [role="status"]:not(button [role="status"])')?.textContent ?? '';
 
   it('isolates the model name in every row label and tooltip so bidi controls cannot reorder them', () => {
     const name = 'a‮b';
@@ -762,6 +799,8 @@ describe('library rows and view state', () => {
     state = { ...state, catalog: [...others, target], selectedModelId: null };
     render();
     expect(pager()).toBe(t('en', 'models.library.page', { page: '1', pages: '2', count: '30' }));
+    // On screen the count is in the summary beside it, so the pager only says the page.
+    expect(host.querySelector('.models-pagination > [aria-hidden="true"]')?.textContent).toBe('Page 1 of 2');
     const unload = requireValue(inRow('zz-ready', 'models-row-unload'));
     act(() => unload.focus());
     await act(async () => unload.click());

@@ -66,8 +66,6 @@ const own = (run: () => void) => (event: React.MouseEvent<HTMLButtonElement>): v
   run();
 };
 
-const ACTIONS_COLUMN_WIDTH = 184;
-
 export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<LibraryRow>[] {
   const {
     state,
@@ -197,9 +195,12 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
             : !entry.supported || !entry.metadata.support.runnable_on_backend
               ? 'models.library.flag_unsupported'
               : null;
+        // The id the API knows the model by, unless the name already is that id.
+        const path = entry.identity.inference_id;
         return (
           <span className="models-name">
             <span className="truncate" title={entry.identity.display_name}>{entry.identity.display_name}</span>
+            {path !== entry.identity.display_name ? <small className="models-path" title={path}>{path}</small> : null}
             {flag ? <Badge tone="warning">{t(locale, flag)}</Badge> : null}
             {/* Shown only once the State column has given way to a narrow list. */}
             <span className="models-name-state">
@@ -208,36 +209,6 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
           </span>
         );
       },
-    },
-    {
-      id: 'size',
-      header: t(locale, 'models.library.size'),
-      noResize: true,
-      className: 'models-col-size',
-      ...sortable,
-      render: (row) => (row.kind === 'download' ? downloadProgress(row.op) : bytes(row.entry.metadata.disk_bytes, locale)),
-    },
-    {
-      id: 'quantization',
-      header: t(locale, 'models.library.quantization'),
-      noResize: true,
-      className: 'models-col-quantization',
-      ...sortable,
-      render: (row) => (row.kind === 'download' ? null : quantizationValue(row.entry) ?? unknown),
-    },
-    {
-      id: 'tasks',
-      header: t(locale, 'models.library.tasks'),
-      noResize: true,
-      className: 'models-col-tasks',
-      render: (row) =>
-        row.kind === 'download' ? null : (
-          <span className="models-tasks">
-            {entryTasks(row.entry).map((task) => (
-              <Badge key={task}>{taskLabel(locale, task)}</Badge>
-            ))}
-          </span>
-        ),
     },
     {
       id: 'state',
@@ -249,12 +220,33 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
         row.kind === 'download' ? downloadBadge(row.op) : <StatusBadge state={row.entry.lifecycle.state}>{stateLabel(locale, row.entry.lifecycle.state)}</StatusBadge>,
     },
     {
+      id: 'quantization',
+      header: t(locale, 'models.library.format'),
+      noResize: true,
+      className: 'models-col-quantization',
+      ...sortable,
+      render: (row) =>
+        row.kind === 'download' ? null : (
+          <span className="models-tags">
+            <Badge>{quantizationValue(row.entry) ?? unknown}</Badge>
+            {entryTasks(row.entry).map((task) => (
+              <Badge key={task}>{taskLabel(locale, task)}</Badge>
+            ))}
+          </span>
+        ),
+    },
+    {
+      id: 'size',
+      header: t(locale, 'models.library.size'),
+      noResize: true,
+      className: 'models-col-size',
+      ...sortable,
+      render: (row) => (row.kind === 'download' ? downloadProgress(row.op) : bytes(row.entry.metadata.disk_bytes, locale)),
+    },
+    {
       id: 'actions',
       header: t(locale, 'models.library.actions'),
       noResize: true,
-      // Wide enough for a row's pill (the longest is Korean Preparing), Inspect and the overflow
-      // menu on one line; a longer set wraps inside the cell instead of truncating a label.
-      fixedWidth: ACTIONS_COLUMN_WIDTH,
       className: 'models-col-actions',
       render: (row) => (row.kind === 'download' ? downloadActions(row.op) : modelActions(row.entry)),
     },
