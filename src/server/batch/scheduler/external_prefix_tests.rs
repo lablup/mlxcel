@@ -395,3 +395,32 @@ mod fault_tests;
 mod restore_tests;
 #[path = "external_prefix_store_fault_tests.rs"]
 mod store_fault_tests;
+
+/// The `--no-batch` worker's scheduler: one slot, dense storage and an
+/// unbounded queue. The pool must not wrap to a capacity of zero (#4619).
+#[test]
+fn an_unbounded_queue_leaves_the_pool_room_for_a_request() {
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        LoadedModel::Llama(tiny_f16_llama()),
+        MlxcelTokenizer::stub(),
+        Vec::new(),
+        rx,
+        1,
+        usize::MAX,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Dense,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    let first = submit(&mut sched, &tokens(5, 1), 3).0;
+    let second = submit(&mut sched, &tokens(6, 2), 3).0;
+    for rx in [first, second] {
+        let result = finish(&mut sched, &rx).expect("the request succeeds");
+        assert_eq!(result.completion_tokens, 3);
+    }
+}
