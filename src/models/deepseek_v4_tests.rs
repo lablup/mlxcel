@@ -1769,6 +1769,27 @@ fn weight_coverage_rejects_missing_and_unknown_tensors() {
     );
 }
 
+/// The loaders mark every FP4 projection in the weight map before the model
+/// checks it, so a mark on a projection is not an unknown tensor.
+#[test]
+fn weight_coverage_accepts_fp4_markers_on_projections_only() {
+    let args = tiny_args();
+    let mut w = sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("sanitize");
+    let mark = |w: &mut WeightMap, base: &str| {
+        for key in mlxcel_core::layers::dense_fp4_marker_keys(base) {
+            w.insert(key, mlxcel_core::from_slice_f32(&[1.0], &[1]));
+        }
+    };
+    for base in ["switch_mlp.up_proj", "shared_experts.down_proj"] {
+        mark(&mut w, &format!("model.layers.0.ffn.{base}"));
+    }
+    sanitize::validate_weight_coverage(&w, &args).expect("markers are not checkpoint tensors");
+
+    mark(&mut w, "model.layers.0.ffn.stray_proj");
+    let err = sanitize::validate_weight_coverage(&w, &args).unwrap_err();
+    assert!(err.contains("stray_proj"), "{err}");
+}
+
 #[test]
 fn hash_routing_rejects_out_of_range_tid2eid_entries() {
     let args = tiny_args();
