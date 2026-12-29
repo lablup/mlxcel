@@ -194,6 +194,39 @@ pub fn lookup_precision(
     }
 }
 
+/// Whether a visible profile holds an entry measured on the checkpoint in
+/// `model_dir`, going by its metadata files. For a start that cannot follow
+/// any selection, so that it can say what it leaves out. Reads no weights.
+#[must_use]
+pub fn has_entry_for(model_dir: &Path) -> bool {
+    holds_entry_for(
+        collect_profile_files(Some(model_dir)).unwrap_or_default(),
+        model_dir,
+    )
+}
+
+/// [`has_entry_for`] over files already read.
+pub(super) fn holds_entry_for(files: Vec<ProfileFileRead>, model_dir: &Path) -> bool {
+    let sections: Vec<serde_json::Value> = files
+        .into_iter()
+        .filter_map(|file| file.profiles.ok())
+        .flatten()
+        .filter_map(|profile| profile.precision)
+        .collect();
+    if sections.is_empty() {
+        return false;
+    }
+    let Ok(checkpoint) = CheckpointFiles::scan(model_dir) else {
+        return false;
+    };
+    sections
+        .iter()
+        .filter_map(|section| decode_precision_section(section).ok())
+        .flatten()
+        .flatten()
+        .any(|entry| entry.identity.checkpoint.metadata_sha256 == checkpoint.metadata_sha256)
+}
+
 /// Why `file` may not supply an entry, if so.
 fn distrust(file: &ProfileFileRead) -> Option<&'static str> {
     match file.source {

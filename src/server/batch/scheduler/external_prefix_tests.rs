@@ -377,6 +377,18 @@ pub(super) fn cold(prompt: &[i32], max_tokens: usize) -> (GenerationResult, usiz
     (result, sched.prefill_forward_lengths.iter().sum())
 }
 
+/// KV written under a precision selection has its own key, and a server
+/// without one keeps the key it always had (issue #4593).
+#[test]
+fn a_precision_selection_separates_stored_kv_and_its_absence_changes_no_key() {
+    for regime in ["checkpoint", "rope-override:linear"] {
+        assert_eq!(super::numeric_regime(regime.into(), None), regime);
+        let a = super::numeric_regime(regime.into(), Some("a"));
+        assert_ne!(a, regime);
+        assert_ne!(a, super::numeric_regime(regime.into(), Some("b")));
+    }
+}
+
 #[path = "external_prefix_fault_tests.rs"]
 mod fault_tests;
 #[path = "external_prefix_restore_tests.rs"]

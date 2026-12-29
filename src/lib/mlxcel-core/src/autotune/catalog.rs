@@ -429,8 +429,8 @@ pub struct TuningProfile {
     pub rocm_slots: Option<RocmSlots>,
     /// Measured FP4 precision selections, kept as raw JSON so that a corrupt
     /// or newer section leaves the rest of the profile usable. Only
-    /// [`super::precision::decode_precision_section`] interprets it, and no
-    /// start applies it yet (#4593).
+    /// [`super::precision::decode_precision_section`] interprets it, and
+    /// [`super::precision::lookup_precision`] finds the entry of a start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<serde_json::Value>,
     /// Sections this build does not know, kept so that a tuner rewriting the

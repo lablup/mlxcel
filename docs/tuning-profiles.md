@@ -197,7 +197,7 @@ cannot resume. Use fresh validation text for a new experiment.
 
 ## Precision entries
 
-A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. A successful precision search writes a measured selection. Startup application is tracked in #4593. `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
+A profile can also hold measured FP4 precision selections, in a `precision` section next to `env` and `kernel_tactics`. `mlxcel generate`, `mlxcel serve`, `mlxcel-server`, `mlxcel run` and chat look for one when they start and follow it where it fits (see [Applying an entry](#applying-an-entry)). A successful precision search writes one. `mlxcel tune --show-profile -m MODEL` reports the entry that fits a checkpoint, or why none does.
 
 A knob only changes speed, so a profile may match every checkpoint of an architecture. A precision selection changes the numbers, and its quality was measured on one set of weights, so an entry applies only where its whole identity is equal. It is looked up by that identity in every visible file, and the choice of the ordinary profile is not affected.
 
@@ -210,6 +210,55 @@ A knob only changes speed, so a profile may match every checkpoint of an archite
 ```
 
 `report` is the search result with its controls and the winning trial only: the budget, the workloads, the corpus SHA-256 and size, the quality and timing measurements with their spread, and the kernels that ran. An entry holds no corpus text, prompt, path, host name or free text. Two checkpoints of one architecture share the default output file, and each keeps its own entries there.
+
+### Applying an entry
+
+A start looks once, when it loads the model. A matching entry then decides which projections ask for W4A4 in which phase, from the weight load until the model is freed. The kernels still decide: a checkpoint exclusion, a missing scale, an unsupported shape or a kernel the device lacks keeps that launch on W4A16. Nothing is measured, searched or read per request or per token. Without a matching entry nothing changes, and no shipping default depends on this.
+
+The start prints one line when it follows an entry (`precision profile applied:` with the candidate and the file), and one when an entry for this checkpoint exists and is not followed (`precision profile not applied:` with the reason). It says nothing when there is no entry for the checkpoint. `--show-profile` prints the whole decision: precision by phase, row counts, protected layers, the workloads and the quality it was measured with. To see what ran instead of what was planned, start with `MLXCEL_FP4_TRACE=1`. Its `stage=execution` records name the phase, the requested mode and the mode and kernel the launch really had.
+
+The first row that applies decides:
+
+| Order | What is set | Precision |
+|---|---|---|
+| 1 | `MLXCEL_FP4_MODE=w4a16` or `w4a4` (an empty or misspelled value counts as `w4a16`) | Exactly that mode. No entry is followed |
+| 2 | Any of `MLXCEL_NVFP4_W4A4_PREFILL`, `MLXCEL_NVFP4_W4A4_DECODE`, `MLXCEL_NVFP4_W4A4_MLP`, `MLXCEL_FUSED_MOE_NVFP4`, `MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS`, `MLXCEL_DENSE_ATTN_QUANT`, with any value, `0` included | What these controls give without a profile, also beside `MLXCEL_FP4_MODE=auto`. No entry is followed |
+| 3 | `MLXCEL_TUNING_PROFILE=off` | The built-in defaults |
+| 4 | A matching entry, with `MLXCEL_FP4_MODE` unset or `auto` | The entry |
+| 5 | Nothing | The built-in defaults |
+
+The other settings an entry is bound to (`PRECISION_SETTINGS`) have to be as they were during the measurement. The knobs a profile sets in `env` are none of these, so a profile cannot refuse its own entry.
+
+`mlxcel tune --precision` measures with TF32 off, and TF32 is one of these settings. A start follows its entries only with the same value, and otherwise says that `MLX_ENABLE_TF32` differs:
+
+```sh
+MLX_ENABLE_TF32=0 mlxcel serve -m models/gpt-oss-20b-mxfp4-q4
+```
+
+To go back to higher precision activations, restart with:
+
+```sh
+MLXCEL_FP4_MODE=w4a16 mlxcel serve -m models/gpt-oss-20b-mxfp4-q4
+```
+
+`MLXCEL_TUNING_PROFILE=off` goes back to the built-in defaults instead, and drops the profile's speed knobs too. Deleting the entry from the file does it for good.
+
+A selection holds for every forward of the model or for none. These starts follow no entry, and say so when there is one:
+
+| Start | Why |
+|---|---|
+| `--draft-model` (MTP, DFlash or a full model) | The drafter runs on the same thread, and two of the round loops run the target outside the engine, which is what tells a forward its phase. `--prompt-lookup` has no drafter and follows an entry |
+| `--lora` and `--lora-scaled` on a server without `--lora-fuse` | A request can change the scales, and the entry holds for the adapters it was measured with. With `--lora-fuse` they are fixed, and an entry measured with them applies. Adapters therefore never change under a selection, and no sequence or cached prefix can mix the two |
+| `--tp-size`, `--pp-layers` and the other pipeline options, `--node-role` | The process has only a part of the model or of the work |
+| `--surgery`, `--rope-*`, `--yarn-*` | The model that runs is not the checkpoint on disk |
+| Block diffusion and encoder-decoder models, and `--generation-mode` other than `ar` | They generate in their own loop, which the start knows only after loading. It loads the weights a second time, without the entry |
+| `mlxcel generate --output-audio`, and page models such as IndicOCR | The model runs outside the text engine for some or all of its forwards |
+| FP8 KV that the model turns out not to store | The entry was measured with FP8 KV. The start loads the weights a second time, without the entry |
+| `MLXCEL_BACKEND=xla`, embedding, rerank, audio, image and music workers | They do not run these kernels, and do not look |
+
+A forward the engine does not label, such as a vision or audio encoder, runs as W4A16 under a selection. A server that wakes from `--sleep-idle-seconds` loads the model again and looks again; its prompt cache was cleared when it went to sleep. The external prefix store keeps KV computed under a selection under its own key, by candidate, fused adapters, device architecture and kernel sources, and the keys of a start without a selection are what they always were. `--slot-save-path` files hold tokens and no KV.
+
+Decode graph replay stays on under a selection. The mode of each launch is part of the graph that is compared before a replay, so a step in another phase or at other row counts never reuses it. With `MLXCEL_FP4_TRACE=1` a selection does not replay, so that every launch is reported.
 
 ### What an entry is bound to
 
@@ -431,14 +480,16 @@ On the synchronous model worker, wrap model loading and inference in
 before it has a measured selection. Each worker must install its own scope.
 Do not hold a scope across an async suspension. Ending a scope restores the
 previous selection, including when the callback unwinds. No environment
-setting changes. Automatic selection at startup is tracked in #4593.
+setting changes. A start that follows a tuning profile uses
+`mlxcel::precision_startup::load_with_precision` instead, which also applies
+the rules of [Applying an entry](#applying-an-entry).
 
 The engine labels prefill, chunked prefill, decode and speculative verification
 at forward time. Separate forwards within one scheduler tick keep their own
 phases. For a single launch sharing rows of different phases, wrap the call
 in `fp4_runtime::enter(InferencePhase::MixedBatch)` and keep the guard alive
 through graph construction. Unknown phases use W4A16. Trials bypass decode
-graph replay. Dense operations count input rows and routed operations count
+graph replay; a selection, which cannot change under a loaded model, does not. Dense operations count input rows and routed operations count
 tokens before top-k expansion. Protecting any constituent of a fused block
 prevents that block from using W4A4. Checkpoint exclusions, incompatible
 layouts, missing scales and unsupported kernels still take precedence.
