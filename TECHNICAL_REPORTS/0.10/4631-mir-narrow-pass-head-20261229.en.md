@@ -114,6 +114,7 @@ Teacher-forced logit traces (`examples/logit_trace`) against `main` at `cb23301a
 - A server with `--parallel 20` gave 20 concurrent `ar` requests the same answers as one at a time; the footprint went from 23 to 26 GB once and stayed there.
 - Wrong tile offsets, a wrong sum order in a tile and an ignored row limit each fail a test; the failed-copy test fails with the old behavior.
 - On `7f6054ff9`: 849 library tests of the kernel, the models that use it, LoRA and `mlxcel-core` passed (13 ignored), plus the 6 guard-coverage tests, workspace clippy and fmt. After that commit only a doc comment changed in the code.
+- After that commit this branch changed only a doc comment in the code. With `main` merged at `ffe064815` (#4632, which changes the DeepSeek-V4 loader), the library tests filtered to `deepseek_v4`, `models::mir` and `row_invariant` passed (317, 6 ignored), as did workspace clippy, and `mir-11b-preview-mlx-4bit`, whose quantized head does not use the new path, returned the same 64 token ids in `ar` and `linear_speculative`.
 
 ## 6. What Was Tried and Left Out
 

@@ -114,6 +114,7 @@ M3 Ultra에서 MIR-11B bf16을 f16으로 로드해 greedy로 128토큰을 생성
 - `--parallel 20` 서버에 `ar` 요청 20개를 동시에 보낸 답은 하나씩 보낸 답과 같았다. footprint는 23GB에서 26GB로 한 번 늘어난 뒤 그대로였다.
 - 타일 오프셋이 틀리거나, 타일 안의 합산 순서가 틀리거나, 행 상한을 무시하면 각각 테스트가 실패한다. 사본 실패 테스트는 이전 동작에서 실패한다.
 - `7f6054ff9`에서 커널, 커널을 쓰는 모델, LoRA, `mlxcel-core`의 라이브러리 테스트 849개가 통과했고(13개 ignored), guard coverage 테스트 6개, workspace clippy, fmt도 통과했다. 그 뒤 코드에서는 문서 주석 하나만 바뀌었다.
+- 그 커밋 이후 이 브랜치의 코드 변경은 문서 주석 하나뿐이다. `ffe064815` 시점의 `main`(DeepSeek-V4 로더를 바꾼 #4632 포함)을 머지한 트리에서 `deepseek_v4`, `models::mir`, `row_invariant`로 거른 라이브러리 테스트(317개 통과, 6개 ignored)와 workspace clippy가 통과했다. 양자화 헤드라서 새 경로를 타지 않는 `mir-11b-preview-mlx-4bit`은 `ar`과 `linear_speculative`에서 같은 토큰 ID 64개를 냈다.
 
 ## 6. 시도했으나 넣지 않은 것
 
