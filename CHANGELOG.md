@@ -61,7 +61,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 
 ### Changed
 
-- **WebUI look.** The WebUI takes the look of Backend.AI GO: one canvas instead of bordered panels, light display type, bundled Ubuntu Sans and Pretendard fonts, and a spectrum accent. The conversations are in the sidebar, Chat is one column that uses the only running model without a selection, Models filters with counted buttons, one notice replaces the empty Activity figures when metrics are off, and the server version and connection details open from the status bar. The API, routes and stored data do not change (#4607).
+- **WebUI look.** The WebUI takes the look of Backend.AI GO: one canvas instead of bordered panels, light display type, bundled Ubuntu Sans and Pretendard fonts, and a spectrum accent. The conversations are in the sidebar, Chat is one column that uses the only running model without a selection, Models filters with counted buttons, one notice replaces the empty Activity figures when metrics are off, and the server version and connection details open from the status bar. The sign-in screen says when a session ended. The API, routes and stored data do not change (#4607).
 - WebUI Chat no longer shows an empty Reasoning section when a model sends only line breaks as its reasoning (#4602).
 - WebUI Chat keeps the end of a conversation in view when the message field or the status line below it grows (#4602).
 - In the WebUI, Stop works while a server sends faster than the page can process, and a stream no longer fails when a busy browser hands over many events at once, as WebKit does (#4602).
