@@ -16,6 +16,8 @@ export interface ParametersDialogProps {
   readonly conversation: ChatConversation | null;
   readonly disabled: boolean;
   readonly onConversationChange: (next: ChatConversation) => void;
+  /** The Show denoising control; null while the selected model has no previews. */
+  readonly denoising: React.ReactNode;
   /** The next-turn overrides (TurnParameters). */
   readonly parameters: React.ReactNode;
 }
@@ -32,6 +34,7 @@ export function ParametersDialog(props: ParametersDialogProps): React.JSX.Elemen
         {conversation
           ? <label className="ds-field"><span>{t(locale, 'chat.settings.system_prompt')}</span><textarea value={conversation.systemPrompt} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} onChange={(event) => props.onConversationChange({ ...conversation, systemPrompt: event.target.value })} /></label>
           : <p className="chat-settings-hint">{t(locale, 'chat.settings.none')}</p>}
+        {props.denoising}
         <p>{samplingBefore}<a href="#settings/requests">{t(locale, 'nav.settings')}</a>{samplingAfter}</p>
       </section>
       <section className="chat-settings-section" aria-labelledby={parametersId}>

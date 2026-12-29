@@ -162,7 +162,7 @@
             "schema": {
               "$ref": "#/components/schemas/TaskKind"
             },
-            "description": "Filter by declared task capability."
+            "description": "Filter by declared task, or by a capability the running provider confirmed."
           },
           {
             "name": "lifecycle",
@@ -1018,7 +1018,8 @@
           "audio_speech",
           "vision_input",
           "image_generation",
-          "music_generation"
+          "music_generation",
+          "denoising_preview"
         ]
       },
       "UiEventType": {

@@ -155,4 +155,14 @@ export const chatStrings = [
   { key: 'chat.code.plain', en: 'Plain text', ko: '일반 텍스트', test_id: 'chat-code-plain' },
   { key: 'chat.code.copy', en: 'Copy code', ko: '코드 복사', test_id: 'chat-code-copy' },
   { key: 'chat.markdown.truncated', en: 'Display truncated for performance. Copy the message to read its full text.', ko: '성능을 위해 표시를 줄였습니다. 전체 내용은 메시지를 복사해 확인하세요.', test_id: 'chat-markdown-truncated' },
+  // Denoising previews of diffusion models (#4602).
+  { key: 'chat.denoising.show', en: 'Show denoising', ko: '디노이징 과정 보기', test_id: 'chat-denoising-show' },
+  { key: 'chat.denoising.hint', en: 'Watch the answer being refined. Characters that changed in the latest update are highlighted and underlined. Applies from the next message.', ko: '답변이 다듬어지는 과정을 보여 줍니다. 가장 최근에 바뀐 글자는 강조 표시와 밑줄로 나타냅니다. 다음 메시지부터 적용됩니다.', test_id: 'chat-denoising-hint' },
+  { key: 'chat.denoising.hidden', en: 'Denoising hidden', ko: '디노이징 과정 숨김', test_id: 'chat-denoising-hidden' },
+  { key: 'chat.denoising.not_final', en: 'Not final. This is the last draft before the answer stopped. The copy button is off, and the draft is not saved or sent with your next message.', ko: '최종 답변이 아닙니다. 답변이 멈추기 전의 마지막 초안입니다. 복사 버튼을 쓸 수 없고, 저장하지 않으며 다음 메시지에도 포함하지 않습니다.', test_id: 'chat-denoising-not-final' },
+  { key: 'chat.transcript.status.denoising', en: 'Denoising', ko: '디노이징 중', test_id: 'chat-transcript-status-denoising' },
+  { key: 'chat.announce.denoising', en: 'Denoising. The text keeps changing until the answer is final.', ko: '디노이징하는 중입니다. 답변이 확정될 때까지 글이 계속 바뀝니다.', test_id: 'chat-announce-denoising' },
+  { key: 'chat.denoising.truncated', en: 'Only the beginning of this draft is shown, for performance.', ko: '성능을 위해 초안의 앞부분만 표시합니다.', test_id: 'chat-denoising-truncated' },
+  { key: 'chat.error.denoising_failed', en: 'Generation failed or disconnected before the answer was final. Check context limits, authentication and server availability; nothing was retried.', ko: '답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.', test_id: 'chat-error-denoising-failed' },
+  { key: 'chat.announce.denoising_failed', en: 'Generation failed before the answer was final.', ko: '답변이 확정되기 전에 생성에 실패했습니다.', test_id: 'chat-announce-denoising-failed' },
 ] as const;

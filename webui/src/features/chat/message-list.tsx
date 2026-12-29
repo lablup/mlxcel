@@ -5,6 +5,7 @@ import React, { memo, useCallback, useEffect, useId, useRef, useState } from 're
 import { ActionMenu, Badge, Button, IconButton } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
+import { DenoisingText } from './denoising';
 import { SafeMarkdown } from './markdown';
 import { decodeRate } from './stream';
 import { formatClock, isoTime, useNow } from './time';
@@ -38,10 +39,10 @@ function Clock({ at, locale }: { at: number; locale: Locale }): React.JSX.Elemen
 }
 
 // The only per-second timer in Chat, mounted while its turn streams.
-function Elapsed({ startedAt, locale }: { startedAt: number; locale: Locale }): React.JSX.Element {
+function Elapsed({ startedAt, denoising, locale }: { startedAt: number; denoising: boolean; locale: Locale }): React.JSX.Element {
   const now = useNow(1000);
   const seconds = startedAt > 0 ? Math.max(0, Math.floor((now - startedAt) / 1000)) : 0;
-  return <Badge>{t(locale, 'chat.message.elapsed', { status: t(locale, STATUS_KEYS.streaming), seconds: String(seconds) })}</Badge>;
+  return <Badge>{t(locale, 'chat.message.elapsed', { status: t(locale, denoising ? 'chat.transcript.status.denoising' : STATUS_KEYS.streaming), seconds: String(seconds) })}</Badge>;
 }
 
 function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: StringKey) => void] {
@@ -77,19 +78,27 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
   const [details, setDetails] = useState(false);
   const detailsId = useId();
   const streaming = turn.status === 'streaming';
+  // A denoising snapshot stands in for the answer until the committed text arrives; on a turn
+  // that never finished it stays on screen, labelled as not final.
+  const preview = turn.preview ?? null;
+  const shown = preview ?? turn;
+  // A model that skips its thinking still sends the empty block's line breaks.
+  const thoughts = shown.reasoning.trim() !== '';
   const rate = decodeRate(turn);
   const unknown = t(locale, 'chat.transcript.unknown');
   const finishedAt = turn.startedAt > 0 && turn.elapsedMs !== null ? turn.startedAt + Math.round(turn.elapsedMs) : turn.startedAt;
   return <div className="chat-message chat-message--assistant" data-role="assistant">
     <div className="chat-message-meta">
       <Badge tone="accent">{turn.modelName}</Badge>
-      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} locale={locale} /> : <Badge>{t(locale, STATUS_KEYS[turn.status])}</Badge>}</span>
+      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} denoising={preview !== null} locale={locale} /> : <Badge>{t(locale, STATUS_KEYS[turn.status])}</Badge>}</span>
       <Clock at={finishedAt} locale={locale} />
     </div>
     <div className="chat-bubble chat-bubble--assistant">
-      {turn.reasoning ? <details className="chat-reasoning"><summary>{streaming && !turn.content ? t(locale, 'chat.transcript.reasoning_thinking') : t(locale, 'chat.reasoning')}</summary><p className="chat-reasoning-text">{turn.reasoning}</p></details> : null}
-      {streaming && !turn.content ? <p className="chat-waiting">{turn.reasoning ? t(locale, 'chat.transcript.thinking') : t(locale, 'chat.transcript.waiting')}</p> : null}
-      <SafeMarkdown text={turn.content} streaming={streaming} locale={locale} />
+      {/* Open while a snapshot is shown: the thinking is where most of the denoising happens. */}
+      {thoughts ? <details className="chat-reasoning" open={preview !== null}><summary>{streaming && !shown.content ? t(locale, 'chat.transcript.reasoning_thinking') : t(locale, 'chat.reasoning')}</summary><p className="chat-reasoning-text">{preview ? <DenoisingText snapshot={preview} channel="reasoning" live={streaming} locale={locale} /> : turn.reasoning}</p></details> : null}
+      {streaming && !shown.content ? <p className="chat-waiting">{thoughts ? t(locale, 'chat.transcript.thinking') : t(locale, 'chat.transcript.waiting')}</p> : null}
+      {preview === null ? <SafeMarkdown text={turn.content} streaming={streaming} locale={locale} /> : preview.content ? <p className="chat-denoising"><DenoisingText snapshot={preview} channel="content" live={streaming} locale={locale} /></p> : null}
+      {preview !== null && !streaming && (preview.content || thoughts) ? <p className="chat-not-final" data-testid="chat-not-final">{t(locale, 'chat.denoising.not_final')}</p> : null}
       {turn.tools.map((tool) => {
         const name = tool.name || t(locale, 'chat.transcript.tool_name_pending');
         return <div key={tool.index} className="chat-tool" role="group" aria-label={t(locale, 'chat.transcript.tool_call', { name })}>
@@ -101,7 +110,7 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
     </div>
     <div className="chat-message-tools">
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.response_actions')}>
-        <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
+        <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" disabled={preview !== null} onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
         {canRegenerate(turn) ? <IconButton label={t(locale, canRetry(turn, last) ? 'chat.message.retry' : 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
         <ActionMenu label={t(locale, 'chat.message.more_response')} actions={[{ id: 'details', label: t(locale, details ? 'chat.transcript.details_hide' : 'chat.transcript.details_show'), icon: 'details', onSelect: () => setDetails(!details) }]} />
       </div>
@@ -123,6 +132,9 @@ const Turn = memo(function Turn({ turn, index, last, busy, canSend, locale, onEd
   </article>;
 });
 
+/** Whether a list `height` pixels tall shows the end of the conversation, or nearly. */
+const atEnd = (node: HTMLElement, height: number): boolean => node.scrollHeight - node.scrollTop - height < 80;
+
 // `canSend` is whether Send would be admitted now (a Ready chat model on a live connection):
 // Regenerate and Retry send, so they are disabled exactly when Send is, rather than doing nothing on click.
 export function MessageList({ turns, onEdit, onReuse, onRegenerate, busy, canSend = true, locale }: { turns: readonly ChatTurn[]; onEdit: (index: number) => void; onReuse: (index: number) => void; onRegenerate: (turnId: string) => void; busy: boolean; canSend?: boolean; locale: Locale }): React.JSX.Element {
@@ -138,14 +150,30 @@ export function MessageList({ turns, onEdit, onReuse, onRegenerate, busy, canSen
   const [showJump, setShowJump] = useState(false);
   const last = turns.at(-1);
   // Follow new output only while the reader is at the end and not selecting text.
-  useEffect(() => {
+  const follow = useCallback(() => {
     if (following.current && scroll.current && window.getSelection()?.isCollapsed !== false) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [last?.content, last?.reasoning, turns.length]);
+  }, []);
+  useEffect(follow, [follow, last?.content, last?.reasoning, last?.preview, last?.status, turns.length]);
+  // A longer status line or draft under the list shrinks it, which would hide its last lines. Only a
+  // reader who was at the end before the resize is kept there: opening Reasoning or the response
+  // details moves the end away without a scroll event, and that place must not jump.
+  useEffect(() => {
+    const node = scroll.current;
+    if (!node || typeof ResizeObserver === 'undefined') return undefined;
+    let height = node.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const wasAtEnd = atEnd(node, height);
+      height = node.clientHeight;
+      if (wasAtEnd) follow();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [follow]);
   return <section className="chat-transcript" aria-label={t(locale, 'chat.transcript.label')}>
     <div className="chat-messages" ref={scroll} tabIndex={0} onScroll={() => {
       const node = scroll.current;
       if (!node) return;
-      following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+      following.current = atEnd(node, node.clientHeight);
       setShowJump(!following.current);
     }}>{turns.length ? turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />) : <p className="chat-empty">{t(locale, 'chat.transcript.empty')}</p>}</div>
     {showJump ? <Button className="chat-jump" onClick={() => { following.current = true; if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; setShowJump(false); }}>{t(locale, 'chat.transcript.jump')}</Button> : null}

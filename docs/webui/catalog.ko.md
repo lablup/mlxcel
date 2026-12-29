@@ -34,7 +34,7 @@
 
 `metadata.dtype`은 `config.json`에 선언된 가중치 dtype입니다. `torch_dtype`을 먼저 읽고, 없으면 최신 export가 쓰는 `dtype`을 읽으며, 최상위에서 찾지 못하면 `text_config` 아래에서 찾습니다. 값은 짧은 소문자 이름으로 정규화됩니다(`bfloat16`은 `bf16`, `float16`은 `fp16`, `float32`는 `fp32`, `float64`는 `fp64`가 되고 `torch.` 접두사는 제거됩니다). `float8_e4m3fn`, `float8_e4m3fnuz`, `float8_e5m2`, `float8_e5m2fnuz`, `int8`, `uint8`은 그대로 보고합니다. 그 밖의 값은 키가 없거나 문자열이 아니거나 `auto`인 경우와 마찬가지로 별도 사유 없이 `null`입니다. 이 값은 양자화 방식이 표시될 자리에 나타나므로, 다운로드한 config가 임의의 단어를 그 자리에 넣을 수 없어야 하기 때문입니다. 양자화된 체크포인트도 이 값을 보고하며, 이때는 양자화되지 않은 텐서의 dtype을 뜻합니다. 그래서 라이브러리는 `metadata.quantization`을 알 수 있으면 그것을 보여 주고, 양자화되지 않은 체크포인트에서는 `metadata.dtype`으로 대신합니다.
 
-Capability에는 적용 단계와 사용할 수 없는 사유가 있습니다. 이미지 입력은 준비된 기존 provider에서 확인하며 메타데이터만으로 이미지 전송을 활성화하지 않습니다. 비채팅 출력 task는 채팅과 구분합니다. 알 수 없는 파라미터 수와 메모리 추정값은 0이 아니라 사유가 있는 `null`입니다. 디스크 바이트는 파일 크기이며 프로세스 RSS나 allocator 메모리가 아닙니다.
+Capability에는 적용 단계와 사용할 수 없는 사유가 있습니다. 이미지 입력은 준비된 기존 provider에서 확인하며 메타데이터만으로 이미지 전송을 활성화하지 않습니다. `denoising_preview`는 준비된 provider가 `diffusing: true`에 미리보기로 응답한다고 확인한 뒤에만 나타납니다. DiffusionGemma, 그리고 `--generation-mode diffusion`이나 `linear_speculative`로 실행한 MIR이 해당하며, `ar`의 MIR과 Nemotron-Labs-Diffusion은 해당하지 않습니다. `GET /catalog?task=denoising_preview`는 지금 미리보기를 지원하는 모델만 나열합니다. 비채팅 출력 task는 채팅과 구분합니다. 알 수 없는 파라미터 수와 메모리 추정값은 0이 아니라 사유가 있는 `null`입니다. 디스크 바이트는 파일 크기이며 프로세스 RSS나 allocator 메모리가 아닙니다.
 
 ## 파일시스템과 새로고침 경계
 

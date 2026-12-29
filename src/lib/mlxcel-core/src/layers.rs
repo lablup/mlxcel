@@ -76,12 +76,12 @@ pub enum DenseFp4Disposition {
 
 impl DenseFp4Disposition {
     #[must_use]
-    const fn permits_dynamic_w4a4(self) -> bool {
+    pub const fn permits_dynamic_w4a4(self) -> bool {
         matches!(self, Self::Legacy | Self::WeightOnly | Self::Dynamic)
     }
 }
 
-fn dense_fp4_marker(
+pub fn dense_fp4_marker(
     weights: &crate::weights::WeightMap,
     prefix: &str,
 ) -> Result<DenseFp4Disposition, String> {
@@ -128,6 +128,7 @@ pub struct QuantizedWeight {
     pub runtime_loras: Vec<crate::runtime_lora::RuntimeLoraTerm>,
     /// Normalized dense FP4 activation contract. This is metadata only; it
     /// never changes the packed weight representation.
+    pub fp4_site: crate::fp4_runtime::Site,
     pub dense_fp4: DenseFp4Disposition,
 }
 
@@ -196,6 +197,7 @@ impl QuantizedWeight {
             mode: "affine".to_string(),
             global_scale: None,
             runtime_loras: Vec::new(),
+            fp4_site: crate::fp4_runtime::Site::UNKNOWN,
             dense_fp4: DenseFp4Disposition::Legacy,
         }
     }
@@ -237,6 +239,7 @@ impl QuantizedWeight {
             mode,
             global_scale: None,
             runtime_loras: Vec::new(),
+            fp4_site: crate::fp4_runtime::Site::UNKNOWN,
             dense_fp4: DenseFp4Disposition::Legacy,
         })
     }
@@ -308,6 +311,7 @@ impl QuantizedWeight {
             // shared-handle consumers (drafter lm_head binding) serve the
             // base projection.
             runtime_loras: Vec::new(),
+            fp4_site: self.fp4_site,
             dense_fp4: self.dense_fp4,
         }
     }
@@ -360,6 +364,70 @@ fn dense_fp4_rows(x: &MlxArray) -> i64 {
     shape[..shape.len().saturating_sub(1)]
         .iter()
         .fold(1_i64, |rows, dim| rows.saturating_mul(i64::from(*dim)))
+}
+
+/// Used by: UnifiedLinear and tied QuantizedEmbedding output projections.
+/// The native node records the selection before lazy evaluation, retaining
+/// the ordinary build, device, dtype, layout and row admission checks.
+fn trial_qmm(
+    site: crate::fp4_runtime::Site,
+    disposition: DenseFp4Disposition,
+    adapted: bool,
+    x: &MlxArray,
+    w: &MlxArray,
+    s: &MlxArray,
+    layout: QuantizedLinearLayout<'_>,
+) -> Option<UniquePtr<MlxArray>> {
+    use crate::fp4_policy::*;
+    if !cfg!(feature = "cuda") || !crate::fp4_runtime::active() {
+        return None;
+    }
+    let format = match (layout.mode, layout.group_size, layout.bits) {
+        ("mxfp4", 32, 4) => Fp4Format::MxFp4,
+        ("nvfp4", 16, 4) => Fp4Format::NvFp4,
+        _ => return None,
+    };
+    let mut setting = fp4_mode();
+    let rows = dense_fp4_rows(x).try_into().unwrap_or(0);
+    setting.mode = site.requested(format, Fp4Operation::Dense, rows)?;
+    let projection = Fp4Projection {
+        weight_format: Some(format),
+        operation: Fp4Operation::Dense,
+        compatible: disposition.permits_dynamic_w4a4() && !adapted,
+        activation: if disposition == DenseFp4Disposition::Dynamic {
+            Fp4ActivationScheme::Dynamic(format)
+        } else {
+            Fp4ActivationScheme::WeightOnly
+        },
+        exclusion: if disposition == DenseFp4Disposition::Excluded {
+            Fp4Exclusion::Excluded
+        } else {
+            Fp4Exclusion::Included
+        },
+    };
+    let cap = Fp4KernelCapability {
+        weight_format: format,
+        activation_format: format,
+        activation_kind: Fp4ActivationKind::Dynamic,
+        operation: Fp4Operation::Dense,
+    };
+    let plan = resolve_fp4_plan(setting, projection, &[cap]);
+    site.trace_plan(format, Fp4Operation::Dense, rows, setting.mode, &plan);
+    let enabled = plan.precision == Fp4Precision::W4a4;
+    Some(
+        ffi::precision_qmm(
+            x,
+            w,
+            s,
+            format == Fp4Format::MxFp4,
+            enabled,
+            crate::fp4_runtime::phase().as_str(),
+        )
+        .unwrap_or_else(|err| {
+            tracing::warn!("FP4 trial node declined ({err}), using guarded W4A16");
+            quantized_linear_forward_w4a16(x, w, s, std::ptr::null(), std::ptr::null(), layout)
+        }),
+    )
 }
 
 fn dense_fp4_w4a4_requested_from(
@@ -512,6 +580,9 @@ impl QuantizedWeight {
     }
 
     fn dense_fp4_w4a16_guard_required_for_fused(&self) -> bool {
+        if crate::fp4_runtime::active() && matches!(self.mode.as_str(), "nvfp4" | "mxfp4") {
+            return true;
+        }
         dense_fp4_w4a4_may_be_requested(&self.mode)
             && (!self.dense_fp4.permits_dynamic_w4a4()
                 || crate::runtime_lora::any_active(&self.runtime_loras))
@@ -609,6 +680,7 @@ pub struct QuantizedEmbedding {
     /// model-loading dispatchers its own stack slot for them, so a wider table
     /// grows those frames past the 2 MiB default thread stack.
     runtime_loras: Option<Box<crate::runtime_lora::EmbeddingLoraTerms>>,
+    fp4_site: crate::fp4_runtime::Site,
     dense_fp4: DenseFp4Disposition,
 }
 
@@ -732,6 +804,7 @@ impl QuantizedEmbedding {
             bits: layout.bits,
             mode: mode.to_string(),
             runtime_loras: None,
+            fp4_site: crate::fp4_runtime::Site::new(prefix),
             dense_fp4,
         })
     }
@@ -770,6 +843,21 @@ impl QuantizedEmbedding {
                 .runtime_loras
                 .as_ref()
                 .is_some_and(|terms| terms.is_active());
+            if let Some(out) = trial_qmm(
+                self.fp4_site,
+                self.dense_fp4,
+                adapter_active,
+                x,
+                &self.weight,
+                &self.scales,
+                QuantizedLinearLayout {
+                    group_size: self.group_size,
+                    bits: self.bits,
+                    mode: &self.mode,
+                },
+            ) {
+                return out;
+            }
             let guard = dense_fp4_w4a4_requested(&self.mode, dense_fp4_rows(x))
                 && (!self.dense_fp4.permits_dynamic_w4a4() || adapter_active);
             unsafe {
@@ -821,6 +909,7 @@ impl QuantizedEmbedding {
             bits: self.bits,
             mode: self.mode.clone(),
             runtime_loras: None,
+            fp4_site: self.fp4_site,
             dense_fp4: self.dense_fp4,
         }
     }
@@ -3781,6 +3870,7 @@ impl UnifiedLinear {
                 mode: mode.to_string(),
                 global_scale,
                 runtime_loras,
+                fp4_site: crate::fp4_runtime::Site::new(prefix),
                 dense_fp4,
             };
 
@@ -4003,6 +4093,27 @@ impl UnifiedLinear {
     fn forward_inner(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         match self {
             Self::Quantized { weight, bias } => {
+                if crate::fp4_runtime::active()
+                    && let Some(out) = trial_qmm(
+                        weight.fp4_site,
+                        weight.dense_fp4,
+                        crate::runtime_lora::any_active(&weight.runtime_loras),
+                        x,
+                        &weight.weight,
+                        &weight.scales,
+                        QuantizedLinearLayout {
+                            group_size: weight.group_size,
+                            bits: weight.bits,
+                            mode: &weight.mode,
+                        },
+                    )
+                {
+                    let out = weight.apply_global_scale(out);
+                    return match bias {
+                        Some(b) => ffi::add(&out, b),
+                        None => out,
+                    };
+                }
                 let w4a4_enabled = weight.dense_fp4_w4a4_enabled(x);
                 let w4a16_guard_required = weight.dense_fp4_w4a16_guard_required(x);
                 let bias_ptr = bias
@@ -4722,6 +4833,7 @@ impl FusedQKVLinear {
             // terms (issue #2444). Like the mixed-width split below, each plane
             // is built at its own reconciled layout.
             if split_for_fp4_policy
+                || (crate::fp4_runtime::active() && matches!(mode, "mxfp4" | "nvfp4"))
                 || plane_prefixes
                     .iter()
                     .any(|p| weights.contains_key(&format!("{p}.global_scale")))
@@ -4939,6 +5051,7 @@ impl FusedQKVLinear {
                 // Per-projection runtime-LoRA terms live on the enclosing
                 // FusedQKVLinear (lora_q/k/v), not on the concatenated plane.
                 runtime_loras: Vec::new(),
+                fp4_site: crate::fp4_runtime::Site::new(&q_prefix),
                 dense_fp4,
             };
             UnifiedLinear::Quantized {

@@ -1,4 +1,5 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
+import { MAX_CHAT_FRAME_BYTES } from '../../api/client';
 import type { ChatTurn } from './history';
 
 export const MAX_TURN_CHARACTERS = 256_000;
@@ -17,9 +18,33 @@ function count(value: unknown): number {
   return value;
 }
 
+/**
+ * The text of a turn after one choice. Ordinary deltas append. On a turn that asked for denoising
+ * previews each one replaces the text, and only the choice with a finish reason is the answer: a
+ * choice without text changes nothing, and nothing after the finish does.
+ *
+ * A preview always carries both channels, an empty one as an empty string. A first text in one
+ * channel alone is an ordinary delta from a server that ignored the request (it restarted in
+ * another mode, say), so the turn appends from there as if it had not asked.
+ */
+function withText(turn: ChatTurn, delta: Record<string, unknown>, finished: boolean): ChatTurn {
+  const thoughts = delta.reasoning_content ?? delta.reasoning;
+  const content = optionalText(delta.content);
+  const reasoning = optionalText(thoughts);
+  const { preview } = turn;
+  if (preview === undefined) return { ...turn, content: turn.content + content, reasoning: turn.reasoning + reasoning };
+  if (preview === null) return turn;
+  if (typeof delta.content !== 'string' || typeof thoughts !== 'string') {
+    if (!content && !reasoning) return turn;
+    if (!preview.content && !preview.reasoning) return { ...turn, preview: undefined, content, reasoning };
+  }
+  return finished ? { ...turn, content, reasoning, preview: null } : { ...turn, preview: { content, reasoning } };
+}
+
 /** Accept one OpenAI frame. Never execute tool calls or infer token counts from words. */
 export function appendFrame(turn: ChatTurn, data: string, elapsedMs: number): ChatTurn {
-  if (data.length > MAX_TURN_CHARACTERS) throw new Error('Chat frame exceeds the display limit.');
+  // A preview frame repeats and JSON-escapes the text, so only the transport bounds it; the text itself is checked below.
+  if (data.length > (turn.preview === undefined ? MAX_TURN_CHARACTERS : MAX_CHAT_FRAME_BYTES)) throw new Error('Chat frame exceeds the display limit.');
   const frame = record(JSON.parse(data));
   if (frame.error !== undefined) throw new Error('The server reported a generation error. No automatic retry was made.');
   let next = { ...turn };
@@ -32,8 +57,7 @@ export function appendFrame(turn: ChatTurn, data: string, elapsedMs: number): Ch
     const choice = record(value);
     if (choice.index !== 0) throw new Error('Unexpected chat choice index.');
     const delta = record(choice.delta);
-    const content = optionalText(delta.content);
-    const reasoning = optionalText(delta.reasoning_content ?? delta.reasoning);
+    const finished = choice.finish_reason !== null && choice.finish_reason !== undefined;
     let tools = next.tools.map((tool) => ({ ...tool }));
     if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
       if (!Array.isArray(delta.tool_calls) || delta.tool_calls.length > 32) throw new Error('Too many tool calls.');
@@ -47,21 +71,25 @@ export function appendFrame(turn: ChatTurn, data: string, elapsedMs: number): Ch
         tools = [...tools.filter((entry) => entry.index !== index), merged].sort((a, b) => a.index - b.index);
       }
     }
-    const firstDelta = content.length > 0 || reasoning.length > 0 || tools.length > 0;
-    next = { ...next, content: next.content + content, reasoning: next.reasoning + reasoning, tools, ttftMs: next.ttftMs ?? (firstDelta ? elapsedMs : null) };
-    if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+    next = { ...withText(next, delta, finished), tools };
+    const shown = next.preview ?? next;
+    const firstDelta = shown.content.length > 0 || shown.reasoning.length > 0 || tools.length > 0;
+    next = { ...next, ttftMs: next.ttftMs ?? (firstDelta ? elapsedMs : null) };
+    if (finished) {
       const reason = optionalText(choice.finish_reason);
       if (reason.length > 64) throw new Error('Invalid finish reason.');
       next = { ...next, finishReason: reason };
     }
   }
-  if (next.content.length + next.reasoning.length + JSON.stringify(next.tools).length > MAX_TURN_CHARACTERS) throw new Error('Response exceeds the bounded display limit; generation stopped.');
+  const preview = next.preview ? next.preview.content.length + next.preview.reasoning.length : 0;
+  if (next.content.length + next.reasoning.length + preview + JSON.stringify(next.tools).length > MAX_TURN_CHARACTERS) throw new Error('Response exceeds the bounded display limit; generation stopped.');
   return next;
 }
 
 export function completeTurn(turn: ChatTurn, elapsedMs: number): ChatTurn {
   if (turn.finishReason === null || (!turn.content && !turn.reasoning && turn.tools.length === 0)) throw new Error('The server returned an empty or unfinished response.');
-  return { ...turn, status: 'complete', elapsedMs };
+  // Tool calls alone can complete a turn; a draft that was never committed goes with the previews.
+  return { ...turn, ...(turn.preview ? { preview: null } : {}), status: 'complete', elapsedMs };
 }
 
 export function buildMessages(systemPrompt: string, turns: readonly ChatTurn[]): unknown[] {

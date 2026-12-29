@@ -979,6 +979,10 @@ bool fused_moe_nvfp4_available();
 // Sorted grouped MXFP4 projection: dynamic group-32 E8M0 activation packing
 // and native block-scaled grouped GEMM. Used by: GPT-OSS experts (explicit
 // W4A4 only). Throws on unsupported inputs before constructing a lazy op.
+std::unique_ptr<MlxArray> precision_qmm(
+    const MlxArray& x, const MlxArray& weight, const MlxArray& scales,
+    bool mx, bool enabled, rust::Str phase);
+
 std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
     const MlxArray& x,
     const MlxArray& sorted_ids,

@@ -698,6 +698,11 @@ impl<M: LanguageModel> DirectEngine<M> {
             // A fresh sequence's KV state holds exactly the earlier pieces.
             let (input, pad_mask) =
                 super::piece_input(&plan, piece, tokens, piece.range.start as i32);
+            let _phase = (!plan.is_single_pass()).then(|| {
+                crate::fp4_runtime::enter(
+                    crate::autotune::precision::InferencePhase::ChunkedPrefill,
+                )
+            });
             let outcome = self.prefill_piece(&PrefillStep {
                 seq_id: id,
                 input: &input,

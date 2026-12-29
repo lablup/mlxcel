@@ -220,6 +220,7 @@ fn grouped_plane(linear: &SwitchLinear) -> Option<(i32, i32)> {
         mode,
         inv_global_scale: None,
         native_global_scale,
+        ..
     } = linear
     else {
         return None;

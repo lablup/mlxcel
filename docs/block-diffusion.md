@@ -207,15 +207,21 @@ for a single request. The server clamps the step count to its configured limit
 With `"stream": true, "diffusing": true`, each SSE update replaces the previous
 text rather than appending to it. On chat streams, replace both
 `choices[0].delta.reasoning_content` and `choices[0].delta.content`; on raw
-completions, replace `choices[0].text`. A provisional canvas can shrink or move
-text between reasoning and answer. Identical previews are skipped. The chunk
+completions, replace `choices[0].text`. A chat preview always carries both
+fields, an empty string for an empty one, while an append-only delta has text in
+one of them. A provisional canvas can shrink or move text between reasoning and
+answer. Identical previews are skipped. The chunk
 with a non-null `finish_reason` carries the committed result, even if no
 preview was due. Omit `diffusing` for ordinary append-only streaming;
 non-streaming requests and autoregressive models ignore it.
 
 Every preview carries the whole text so far, so the bytes sent grow with the
 square of the answer's length; raise `--diffusing-interval` to send fewer. A
-client that reads slowly receives the newest preview, not every one.
+client that reads slowly receives the newest preview, not every one: the server
+queues two, and a newer preview replaces one that is still waiting behind them.
+
+The [WebUI chat](webui/chat.md#denoising-previews) asks for previews when the
+model supports them, and marks what changed in each one.
 
 A stop string ends the generation in the block that completes it. The answer
 and every preview end before the stop string.

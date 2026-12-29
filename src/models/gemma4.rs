@@ -1017,6 +1017,8 @@ pub struct MLP {
 /// activation scales and the GEMM epilogue factors
 /// `alpha = input_scale * weight_scale_2` (gate and up share one).
 pub(crate) struct W4a4Mlp {
+    site: mlxcel_core::fp4_runtime::Site,
+    trial_only: bool,
     gate_up_w: UniquePtr<MlxArray>,
     gate_up_s: UniquePtr<MlxArray>,
     input_gate_up: UniquePtr<MlxArray>,
@@ -1034,6 +1036,15 @@ impl W4a4Mlp {
     ) -> Option<Self> {
         if !crate::models::sanitize::nvfp4_w4a4_mlp_enabled() {
             return None;
+        }
+        for prefix in prefixes {
+            if matches!(
+                mlxcel_core::layers::dense_fp4_marker(weights, prefix).ok()?,
+                mlxcel_core::layers::DenseFp4Disposition::Excluded
+                    | mlxcel_core::layers::DenseFp4Disposition::Incompatible
+            ) {
+                return None;
+            }
         }
         let [gate, up, down] = prefixes;
         let scalar = |key: String| -> Option<f32> {
@@ -1087,6 +1098,8 @@ impl W4a4Mlp {
         let f =
             |v: f32| mlxcel_core::utils::device_resident(&mlxcel_core::from_slice_f32(&[v], &[1]));
         Some(Self {
+            site: mlxcel_core::fp4_runtime::Site::new(gate),
+            trial_only: !crate::models::sanitize::process_mlp_enabled(),
             gate_up_w,
             gate_up_s,
             input_gate_up: f(in_gate),
@@ -1239,6 +1252,9 @@ impl MLP {
             // long through dequantize + bf16 GEMM (Report Step 48). A shape
             // or backend the kernels refuse falls through to W4A16.
             if let Some(w) = &self.w4a4
+                && (!w.trial_only || mlxcel_core::fp4_runtime::active())
+                && w.site
+                    .fused_nv_allowed(mlxcel_core::fp4_policy::Fp4Operation::GatedMlp, x)
                 && gate_qw.mode == "nvfp4"
                 && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
                     x,
@@ -9224,6 +9240,7 @@ mod quant_scheme_tests {
             mode: "nvfp4".to_string(),
             global_scale,
             runtime_loras: Vec::new(),
+            fp4_site: mlxcel_core::fp4_runtime::Site::UNKNOWN,
             dense_fp4: mlxcel_core::layers::DenseFp4Disposition::Legacy,
         }
     }

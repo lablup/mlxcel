@@ -147,8 +147,9 @@
 .chat-parameter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: var(--mx-gap-3); }
 .chat-privacy { display: grid; gap: var(--mx-gap-3); }
 .chat-privacy p { margin: 0; }
-.chat-privacy .toggle { min-height: 44px; }
-.chat-privacy .toggle input { flex: 0 0 24px; min-width: 24px; min-height: 24px; }
+.chat-privacy .toggle, .chat-settings .toggle { min-height: 44px; }
+.chat-settings .toggle > small { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
+.chat-privacy .toggle input, .chat-settings .toggle input { flex: 0 0 24px; min-width: 24px; min-height: 24px; }
 
 /* Rendered answers (SafeMarkdown, code-highlight): the WebUI's own components on the type
    scale and the code surface (fill secondary under a secondary hairline). */
@@ -166,6 +167,15 @@
 .chat-code-keyword { color: var(--color-text-accent, currentColor); font-weight: 600; }
 .chat-code-string { color: var(--color-text-primary); }
 .chat-code-number { color: var(--color-text-secondary); }
+
+/* Denoising snapshots: plain text at the rendered answer's line height. A changed run carries a
+   tint and an underline, so it does not depend on color, and nothing that moves the text. */
+.chat-denoising { margin: 0; line-height: 1.5715; }
+.chat-denoising-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-denoising-block { display: block; }
+.chat-denoising-text mark { color: var(--color-text-primary); background: var(--color-accent-muted); text-decoration: underline; text-decoration-color: var(--color-accent); text-underline-offset: 0.2em; }
+.chat-denoising .chat-markdown-note, .chat-reasoning-text .chat-markdown-note { display: block; margin-top: var(--mx-gap-2); }
+.chat-not-final { margin: var(--mx-gap-2) 0 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
 /* Touch, coarse pointers and narrow windows get 44px targets, as the shell does. */
 @media (max-width: 560px), (pointer: coarse) {

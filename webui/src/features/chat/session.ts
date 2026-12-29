@@ -9,6 +9,8 @@ let generation = 0;
 // listener set as the conversations, so a mounted Chat sees it without a second store.
 let newConversationRequest = 0;
 let requestCounter = 0;
+// Show denoising (chat.tsx): a memory-only preference for the browser session, on by default.
+let showDenoising = true;
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void): () => void { listeners.add(listener); return () => { listeners.delete(listener); }; }
 export function sessionGeneration(): number { return generation; }
@@ -59,6 +61,10 @@ export function updateConversation(value: ChatConversation): boolean {
   const next = conversations.some((entry) => entry.id === value.id) ? conversations.map((entry) => entry.id === value.id ? value : entry) : [...conversations, value];
   if (!bounded(next)) return false;
   publish(next); return true;
+}
+export function setShowDenoising(value: boolean): void { showDenoising = value; notify(); }
+export function useShowDenoising(): boolean {
+  return useSyncExternalStore(subscribe, () => showDenoising);
 }
 export function useConversations(): ChatConversation[] {
   return useSyncExternalStore(subscribe, () => conversations);

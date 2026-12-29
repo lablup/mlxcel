@@ -81,7 +81,7 @@ fn nvfp4_stack(prefixes: [&str; 3], scales: [Option<&[f32]>; 3]) -> (WeightMap, 
 #[test]
 fn generic_expert_stack_fp4_nv_adapter_requires_every_plane_and_scale() {
     let prefixes = ["moe.gate_proj", "moe.up_proj", "moe.down_proj"];
-    let (weights, projections) = nvfp4_stack(
+    let (mut weights, projections) = nvfp4_stack(
         prefixes,
         [Some(&[1.0, 0.0, 2.0]), Some(&[3.0]), Some(&[4.0])],
     );
@@ -93,6 +93,23 @@ fn generic_expert_stack_fp4_nv_adapter_requires_every_plane_and_scale() {
         1.0,
     );
     assert!(adapter.is_some(), "complete static NVFP4 stack must bind");
+    let marker = format!(
+        "{}{}",
+        prefixes[1],
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    );
+    weights.insert(marker.clone(), mlxcel_core::from_slice_f32(&[1.0], &[1]));
+    assert!(
+        RoutedNvfp4Adapter::from_weights_when_available(
+            &weights,
+            prefixes,
+            [&projections[0], &projections[1], &projections[2]],
+            RoutedNvfp4Activation::SwiGlu,
+            1.0,
+        )
+        .is_none()
+    );
+    weights.remove(&marker);
 
     let (missing, projections) = nvfp4_stack(prefixes, [Some(&[1.0]), None, Some(&[4.0])]);
     assert!(
@@ -238,4 +255,72 @@ fn partial_nvfp4_calibration_guard_preserves_routed_fallback_output() {
             "output {i}: {got} != {expected}"
         );
     }
+}
+
+#[test]
+fn forced_mxfp4_respects_stacked_and_original_expert_exclusions() {
+    let p = "model.layers.1.mlp.experts.gate_proj";
+    for exclusion in [
+        p,
+        "model.layers.1.mlp.experts.2.gate_proj",
+        "model.layers.1.mlp.experts.gate_up_proj",
+        "unrelated",
+    ] {
+        let mut weights = WeightMap::new();
+        let (w, s) = mxfp4_plane(32, 64);
+        weights.insert(format!("{p}.weight"), w);
+        weights.insert(format!("{p}.scales"), s);
+        let config = serde_json::json!({"quantization":{"mode":"mxfp4","bits":4,"group_size":32,"exclude_modules":[exclusion]}});
+        crate::models::sanitize::annotate_dense_fp4_execution(&mut weights, Some(&config), None)
+            .unwrap();
+        let linear = SwitchLinear::from_weights_with_mode(&weights, p, 32, 4, "mxfp4").unwrap();
+        let plane = linear.mxfp4_expert_plane().unwrap();
+        assert_eq!(
+            plane.uses_grouped_w4a4_with(mode(Fp4Mode::W4a4), true),
+            exclusion == "unrelated",
+            "{exclusion}"
+        );
+        let gpt =
+            crate::models::gpt_oss_common::ExpertLinear::from_weights(&weights, p, 32, 4, "mxfp4")
+                .unwrap();
+        assert_eq!(
+            gpt.mxfp4_expert_plane()
+                .unwrap()
+                .uses_grouped_w4a4_with(mode(Fp4Mode::W4a4), true),
+            exclusion == "unrelated"
+        );
+    }
+}
+
+#[test]
+fn forced_mxfp4_respects_exclusions_before_late_stacking() {
+    let mut weights = WeightMap::new();
+    for i in 0..3 {
+        let p = format!("model.layers.1.mlp.experts.{i}.gate_proj");
+        weights.insert(
+            format!("{p}.weight"),
+            mlxcel_core::zeros(&[32, 8], dtype::UINT32),
+        );
+        weights.insert(
+            format!("{p}.scales"),
+            mlxcel_core::zeros(&[32, 2], dtype::UINT8),
+        );
+    }
+    let config = serde_json::json!({"quantization":{"mode":"mxfp4","bits":4,"group_size":32,"exclude_modules":["model.layers.1.mlp.experts.2.gate_proj"]}});
+    crate::models::sanitize::annotate_dense_fp4_execution(&mut weights, Some(&config), None)
+        .unwrap();
+    let linear = SwitchLinear::from_weights_with_mode(
+        &weights,
+        "model.layers.1.mlp.switch_mlp.gate_proj",
+        32,
+        4,
+        "mxfp4",
+    )
+    .unwrap();
+    assert!(
+        !linear
+            .mxfp4_expert_plane()
+            .unwrap()
+            .uses_grouped_w4a4_with(mode(Fp4Mode::W4a4), true)
+    );
 }

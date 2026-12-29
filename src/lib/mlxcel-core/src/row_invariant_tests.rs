@@ -271,6 +271,7 @@ fn quantized_parts(
         mode: weight.mode.clone(),
         global_scale: None,
         runtime_loras: Vec::new(),
+        fp4_site: crate::fp4_runtime::Site::UNKNOWN,
         dense_fp4: crate::layers::DenseFp4Disposition::Legacy,
     };
     edit(&mut parts);
