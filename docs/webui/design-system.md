@@ -273,7 +273,7 @@ The only escape is a `design-token-allow: <reason>` comment on the same line, or
 
 ## Components
 
-Controls are built on the pinned `@lablup/ui-common@0.3.0` (Astryx 0.7.26) through the adapter seam; the product keeps its own tokens, theme families, the native modal Dialog and the components with no package equivalent. [ui-common.md](ui-common.md) is the contract for that dependency: the version pins, the import rules, the component to adapter matrix, the remaining bridges, the CSP boundary and the bundle budget.
+Controls are built on the pinned `@lablup/ui-common@0.3.2` (Astryx 0.7.26) through the adapter seam; the product keeps its own tokens, theme families, the native modal Dialog and the components with no package equivalent. [ui-common.md](ui-common.md) is the contract for that dependency: the version pins, the import rules, the component to adapter matrix, the remaining bridges, the CSP boundary and the bundle budget.
 
 `webui/src/design-system/primitives.tsx` exports the canonical controls, by kind:
 
