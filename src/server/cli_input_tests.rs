@@ -2898,6 +2898,35 @@ fn lora_fuse_keeps_the_legacy_load_and_still_reports_the_adapter() {
     );
 }
 
+/// A scaled fused adapter does not travel as `adapter_path`, so the external
+/// prefix key must take it from the specifications (issue #4620).
+#[test]
+fn a_scaled_fused_adapter_reaches_the_external_prefix_key() {
+    use crate::distributed::external_prefix::identity::ModelIdentity;
+    let dir = stub_adapter_dir("fusedscaled");
+    let revision = |scale: &str| {
+        let mut input = sample_input();
+        input.adapter_path = None;
+        input.lora_scaled = Some(format!("{}:{scale}", dir.to_string_lossy()));
+        input.lora_fuse = true;
+        let startup = input.into_startup_config().expect("valid startup input");
+        let adapters = crate::server::model_provider::model_worker::fused_adapters(
+            startup.adapter_path.as_deref(),
+            &startup.lora_adapters,
+        );
+        ModelIdentity::fused_adapters_revision(&adapters).unwrap()
+    };
+    assert_eq!(
+        revision("1.0"),
+        ModelIdentity::adapter_digest(Some(&dir)).unwrap()
+    );
+    assert_ne!(
+        revision("0.5"),
+        ModelIdentity::adapter_digest(None).unwrap()
+    );
+    assert_ne!(revision("0.5"), revision("0.25"));
+}
+
 /// `--lora-init-without-apply` starts every adapter at 0.0 on the runtime
 /// channel, which is exactly upstream's initial state and the only state from
 /// which a later `POST /lora-adapters` can raise them.

@@ -183,11 +183,9 @@ impl<'a> QualityEvaluator<'a> {
         budget: QualityBudget,
     ) -> Result<Self> {
         plan.validate()?;
-        for (key, expected) in [
-            ("MLX_ENABLE_TF32", "0"),
-            ("MLXCEL_DECODE_GRAPHS", "0"),
-            ("MLXCEL_FP4_TRACE", "1"),
-        ] {
+        // TF32 may have any value: it is part of an entry's identity, and the
+        // repeated W4A16 control rejects a setting that does not repeat.
+        for (key, expected) in [("MLXCEL_DECODE_GRAPHS", "0"), ("MLXCEL_FP4_TRACE", "1")] {
             ensure!(
                 std::env::var(key).as_deref() == Ok(expected)
                     || (key == "MLXCEL_FP4_TRACE" && std::env::var(key).as_deref() == Ok("mask")),

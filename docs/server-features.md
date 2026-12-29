@@ -245,8 +245,12 @@ instead of serving without the tier.
 | `--external-prefix-weights-revision REV` | content hash | Immutable weights revision, for example a hub commit. Unset, the server hashes the weight files once at startup. |
 
 Keys bind the namespace, the content of the weights, tokenizer, chat template
-and adapter files, the request's template inputs, the tokens, and the KV
-layout including its element type (`float16` or `bfloat16`). The display model
+and adapter files, the scales and order of the adapters `--lora-fuse` bakes in,
+the settings that change the arithmetic (`MLXCEL_FP4_MODE` and the others a
+[precision entry](tuning-profiles.md#what-an-entry-is-bound-to) is bound to),
+an applied precision entry, the request's template inputs, the tokens, and the
+KV layout including its element type (`float16` or `bfloat16`). A setting counts
+as written, so `1` and `true` do not share. The display model
 name and the session key are not part of the key, so replicas that share a
 directory and namespace share prefixes. Any difference in the bound inputs is
 a miss. Chunk digests protect integrity, not authenticity: keep the directory

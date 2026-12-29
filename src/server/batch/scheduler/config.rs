@@ -89,8 +89,9 @@ impl BatchScheduler {
         // Non-batching models use lightweight placeholder entries in the pool
         // (no real KV caches), so we size the pool to cover both the active
         // batch and the prefill queue so requests can be queued while another
-        // sequence is generating.
-        let pool_capacity = max_batch_size + max_queue_depth;
+        // sequence is generating. The `--no-batch` worker passes an unbounded
+        // queue (`usize::MAX`), which must not wrap to a pool of none (#4619).
+        let pool_capacity = max_batch_size.saturating_add(max_queue_depth);
         // issue #350: resolve the model's reserved output-illegal placeholder
         // ids once, before `model` is moved into the scheduler. Empty for
         // non-multimodal models (zero cost on the enqueue path).
