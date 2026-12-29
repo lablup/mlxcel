@@ -85,6 +85,25 @@ test('one running model needs no selection: type and press Enter', async ({ page
   expect(models).toEqual(['alpha']);
 });
 
+test('a draft keeps every line in view when the composer gets narrower or wider under it', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  const { body } = runtimeForFirstCatalogEntry({});
+  await page.route('**/ui-api/v1/runtime*', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }));
+  await bootProduct(page, { name: 'composer-width', width: 1440, height: 900, signedIn: false, appearance: appearance('light') });
+  await loginWithMockApi(page);
+  await page.evaluate(() => { window.location.hash = 'chat'; });
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  await composer.fill('A question that fits the wide composer in two lines and needs more of them in a narrow one. '.repeat(2).trim());
+  const wide = Number(await composer.getAttribute('rows'));
+  const hidden = (): Promise<number> => composer.evaluate((node) => node.scrollHeight - node.clientHeight);
+  expect(await hidden()).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(async () => Number(await composer.getAttribute('rows'))).toBeGreaterThan(wide);
+  await expect.poll(hidden).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(composer).toHaveAttribute('rows', String(wide));
+});
+
 /** Starts recording layout shifts before the page's own script runs; Chromium only. */
 async function recordShifts(page: Page): Promise<void> {
   await page.addInitScript(() => {

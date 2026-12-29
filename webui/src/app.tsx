@@ -164,6 +164,7 @@ export function App(): React.JSX.Element {
     if (snapshot.auth.status === 'authenticated') { signedInRef.current = true; setAuthFailure(null); setSessionEnded(false); }
     if (snapshot.auth.status === 'signed-out') {
       replaceConversations([]);
+      resetLibraryView();
       if (signedInRef.current) { signedInRef.current = false; setSessionEnded(true); }
     }
     // Every sign-out is a new `auth`, also when the session began and ended between two renders.
@@ -193,7 +194,6 @@ export function App(): React.JSX.Element {
     signedInRef.current = false;
     setSessionEnded(false);
     setAuthFailure(null);
-    resetLibraryView();
     actions.logout();
   };
   const retry = (): void => {

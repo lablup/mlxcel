@@ -2,7 +2,7 @@
 // The composer: one rounded bar with everything a turn needs. The `+` menu (attach images), the
 // message field, the model for the next turn and a round Send or Stop. Chat owns the draft, the images, the keyboard handling and every send guard; this
 // is the markup.
-import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ActionMenu, Button, IconButton } from '../../design-system/primitives';
 import { localeTag } from '../../design-system/format';
 import { t, type Locale } from '../../i18n/catalog';
@@ -41,7 +41,7 @@ export interface ComposerProps {
 // an inline height (CSP). Beyond eight rows the field scrolls internally.
 function useAutoRows(field: React.RefObject<HTMLTextAreaElement | null>, value: string): number {
   const [rows, setRows] = useState(MIN_ROWS);
-  useLayoutEffect(() => {
+  const measure = useCallback((): void => {
     const node = field.current;
     if (!node) return;
     const style = window.getComputedStyle(node);
@@ -55,7 +55,21 @@ function useAutoRows(field: React.RefObject<HTMLTextAreaElement | null>, value: 
     const needed = Math.round((node.scrollHeight - padding) / line);
     node.rows = current;
     setRows(Math.min(MAX_ROWS, Math.max(MIN_ROWS, needed)));
-  }, [field, value]);
+  }, [field]);
+  useLayoutEffect(measure, [measure, value]);
+  // The window, the model's name and the `+` menu change the field's width, and with it where the lines wrap.
+  useEffect(() => {
+    const node = field.current;
+    if (!node || typeof ResizeObserver === 'undefined') return undefined;
+    let width = node.offsetWidth;
+    const observer = new ResizeObserver(() => {
+      if (node.offsetWidth === width) return;
+      width = node.offsetWidth;
+      measure();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [field, measure]);
   return rows;
 }
 

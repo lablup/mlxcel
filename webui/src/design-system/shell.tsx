@@ -94,6 +94,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const onNewChatRef = useRef(props.onNewChat);
   const [navOpen, setNavOpen] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
+  // The session can end under the open dialog; the next one must not begin with it.
+  const connected = props.connection !== null;
+  useEffect(() => { if (!connected) setConnectionOpen(false); }, [connected]);
   const [pageSlotElement, setPageSlotElement] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
     onCommandRef.current = props.onCommand;
@@ -233,7 +236,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         </section>
       </ShellFrame>
       <StatusBar strings={statusStrings} models={models} throughput={props.throughput} reachability={props.reachability} onOpenModel={props.onOpenModel} onMore={props.onCommand} onConnection={props.connection ? () => setConnectionOpen(true) : undefined} />
-      <Dialog open={connectionOpen && props.connection !== null} title={t(props.locale, 'connection.footer.details')} onClose={() => setConnectionOpen(false)} testId="connection-dialog" closeLabel={t(props.locale, 'common.close')} size="small">
+      <Dialog open={connectionOpen && connected} title={t(props.locale, 'connection.footer.details')} onClose={() => setConnectionOpen(false)} testId="connection-dialog" closeLabel={t(props.locale, 'common.close')} size="small">
         <dl className="connection-details">{props.connection?.map((entry) => <div key={entry.id}><dt>{entry.label}</dt><dd data-testid={`connection-${entry.id}`}>{entry.value}</dd></div>)}</dl>
       </Dialog>
     </PageHeaderSlotContext>

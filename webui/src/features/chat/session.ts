@@ -71,6 +71,11 @@ export function updateConversation(value: ChatConversation): boolean {
   if (!bounded(next)) return false;
   publish(next); return true;
 }
+/** Changes only the title of the stored conversation, so an edit begun before its latest turn cannot undo that turn; nothing when it is gone. */
+export function renameConversation(id: string, title: string): void {
+  const stored = conversations.find((entry) => entry.id === id);
+  if (stored !== undefined) updateConversation({ ...stored, title });
+}
 export function setShowDenoising(value: boolean): void { showDenoising = value; notify(); }
 export function useShowDenoising(): boolean {
   return useSyncExternalStore(subscribe, () => showDenoising);
@@ -78,6 +83,21 @@ export function useShowDenoising(): boolean {
 /** Whether there is any conversation: for the shell, which a stream's updates to one must not render again. */
 export function useHasConversations(): boolean {
   return useSyncExternalStore(subscribe, () => conversations.length > 0);
+}
+/** What the sidebar shows of a conversation. */
+export interface ConversationRow { readonly id: string; readonly title: string }
+let rows: readonly ConversationRow[] = [];
+let rowsOf = conversations;
+function conversationRows(): readonly ConversationRow[] {
+  if (rowsOf === conversations) return rows;
+  rowsOf = conversations;
+  const sorted = [...conversations].sort((a, b) => b.updatedAt - a.updatedAt);
+  if (sorted.length !== rows.length || sorted.some((entry, index) => entry.id !== rows[index].id || entry.title !== rows[index].title)) rows = sorted.map(({ id, title }) => ({ id, title }));
+  return rows;
+}
+/** The conversations, newest activity first: the same list until a title, the order or the set changes, so a stream's updates to one do not render the sidebar again. */
+export function useConversationRows(): readonly ConversationRow[] {
+  return useSyncExternalStore(subscribe, conversationRows);
 }
 export function useConversations(): ChatConversation[] {
   return useSyncExternalStore(subscribe, () => conversations);

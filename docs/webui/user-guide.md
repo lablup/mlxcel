@@ -106,7 +106,7 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 
 - The key you paste is held in the page's memory only. It is not stored in cookies, local storage, IndexedDB, or the URL, so a reload or a new tab asks for it again, and **Clear key** forgets it immediately.
 - Every UI API request sends the key as an `Authorization: Bearer` header. A request without it gets `401 Unauthorized`; the shell page and its static files are public, the data behind them is not.
-- When a session you were signed in to ends, the sign-in screen says so: "Your session ended. Enter the key again." On a first visit it says nothing.
+- When a session you were signed in to ends, the sign-in screen says so: "Your session ended. Enter the key again." On a first visit it says nothing. As with **Clear key**, the next session starts with the default Models search and filters.
 - A key the server rejects shows "The session key was rejected. Copy the latest key printed by the local server terminal." A generated key stops working when the server restarts, so copy the new one.
 - Never put the key in a link, a screenshot, or a bug report. No example in this documentation contains a real key.
 

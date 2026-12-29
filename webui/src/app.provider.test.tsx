@@ -327,6 +327,30 @@ describe('provider-backed WebUI shell', () => {
     expect(search()?.value).toBe('');
   });
 
+  it('starts the next session from the defaults, with no dialog open, when the server ended the last one', async () => {
+    const mock = createMockFetch('happy');
+    let ended = false;
+    renderApp(async (input, init) => ended ? jsonResponse({ error: { code: 'unauthorized', message: 'stale session', retryable: false }, request_id: 'req_ended' }, 401) : mock.fetchImpl(input, init));
+    const search = (): HTMLInputElement | null => document.querySelector<HTMLInputElement>('[data-testid="models-search"]');
+    const connectionDialog = (): Element | null => document.querySelector('dialog[data-testid="connection-dialog"][open]');
+    await submitSessionKey('good-key');
+    await waitFor(() => expect(search()).not.toBeNull());
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search(), 'previous-user-query');
+      search()?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => document.querySelector<HTMLButtonElement>('[data-testid="status-bar-connection"]')?.click());
+    await waitFor(() => expect(connectionDialog()).not.toBeNull());
+    ended = true;
+    await waitFor(() => expect(document.querySelector('[data-testid="auth-login"]')).not.toBeNull(), 400);
+    expect(connectionDialog()).toBeNull();
+    ended = false;
+    await submitSessionKey('good-key');
+    await waitFor(() => expect(connectionValue('models')).toBe('1'));
+    expect(search()?.value).toBe('');
+    expect(connectionDialog()).toBeNull();
+  });
+
   it('does not autoload models or call inference endpoints while browsing authenticated routes', async () => {
     const mock = createMockFetch('happy');
     renderApp(mock.fetchImpl);
