@@ -6,7 +6,7 @@ import { Field, FilterChips, Icon, type FilterChip } from '../../design-system/p
 import { t, type Locale } from '../../i18n/catalog';
 import { sourceLabel, taskLabel } from './labels';
 import { stateLabel } from './state-label';
-import { filterCounts, type InventoryFilter } from './policy';
+import { filterCounts, isListedTask, type InventoryFilter } from './policy';
 
 const LIFECYCLE_FILTERS = ['ready', 'loading', 'draining', 'unloading', 'failed', 'unloaded'] as const;
 
@@ -22,7 +22,7 @@ export function LibraryToolbar({ locale, catalog, filter, onChange }: LibraryToo
     () => ({
       status: LIFECYCLE_FILTERS.filter((value) => catalog.some((entry) => entry.lifecycle.state === value)),
       source: [...new Set(catalog.map((entry) => entry.identity.source))].sort(),
-      task: [...new Set(catalog.flatMap((entry) => entry.capabilities.map((cap) => cap.task)))].sort(),
+      task: [...new Set(catalog.flatMap((entry) => entry.capabilities.map((cap) => cap.task)))].filter(isListedTask).sort(),
     }),
     [catalog],
   );

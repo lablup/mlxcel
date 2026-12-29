@@ -166,6 +166,9 @@ describe('authoritative Models action policy', () => {
       ],
     };
     expect(entryTasks(entry)).toEqual(['embedding', 'chat', 'rerank', 'audio_transcription']);
+    // A way of streaming Chat's answers, not a task: the detail dialog lists it, a row's tags do not.
+    const previewing = { ...entry, capabilities: [...entry.capabilities, { task: 'denoising_preview' as const, phase: 'provider_ready' as const, available: true, reason: null }] };
+    expect(entryTasks(previewing)).toEqual(['embedding', 'chat', 'rerank', 'audio_transcription']);
   });
 });
 

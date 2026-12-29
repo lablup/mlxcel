@@ -157,9 +157,12 @@ export function filterCounts(entries: ReadonlyArray<CatalogEntry>, filter: Inven
   }
   return counts;
 }
-/** Distinct capability tasks, in the order the entry declares its output tasks; any other task follows. */
+/** What a request can ask the model for. Denoising previews are a way of streaming Chat's answers, so the list leaves them to the detail dialog. */
+export const isListedTask = (task: TaskKind): boolean => task !== 'denoising_preview';
+
+/** Distinct listed tasks, in the order the entry declares its output tasks; any other task follows. */
 export function entryTasks(entry: CatalogEntry): TaskKind[] {
-  const tasks = [...new Set(entry.capabilities.map((cap) => cap.task))];
+  const tasks = [...new Set(entry.capabilities.map((cap) => cap.task))].filter(isListedTask);
   const rank = (task: TaskKind): number => {
     const index = entry.metadata.output_tasks.indexOf(task);
     return index === -1 ? entry.metadata.output_tasks.length : index;
