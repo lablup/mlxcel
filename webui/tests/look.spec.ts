@@ -289,6 +289,8 @@ for (const width of [390, 1000]) {
   });
 }
 
+/** Changing the text size starts a short transition on hundreds of elements; positions count once none is left. */
+const settled = (page: Page): Promise<void> => expect.poll(() => page.evaluate(() => document.getAnimations().length)).toBe(0);
 /** Pairs of visible controls that cover each other. */
 const overlaps = (page: Page, root: string): Promise<string[]> => page.locator(root).evaluate((element) => {
   const boxes = Array.from(element.querySelectorAll<HTMLElement>('button, h1')).filter((node) => node.checkVisibility({ visibilityProperty: true })).map((node) => ({ name: node.getAttribute('aria-label') ?? node.textContent ?? '', rect: node.getBoundingClientRect() })).filter(({ rect }) => rect.width > 2 && rect.height > 2);
@@ -299,6 +301,7 @@ for (const width of [1440, 390]) {
     await signedIn(page, width);
     await page.route('**/v1/chat/completions?autoload=false', (route) => route.fulfill({ status: 200, contentType: 'text/event-stream', body: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello.' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n` }));
     await page.evaluate(() => { document.documentElement.setAttribute('data-test-text-scale', '200'); });
+    await settled(page);
     for (const row of await page.locator('.models-row-actions').all()) {
       const pill = row.locator('.ds-button').first();
       expect(await pill.evaluate((node) => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().height < 100)).toBe(true);
@@ -313,6 +316,7 @@ for (const width of [1440, 390]) {
     await expect.poll(() => overlaps(page, '.app-header')).toEqual([]);
     await go(page, 'settings/appearance');
     await expect(page.getByTestId('settings-title')).toBeVisible();
+    await settled(page);
     const lines = await page.getByRole('tab').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height));
     expect(Math.max(...lines)).toBeLessThan(80);
   });
