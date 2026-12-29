@@ -4,7 +4,8 @@
 // requests Chat answers, because Chat owns the running request and the unsent draft; a rename
 // touches neither and is written here.
 import React, { memo, useCallback, useRef, useState } from 'react';
-import { ActionMenu, RowButton } from '../../design-system/primitives';
+import { isDisabled } from '../../design-system/disabled';
+import { ActionMenu, Button, Field, List, ListRow } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { renameConversation, useChatLocked, useConversationRows, useCurrentConversation, type ChatRequest } from './session';
 
@@ -25,7 +26,7 @@ const Row = memo(function Row({ id, title, current, disabled, locale, onRequest 
   // blur a browser may fire while React removes the field still sees `editing` as true.
   const open = useRef(false);
   const composing = useRef(false);
-  const selectRef = useRef<HTMLButtonElement>(null);
+  const rowRef = useRef<HTMLLIElement>(null);
   const start = (): void => { open.current = true; setValue(title); setEditing(true); };
   // Enter and blur commit, Escape cancels. Keyboard endings return focus to the row;
   // a blur leaves it wherever the pointer or Tab moved it.
@@ -34,35 +35,35 @@ const Row = memo(function Row({ id, title, current, disabled, locale, onRequest 
     open.current = false;
     setEditing(false);
     if (commit && !disabled && value.trim()) renameConversation(id, value.slice(0, TITLE_LIMIT));
-    if (refocus) window.setTimeout(() => selectRef.current?.focus(), 0);
+    if (refocus) window.setTimeout(() => rowRef.current?.querySelector('button')?.focus(), 0);
   };
-  return <li className="chat-row" data-current={current || undefined}>
-    {editing
-      ? <input className="chat-row-rename" aria-label={t(locale, 'chat.list.rename_field', { title })} value={value} maxLength={TITLE_LIMIT} autoFocus
-        onChange={(event) => setValue(event.currentTarget.value)}
-        onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
-        onBlur={() => finish(true, false)}
-        // Capture phase: an Escape that cancels the rename must not also reach the drawer
-        // around the list (Astryx's layer stack listens on it) and close it.
-        onKeyDownCapture={(event) => {
-          if (event.key !== 'Escape' && event.key !== 'Enter') return;
-          if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-          event.preventDefault();
-          event.stopPropagation();
-          finish(event.key === 'Enter', true);
-        }} />
-      : <RowButton ref={selectRef} className="chat-row-select" title={title} aria-current={current ? 'page' : undefined} disabled={disabled && !current} onClick={() => onRequest({ kind: 'select', id })}>{title}</RowButton>}
-    {editing ? null : <ActionMenu label={t(locale, 'chat.list.actions', { title })} disabled={disabled} actions={[
+  if (editing) return <li className="chat-row" data-current={current || undefined}>
+    <Field className="chat-row-rename" label={t(locale, 'chat.list.rename_field', { title })} isLabelHidden value={value} maxLength={TITLE_LIMIT} hasAutoFocus
+      onChange={setValue}
+      onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
+      onBlur={() => finish(true, false)}
+      // Capture phase: an Escape that cancels the rename must not also reach the drawer
+      // around the list (Astryx's layer stack listens on it) and close it.
+      onKeyDownCapture={(event) => {
+        if (event.key !== 'Escape' && event.key !== 'Enter') return;
+        if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        finish(event.key === 'Enter', true);
+      }} />
+  </li>;
+  return <ListRow ref={rowRef} className="chat-row" label={title} title={title} current={current} disabled={disabled && !current} onClick={() => onRequest({ kind: 'select', id })}
+    end={<ActionMenu label={t(locale, 'chat.list.actions', { title })} disabled={disabled} actions={[
       { id: 'rename', label: t(locale, 'chat.list.rename'), icon: 'edit', onSelect: start },
       { id: 'delete', label: t(locale, 'common.delete'), icon: 'trash', onSelect: () => onRequest({ kind: 'delete', id }) },
-    ]} />}
-  </li>;
+    ]} />} />;
 });
 
 // Up/Down and Home/End move between the rows; Tab still reaches every control.
-function moveFocus(event: React.KeyboardEvent<HTMLUListElement>): void {
+function moveFocus(event: React.KeyboardEvent<HTMLElement>): void {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
-  const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button.chat-row-select:not(:disabled)'));
+  // A row's own button comes first in it, before the actions menu.
+  const rows = Array.from(event.currentTarget.querySelectorAll('.chat-row')).map((row) => row.querySelector('button')).filter((button): button is HTMLButtonElement => button !== null && !isDisabled(button));
   const index = rows.findIndex((row) => row === event.target);
   if (index === -1) return;
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : Math.min(rows.length - 1, Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1)));
@@ -88,10 +89,10 @@ export function ConversationNav(props: ConversationNavProps): React.JSX.Element 
   const handler = useRef(props.onRequest); handler.current = props.onRequest;
   const onRequest = useCallback((request: ChatRequest) => handler.current(request), []);
   return <div className="chat-nav">
-    <ul className="chat-list-rows" aria-label={t(locale, 'chat.list.label')} data-testid="chat-list" onKeyDown={moveFocus}>
+    <List className="chat-list-rows" label={t(locale, 'chat.list.label')} testId="chat-list" onKeyDown={moveFocus}>
       {shown.map((item) => <Row key={item.id} id={item.id} title={item.title} current={props.active && item.id === currentId} disabled={locked && props.active} locale={locale} onRequest={onRequest} />)}
-    </ul>
-    {rows.length > RECENT_ROWS ? <RowButton className="chat-row-select chat-list-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? t(locale, 'chat.list.show_recent') : t(locale, 'chat.list.show_all', { count: String(rows.length) })}</RowButton> : null}
+    </List>
+    {rows.length > RECENT_ROWS ? <Button className="chat-list-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? t(locale, 'chat.list.show_recent') : t(locale, 'chat.list.show_all', { count: String(rows.length) })}</Button> : null}
     {rows.length >= CONVERSATION_LIMIT ? <p className="chat-list-limit" data-testid="chat-list-limit">{t(locale, 'chat.list.limit')}</p> : null}
   </div>;
 }

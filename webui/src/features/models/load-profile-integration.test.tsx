@@ -50,7 +50,7 @@ async function openDetails(): Promise<void> {
   if (details.open) return;
   // The toggle event is queued as a task after the attribute flips.
   await act(async () => {
-    node<HTMLElement>('[data-testid="models-details"] summary').click();
+    node<HTMLElement>('[data-testid="models-details"] > button').click();
     await new Promise((resolve) => window.setTimeout(resolve, 0));
   });
 }

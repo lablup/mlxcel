@@ -162,6 +162,8 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'connection.status.error'
   | 'auth.login'
   | 'login.token.label'
+  | 'login.token.show'
+  | 'login.token.hide'
   | 'login.token.help'
   | 'login.submit'
   | 'login.logout'
@@ -334,6 +336,8 @@ export const entries: Entry[] = [
   { key: 'gallery.sample.label', en: 'Sample fixture', ko: '샘플 픽스처', test_id: 'gallery-sample-label' },
   { key: 'login.token.label', en: 'Session key', ko: '세션 키', test_id: 'login-token-label' },
   { key: 'login.token.help', en: 'The server printed this key once in its terminal. It stays in this page\'s memory only.', ko: '서버 터미널에 한 번 표시됩니다. 이 페이지 메모리에만 남습니다.', test_id: 'login-token-help' },
+  { key: 'login.token.show', en: 'Show key', ko: '키 표시', test_id: 'login-token-show' },
+  { key: 'login.token.hide', en: 'Hide key', ko: '키 숨기기', test_id: 'login-token-hide' },
   { key: 'login.submit', en: 'Connect', ko: '연결', test_id: 'login-submit' },
   { key: 'login.logout', en: 'Clear key', ko: '키 지우기', test_id: 'login-logout' },
   { key: 'login.error.wrong_key', en: 'The session key was rejected. Copy the latest key printed by the local server terminal.', ko: '세션 키가 거부되었습니다. 로컬 서버 터미널에 표시된 최신 키를 복사하세요.', test_id: 'login-error-wrong-key' },

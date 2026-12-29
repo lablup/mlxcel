@@ -16,7 +16,7 @@ describe('ConversationNav', () => {
     // History accepts any safe integer here, which reaches past the largest Date (8.64e15 ms).
     replaceConversations(importConversations(JSON.stringify({ version: 2, conversations: [{ id: 'far', title: 'Far future', systemPrompt: '', turns: [], updatedAt: Number.MAX_SAFE_INTEGER }] })));
     act(() => root.render(<ConversationNav locale="en" active onRequest={vi.fn()} />));
-    expect(host.querySelector('.chat-row-select')?.textContent).toBe('Far future');
+    expect(host.querySelector('.chat-row > button')?.textContent).toBe('Far future');
   });
 
   it('marks the open conversation only while Chat is the route, and asks for one from any route', () => {
@@ -25,10 +25,10 @@ describe('ConversationNav', () => {
     const onRequest = vi.fn();
     act(() => root.render(<ConversationNav locale="en" active={false} onRequest={onRequest} />));
     expect(host.querySelector('[aria-current]')).toBeNull();
-    act(() => host.querySelector<HTMLButtonElement>('.chat-row-select')?.click());
+    act(() => host.querySelector<HTMLButtonElement>('.chat-row > button')?.click());
     expect(onRequest).toHaveBeenCalledExactlyOnceWith({ kind: 'select', id: 'one' });
     act(() => root.render(<ConversationNav locale="en" active onRequest={onRequest} />));
-    expect(host.querySelector('.chat-row-select')?.getAttribute('aria-current')).toBe('page');
+    expect(host.querySelector('.chat-row > button')?.getAttribute('aria-current')).toBe('page');
   });
 
   const stored = (id: string, updatedAt: number): ChatConversation => ({ id, title: id, systemPrompt: '', turns: [], updatedAt });
@@ -37,7 +37,7 @@ describe('ConversationNav', () => {
     replaceConversations([stored('old', 1), stored('streaming', 2)]);
     const commits = vi.fn();
     act(() => root.render(<Profiler id="nav" onRender={commits}><ConversationNav locale="en" active onRequest={vi.fn()} /></Profiler>));
-    const titles = (): (string | null)[] => Array.from(host.querySelectorAll('.chat-row-select'), (row) => row.textContent);
+    const titles = (): (string | null)[] => Array.from(host.querySelectorAll('.chat-row > button'), (row) => row.textContent);
     expect(titles()).toEqual(['streaming', 'old']);
     const before = commits.mock.calls.length;
     for (let flush = 3; flush < 23; flush++) act(() => { updateConversation(stored('streaming', flush)); });
@@ -54,7 +54,7 @@ describe('ConversationNav', () => {
     const rename = async (value: string, meanwhile: () => void): Promise<void> => {
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click());
       await act(async () => Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((item) => item.textContent?.includes('Rename'))?.click());
-      const field = host.querySelector<HTMLInputElement>('input.chat-row-rename');
+      const field = host.querySelector<HTMLInputElement>('.chat-row-rename input');
       if (field === null) throw new Error('Missing rename field.');
       act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })); });
       // One act: the store changes and the edit ends before the list renders again.

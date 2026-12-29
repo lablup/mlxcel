@@ -3,7 +3,7 @@
 // message (inline-start), in the one scrolling region of the conversation pane.
 import React, { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { formatNumber, formatTokensPerSecond } from '../../design-system/format';
-import { ActionMenu, Badge, Button, IconButton } from '../../design-system/primitives';
+import { ActionMenu, Badge, Button, Disclosure, IconButton, Metadata } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
 import { DenoisingText } from './denoising';
@@ -86,6 +86,10 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
   const shown = preview ?? turn;
   // A model that skips its thinking still sends the empty block's line breaks.
   const thoughts = shown.reasoning.trim() !== '';
+  // A snapshot opens the section and its end closes it; in between the reader's own choice stands.
+  const previewing = preview !== null;
+  const [reasoning, setReasoning] = useState({ previewing, open: previewing });
+  if (reasoning.previewing !== previewing) setReasoning({ previewing, open: previewing });
   const rate = decodeRate(turn);
   const unknown = t(locale, 'chat.transcript.unknown');
   const retry = canRetry(turn, last);
@@ -97,7 +101,7 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
     </div>
     <div className="chat-bubble chat-bubble--assistant">
       {/* Open while a snapshot is shown: the thinking is where most of the denoising happens. */}
-      {thoughts ? <details className="chat-reasoning" open={preview !== null}><summary>{streaming && !shown.content ? t(locale, 'chat.transcript.reasoning_thinking') : t(locale, 'chat.reasoning')}</summary><p className="chat-reasoning-text">{preview ? <DenoisingText snapshot={preview} channel="reasoning" live={streaming} locale={locale} /> : turn.reasoning}</p></details> : null}
+      {thoughts ? <Disclosure className="chat-reasoning" label={streaming && !shown.content ? t(locale, 'chat.transcript.reasoning_thinking') : t(locale, 'chat.reasoning')} open={reasoning.open} onOpenChange={(open) => setReasoning({ ...reasoning, open })}><p className="chat-reasoning-text">{preview ? <DenoisingText snapshot={preview} channel="reasoning" live={streaming} locale={locale} /> : turn.reasoning}</p></Disclosure> : null}
       {streaming && !shown.content ? <p className="chat-waiting">{thoughts ? t(locale, 'chat.transcript.thinking') : t(locale, 'chat.transcript.waiting')}</p> : null}
       {preview === null ? <SafeMarkdown text={turn.content} streaming={streaming} locale={locale} /> : preview.content ? <p className="chat-denoising"><DenoisingText snapshot={preview} channel="content" live={streaming} locale={locale} /></p> : null}
       {preview !== null && !streaming && (preview.content || thoughts) ? <p className="chat-not-final" data-testid="chat-not-final">{t(locale, 'chat.denoising.not_final')}</p> : null}
@@ -122,7 +126,12 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
     <div className="chat-details" id={detailsId} role="region" aria-label={t(locale, 'chat.transcript.details')} hidden={!details}>
-      <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: formatNumber(turn.usage.prompt_tokens, locale), completion: formatNumber(turn.usage.completion_tokens, locale), total: formatNumber(turn.usage.total_tokens, locale) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${formatNumber(Math.round(turn.ttftMs), locale)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : formatTokensPerSecond(rate, locale)}</dd></dl>
+      <Metadata className="chat-metrics" rows={[
+        { label: t(locale, 'chat.transcript.finish_reason'), value: turn.finishReason ?? unknown },
+        { label: t(locale, 'chat.transcript.usage'), value: turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: formatNumber(turn.usage.prompt_tokens, locale), completion: formatNumber(turn.usage.completion_tokens, locale), total: formatNumber(turn.usage.total_tokens, locale) }) : unknown },
+        { label: t(locale, 'chat.transcript.first_delta'), value: turn.ttftMs === null ? unknown : `${formatNumber(Math.round(turn.ttftMs), locale)} ms` },
+        { label: t(locale, 'chat.transcript.decode_rate'), value: rate === null ? unknown : formatTokensPerSecond(rate, locale) },
+      ]} />
       <p>{t(locale, 'chat.transcript.metrics_note')}</p>
       <pre>{JSON.stringify(turn.parameters, null, 2)}</pre>
     </div>

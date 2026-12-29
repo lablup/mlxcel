@@ -116,11 +116,12 @@ for (const theme of ['light', 'dark'] as const) {
     expect(Math.abs(ratio.actual - ratio.expected)).toBeLessThan(1);
     await expectSafeLayout(page); await expectAxeClean(page);
     await expect(page.locator('.ds-progress [role="progressbar"]:not([aria-valuenow]) .astryx-progress-bar-fill').first()).toHaveCSS('animation-name', 'none');
-    // The toast stack is ui-common NotificationStack, fetched as its own chunk on the first notice:
-    // its stylesheet arrives as a same-origin <link>, and it sits bottom right, 360 px wide at most.
+    // The toast stack is ui-common NotificationStack, a chunk of its own: its stylesheet arrives as a
+    // same-origin <link>, and it sits bottom right, 360 px wide at most. At 390 px the first toast
+    // covers the second button, so that one is pressed without a pointer.
     await page.getByRole('tab', { name: 'Controls', exact: true }).click();
     await page.getByTestId('gallery-toast').click();
-    await page.getByTestId('gallery-toast-progress').click();
+    await page.getByTestId('gallery-toast-progress').dispatchEvent('click');
     const toasts = page.getByTestId('toast-stack');
     await expect(toasts.getByTestId('notification-title')).toHaveText(['Sample notice 1', 'Sample notice 2']);
     await expectSafeLayout(page); await expectAxeClean(page);

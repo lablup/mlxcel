@@ -8,7 +8,7 @@ import { validateOperationsList } from '../api/validation';
 import { ActivityPage } from '../features/activity';
 import { t } from '../i18n/catalog';
 import { initialSnapshot } from '../state/reducer';
-import { SmoothHeight } from './common-layout';
+import { SmoothHeight } from './common-content';
 
 let snapshot: WebUiSnapshot = initialSnapshot();
 const actions = { refresh: vi.fn(async () => undefined), cancelOperation: vi.fn(async () => undefined), selectModel: vi.fn() };

@@ -16,7 +16,7 @@ const eslint = new ESLint({ cwd });
 const FEATURE = 'src/features/models/columns.tsx';
 const GALLERY = 'src/gallery.tsx';
 const SHELL = 'src/app.tsx';
-const DESIGN_SYSTEM = 'src/design-system/row-button.tsx';
+const DESIGN_SYSTEM = 'src/design-system/common-content.tsx';
 const FEATURE_TEST = 'src/features/chat/chat.test.tsx';
 
 async function lint(filePath, text) {

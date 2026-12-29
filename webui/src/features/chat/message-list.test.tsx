@@ -24,17 +24,18 @@ afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); 
 describe('MessageList', () => {
   it('hides reasoning that is only line breaks, and leaves an opened Reasoning section open while the answer streams', () => {
     const streaming = (patch: Partial<ChatTurn>): ChatTurn => turn('a', { status: 'streaming', content: '', finishReason: null, elapsedMs: null, ...patch });
-    const reasoning = (): HTMLDetailsElement | null => host.querySelector('.chat-reasoning');
+    const reasoning = (): HTMLElement | null => host.querySelector('.chat-reasoning');
+    const isOpen = (): string | null | undefined => reasoning()?.querySelector(':scope > button')?.getAttribute('aria-expanded');
     render([streaming({ reasoning: '\n\n' })]);
     expect(reasoning()).toBeNull();
     expect(host.querySelector('.chat-waiting')?.textContent).toBe(t('en', 'chat.transcript.waiting'));
     render([streaming({ reasoning: '\n\nFirst' })]);
-    expect(reasoning()?.open).toBe(false);
+    expect(isOpen()).toBe('false');
     expect(host.querySelector('.chat-reasoning-text')?.textContent).toBe('\n\nFirst');
-    reasoning()?.setAttribute('open', '');
+    act(() => reasoning()?.querySelector<HTMLButtonElement>(':scope > button')?.click());
     render([streaming({ reasoning: '\n\nFirst thought', content: 'Answer' })]);
     render([turn('a', { reasoning: '\n\nFirst thought', content: 'Answer' })]);
-    expect(reasoning()?.open).toBe(true);
+    expect(isOpen()).toBe('true');
     expect(host.querySelector('.chat-denoising, .chat-not-final')).toBeNull();
   });
   it('keeps the end in view when the list shrinks, but not a place the reader opened above it', () => {
@@ -153,12 +154,12 @@ describe('MessageList', () => {
     const panel = host.querySelector<HTMLElement>('.chat-details');
     expect(panel?.hidden).toBe(true);
     expect(panel?.getAttribute('aria-label')).toBe(t('en', 'chat.transcript.details'));
-    expect(panel?.querySelector('dl.chat-metrics')).not.toBeNull();
+    expect(panel?.querySelector('.chat-metrics > dl')).not.toBeNull();
   });
   it('keeps reasoning collapsed as plain text and shows tool calls as inert cards', () => {
     render([turn('a', { reasoning: '<b>thinking</b>', tools: [{ index: 0, id: 'call', name: '', arguments: '{"x":1}' }] })]);
-    const reasoning = host.querySelector<HTMLDetailsElement>('details.chat-reasoning');
-    expect(reasoning?.open).toBe(false);
+    const reasoning = host.querySelector('.chat-reasoning');
+    expect(reasoning?.querySelector(':scope > button')?.getAttribute('aria-expanded')).toBe('false');
     expect(reasoning?.querySelector('.chat-reasoning-text')?.textContent).toBe('<b>thinking</b>');
     expect(reasoning?.querySelector('b, pre')).toBeNull();
     const tool = host.querySelector('.chat-tool');

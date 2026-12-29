@@ -81,7 +81,7 @@ for (const [width, locale] of [[1440, 'en'], [390, 'ko']] as const) {
     const shown = page.locator('.chat-denoising');
     const marks = shown.locator('mark');
     await snapshot(page, '', 'The user wants a planet');
-    await expect(page.locator('.chat-reasoning[open] mark')).toHaveText('The user wants a planet');
+    await expect(page.locator('.chat-reasoning:has(> button[aria-expanded="true"]) mark')).toHaveText('The user wants a planet');
     for (const [draft, changed] of [
       ['**Mars the a planet', ['**Mars the a planet']],
       ['**Mars** is a red planet with moons', ['**', 'is', 'red', 'with moons']],
