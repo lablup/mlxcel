@@ -23,6 +23,12 @@ use mlxcel_core::{
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, process::Command};
 
+/// What the worker sets for itself. None may be one of `PRECISION_SETTINGS`:
+/// those are part of an entry's identity, so a value the operator's own
+/// starts do not have would make each of them refuse the entry (#4618).
+const WORKER_PINS: [(&str, &str); 2] =
+    [("MLXCEL_FP4_TRACE", "mask"), ("MLXCEL_DECODE_GRAPHS", "0")];
+
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Key {
     identity: PrecisionIdentity,
@@ -90,23 +96,25 @@ impl Progress {
     }
 }
 
+/// How well forced W4A16 repeats itself, the floor under every comparison.
+fn repeat_line(repeat: &[QualityMeasurement]) -> String {
+    let error = repeat.iter().map(|q| q.logit_error_max).fold(0.0, f64::max);
+    let flips: u64 = repeat.iter().map(|q| q.decided_flips).sum();
+    format!("W4A16 reference repeated: largest logit error {error}, {flips} decided flips")
+}
+
 pub(in crate::commands::tune_precision) fn run(
     args: &TuneArgs,
     plan: &PrecisionPlan,
 ) -> Result<()> {
     // Restart before any measurement. Never mutate a live inference process.
-    let pins = [
-        ("MLXCEL_FP4_TRACE", "mask"),
-        ("MLXCEL_DECODE_GRAPHS", "0"),
-        ("MLX_ENABLE_TF32", "0"),
-    ];
-    if pins
+    if WORKER_PINS
         .iter()
         .any(|(k, v)| std::env::var(k).as_deref() != Ok(*v))
     {
         let status = Command::new(std::env::current_exe()?)
             .args(std::env::args_os().skip(1))
-            .envs(pins)
+            .envs(WORKER_PINS)
             .status()?;
         ensure!(status.success(), "precision worker exited with {status}");
         return Ok(());
@@ -206,6 +214,7 @@ pub(in crate::commands::tune_precision) fn run(
         eprintln!("Measuring {candidate}");
         let result = gate.evaluate(&candidate, EvaluationSplit::Tuning)?;
         if state.report.trials.is_empty() {
+            eprintln!("{}", repeat_line(&result.repeat));
             for (arm, measurements, policy) in [
                 (TrialArm::ForcedW4a16, result.reference, Some(&baseline)),
                 (TrialArm::UnchangedDefault, result.unchanged_default, None),
@@ -347,6 +356,34 @@ mod tests {
             min_gain: 0.02,
         }
     }
+    /// A pinned setting that an entry records would keep every ordinary
+    /// start from following the entry.
+    #[test]
+    fn the_worker_changes_no_setting_an_entry_is_bound_to() {
+        for (name, _) in WORKER_PINS {
+            assert!(!PRECISION_SETTINGS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_search_does_not_resume_under_another_tf32_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("progress.json");
+        let with = |value: Option<&str>| {
+            let mut key = key();
+            if let Some(value) = value {
+                let settings = &mut key.identity.execution.settings;
+                settings.insert("MLX_ENABLE_TF32".into(), value.into());
+            }
+            key
+        };
+        let saved = Progress::resume(with(Some("0")), &file, vec![]).unwrap();
+        saved.save(&file).unwrap();
+        assert!(Progress::resume(with(Some("0")), &file, vec![]).is_ok());
+        assert!(Progress::resume(with(None), &file, vec![]).is_err());
+        assert!(Progress::resume(with(Some("1")), &file, vec![]).is_err());
+    }
+
     #[test]
     fn interruption_preserves_seeds_and_cannot_reopen_validation() {
         let dir = tempfile::tempdir().unwrap();

@@ -167,9 +167,13 @@ There is no default budget. In a screening run on GPT-OSS 20B, two W4A4 assignme
 
 ### Selection and interruption
 
-The offline worker pins TF32 and graph replay off. Use the same TF32 setting
-when looking up the profile, because arithmetic settings form part of its
-identity. Unset explicit FP4 overrides. One search targets one eligible format.
+The offline worker turns decode graph replay off and changes no arithmetic
+setting. It measures under the environment you start it with, so an ordinary
+start in the same environment follows the result. `MLX_ENABLE_TF32` is one of
+these settings: a search with `MLX_ENABLE_TF32=0` gives an entry for starts with
+that value only, and does not resume one that ran without it. The search prints
+how closely its W4A16 reference repeats. Unset explicit FP4 overrides. One search
+targets one eligible format.
 The worker uses a counter-only CUDA trace. Full trace logging in a timed loop
 can distort the comparison.
 
@@ -229,11 +233,7 @@ The first row that applies decides:
 
 The other settings an entry is bound to (`PRECISION_SETTINGS`) have to be as they were during the measurement. The knobs a profile sets in `env` are none of these, so a profile cannot refuse its own entry.
 
-`mlxcel tune --precision` measures with TF32 off, and TF32 is one of these settings. A start follows its entries only with the same value, and otherwise says that `MLX_ENABLE_TF32` differs:
-
-```sh
-MLX_ENABLE_TF32=0 mlxcel serve -m models/gpt-oss-20b-mxfp4-q4
-```
+`mlxcel tune --precision` measures under the settings of its own environment. A start under the same settings follows the entry; any other start names the setting that differs. Entries from a build that always measured with `MLX_ENABLE_TF32=0` still need that value, or a new search.
 
 To go back to higher precision activations, restart with:
 
@@ -511,11 +511,12 @@ Use the `precision_quality` example in a fresh CUDA process with exclusive
 access to the model and its dispatch counters. Supply a candidate JSON object
 as in the trial above. The fourth argument is the allowed fractional increase
 in perplexity, so `0.02` here has the same meaning as `--max-ppl-increase 2%`
-in the tuner. Leave the global FP4 and legacy route overrides unset.
+in the tuner. Leave the global FP4 and legacy route overrides unset. Leave
+`MLX_ENABLE_TF32` as the serving process will have it.
 
 ```sh
 cargo build --features cuda --profile test-fast --example precision_quality
-MLX_ENABLE_TF32=0 MLXCEL_DECODE_GRAPHS=0 MLXCEL_FP4_TRACE=1 \
+MLXCEL_DECODE_GRAPHS=0 MLXCEL_FP4_TRACE=1 \
   target/test-fast/examples/precision_quality models/gpt-oss-20b-mxfp4 \
   README.md candidate.json 0.02 tuning > quality.json 2> quality.trace
 ```
