@@ -230,9 +230,15 @@ export const modelStrings = [
   },
   {
     key: 'models.library.unload_body',
-    en: 'Stop {name} ({source}): {count} active requests must finish before the worker exits. Files remain on disk. A timeout is a failure, not a completed stop.',
-    ko: '{name} ({source}) 중지: 활성 요청 {count}개가 끝난 뒤 작업자가 종료됩니다. 디스크 파일은 유지됩니다. 시간 초과는 완료가 아닌 실패입니다.',
+    en: 'The files stay on disk.',
+    ko: '디스크의 파일은 그대로 남습니다.',
     test_id: 'models-library-unload-body',
+  },
+  {
+    key: 'models.library.unload_active',
+    en: 'Active requests: {count}. The model stops when they finish. If that takes too long, the stop is reported as failed.',
+    ko: '처리 중인 요청이 {count}개 있습니다. 요청이 끝나면 모델이 중지됩니다. 너무 오래 걸리면 중지 실패로 표시됩니다.',
+    test_id: 'models-library-unload-active',
   },
   {
     key: 'models.library.confirm',
@@ -362,10 +368,11 @@ export const modelStrings = [
   },
   {
     key: 'models.library.page',
-    en: 'Page {page} of {pages} · {count} models',
-    ko: '{pages}페이지 중 {page} · 모델 {count}개',
+    en: 'Page {page} of {pages}, {count} found',
+    ko: '{pages}페이지 중 {page}페이지, {count}개 찾음',
     test_id: 'models-library-page',
   },
+  { key: 'models.library.page_short', en: 'Page {page} of {pages}', ko: '{pages}페이지 중 {page}페이지', test_id: 'models-library-page-short' },
   {
     key: 'models.library.previous',
     en: 'Previous page',
@@ -754,8 +761,8 @@ export const modelStrings = [
   },
   {
     key: 'models.empty.run_body',
-    en: 'Browse, download, and run models explicitly. The shell never starts a model on its own.',
-    ko: '모델을 명시적으로 탐색, 다운로드, 실행하세요. 셸은 모델을 스스로 시작하지 않습니다.',
+    en: 'Models in the configured roots appear here.',
+    ko: '설정된 경로에 있는 모델이 여기에 표시됩니다.',
     test_id: 'models-empty-run-body',
   },
   {

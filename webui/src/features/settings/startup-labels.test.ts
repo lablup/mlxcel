@@ -62,7 +62,9 @@ describe('Settings > Server startup labels', () => {
     expect(startupStringText('en', ['kv_cache_mode'], 'fp16+turbo4')).toBe('FP16 keys, Turbo4 values');
     expect(startupStringText('en', ['tensor_parallel', 'moe_mode'], 'future_mode')).toBeNull();
     expect(hasUnknownSpelling('future_mode', ['tensor_parallel', 'moe_mode'])).toBe(true);
-    expect(startupStringText('en', ['kv_cache_budget'], '4294967296')).toBe('4294967296');
+    expect(startupStringText('en', ['kv_cache_budget'], '4294967296')).toBe('4,294,967,296');
+    // A name made of digits is a name, not a count.
+    expect(startupStringText('en', ['model_alias'], '20260912')).toBe('20260912');
     expect(startupStringText('en', ['model_alias'], 'expert_parallel')).toBe('expert_parallel');
     expect(startupStringText('en', null, 'expert_parallel')).toBe('expert_parallel');
     expect(startupStringText('en', ['tensor_parallel.moe_mode'], 'expert_parallel')).toBe('expert_parallel');

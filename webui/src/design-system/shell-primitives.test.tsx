@@ -97,13 +97,16 @@ describe('status bar', () => {
     act(() => node<HTMLButtonElement>('status-bar-models-action').click());
     expect(open).toHaveBeenCalledOnce();
     // Without the metrics or the slots endpoint the bar shows reachability and running models only, and says why.
-    act(() => root.render(<StatusBar strings={strings(running(1))} models={running(1)} throughput={{ state: 'unavailable', reason: 'Metrics are off. Restart the server with --metrics.', label: 'Tokens per second' }} reachability={live} onOpenModel={() => undefined} onMore={() => undefined} />));
+    act(() => root.render(<StatusBar strings={strings(running(1))} models={running(1)} throughput={{ state: 'unavailable', reason: 'Metrics are off. Restart the server with --metrics.', text: 'tokens/s unavailable' }} reachability={live} onOpenModel={() => undefined} onMore={() => undefined} />));
     expect(node('status-bar').dataset.state).toBe('partial');
     const reason = node<HTMLButtonElement>('status-bar-throughput-reason');
-    expect(reason.getAttribute('aria-label')).toBe('Tokens per second');
+    // The words are on screen and are the control's name; the reason is its description.
+    expect(reason.textContent).toBe('tokens/s unavailable');
+    expect(reason.getAttribute('aria-label')).toBeNull();
     const described = (reason.getAttribute('aria-describedby') ?? '').split(' ').map((id) => document.getElementById(id)?.textContent).join(' ');
     expect(described).toContain('Restart the server with --metrics');
-    expect(node('status-bar-throughput').querySelector('.status-text')).toBeNull();
+    // No figure stands beside them.
+    expect(node('status-bar-throughput').textContent).not.toMatch(/\d/);
   });
 });
 

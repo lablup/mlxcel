@@ -17,7 +17,8 @@ import { consumeChatRequest, newConversation, replaceConversations, setChatLocke
 import { MessageList, canRegenerate } from './message-list';
 import { CONVERSATION_LIMIT } from './conversation-nav';
 import { Composer } from './composer';
-import { ModelPicker, readyForChat } from './model-picker';
+import { ModelPicker } from './model-picker';
+import { useOnlyReadyModel } from './ready-model';
 import { ParametersDialog, PrivacyDialog } from './parameters-dialog';
 import { HistoryControls } from './privacy';
 import { clockTime, hasClockTime } from '../activity/format';
@@ -63,6 +64,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const [pendingRegenerate, setPendingRegenerate] = useState<PendingTurn | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null);
   const [parametersOpen, setParametersOpen] = useState(false);
+  const [parametersProblem, setParametersProblem] = useState<string | null>(null);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [privacyChanged, setPrivacyChanged] = useState(false);
   const { ask, dialog: confirmation } = useConfirm();
@@ -99,12 +101,8 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   }, []);
   // The sidebar greys out the conversations while Chat could not switch.
   useEffect(() => { setChatLocked(locked); return () => setChatLocked(false); }, [locked]);
-  // With one model ready to chat there is nothing to choose, so the first message needs no
-  // selection. A selection that exists, running or not, is never replaced.
-  const only = snapshot.selectedModelId === null ? snapshot.catalog.filter(readyForChat) : [];
-  const onlyId = only.length === 1 ? only[0].identity.id : null;
-  const selectModelRef = useRef(actions.selectModel); selectModelRef.current = actions.selectModel;
-  useEffect(() => { if (onlyId !== null) selectModelRef.current(onlyId); }, [onlyId]);
+  // With one model ready to chat the first message needs no selection.
+  useOnlyReadyModel({ onArrival: true });
 
   // After a dialog or a switch, continue in the message field once it is enabled again.
   const focusComposer = (): void => { window.setTimeout(() => composer.current?.focus(), 0); };
@@ -173,7 +171,6 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     catch (cause) { setError(cause instanceof Error ? cause.message : localized('chat.error.invalid_parameters')); return; }
     let conversation = source.conversation ?? newConversation(localized('chat.conversation.default_title'));
     if (conversation.turns.length >= 100) { setError(localized('chat.error.turn_limit')); return; }
-    setCurrentConversation(conversation.id);
     const controller = new AbortController();
     const started = performance.now();
     const turn: ChatTurn = { id: crypto.randomUUID(), modelId: model.identity.id, inferenceId: model.identity.inference_id, modelName: model.identity.display_name, modelRevision: model.identity.revision, prompt, content: '', reasoning: '', tools: [], status: 'streaming', finishReason: null, usage: null, ttftMs: null, elapsedMs: null, error: null, parameters, images: source.images.map((image) => ({ ...image })), startedAt: Date.now() };
@@ -188,6 +185,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     const bodyBudget = Math.min(snapshot.bootstrap?.media_limits.max_body_bytes ?? 0, 16 * 1024 * 1024);
     if (new TextEncoder().encode(JSON.stringify(body)).byteLength > bodyBudget) { setError(localized('chat.error.body_limit')); return; }
     if (!updateConversation(conversation)) { setError(localized('chat.error.memory_budget')); return; }
+    setCurrentConversation(conversation.id);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const epoch = sessionGeneration();
     const request = { controller, turn, conversation, flush: (): void => {
@@ -322,6 +320,13 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const turns = current?.turns ?? [];
   // What the Parameters dialog edits while nothing is stored yet; its first edit stores it.
   const blank = useMemo(() => newConversation(t(locale, 'chat.conversation.default_title')), [locale, currentId]);
+  // An edit no limit allows is not kept, so the field says why instead of dropping what was typed without a word.
+  const editConversation = (next: ChatConversation): void => {
+    const full = conversations.length >= CONVERSATION_LIMIT && !conversations.some((entry) => entry.id === next.id);
+    const kept = !full && updateConversation(next);
+    if (kept) setCurrentConversation(next.id);
+    setParametersProblem(kept ? null : localized(full ? 'chat.error.conversation_limit' : 'chat.error.memory_budget'));
+  };
   // Before the first message there is a greeting and the composer, together in the middle.
   return <div className="chat-screen" data-empty={turns.length === 0 || undefined}>
     <PageHeader placement="shell" title={turns.length > 0 && current !== null ? current.title : t(locale, 'chat.title')} titleTestId={testId('chat.title')} actions={headerActions} />
@@ -336,7 +341,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       <Composer locale={locale} textareaRef={composer} draft={draft} onDraftChange={setDraft} images={images} onRemoveImage={(index) => setImages(images.filter((_, position) => index !== position))} canImage={Boolean(canImage)} onAddImages={addImages} picker={<ModelPicker locale={locale} />} disabled={locked} running={busy} canSend={canChat && !locked && draft.trim() !== ''} onSend={() => { void send(); }} onStop={stop} onKeyDown={handleKeyDown} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} />
       <p className={turns.some((turn) => turn.status === 'streaming' && turn.preview) ? 'chat-announcement' : 'chat-announcement sr-only'} role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
     </div>
-    <ParametersDialog open={parametersOpen} onClose={() => setParametersOpen(false)} locale={locale} conversation={current ?? blank} disabled={locked} onConversationChange={(next) => { if (updateConversation(next)) setCurrentConversation(next.id); }}
+    <ParametersDialog open={parametersOpen} onClose={() => { setParametersOpen(false); setParametersProblem(null); }} locale={locale} conversation={current ?? blank} disabled={locked} onConversationChange={editConversation} problem={parametersProblem}
       denoising={canPreview ? <Toggle label={t(locale, 'chat.denoising.show')} hint={t(locale, 'chat.denoising.hint')} checked={showDenoising} onChange={setShowDenoising} testId="chat-show-denoising" /> : null}
       parameters={<TurnParameters defaults={defaults} draft={parameterDraft} onChange={setParameterDraft} locale={locale} />} />
     <PrivacyDialog open={privacyOpen} onClose={() => setPrivacyOpen(false)} locale={locale}>

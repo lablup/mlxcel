@@ -37,12 +37,9 @@
   --mx-field-border: 1px solid var(--color-border);
   /* The selected tab: the raised segment of its track. */
   --mx-tab-selected-bg: light-dark(var(--color-background-surface), rgba(255, 255, 255, 0.14));
-  /* Switch: a grey track while off (its edge and thumb hold 3:1), the accent while on. */
-  --mx-switch-track: transparent;
-  --mx-switch-border: var(--color-text-secondary);
-  --mx-switch-thumb-on: var(--color-on-accent);
-  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar, spectrum band. */
-  --mx-shell-sidebar-width: 240px;
+  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar, spectrum band.
+     Larger text widens the sidebar, up to a quarter of the window, so its rows still name what they open. */
+  --mx-shell-sidebar-width: max(240px, min(17rem, 26vw));
   --mx-shell-rail-width: 64px;
   --mx-shell-header-height: 64px;
   --mx-shell-status-height: 32px;
@@ -103,6 +100,8 @@
 @media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; } }
 /* Compact layout, below 1024 px: the status bar shows one item, a 44 px hit target. Declared here, after the base value, so everything that takes the bar's height off the viewport follows it. */
 @media (width < 1024px) { :root { --mx-shell-status-height: 44px; } }
+/* The compact layout and touch: every button, tab, chip, field and select is a 44 px target, because it takes its height from these tokens. */
+@media (width < 1024px), (pointer: coarse) { :root { --mx-control-height: max(44px, 2.25rem); --mx-control-height-sm: max(44px, 2rem); --mx-field-height: max(44px, 2.5rem); } }
 :root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; }
 /* 200% of the browser default (32 px): 2.29 times the 14 px root, so the case is stricter than doubling the product root. */
 :root[data-test-text-scale="200"] { font-size: 200%; } /* design-token-allow: the test-only 200% text-scale root (browser specs), not product type */

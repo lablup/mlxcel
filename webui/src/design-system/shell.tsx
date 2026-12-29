@@ -222,7 +222,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       <ShellFrame
         topBar={topBar}
         sideNav={<ShellSideNav ref={sidebarRef} label={t(props.locale, 'nav.primary')} header={brand} className="app-sidebar desktop-sidebar material-glass" onKeyDown={handleNavKey} collapse={{ isCollapsed: props.sidebarCollapsed, onCollapsedChange: props.onSidebarCollapsedChange, buttonLabel: t(props.locale, props.sidebarCollapsed ? 'nav.expand' : 'nav.collapse') }}>{navigation(props.sidebarCollapsed)}</ShellSideNav>}
-        navSheet={<ShellNavSheet label={t(props.locale, 'nav.primary')} topContent={brand} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{navigation(false)}</ShellNavSheet>}
+        navSheet={<ShellNavSheet label={t(props.locale, 'nav.primary')} header={brand} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{navigation(false)}</ShellNavSheet>}
         navSheetOpen={navOpen}
         onNavSheetOpenChange={setNavOpen}
       >

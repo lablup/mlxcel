@@ -79,7 +79,7 @@
   min-width: 18rem;
 }
 .models-library .models-table :is(th, td) {
-  padding: var(--mx-padding-2) var(--mx-padding-2);
+  padding: var(--mx-padding-1) var(--mx-padding-2);
   white-space: nowrap;
   word-break: normal;
   overflow-wrap: normal;
@@ -94,7 +94,7 @@
   font-weight: 400;
 }
 .models-library .models-table td {
-  height: 3.75rem;
+  height: 3.5rem;
 }
 .models-library .ds-table-state {
   white-space: normal;
@@ -129,7 +129,7 @@
 /* At rest is the usual state, so it is plain text; a badge marks the rows where something runs or failed. */
 .models-library .ds-status-wrap[data-state="unloaded"] .ds-status {
   padding-inline: 0;
-  border-color: transparent;
+  border: 0;
   background: transparent;
   color: var(--color-text-secondary);
 }
@@ -154,38 +154,49 @@
   min-width: 8rem;
   white-space: normal;
 }
+/* One line of whole tags: a tag without room wraps to a line that is cut off, so no word is. */
 .models-library .models-tags {
   display: flex;
-  overflow: hidden;
-  gap: var(--mx-gap-1, 4px);
-}
-.models-library .models-row-actions {
-  display: flex;
   flex-wrap: wrap;
+  align-content: flex-start;
+  height: max(20px, 1.5rem);
+  overflow: hidden;
+  gap: var(--mx-gap-4) var(--mx-gap-1);
+}
+/* Three slots with fixed edges: the pill, Inspect, the overflow menu. Every pill is as wide as its slot and a
+   row without a menu keeps the menu's place, so each control stands in one column down the list. */
+.models-library .models-row-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--mx-control-height) var(--mx-control-height);
   align-items: center;
-  justify-content: flex-end;
   gap: var(--mx-gap-1);
 }
+.models-library .models-row-actions > .ds-button {
+  padding-inline: var(--mx-padding-2);
+  white-space: nowrap;
+}
+.models-library .models-row-actions > .ds-row-primary {
+  grid-column: 2;
+}
+/* A download row has one action and no menu, so it takes the whole cell. */
+.models-library .models-row-actions:not(:has(.ds-row-primary)) {
+  display: flex;
+  justify-content: flex-end;
+}
 /* The header cells line up with what is under them: figures and actions end at the column's edge. */
+/* Wide enough for a row's pill (the longest is Korean Preparing), Inspect and the menu on one line, at any text size. */
+.models-library .models-col-actions {
+  width: 13.25rem;
+}
 .models-library th:is(.models-col-size, .models-col-actions) {
   text-align: end;
 }
-.models-library th.models-col-size > * {
+.models-library th.models-col-size > * > * {
   justify-content: flex-end;
-}
-/* A row without the overflow menu keeps its place, so Run, Stop and Inspect form one column. */
-.models-library .models-row-actions:has(.ds-row-primary):not(:has([data-testid="models-row-more"]))::after {
-  content: '';
-  flex: none;
-  width: var(--mx-control-height-sm);
 }
 /* Nothing to head: an empty library shows only its message. */
 .models-library .models-table--empty thead {
   display: none;
-}
-/* A row control keeps its whole label: the set wraps in the cell before a button would shrink. */
-.models-library .models-row-actions > :is(.ds-button, .ds-icon-button) {
-  flex: none;
 }
 .models-library .models-row-actions .ds-icon-button {
   background: transparent;
@@ -193,8 +204,9 @@
 .models-library .models-row-actions .ds-icon-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
   background: var(--color-overlay-hover);
 }
+/* The model Chat and Settings work with: the selection tint, as in the sidebar. */
 .models-library .models-selected {
-  background: var(--color-overlay-hover);
+  background: var(--color-accent-muted);
 }
 /* Columns give way as the list narrows, and the detail dialog keeps everything they held: the
    format tags first, then the size, then the State column, whose badge moves under the name.
@@ -247,8 +259,8 @@
   .models-library .models-name-state {
     display: block;
   }
-  .models-library .models-table :is(th, td) {
-    padding-block: 6px;
+  .models-library .models-table td {
+    padding-block: var(--mx-padding-2);
   }
 }
 .models-library .models-foot {
@@ -263,6 +275,7 @@
 }
 .models-library .models-pagination {
   display: flex;
+  align-items: center;
   gap: var(--mx-gap-2);
 }
 .models-library .ds-common-table {
@@ -289,7 +302,6 @@
 }
 .models-detail h3 {
   margin: var(--mx-gap-2, 8px) 0 0;
-  font-size: var(--text-supporting-size, 0.9rem);
   overflow-wrap: anywhere;
 }
 .models-detail .models-overview {
@@ -363,5 +375,16 @@
   .models-library .models-table .models-col-actions {
     width: 50%;
     padding-inline: 0;
+  }
+  .models-library .models-row-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-items: center;
+  }
+  .models-library .models-row-actions > .ds-button {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .models-library .models-row-actions > .ds-row-primary {
+    grid-column: 1;
   }
 }

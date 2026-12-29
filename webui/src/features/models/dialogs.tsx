@@ -44,11 +44,13 @@ export function ConfirmAction({
       ? t(locale, 'models.library.capacity_body')
       : value.kind === 'cancel'
         ? t(locale, 'models.library.cancel_body', { name: isolate(name) })
-        : t(locale, value.kind === 'delete' ? 'models.library.delete_body' : 'models.library.unload_body', {
-            name: isolate(name),
-            source: sourceLabel(locale, value.entry.identity.source),
-            count: String(value.entry.lifecycle.active_requests),
-          });
+        : value.kind === 'delete'
+          ? t(locale, 'models.library.delete_body', { name: isolate(name), source: sourceLabel(locale, value.entry.identity.source) })
+          : // The title names the model. Only a model that is answering has requests to wait for.
+            [
+              ...(value.entry.lifecycle.active_requests > 0 ? [t(locale, 'models.library.unload_active', { count: value.entry.lifecycle.active_requests.toLocaleString(locale) })] : []),
+              t(locale, 'models.library.unload_body'),
+            ].join(' ');
   const same =
     state.serverInstanceId === value.instance &&
     (value.kind === 'cancel' ||

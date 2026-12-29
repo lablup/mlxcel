@@ -909,7 +909,7 @@
     {
       "key": "login.token.help",
       "en": "The server printed this key once in its terminal. It stays in this page's memory only.",
-      "ko": "서버 터미널에 한 번 표시된 키입니다. 이 페이지의 메모리에만 유지됩니다.",
+      "ko": "서버 터미널에 한 번 표시됩니다. 이 페이지 메모리에만 남습니다.",
       "test_id": "login-token-help"
     },
     {
@@ -1190,9 +1190,15 @@
     },
     {
       "key": "models.library.unload_body",
-      "en": "Stop {name} ({source}): {count} active requests must finish before the worker exits. Files remain on disk. A timeout is a failure, not a completed stop.",
-      "ko": "{name} ({source}) 중지: 활성 요청 {count}개가 끝난 뒤 작업자가 종료됩니다. 디스크 파일은 유지됩니다. 시간 초과는 완료가 아닌 실패입니다.",
+      "en": "The files stay on disk.",
+      "ko": "디스크의 파일은 그대로 남습니다.",
       "test_id": "models-library-unload-body"
+    },
+    {
+      "key": "models.library.unload_active",
+      "en": "Active requests: {count}. The model stops when they finish. If that takes too long, the stop is reported as failed.",
+      "ko": "처리 중인 요청이 {count}개 있습니다. 요청이 끝나면 모델이 중지됩니다. 너무 오래 걸리면 중지 실패로 표시됩니다.",
+      "test_id": "models-library-unload-active"
     },
     {
       "key": "models.library.confirm",
@@ -1322,9 +1328,15 @@
     },
     {
       "key": "models.library.page",
-      "en": "Page {page} of {pages} · {count} models",
-      "ko": "{pages}페이지 중 {page} · 모델 {count}개",
+      "en": "Page {page} of {pages}, {count} found",
+      "ko": "{pages}페이지 중 {page}페이지, {count}개 찾음",
       "test_id": "models-library-page"
+    },
+    {
+      "key": "models.library.page_short",
+      "en": "Page {page} of {pages}",
+      "ko": "{pages}페이지 중 {page}페이지",
+      "test_id": "models-library-page-short"
     },
     {
       "key": "models.library.previous",
@@ -1730,8 +1742,8 @@
     },
     {
       "key": "models.empty.run_body",
-      "en": "Browse, download, and run models explicitly. The shell never starts a model on its own.",
-      "ko": "모델을 명시적으로 탐색, 다운로드, 실행하세요. 셸은 모델을 스스로 시작하지 않습니다.",
+      "en": "Models in the configured roots appear here.",
+      "ko": "설정된 경로에 있는 모델이 여기에 표시됩니다.",
       "test_id": "models-empty-run-body"
     },
     {
@@ -1808,8 +1820,8 @@
     },
     {
       "key": "chat.list.delete.confirm.title",
-      "en": "Delete {title}?",
-      "ko": "{title} 대화를 삭제할까요?",
+      "en": "Delete “{title}”?",
+      "ko": "“{title}” 대화를 삭제할까요?",
       "test_id": "chat-list-delete-confirm-title"
     },
     {
@@ -2072,8 +2084,8 @@
     },
     {
       "key": "chat.error.generation_failed",
-      "en": "Generation failed or disconnected. Partial output is preserved. Check context limits, authentication and server availability; nothing was retried.",
-      "ko": "생성에 실패했거나 연결이 끊겼습니다. 부분 출력은 보존됩니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.",
+      "en": "Generation failed or disconnected. The answer so far is kept. Check the server and the context limit, then retry.",
+      "ko": "생성에 실패했거나 연결이 끊겼습니다. 지금까지의 답변은 남아 있습니다. 서버 상태와 컨텍스트 한도를 확인한 뒤 다시 시도하세요.",
       "test_id": "chat-error-generation-failed"
     },
     {
@@ -2375,6 +2387,12 @@
       "en": "Inherited: {value}",
       "ko": "상속 값: {value}",
       "test_id": "chat-params-inherited"
+    },
+    {
+      "key": "chat.params.unreadable",
+      "en": "The server defaults are not known here.",
+      "ko": "서버 기본값은 여기에서 알 수 없습니다.",
+      "test_id": "chat-params-unreadable"
     },
     {
       "key": "chat.params.clear",
@@ -2684,8 +2702,8 @@
     },
     {
       "key": "chat.error.denoising_failed",
-      "en": "Generation failed or disconnected before the answer was final. Check context limits, authentication and server availability; nothing was retried.",
-      "ko": "답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.",
+      "en": "Generation failed or disconnected before the answer was final. Check the server and the context limit, then retry.",
+      "ko": "답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 서버 상태와 컨텍스트 한도를 확인한 뒤 다시 시도하세요.",
       "test_id": "chat-error-denoising-failed"
     },
     {
@@ -3620,8 +3638,8 @@
     },
     {
       "key": "settings.profile.ctx_size",
-      "en": "Context size (1–262144)",
-      "ko": "컨텍스트 크기 (1–262144)",
+      "en": "Context size (1–262,144)",
+      "ko": "컨텍스트 크기 (1–262,144)",
       "test_id": "settings-profile-ctx-size"
     },
     {
@@ -4928,8 +4946,8 @@
     },
     {
       "key": "activity.updated",
-      "en": "Last snapshot {time}.",
-      "ko": "마지막 스냅샷 {time}.",
+      "en": "Last snapshot {time}",
+      "ko": "마지막 스냅샷 {time}",
       "test_id": "activity-updated"
     },
     {
@@ -5809,6 +5827,12 @@
       "test_id": "status-throughput-pending"
     },
     {
+      "key": "status.throughput.unavailable",
+      "en": "tokens/s unavailable",
+      "ko": "토큰/초 확인 불가",
+      "test_id": "status-throughput-unavailable"
+    },
+    {
       "key": "status.throughput.unobserved",
       "en": "The selected model is not running. Select a running model to see its tokens per second.",
       "ko": "선택한 모델이 실행 중이 아닙니다. 실행 중인 모델을 선택하면 초당 토큰을 볼 수 있습니다.",
@@ -5903,6 +5927,12 @@
       "en": "Connect to mlxcel",
       "ko": "mlxcel에 연결",
       "test_id": "login-title"
+    },
+    {
+      "key": "login.session_ended",
+      "en": "Your session ended. Enter the key again.",
+      "ko": "세션이 끝났습니다. 키를 다시 입력하세요.",
+      "test_id": "login-session-ended"
     },
     {
       "key": "notice.model.preparing",

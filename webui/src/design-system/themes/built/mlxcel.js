@@ -92,9 +92,9 @@ export const mlxcelTheme = {
     "--_astryx-pre-tempo-duration-slow": "700ms",
     "--_astryx-pre-tempo-duration-slow-max": "935ms",
     "--_astryx-motion-tempo": "1",
-    "--font-family-body": "\"Ubuntu Sans\", Pretendard, \"WebUI Latin Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
-    "--font-family-heading": "\"Ubuntu Sans\", Pretendard, \"WebUI Latin Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
-    "--font-family-code": "\"Ubuntu Sans Mono\", \"WebUI Mono Fallback\", Pretendard, \"Apple SD Gothic Neo\", \"Malgun Gothic\", ui-monospace, \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace",
+    "--font-family-body": "\"Ubuntu Sans\", Pretendard, \"WebUI Latin Fallback\", \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
+    "--font-family-heading": "\"Ubuntu Sans\", Pretendard, \"WebUI Latin Fallback\", \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
+    "--font-family-code": "\"Ubuntu Sans Mono\", \"WebUI Mono Fallback\", Pretendard, \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", ui-monospace, \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace",
     "--color-syntax-keyword": "light-dark(#6b187c, #efa8ff)",
     "--color-syntax-string": "light-dark(#0b5615, #a4d6a3)",
     "--color-syntax-comment": "light-dark(#525252, #b9b9b9)",
@@ -576,11 +576,11 @@ export const mlxcelTheme = {
       },
       "body": {
         "family": "Ubuntu Sans",
-        "fallbacks": "Pretendard, \"WebUI Latin Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif"
+        "fallbacks": "Pretendard, \"WebUI Latin Fallback\", \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif"
       },
       "heading": {
         "family": "Ubuntu Sans",
-        "fallbacks": "Pretendard, \"WebUI Latin Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
+        "fallbacks": "Pretendard, \"WebUI Latin Fallback\", \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", \"Noto Sans KR\", \"Noto Sans CJK KR\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif",
         "weights": {
           "3": "bold",
           "4": "bold"
@@ -588,7 +588,7 @@ export const mlxcelTheme = {
       },
       "code": {
         "family": "Ubuntu Sans Mono",
-        "fallbacks": "\"WebUI Mono Fallback\", Pretendard, \"Apple SD Gothic Neo\", \"Malgun Gothic\", ui-monospace, \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace"
+        "fallbacks": "\"WebUI Mono Fallback\", Pretendard, \"WebUI Korean Fallback\", \"Apple SD Gothic Neo\", \"Malgun Gothic\", ui-monospace, \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace"
       }
     },
     "motion": {

@@ -191,9 +191,11 @@ test.describe('shared SmoothHeight', () => {
           const clipping: string[] = [];
           for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
             const style = window.getComputedStyle(node);
-            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
             const box = node.getBoundingClientRect();
-            if (rect.left - ring < box.left || rect.right + ring > box.right || rect.top - ring < box.top || rect.bottom + ring > box.bottom) clipping.push(node.className);
+            // Each axis for itself: `overflow-y: clip` beside `overflow-x: visible` cuts nothing sideways.
+            const sideways = style.overflowX !== 'visible' && (rect.left - ring < box.left || rect.right + ring > box.right);
+            const upright = style.overflowY !== 'visible' && (rect.top - ring < box.top || rect.bottom + ring > box.bottom);
+            if (sideways || upright) clipping.push(node.className);
           }
           return clipping;
         });

@@ -189,6 +189,36 @@ describe('provider-backed WebUI shell', () => {
     expect(connectionValue('models')).toBeUndefined();
   });
 
+  it('says that a session ended, in one line, and says nothing on a first visit, after Clear key or beside a rejected key', async () => {
+    const notice = (): string | null => document.querySelector('[data-testid="login-notice"]')?.textContent ?? null;
+    const expired = createMockFetch('sync-401');
+    renderApp(expired.fetchImpl);
+    expect(document.querySelector('[data-testid="auth-login"]')).not.toBeNull();
+    expect(notice()).toBeNull();
+    await submitSessionKey('good-key');
+    await waitFor(() => expect(notice()).toBe('Your session ended. Enter the key again.'));
+    expect(document.querySelector('[data-testid="login-notice"]')?.getAttribute('role')).toBe('alert');
+    act(() => root?.unmount());
+    if (host === null) throw new Error('Missing test host.');
+    host.innerHTML = '';
+    root = createRoot(host);
+    const cleared = createMockFetch('happy');
+    renderApp(cleared.fetchImpl);
+    await submitSessionKey('good-key');
+    await waitFor(() => expect(connectionValue('models')).toBe('1'));
+    act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-logout"]')?.click());
+    await waitFor(() => expect(document.querySelector('[data-testid="auth-login"]')).not.toBeNull());
+    expect(notice()).toBeNull();
+    act(() => root?.unmount());
+    host.innerHTML = '';
+    root = createRoot(host);
+    const rejected = createMockFetch('bad-key');
+    renderApp(rejected.fetchImpl);
+    await submitSessionKey('bad-key-token');
+    await waitFor(() => expect(document.body.textContent).toContain('The session key was rejected'));
+    expect(notice()).toBeNull();
+  });
+
   it('fails closed on malformed bootstrap schema and offers reload recovery', async () => {
     const mock = createMockFetch('malformed-bootstrap');
     renderApp(mock.fetchImpl);

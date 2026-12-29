@@ -32,6 +32,11 @@ function numberFormat(locale: Locale, maximumFractionDigits: number): Intl.Numbe
   return cached(numberFormats, `${locale}:${maximumFractionDigits}`, () => new Intl.NumberFormat(localeTag(locale), { maximumFractionDigits }));
 }
 
+/** A number as copy: grouped digits in the reader's locale. Values that are read back (inputs, wire spellings) stay plain. */
+export function formatNumber(value: number, locale: Locale): string {
+  return numberFormat(locale, 20).format(value);
+}
+
 export function formatBytes(bytes: number, locale: Locale): string {
   if (!Number.isFinite(bytes) || bytes < 0) return t(locale, 'format.unknown');
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];

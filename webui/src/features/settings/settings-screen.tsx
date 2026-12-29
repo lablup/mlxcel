@@ -10,6 +10,7 @@ import { AppearanceSettings } from './appearance-settings';
 import { GenerationSettings } from './generation-settings';
 import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
 import { ModelSettings, ServerSettings } from './server-settings';
+import { useOnlyReadyModel } from '../chat/ready-model';
 import { recordServerSettings, useServerSettingsRecord } from './server-defaults';
 import { HelpTip } from './setting-control';
 import { schemaIndex, searchSettings, STATIC_INDEX, type IndexEntry } from './settings-index';
@@ -48,6 +49,7 @@ function focusRow(anchor: string): boolean {
 export function SettingsScreen(props: { appearance: AppearancePreferences; setAppearance: (next: AppearancePreferences) => void; section: SettingsSection; onSectionChange: (section: SettingsSection) => void }): React.JSX.Element {
   const locale = props.appearance.locale;
   const target = useSettingsTarget();
+  useOnlyReadyModel();
   const record = useServerSettingsRecord(target.scope);
   const [query, setQuery] = useState('');
   const [at, setAt] = useState<{ section: SettingsSection; level: SettingsLevel | null }>({ section: props.section, level: null });

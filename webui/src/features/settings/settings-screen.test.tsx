@@ -236,7 +236,9 @@ describe('Settings saves browser-local values on choice', () => {
     expect(error('temperature')).toBeUndefined();
     await typeInto(field('top_p'), '2');
     expect(error('top_p')).toBe(t('en', 'settings.requests.not_saved'));
-    expect(hint('top_p')).toContain(t('en', 'settings.requests.unknown'));
+    // Nothing can be read here: the line above the fields says so once, and a field repeats only its name.
+    expect(host.querySelector('[data-testid="settings-requests-server"]')?.textContent).toBe(t('en', 'settings.requests.server_offline'));
+    expect(hint('top_p')).toBe('top_p');
     expect(field('top_p').value).toBe('2');
     await typeInto(field('top_p'), '');
     expect(error('top_p')).toBeUndefined();

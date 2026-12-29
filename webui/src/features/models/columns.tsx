@@ -66,8 +66,6 @@ const own = (run: () => void) => (event: React.MouseEvent<HTMLButtonElement>): v
   run();
 };
 
-const ACTIONS_COLUMN_WIDTH = 184;
-
 export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<LibraryRow>[] {
   const {
     state,
@@ -249,9 +247,6 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
       id: 'actions',
       header: t(locale, 'models.library.actions'),
       noResize: true,
-      // Wide enough for a row's pill (the longest is Korean Preparing), Inspect and the overflow
-      // menu on one line; a longer set wraps inside the cell instead of truncating a label.
-      fixedWidth: ACTIONS_COLUMN_WIDTH,
       className: 'models-col-actions',
       render: (row) => (row.kind === 'download' ? downloadActions(row.op) : modelActions(row.entry)),
     },

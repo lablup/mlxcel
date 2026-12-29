@@ -435,3 +435,31 @@ test('the capacity dialog opens its eviction select inside the modal dialog', as
   await expect(eviction).toHaveAttribute('aria-expanded', 'false');
   await expect(dialog).toBeVisible();
 });
+
+for (const width of [1440, 390]) {
+  test(`a failed answer offers Retry in words, with no pointer over it, at ${width}`, async ({ page }) => {
+    await installMockApi(page, 'happy', { catalog: readyCatalog });
+    await runtimeRoute(page);
+    let failing = true;
+    await page.route('**/v1/chat/completions?autoload=false', async (route) => {
+      if (failing) await route.fulfill({ status: 200, contentType: 'text/event-stream', body: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Half an' } }] })}\n\n` });
+      else await route.fulfill({ status: 200, contentType: 'text/event-stream', body: shortReply('Whole answer.') });
+    });
+    await openChat(page, width);
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+    await composer.fill('Try this'); await composer.press('Enter');
+    await expect(page.locator('.chat-status')).toHaveAttribute('data-status', 'error');
+    await page.mouse.move(2, 400);
+    const retry = page.getByRole('button', { name: fixtureString('en', 'chat.message.retry'), exact: true });
+    await expect(retry).toHaveText(fixtureString('en', 'chat.message.retry'));
+    await expect(retry).toBeInViewport({ ratio: 1 });
+    expect(await retry.evaluate((element) => { let shown = 1; for (let node: Element | null = element; node; node = node.parentElement) shown *= Number(getComputedStyle(node).opacity); return shown; })).toBe(1);
+    // The error reads as text, not as a bold headline.
+    expect(await page.locator('.chat-turn-error').evaluate((element) => Number(getComputedStyle(element).fontWeight))).toBeLessThanOrEqual(400);
+    await expectAxeClean(page);
+    failing = false;
+    await retry.click();
+    await expect(page.locator('.chat-markdown')).toHaveText('Whole answer.');
+    await expect(page.locator('article.chat-turn')).toHaveCount(1);
+  });
+}

@@ -228,7 +228,7 @@ test('library journey observes operations before load/chat/unload/cache removal'
   await inspect(page, name);
   await expect(page.getByTestId('models-unload')).toHaveText('Stop');
   await page.getByTestId('models-unload').click();
-  await expect(page.getByTestId('models-confirm')).toContainText('Files remain on disk');
+  await expect(page.getByTestId('models-confirm')).toContainText('The files stay on disk.');
   await page.getByTestId('models-confirm-submit').click();
   await expect.poll(() => api.posts.length).toBe(3);
   api.finish('unload');
@@ -507,7 +507,7 @@ test.describe('Models row actions', () => {
     await expect(page).toHaveURL(/#chat$/);
     await page.getByRole('link', { name: 'Models', exact: true }).first().click();
     await bravo().getByTestId('models-row-unload').click();
-    await expect(page.getByTestId('models-confirm')).toContainText('Files remain on disk');
+    await expect(page.getByTestId('models-confirm')).toContainText('The files stay on disk.');
     await page.getByTestId('models-confirm-submit').click();
     await expect.poll(() => api.posts.length).toBe(2);
     expect(api.posts[1].body).toMatchObject({ action: 'unload', model_id: entries[1].identity.id });
@@ -517,7 +517,7 @@ test.describe('Models row actions', () => {
     expect(api.posts.map((item) => item.path)).toEqual(['/ui-api/v1/model-actions', '/ui-api/v1/model-actions']);
   });
 
-  test('at 1440x900 at least 10 two-line rows of a 120-entry library are in view without scrolling', async ({ page }) => {
+  test('at 1440x900 at least 12 two-line rows of a 120-entry library are in view without scrolling', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const entries = Array.from({ length: 120 }, (_, index) => ({
       ...model(),
@@ -530,13 +530,15 @@ test.describe('Models row actions', () => {
     await installLibrary(page, entries);
     await login(page);
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(25);
-    const inView = await page.evaluate(() =>
-      [...document.querySelectorAll('[data-testid="models-table"] tbody tr')].filter((item) => {
+    // In view means above the status bar, which covers the window's last 32 px.
+    const inView = await page.evaluate(() => {
+      const floor = document.querySelector('[data-testid="status-bar"]')?.getBoundingClientRect().top ?? window.innerHeight;
+      return [...document.querySelectorAll('[data-testid="models-table"] tbody tr')].filter((item) => {
         const rect = item.getBoundingClientRect();
-        return rect.top >= 0 && rect.bottom <= window.innerHeight;
-      }).length,
-    );
-    expect(inView).toBeGreaterThanOrEqual(10);
+        return rect.top >= 0 && rect.bottom <= floor;
+      }).length;
+    });
+    expect(inView).toBeGreaterThanOrEqual(12);
     // The list page's top (search field, filter chips) stays in place while the main landmark scrolls the list.
     const top = page.locator('.models-top');
     await expect(page.getByTestId('models-summary')).toHaveText(/120 models/);

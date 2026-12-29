@@ -2,6 +2,7 @@
 // The conversation's messages: each turn is a user message (inline-end) and an assistant
 // message (inline-start), in the one scrolling region of the conversation pane.
 import React, { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { formatNumber, formatTokensPerSecond } from '../../design-system/format';
 import { ActionMenu, Badge, Button, IconButton } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
@@ -87,6 +88,7 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
   const thoughts = shown.reasoning.trim() !== '';
   const rate = decodeRate(turn);
   const unknown = t(locale, 'chat.transcript.unknown');
+  const retry = canRetry(turn, last);
   const finishedAt = turn.startedAt > 0 && turn.elapsedMs !== null ? turn.startedAt + Math.round(turn.elapsedMs) : turn.startedAt;
   return <div className="chat-message chat-message--assistant" data-role="assistant">
     <div className="chat-message-meta">
@@ -107,18 +109,20 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
         </div>;
       })}
       {turn.error ? <p className="chat-turn-error" role="alert">{turn.error}</p> : null}
+      {/* Always on screen, unlike the icon buttons below, which a mouse sees on hover only. */}
+      {retry ? <Button className="chat-retry" icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)}>{t(locale, 'chat.message.retry')}</Button> : null}
     </div>
     <div className="chat-message-tools">
       <Clock at={finishedAt} locale={locale} />
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.response_actions')}>
         <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" disabled={preview !== null} onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
-        {canRegenerate(turn) ? <IconButton label={t(locale, canRetry(turn, last) ? 'chat.message.retry' : 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
+        {canRegenerate(turn) && !retry ? <IconButton label={t(locale, 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
         <ActionMenu label={t(locale, 'chat.message.more_response')} actions={[{ id: 'details', label: t(locale, details ? 'chat.transcript.details_hide' : 'chat.transcript.details_show'), icon: 'details', onSelect: () => setDetails(!details) }]} />
       </div>
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
     <div className="chat-details" id={detailsId} role="region" aria-label={t(locale, 'chat.transcript.details')} hidden={!details}>
-      <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: String(turn.usage.prompt_tokens), completion: String(turn.usage.completion_tokens), total: String(turn.usage.total_tokens) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${Math.round(turn.ttftMs)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : `${rate.toFixed(1)} tokens/s`}</dd></dl>
+      <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: formatNumber(turn.usage.prompt_tokens, locale), completion: formatNumber(turn.usage.completion_tokens, locale), total: formatNumber(turn.usage.total_tokens, locale) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${formatNumber(Math.round(turn.ttftMs), locale)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : formatTokensPerSecond(rate, locale)}</dd></dl>
       <p>{t(locale, 'chat.transcript.metrics_note')}</p>
       <pre>{JSON.stringify(turn.parameters, null, 2)}</pre>
     </div>

@@ -138,7 +138,7 @@ export function ProgressBar(props: { label: string; value?: number; detail?: str
   return <div className="ds-progress"><CommonProgressBar value={value} isIndeterminate={value === undefined} label={props.label} isLabelHidden className="ds-progress__bar" />{props.detail ? <small>{props.detail}</small> : null}</div>;
 }
 
-// One 64 px icon at rest, a title, one line of text and the view's primary action (while a list
+// One 40 px icon at rest, a title, one line of text and the view's primary action (while a list
 // is empty the empty state owns that action). The product outline puts the title at level two.
 export function EmptyState(props: { title: string; body: string; action?: React.ReactNode; icon?: IconName; testId?: string }): React.JSX.Element {
   return <section className="ds-empty" data-testid={props.testId}><CommonEmptyState title={props.title} description={props.body} icon={<Icon name={props.icon ?? 'models'} className="ds-empty__icon" />} headingLevel={2} actions={props.action} /></section>;

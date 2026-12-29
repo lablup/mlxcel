@@ -23,8 +23,7 @@ function ConversationsProbe(): null { conversationCount = useConversations().len
 function Composition(): React.JSX.Element { return <><DefaultsControl/><ConversationNav locale="en" active onRequest={requestChat}/><Chat locale="en"/></>; }
 function key(target: EventTarget, init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent { const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }); if (init.keyCode !== undefined) Object.defineProperty(event, 'keyCode', { value: init.keyCode }); act(() => { target.dispatchEvent(event); }); return event; }
 function parameter(name: string, value: string): void {
- const label = Array.from(host.querySelectorAll('label')).find(item => item.textContent?.startsWith(`Next turn ${name}`));
- const field = label?.querySelector('input'); if (!field) throw new Error(`Missing parameter ${name}`);
+ const field = host.querySelector<HTMLInputElement>(`input[aria-label="Next turn ${name}"]`); if (!field) throw new Error(`Missing parameter ${name}`);
  act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })); });
 }
 const completion = async (_id:string,_body:unknown,handlers:ChatStreamHandlers): Promise<void> => { handlers.onFrame({data:JSON.stringify({choices:[{index:0,delta:{content:'Hello'},finish_reason:'stop'}]}),event:'message',id:null,retry:null}); };
@@ -245,7 +244,21 @@ describe('Chat real component composition',()=>{
    expect(mocked.stream).not.toHaveBeenCalled();
    expect(conversationCount).toBe(50);
    expect(composer().value).toBe('One more');
+   expect(currentId).toBeNull();
    expect(host.querySelector('.chat-footer [role="alert"]')).not.toBeNull();
+  });
+  it('says why a system prompt typed at the 50-conversation cap is not kept', () => {
+   act(() => replaceConversations(Array.from({ length: 50 }, () => newConversation('Kept'))));
+   renderChat();
+   const dialog = host.querySelector('dialog[data-testid="chat-settings-drawer"]');
+   const prompt = dialog?.querySelector('textarea');
+   if (!prompt) throw new Error('Missing system prompt');
+   expect(dialog?.querySelector('[role="alert"]')).toBeNull();
+   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
+   expect(conversationCount).toBe(50);
+   expect(currentId).toBeNull();
+   expect(dialog?.querySelector('[role="alert"]')?.textContent).toBe(t('en', 'chat.error.conversation_limit'));
+   expect(prompt.getAttribute('aria-describedby')).toBe(dialog?.querySelector('[role="alert"]')?.id);
   });
  });
 });
@@ -359,8 +372,36 @@ describe('conversation view', () => {
   expect(chosen([ready, stopped], null)).toEqual([[ready.identity.id]]);
   expect(chosen([ready, other], null)).toEqual([]);
   expect(chosen([stopped], null)).toEqual([]);
-  // A selection the person made stays, also when that model is not running.
-  expect(chosen([ready, stopped], 'other')).toEqual([]);
+  // One brought from elsewhere gives way on arrival when it cannot answer, unless it is on its way.
+  expect(chosen([ready, stopped], 'other')).toEqual([[ready.identity.id]]);
+  expect(chosen([ready, { ...other, capabilities: [] }], 'other')).toEqual([[ready.identity.id]]);
+  expect(chosen([ready, { ...other, lifecycle: { ...other.lifecycle, state: 'loading' as const } }], 'other')).toEqual([]);
+  expect(chosen([ready, { ...stopped, lifecycle: { ...stopped.lifecycle, busy: true } }], 'other')).toEqual([]);
+  expect(chosen([ready, other], 'other')).toEqual([]);
+ });
+ it('never replaces a selection made in Chat, and keeps the draft when a model stops or starts', () => {
+  const ready = mocked.snapshot?.catalog[0]; if (!ready || !mocked.snapshot) throw new Error('Missing fixture');
+  const base = mocked.snapshot;
+  const at = (entry: typeof ready, state: 'ready' | 'unloaded'): typeof ready => ({ ...entry, lifecycle: { ...entry.lifecycle, state } });
+  const other = { ...ready, identity: { ...ready.identity, id: 'other' } };
+  const show = (catalogEntries: typeof base.catalog, selectedModelId: string | null): void => { mocked.snapshot = { ...base, catalog: catalogEntries, selectedModelId }; act(() => root.render(<Chat locale="en"/>)); };
+  const field = (): HTMLTextAreaElement => { const node = host.querySelector<HTMLTextAreaElement>('textarea[aria-label]'); if (!node) throw new Error('Missing composer'); return node; };
+  mocked.select.mockClear();
+  show([at(ready, 'ready'), at(other, 'ready')], ready.identity.id);
+  input('Half a question');
+  // The selected model stops; the other one stays ready. What was typed waits for the person's own choice.
+  show([at(ready, 'unloaded'), at(other, 'ready')], ready.identity.id);
+  expect(mocked.select.mock.calls).toEqual([]);
+  expect(field().value).toBe('Half a question');
+  // A stopped model picked here, to be run here, stays picked.
+  show([at(ready, 'ready'), at(other, 'unloaded')], 'other');
+  expect(mocked.select.mock.calls).toEqual([]);
+  expect(field().value).toBe('Half a question');
+  // The only model comes back while nothing is selected.
+  show([at(ready, 'unloaded')], null);
+  show([at(ready, 'ready')], null);
+  expect(mocked.select.mock.calls).toEqual([[ready.identity.id]]);
+  expect(field().value).toBe('Half a question');
  });
  it('says the 50-conversation cap under the list', () => {
   act(() => replaceConversations(Array.from({ length: 50 }, (_, index) => conversation(`Chat ${index}`, index))));
@@ -452,7 +493,7 @@ describe('conversation view', () => {
   expect(host.querySelector('.chat-status')?.getAttribute('data-status')).toBe('error');
   input('unsent draft');
   mocked.stream.mockImplementation(completion);
-  await act(async () => labelled(t('en', 'chat.message.retry')).click());
+  await act(async () => button(t('en', 'chat.message.retry')).click());
   expect(mocked.stream).toHaveBeenCalledTimes(2);
   expect(mocked.stream.mock.calls[1][1]).toMatchObject({ messages: [{ role: 'user', content: 'Tell me a story' }] });
   expect(host.querySelectorAll('article.chat-turn')).toHaveLength(1);

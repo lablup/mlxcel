@@ -29,8 +29,10 @@ export function SettingsSection(props: { title: string; quietTitle?: boolean; he
   return (
     <section className={['settings-section', props.className].filter(Boolean).join(' ')} aria-labelledby={titleId} data-testid={props.testId} hidden={props.hidden}>
       <div className={props.quietTitle ? 'sr-only' : 'settings-section-header'}>
-        <h2 id={titleId} ref={props.headingRef} tabIndex={props.headingRef ? -1 : undefined}>{props.title}</h2>
-        {props.help}
+        <div className="settings-section-heading">
+          <h2 id={titleId} ref={props.headingRef} tabIndex={props.headingRef ? -1 : undefined}>{props.title}</h2>
+          {props.help}
+        </div>
         {props.toggle ? <span className="settings-section-switch"><Toggle label={props.toggle.label} checked={props.toggle.checked} onChange={props.toggle.onChange} disabled={props.toggle.disabled} testId={props.toggle.testId} /></span> : null}
         {props.actions ? <div className="control-row settings-actions">{props.actions}</div> : null}
       </div>

@@ -227,10 +227,16 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     await loginWithMockApi(page);
     await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
     await expect(bar).toHaveAttribute('data-primary', 'models');
-    // The reachability keeps only its dot, which opens the connection details, at the end of the row.
-    const dot = bar.getByTestId('status-bar-connection');
-    await expect(dot).toHaveAccessibleName(/Server reachable/);
-    expect((await dot.boundingBox())?.width ?? Infinity).toBeLessThanOrEqual(56);
+    // The reachability stands at the end of the row in words, whole, and opens the connection details;
+    // under 360 px only its dot is left there, and the words stay its name.
+    const reach = bar.getByTestId('status-bar-connection');
+    await expect(reach).toHaveAccessibleName(/Server reachable/);
+    const words = await reach.locator('.status-text').evaluate((element) => ({ width: element.getBoundingClientRect().width, right: element.getBoundingClientRect().right, button: element.closest('button')?.getBoundingClientRect().right ?? 0, cut: element.scrollWidth - element.clientWidth }));
+    if (width >= 360) {
+      expect(words.width).toBeGreaterThan(40);
+      expect(words.right).toBeLessThanOrEqual(words.button);
+      expect(words.cut).toBeLessThanOrEqual(1);
+    } else expect(words.width).toBeLessThanOrEqual(1);
     await expect(bar.getByTestId('status-bar-throughput')).toBeHidden();
     const oneChip = (await bar.boundingBox())?.height ?? Infinity;
     names = LONG_NAMES;

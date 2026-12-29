@@ -80,20 +80,24 @@ describe('runtime summary tiles', () => {
     const svg = element.querySelector('[data-testid="runtime-summary"] .activity-sparkline');
     expect(svg?.getAttribute('role')).toBe('img');
     expect(svg?.getAttribute('aria-label')).toBe(t('en', 'activity.chart.label'));
-    expect(svg?.children).toHaveLength(1);
-    // One zero-length subpath per non-null sample; gaps stay blank.
-    expect(svg?.querySelector('path')?.getAttribute('d')?.match(/M/g)).toHaveLength(samples.length - Math.ceil(150 / 7));
+    // The samples and the base line they stand on.
+    expect(svg?.children).toHaveLength(2);
+    // One bar per non-null sample, from the base line up; gaps stay blank.
+    const bars = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M[\d.]+ ([\d.]+)V([\d.]+)/g)];
+    expect(bars).toHaveLength(samples.length - Math.ceil(150 / 7));
+    for (const [, base, top] of bars) expect(Number(top)).toBeLessThan(Number(base));
+    expect(svg?.querySelector('.activity-sparkline__base')).not.toBeNull();
     expect(svg?.querySelector('circle')).toBeNull();
   });
   it('keeps a trailing run of missing samples blank at the right edge of the sparkline', () => {
     const runtime = observe({ active_requests: measured(1, 'requests') });
     const unloaded = { ...runtime, measurements: { active_requests: missing('requests', 'model provider is not loaded; no live counters are available') } };
-    // The last 60 s of the 300 s window have no measurement: those dots must stay blank, not slide the older ones right.
+    // The last 60 s of the 300 s window have no measurement: that stretch must stay blank, not slide the older ones right.
     const samples = Array.from({ length: 150 }, (_, index) => ({ receivedAt: Date.parse(at) + index * 2000, runtime: index >= 120 ? unloaded : runtime }));
     snapshot = { ...snapshot, runtimeHistory: samples, lastUpdatedAt: samples.at(-1)?.receivedAt ?? null };
     const svg = mount().querySelector('[data-testid="runtime-summary"] .activity-sparkline');
     const width = Number(svg?.getAttribute('viewBox')?.split(' ')[2]);
-    const xs = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M([\d.]+) ([\d.]+)h0/g)].map((match) => Number(match[1]));
+    const xs = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M([\d.]+) ([\d.]+)V/g)].map((match) => Number(match[1]));
     expect(xs).toHaveLength(120);
     const lastX = xs.at(-1) ?? width;
     expect(lastX).toBeLessThan(width * 0.85);

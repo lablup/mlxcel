@@ -3,6 +3,8 @@
 html { background: var(--color-background-body); color: var(--color-text-primary); }
 /* Korean breaks between words, as it is written; a word longer than its line still breaks. */
 html:lang(ko) body { word-break: keep-all; overflow-wrap: anywhere; }
+/* The package sets its own breaks on these, inside a Korean word too. */
+html:lang(ko) :is(.ds-button, .astryx-empty-state-title, .astryx-empty-state-description, .ds-common-table th, .ds-common-table td) { word-break: keep-all; overflow-wrap: anywhere; }
 /* No min-width: the layout holds down to 195 CSS px (a 390 px window at 200 percent zoom). */
 body { margin: 0; min-height: 100vh; background: var(--color-background-body); }
 a { color: inherit; text-decoration: none; }
@@ -37,9 +39,11 @@ button { cursor: pointer; }
 .app-sidebar-toggle { flex: none; color: var(--color-text-secondary); }
 .desktop-sidebar[data-collapsed="true"] .app-sidebar-head { flex-direction: column; justify-content: center; padding-inline-start: 0; }
 .brand-mark { min-height: var(--mx-control-height); display: flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; color: var(--color-text-primary); font-weight: 500; }
+/* In the drawer the mark stands in the header row, beside Close, on the line of the section labels. */
+.sheet-sidebar .brand-mark { padding-inline-start: var(--mx-padding-2); }
 /* The monogram is decoration: as text it would be visible text missing from the link's accessible name (WCAG 2.5.3). */
 .brand-symbol::before { content: 'mx'; }
-.brand-symbol { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--mx-radius-md); background: var(--color-text-primary); color: var(--color-background-surface); font-size: var(--text-supporting-size); font-weight: 600; }
+.brand-symbol { flex: none; width: 2rem; height: 2rem; display: grid; place-items: center; border-radius: var(--mx-radius-md); background: var(--color-text-primary); color: var(--color-background-surface); font-size: var(--text-supporting-size); font-weight: 600; }
 .brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-base); }
 .desktop-sidebar[data-collapsed="true"] .brand-name { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }
 .desktop-sidebar[data-collapsed="true"] .brand-mark { justify-content: center; }
@@ -49,6 +53,7 @@ button { cursor: pointer; }
 /* The section label: small, spaced capitals (Korean has no case and keeps its own spacing). */
 .app-sidebar .astryx-side-nav-section > div:first-child > span > span:first-child { color: var(--color-text-secondary); font-size: var(--font-size-xs); font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; }
 .app-sidebar .astryx-side-nav-item { min-height: 36px; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); font-weight: 400; }
+@media (width < 1024px), (pointer: coarse) { .app-sidebar .astryx-side-nav-item, .sheet-sidebar .astryx-button { min-width: 44px; min-height: 44px; } }
 .app-sidebar .astryx-side-nav-item svg { width: 18px; height: 18px; color: var(--color-text-accent); }
 .app-sidebar .astryx-side-nav-item:hover { background: var(--color-overlay-hover); }
 .app-sidebar :is(.astryx-side-nav-item[aria-current], .chat-row[data-current]) { position: relative; border-start-start-radius: 0; border-end-start-radius: 0; color: var(--color-text-accent); background: var(--color-accent-muted); font-weight: 500; }
@@ -77,7 +82,7 @@ button { cursor: pointer; }
 .app-header .ds-icon-button { background: transparent; }
 .app-header .ds-icon-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }
 /* Status bar: fixed along the bottom beside the sidebar, above the content and under every dialog and toast. One row; the running models take the room the other items leave and scroll sideways inside themselves. */
-.app-status-bar.material-glass { position: fixed; inset: auto 0 0 0; z-index: 30; min-height: var(--mx-shell-status-height); display: flex; align-items: center; gap: var(--mx-gap-4); padding: 0 var(--mx-padding-6); border-width: 1px 0 0; border-color: var(--mx-color-border-secondary); border-radius: 0; box-shadow: none; color: var(--color-text-secondary); font-size: var(--font-size-xs); line-height: 1.35; }
+.app-status-bar.material-glass { position: fixed; inset: auto 0 0 0; z-index: 30; min-height: var(--mx-shell-status-height); display: flex; align-items: center; gap: var(--mx-gap-4); padding: 0 var(--mx-padding-8); border-width: 1px 0 0; border-color: var(--mx-color-border-secondary); border-radius: 0; box-shadow: none; color: var(--color-text-secondary); font-size: var(--font-size-xs); line-height: 1.35; }
 .app-shell:has(.desktop-sidebar) ~ .app-status-bar { inset-inline-start: var(--mx-shell-sidebar-width); }
 .app-shell:has(.desktop-sidebar[data-collapsed="true"]) ~ .app-status-bar { inset-inline-start: var(--mx-shell-rail-width); }
 /* Item columns start at zero and grow in equal shares up to their natural width, so a tight row truncates every name alike instead of starving the shortest one, as proportional flex shrinking would. */
@@ -91,19 +96,24 @@ button { cursor: pointer; }
 .app-status-bar .ds-button.status-action { color: var(--color-text-accent); font-weight: 500; }
 .app-status-bar .ds-button.status-connection { color: var(--color-text-secondary); font-weight: 400; }
 .status-connection-content { display: inline-flex; align-items: center; gap: var(--mx-gap-2); white-space: nowrap; }
-.app-status-bar .ds-button.status-info { min-width: 24px; color: var(--color-text-secondary); padding: 0; }
-.app-status-bar .ds-button.status-info .ds-icon { width: 14px; height: 14px; }
+/* Words with a tooltip behind them: the dotted underline says there is more. */
+.app-status-bar .ds-button.status-reason { color: var(--color-text-secondary); font-weight: 400; text-decoration: underline dotted; text-underline-offset: 0.25em; }
 .app-status-bar .ds-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }
 .app-status-bar .ds-button:focus-visible { box-shadow: inset var(--mx-focus-ring); }
 /* One line: the name truncates, the status (dot and label, no pill) never shrinks or wraps. */
 .status-model-content { display: inline-flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; max-width: 100%; white-space: nowrap; vertical-align: middle; }
 .status-model-content .truncate { flex: 0 1 auto; min-width: 2rem; }
 .status-model-content .ds-status-wrap { display: inline-flex; flex: none; }
+.app-status-bar .status-model-content .ds-status-wrap .ds-status { font-size: inherit; }
 .app-content-grid { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--mx-gap-6); padding: var(--mx-padding-2) var(--mx-padding-8) var(--mx-padding-8); }
 .app-content { min-width: 0; }
 .screen-stack { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--mx-gap-6); }
 .surface-card { min-width: 0; padding: var(--mx-padding-6); }
 h1 { margin: 0; }
+/* One heading scale: a page's sections and a dialog's title are heading 3, the parts of either heading 4. A heading with a class of its own (the sign-in title, a package component's) keeps its size. */
+:where(h2:not([class]), h3:not([class])) { margin: 0; line-height: 1.25; }
+:where(h2:not([class])) { font-size: var(--text-heading-3-size); font-weight: 500; }
+:where(h3:not([class])) { font-size: var(--text-heading-4-size); font-weight: 600; }
 .surface-card p { color: var(--color-text-secondary); line-height: 1.55; }
 .gallery-field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); align-items: end; gap: var(--mx-gap-3); }
 .gallery-grid { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--mx-gap-4); }
@@ -114,13 +124,25 @@ h1 { margin: 0; }
 .transcript details { border: 1px solid var(--color-border); border-radius: var(--mx-radius-lg); padding: var(--mx-padding-3); }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--mx-gap-3); align-items: end; }
 .composer textarea { min-height: 88px; resize: vertical; }
-.toggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-height: 36px; color: var(--color-text-primary); }
+.toggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-height: max(36px, var(--mx-control-height)); color: var(--color-text-primary); }
 /* An on/off choice is a switch: the native checkbox drawn as a track with a thumb, so state, keyboard and forced colors stay native. */
-.toggle input { appearance: none; flex: none; position: relative; width: 3rem; height: 1.75rem; margin: 0; border: 1px solid var(--mx-switch-border); border-radius: var(--mx-radius-pill); background: var(--mx-switch-track); cursor: pointer; }
-.toggle input::before { content: ''; position: absolute; inset-block: 3px; inset-inline-start: 3px; aspect-ratio: 1; border-radius: var(--mx-radius-pill); background: var(--mx-switch-border); transition: transform var(--mx-motion-fast); }
-.toggle input:checked { border-color: var(--mx-color-accent); background: var(--mx-color-accent); }
+.toggle input { appearance: none; flex: none; position: relative; width: 3rem; height: 1.75rem; margin: 0; border: 1px solid transparent; border-radius: var(--mx-radius-pill); background: var(--mx-switch-track) border-box; cursor: pointer; }
+.toggle input::before { content: ''; position: absolute; inset-block: 3px; inset-inline-start: 3px; aspect-ratio: 1; border-radius: var(--mx-radius-pill); background: var(--mx-switch-thumb); transition: transform var(--mx-motion-fast); }
+.toggle input:checked { background-color: var(--mx-color-accent); }
 .toggle input:checked::before { transform: translateX(1.25rem); background: var(--mx-switch-thumb-on); }
+:root[data-high-contrast="on"] .toggle input { border-color: currentColor; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .toggle input { border-color: currentColor; } }
 .toggle input:disabled { cursor: not-allowed; opacity: 0.56; }
+/* Forced colors drop every tint and shadow: a selection takes the system's selection colors, a bar shows its track, and focus is an outline. */
+@media (forced-colors: active) {
+  :focus-visible:not([data-dialog-focus-fallback]) { outline: 2px solid Highlight !important; outline-offset: 2px; }
+  .chat-row-select:focus-visible { outline-offset: -2px; }
+  [data-current] > .chat-row-select:focus-visible { outline-color: HighlightText !important; }
+  .ds-tabs .ds-tabs__list [role="tab"][aria-selected="true"], .app-sidebar :is(.astryx-side-nav-item[aria-current], .chat-row[data-current]) { forced-color-adjust: none; color: HighlightText; background: Highlight; }
+  .app-sidebar :is(.astryx-side-nav-item[aria-current], .chat-row[data-current]) :is(svg, button) { color: inherit; }
+  .ds-progress [role="progressbar"] { border: 1px solid CanvasText; }
+  .ds-progress .astryx-progress-bar-fill { forced-color-adjust: none; background: Highlight; }
+}
 @media (forced-colors: active) { .toggle input { border-color: ButtonText; background: ButtonFace; } .toggle input::before { background: ButtonText; } .toggle input:checked { background: Highlight; } .toggle input:checked::before { background: HighlightText; } }
 .toggle > small { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .command-section { display: grid; gap: var(--mx-gap-2); margin-top: var(--mx-gap-4); }
@@ -142,21 +164,25 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
    otherwise the running models), 44 px tall so that item meets the hit-target floor. */
 @media (width < 1024px) {
   .app-header { padding-inline: var(--mx-padding-3); gap: var(--mx-gap-2); }
-  .app-header .ds-icon-button { min-width: 44px; min-height: 44px; }
   .app-header .app-header-actions { gap: 0; padding: 0; }
-  /* A route's actions, beside its title or in their overflow menu: 44 px targets. */
-  .ds-header-actions :is(.ds-button, .ds-icon-button) { min-width: 44px; min-height: 44px; }
+  /* These share a phone's width with a title. Their icons do not grow with the text, so neither do they. */
+  :is(.app-header, .ds-page-header-bar, .ds-dialog__header) .ds-icon-button { min-width: 44px; min-height: 44px; }
   .app-content-grid { grid-template-columns: 1fr; padding: var(--mx-padding-4); }
   /* The bar is exactly the token (44 px, set in tokens.css): its hairline is drawn inside it, so its one 44 px item fits. */
-  .app-status-bar.material-glass { padding: 0 var(--mx-padding-3); border-top-width: 0; box-shadow: inset 0 1px 0 var(--mx-color-border-secondary); }
+  .app-status-bar.material-glass { gap: var(--mx-gap-2); padding: 0 var(--mx-padding-4); border-top-width: 0; box-shadow: inset 0 1px 0 var(--mx-color-border-secondary); }
   .app-status-bar[data-primary="models"] .status-throughput, .app-status-bar[data-primary="reachability"] .status-models, .app-status-bar[data-primary="reachability"] .status-throughput { display: none; }
   .app-status-bar[data-primary="reachability"] .status-reachability { flex: 1 1 0; }
-  /* Beside the running models the server state is its dot; the words stay in the button's name. */
-  .app-status-bar[data-primary="models"] .status-reachability .status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
-  /* The running models scroll sideways inside the bar instead of wrapping, so the bar stays one row however many run; the padding, cancelled by an equal negative margin, keeps focus rings inside the scrollport. */
-  .status-models { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -4px; padding: 0 4px; scroll-padding-inline: 4px; }
-  .app-status-bar .ds-button.status-model, .app-status-bar .ds-button.status-action { flex: none; min-width: 44px; min-height: 44px; max-width: min(16rem, 80%); }
+  /* The running models scroll sideways inside the bar instead of wrapping, so the bar stays one row however many run; the padding, cancelled by an equal negative margin, keeps focus rings inside the scrollport. The row fades out at its end, so a name that goes on there does not look cut; its last item has that room to scroll into. */
+  .status-models { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 0 0 -4px; padding: 0 28px 0 4px; scroll-padding-inline: 4px 28px; mask-image: linear-gradient(to right, black calc(100% - 28px), transparent); }
+  .app-status-bar .ds-button.status-model, .app-status-bar .ds-button.status-action { flex: none; min-width: 44px; min-height: 44px; }
+  .app-status-bar .ds-button.status-model { max-width: min(16rem, 80%); }
 }
+/* A disclosure's summary is a target like any button, its text in the middle of it. */
+@media (width < 1024px), (pointer: coarse) { summary { min-height: 44px; align-content: center; } }
 @media (max-width: 560px) { .app-content-grid { padding: var(--mx-padding-4); } .gallery-grid { grid-template-columns: minmax(0, 1fr); } .surface-card { padding: var(--mx-padding-4); } .ds-table { min-width: 520px; } .composer { grid-template-columns: 1fr; } }
+/* In a bar under 360 px (25.7rem, so sooner with larger text) the server state keeps only its dot beside the running models; the words stay in the button's name. */
+.app-status-bar { container: status-bar / inline-size; }
+@container status-bar (width < 25.7rem) { .app-status-bar[data-primary="models"] .status-reachability .status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); } }
 /* Below the 320 px WCAG reflow width, down to 195 CSS px: the route title wraps and the header's own actions take a row under it. */
+@media (width < 400px) { .app-header, .app-header .ds-page-header-bar .uic-page-header__content { gap: 0; } }
 @media (max-width: 319px) { .app-header { flex-wrap: wrap; padding-block-end: var(--mx-padding-1); } .app-header .app-header-actions { flex: 1 1 100%; } }

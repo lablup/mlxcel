@@ -15,12 +15,12 @@
 /* A section: its heading row (heading, help, its own on/off switch, actions), any status, then the rows. */
 .settings-section { display: grid; gap: var(--mx-gap-2); min-width: 0; }
 .settings-section-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-width: 0; }
-.settings-section-header h2, .settings-level-header h2 { margin: 0; min-width: 0; }
+.settings-section-header h2, .settings-level-header h2 { min-width: 0; }
+/* The help button stays beside its heading: a long heading wraps instead. */
+.settings-section-heading { display: flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; }
 .settings-section-header > .settings-section-switch, .settings-section-header > .settings-actions { margin-inline-start: auto; }
 .settings-section-switch + .settings-actions { margin-inline-start: 0; }
 .settings-actions { display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
-/* Compact layout, below 1024 px: the help buttons beside a heading and in the header are 44 px targets, like the rest of the compact controls. */
-@media (width < 1024px) { .ds-icon-button.settings-help { min-width: 44px; min-height: 44px; } }
 
 /* Rows: one setting each, on the page with a hairline between rows. */
 .settings-rows { display: grid; min-width: 0; margin: 0; padding: 0; list-style: none; }
@@ -38,8 +38,10 @@
 :is(.settings-row, .settings-row > .setting-control) > .ds-field:not(:has(> small)) > :first-child { grid-row: 1 / span 3; }
 /* A switch stays at the end at every width. */
 :is(.settings-row, .settings-row > .setting-control) > .toggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 var(--mx-gap-4); min-width: 0; min-height: 0; }
+/* In the compact layout the switch's whole row answers a press, reaching into the row's padding. */
+@media (width < 1024px), (pointer: coarse) { :is(.settings-row, .settings-row > .setting-control) > .toggle { align-content: center; min-height: 44px; margin-block: calc(-1 * var(--mx-gap-2)); } }
 :is(.settings-row, .settings-row > .setting-control) > .toggle > input { grid-column: 2; grid-row: 1 / span 3; margin: 0; }
-:is(.settings-row, .settings-row > .setting-control) > .toggle > span { grid-column: 1; grid-row: 1; }
+:is(.settings-row, .settings-row > .setting-control) > .toggle > span { grid-column: 1; grid-row: 1; font-weight: 500; }
 /* A row whose control is an action button. */
 .settings-row-action { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; color: var(--color-text-secondary); }
 .settings-row-action > .settings-row-control { grid-column: 2; display: flex; flex-wrap: wrap; justify-content: end; gap: var(--mx-gap-2); }
@@ -83,13 +85,17 @@
 .settings-drill > .ds-icon { flex: none; color: var(--color-text-secondary); }
 .settings-level-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; }
 
+/* The context check: the text, then its button with the result beside it. */
+.settings-context-check { display: grid; gap: var(--mx-gap-3); min-width: 0; }
+.settings-context-result { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-3); min-width: 0; }
+.settings-context-result > [role="status"] { flex: 1 1 12rem; min-width: 0; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+
 /* Search results: one button per matching row. */
 .settings-result-list > .settings-row { padding: 0; }
 .settings-result { display: grid; gap: var(--mx-gap-1); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) 0; border: 0; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
 .settings-result:hover { background: var(--color-overlay-hover); }
 .settings-result-label { font-weight: 500; }
 /* Below 1024 px every row target is at least 44 px. */
-@media (width < 1024px) { .settings-drill, .settings-result { min-height: 44px; } }
 
 .settings-cli { display: block; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .settings-disclosure { display: grid; gap: var(--mx-gap-2); min-width: 0; }
@@ -100,7 +106,7 @@
 .settings-values > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: baseline; gap: var(--mx-gap-1) var(--mx-gap-4); min-width: 0; padding: var(--mx-padding-3) 0; }
 .settings-values > div + div { border-top: 1px solid var(--mx-color-border-secondary); }
 .settings-values dt { min-width: 0; color: var(--color-text-primary); overflow-wrap: anywhere; }
-.settings-values.settings-keys dt { font-family: ui-monospace, monospace; color: var(--color-text-secondary); }
+.settings-values.settings-keys dt { font-family: var(--font-family-code); color: var(--color-text-secondary); }
 .settings-values dd { min-width: 0; margin: 0; color: var(--color-text-primary); text-align: end; overflow-wrap: anywhere; }
 /* A structured startup value spans the row and lists its fields as sub-rows. */
 .settings-values > .settings-value-group { grid-template-columns: minmax(0, 1fr); }
@@ -113,7 +119,7 @@
 .settings-subvalues .settings-disclosure { flex-basis: 100%; text-align: start; }
 .settings-reasons { display: grid; gap: var(--mx-gap-2); margin: 0; }
 .settings-reasons dt { color: var(--color-text-primary); font-weight: 500; }
-.settings-reasons dd { margin: 0; color: var(--color-text-secondary); font-family: ui-monospace, monospace; font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
+.settings-reasons dd { margin: 0; color: var(--color-text-secondary); font-family: var(--font-family-code); font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
 
 /* Levels and search switch content with the hidden attribute; the display rules above would otherwise override it. Last, so it wins ties. */
 .settings-screen [hidden] { display: none; }

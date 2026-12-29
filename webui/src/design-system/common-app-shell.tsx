@@ -78,12 +78,15 @@ ShellSideNav.displayName = 'ShellSideNav';
 
 /**
  * The same SideNav as the compact navigation sheet (SideNav's `drawer` rendering): a ui-common MobileNav (a native modal dialog that
- * traps focus, closes on Escape and returns focus to its opener) titled by `label`.
+ * traps focus, closes on Escape and returns focus to its opener) named by `label`. `header`, the
+ * product mark, stands beside Close. SideNav hands props it does not know to the MobileNav, whose
+ * `label` names the dialog and its landmark when the header is not text.
  */
-export function ShellNavSheet(props: Omit<NavContainerProps, 'header'> & { readonly testId?: string; readonly topContent?: React.ReactNode }): React.JSX.Element {
+export function ShellNavSheet(props: NavContainerProps & { readonly testId?: string }): React.JSX.Element {
+  const name = { label: props.label };
   return (
     <SideNavRenderContext value="drawer">
-      <SideNav header={props.label} topContent={props.topContent} className={props.className} onKeyDown={props.onKeyDown} data-testid={props.testId}>
+      <SideNav {...name} header={props.header} className={props.className} onKeyDown={props.onKeyDown} data-testid={props.testId}>
         {props.children}
       </SideNav>
     </SideNavRenderContext>

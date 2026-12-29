@@ -37,7 +37,7 @@ async function openNav(): Promise<void> {
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-menu"]')?.click());
   await frames();
 }
-// The navigation sheet is ui-common AppShell's MobileNav: a native modal <dialog> (showModal), named by its title.
+// The navigation sheet is ui-common AppShell's MobileNav: a native modal <dialog> (showModal), named by the label; its header row shows the product mark.
 const expectSharedSheet = (): void => { expect(panel().matches('dialog.astryx-mobile-nav[aria-label="Primary navigation"]')).toBe(true); };
 // AppShell renders the sheet only below its breakpoint: answer media queries as a 390 px phone.
 const stubCompactViewport = (): void => {
@@ -64,6 +64,10 @@ describe('navigation sheet adoption', () => {
     await frames();
     expect(document.activeElement).toBe(link);
     expectSharedSheet();
+    // The name is for assistive technology: on screen the header row is the product mark beside Close.
+    expect(panel().textContent).not.toContain('Primary navigation');
+    expect(panel().querySelectorAll('.brand-mark')).toHaveLength(1);
+    expect(panel().querySelector('.brand-mark')?.closest('nav')).toBeNull();
   });
 
   it('suppresses Cmd/Ctrl+K and ? while focus is inside the open sheet', async () => {

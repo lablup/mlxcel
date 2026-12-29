@@ -1,10 +1,16 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CACHE_LIMIT, cached, formatBytes } from './format';
+import { CACHE_LIMIT, cached, formatBytes, formatNumber } from './format';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('shared number formatting', () => {
+  it('groups the digits of a number and keeps its fraction', () => {
+    expect(formatNumber(1048576, 'en')).toBe('1,048,576');
+    expect(formatNumber(1048576, 'ko')).toBe('1,048,576');
+    expect(formatNumber(0.05, 'en')).toBe('0.05');
+  });
+
   it('reuses one formatter per locale and precision', () => {
     const constructed = vi.spyOn(Intl, 'NumberFormat');
     expect(formatBytes(1, 'en')).toBe('1 B');

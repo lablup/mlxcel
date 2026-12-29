@@ -112,7 +112,7 @@ const settingsBaseStrings = [
   { key: 'settings.live.group.diffusion', en: 'Diffusion', ko: '디퓨전', test_id: 'settings-live-group-diffusion' },
   { key: 'settings.live.group.template', en: 'Template', ko: '템플릿', test_id: 'settings-live-group-template' },
   { key: 'settings.live.group.other', en: 'Other', ko: '기타', test_id: 'settings-live-group-other' },
-  { key: 'settings.profile.ctx_size', en: 'Context size (1–262144)', ko: '컨텍스트 크기 (1–262144)', test_id: 'settings-profile-ctx-size' },
+  { key: 'settings.profile.ctx_size', en: 'Context size (1–262,144)', ko: '컨텍스트 크기 (1–262,144)', test_id: 'settings-profile-ctx-size' },
   { key: 'settings.profile.n_parallel', en: 'Parallel slots (1–32)', ko: '병렬 슬롯 (1–32)', test_id: 'settings-profile-n-parallel' },
   { key: 'settings.profile.kv_cache_mode', en: 'KV cache mode', ko: 'KV 캐시 모드', test_id: 'settings-profile-kv-cache-mode' },
   { key: 'settings.profile.show_cli', en: 'Show as CLI flags', ko: 'CLI 플래그로 보기', test_id: 'settings-profile-show-cli' },

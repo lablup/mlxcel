@@ -252,7 +252,7 @@ describe('status bar data', () => {
     expect(shellThroughput('en', { ...unselected, runtimes: new Map(), runtimeHistory: [] })).toEqual({ state: 'pending', label: 'Tokens per second', text: t('en', 'status.throughput.pending') });
     // A selection the server does not run is never overridden: the bar says so.
     const stopped = { ...unselected, catalog: [...unselected.catalog, entry('mdl_stopped', 'beta', 'unloaded')], selectedModelId: 'mdl_stopped' };
-    expect(shellThroughput('en', stopped)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'status.throughput.unobserved') });
+    expect(shellThroughput('en', stopped)).toEqual({ state: 'unavailable', text: t('en', 'status.throughput.unavailable'), reason: t('en', 'status.throughput.unobserved') });
   });
 
   it('observes the selection first, otherwise the first running model in status-bar order, and nothing when none runs', () => {
@@ -278,7 +278,7 @@ describe('status bar data', () => {
 
   it('says why when the server runs without the metrics or the slots endpoint, in the same words Activity uses', () => {
     const metricsOff = observed([sample(1, { decode_tokens_total: null, decode_time_us_total: null }, {}, 'metrics disabled; restart with --metrics')]);
-    expect(shellThroughput('en', metricsOff)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'activity.reason.metrics_disabled') });
+    expect(shellThroughput('en', metricsOff)).toEqual({ state: 'unavailable', text: t('en', 'status.throughput.unavailable'), reason: t('en', 'activity.reason.metrics_disabled') });
     const bothOff = observed([sample(1, { decode_tokens_total: null }, { available: false, reason: 'slots disabled; restart with --slots' }, 'metrics disabled; restart with --metrics')]);
     expect(shellThroughput('ko', bothOff)).toMatchObject({ state: 'unavailable', reason: `${t('ko', 'activity.reason.metrics_disabled')} ${t('ko', 'activity.slots_reason.disabled')}` });
     // The wording must still be the server's: the mapping is by exact string.

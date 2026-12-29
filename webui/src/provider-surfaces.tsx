@@ -67,9 +67,10 @@ export function shellThroughput(locale: Locale, snapshot: WebUiSnapshot): ShellT
   if (!snapshot.catalog.some((entry) => isLoadedState(entry.lifecycle.state))) return { state: 'hidden' };
   const label = t(locale, 'status.throughput.label');
   const observation = runtimeObservation(snapshot);
+  const text = t(locale, 'status.throughput.unavailable');
   // Models run, but the browser chose one that does not: the bar never overrides the selection.
-  if (!observation.running) return { state: 'unavailable', label, reason: t(locale, 'status.throughput.unobserved') };
-  if (observation.blockers.length > 0) return { state: 'unavailable', label, reason: observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])).join(' ') };
+  if (!observation.running) return { state: 'unavailable', text, reason: t(locale, 'status.throughput.unobserved') };
+  if (observation.blockers.length > 0) return { state: 'unavailable', text, reason: observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])).join(' ') };
   // Until two samples bracket a completed request, including before the first sample of a model just chosen.
   if (observation.tokensPerSecond === null) return { state: 'pending', label, text: t(locale, 'status.throughput.pending') };
   return { state: 'live', label, text: formatTokensPerSecond(observation.tokensPerSecond, locale), busy: observation.busy };
@@ -168,6 +169,8 @@ export interface ProductConnectionSurfaceProps {
   readonly titleTestId: string;
   readonly snapshot: WebUiSnapshot;
   readonly authFailure: AuthFailure | null;
+  /** The session that was open here ended on the server's side; false on a first visit and after Clear key. */
+  readonly sessionEnded?: boolean;
   readonly onLogin: (token: string) => void;
   readonly onLogout: () => void;
   readonly onRetry: () => void;
@@ -194,6 +197,7 @@ function SignedOutSurface(props: ProductConnectionSurfaceProps): React.JSX.Eleme
       tokenHelp={t(props.locale, 'login.token.help')}
       submitLabel={t(props.locale, 'login.submit')}
       logoutLabel={t(props.locale, 'login.logout')}
+      notice={props.sessionEnded && props.authFailure === null ? t(props.locale, 'login.session_ended') : undefined}
       error={props.authFailure === null ? undefined : loginErrorMessage(props.locale, props.authFailure)}
       busy={props.snapshot.auth.status === 'authenticating'}
       onSubmit={props.onLogin}

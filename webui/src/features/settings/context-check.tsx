@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { formatNumber } from '../../design-system/format';
 import { Button, Field } from '../../design-system/primitives';
 import { useWebUiActions } from '../../state';
 import { t, type Locale } from '../../i18n/catalog';
@@ -24,5 +25,5 @@ export function ContextCheck({ modelId, nCtx, locale }: { modelId: string; nCtx:
   };
   const budget = contextBudget(nCtx, count, defaults.max_tokens);
   const verdict = budget === 'exceeds' ? t(locale, 'settings.context_check.exceeds') : budget === 'unknown' ? t(locale, 'settings.context_check.unknown') : t(locale, 'settings.context_check.fits');
-  return <div><Field label={t(locale, 'settings.context_check.label')} value={text} onChange={(next) => { controller.current?.abort(); setBusy(false); setText(next); setCount(null); }} hint={t(locale, 'settings.context_check.hint')} /><Button disabled={busy || text.length === 0} onClick={() => void check()}>{t(locale, 'settings.context_check.check')}</Button><p role="status">{error ? t(locale, 'settings.context_check.unavailable') : count === null ? t(locale, 'settings.context_check.not_measured') : t(locale, 'settings.context_check.count', { count: String(count), verdict })}</p></div>;
+  return <div className="settings-context-check"><Field label={t(locale, 'settings.context_check.label')} value={text} onChange={(next) => { controller.current?.abort(); setBusy(false); setText(next); setCount(null); }} hint={t(locale, 'settings.context_check.hint')} /><div className="settings-context-result"><Button disabled={busy || text.length === 0} onClick={() => void check()}>{t(locale, 'settings.context_check.check')}</Button><p role="status">{error ? t(locale, 'settings.context_check.unavailable') : count === null ? t(locale, 'settings.context_check.not_measured') : t(locale, 'settings.context_check.count', { count: formatNumber(count, locale), verdict })}</p></div></div>;
 }

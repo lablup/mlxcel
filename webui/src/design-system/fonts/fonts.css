@@ -7,7 +7,7 @@
  * Korean files only for a page that shows Korean. Everything is served from this origin.
  *
  * Text is on screen before a file arrives (`swap`), in a local font scaled to the same advance
- * width and line metrics by the two "WebUI ... Fallback" families, so the exchange moves nothing;
+ * width and line metrics by the "WebUI ... Fallback" families, so the exchange moves nothing;
  * a file that never arrives leaves the page in that font.
  */
 @font-face { font-family: "Ubuntu Sans"; font-style: normal; font-weight: 100 800; font-display: swap; src: url("./ubuntu-sans-latin.woff2") format("woff2"); unicode-range: U+0020-007E, U+00A0-00FF, U+0131, U+0152-0153, U+02C6, U+02DA, U+02DC, U+2009, U+2013-2015, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2032-2033, U+2039-203A, U+2044, U+2074, U+20AC, U+2212, U+2215; }
@@ -21,6 +21,9 @@
 @font-face { font-family: "Pretendard"; font-style: normal; font-weight: 600 700; font-display: swap; src: url("./pretendard-semibold-korean.woff2") format("woff2"); unicode-range: U+3008-300F, U+3131-3163, U+AC00-D7A3; }
 /* The local stand-ins. size-adjust is the ratio of the average advance of UI copy in the web font to
    the local one at that weight; the overrides are the web font's ascent (0.94) and descent (0.26) over that ratio. */
+/* Korean: Noto Sans sets a syllable in 0.92 em and Pretendard in 0.864 em. Apple SD Gothic Neo, next in the stack, is 0.865 em and needs no stand-in. */
+@font-face { font-family: "WebUI Korean Fallback"; font-weight: 100 500; src: local("Noto Sans CJK KR"), local("NotoSansCJKkr-Regular"), local("Noto Sans KR"), local("NotoSansKR-Regular"); size-adjust: 93.9%; ascent-override: 101.2%; descent-override: 25.6%; line-gap-override: 0%; unicode-range: U+3000-303F, U+3131-3163, U+AC00-D7A3; }
+@font-face { font-family: "WebUI Korean Fallback"; font-weight: 600 900; src: local("Noto Sans CJK KR Bold"), local("NotoSansCJKkr-Bold"), local("Noto Sans KR Bold"), local("NotoSansKR-Bold"); size-adjust: 93.9%; ascent-override: 101.2%; descent-override: 25.6%; line-gap-override: 0%; unicode-range: U+3000-303F, U+3131-3163, U+AC00-D7A3; }
 @font-face { font-family: "WebUI Latin Fallback"; font-weight: 100 300; src: local("Arial"), local("Liberation Sans"), local("ArialMT"); size-adjust: 100.2%; ascent-override: 93.8%; descent-override: 25.9%; line-gap-override: 0%; unicode-range: U+0000-02FF, U+2000-22FF; }
 @font-face { font-family: "WebUI Latin Fallback"; font-weight: 400; src: local("Arial"), local("Liberation Sans"), local("ArialMT"); size-adjust: 101.4%; ascent-override: 92.7%; descent-override: 25.6%; line-gap-override: 0%; unicode-range: U+0000-02FF, U+2000-22FF; }
 @font-face { font-family: "WebUI Latin Fallback"; font-weight: 500; src: local("Arial"), local("Liberation Sans"), local("ArialMT"); size-adjust: 103.4%; ascent-override: 90.9%; descent-override: 25.1%; line-gap-override: 0%; unicode-range: U+0000-02FF, U+2000-22FF; }

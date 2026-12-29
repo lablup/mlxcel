@@ -46,8 +46,10 @@ test.describe('shared AppShell navigation drawer', () => {
     const dialog = page.getByRole('dialog', { name: text('nav.primary', 'ko') });
     await expect(dialog).toBeVisible();
     expect(await dialog.evaluate((element) => element.matches(':modal'))).toBe(true);
-    // MobileNav focuses its sheet on open; the close button is the first Tab stop, in the catalog language.
+    // MobileNav focuses its sheet on open; Tab then goes along the header row, the product mark and the close button, whose name is in the catalog language.
     expect(await focusInDrawer(page)).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(dialog.locator('.brand-mark')).toBeFocused();
     await page.keyboard.press('Tab');
     const close = dialog.getByRole('button').first();
     await expect(close).toBeFocused();
@@ -84,23 +86,23 @@ test.describe('shared AppShell navigation drawer', () => {
     await expectSharedDrawer(page);
   });
 
-  test('390 open drawer keeps keyboard focus and Escape inside it after a pointer press on its heading', async ({ page }) => {
+  test('390 open drawer keeps keyboard focus and Escape inside it after a pointer press on a section label', async ({ page }) => {
     await bootGallery(page, compact);
     const menu = page.getByTestId('toolbar-menu');
     await menu.click();
     const dialog = page.getByRole('dialog', { name: text('nav.primary', 'ko') });
     await expect(dialog).toBeVisible();
     await settled(dialog);
-    // Pressing the non-focusable heading leaves focus on <body> or the sheet. The drawer is a native
+    // Pressing a label that takes no focus leaves focus on <body> or the sheet. The drawer is a native
     // modal dialog: the page behind it stays inert and Escape closes it wherever focus is.
-    const heading = dialog.getByRole('heading', { name: text('nav.primary', 'ko') });
-    await heading.click();
+    const label = dialog.getByText(text('nav.section.server', 'ko'), { exact: true });
+    await label.click();
     for (let step = 0; step < 3; step += 1) {
       await page.keyboard.press('Shift+Tab');
       expect(await page.evaluate(() => document.activeElement === document.body) || await focusInDrawer(page)).toBe(true);
     }
     expect(await focusInDrawer(page)).toBe(true);
-    await heading.click();
+    await label.click();
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
     await expect(menu).toBeFocused();

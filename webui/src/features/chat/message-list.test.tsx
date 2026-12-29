@@ -16,7 +16,7 @@ const onEdit = vi.fn();
 const onReuse = vi.fn();
 const onRegenerate = vi.fn();
 function render(turns: ChatTurn[], busy = false, locale: 'en' | 'ko' = 'en', canSend = true): void { act(() => root.render(<MessageList turns={turns} onEdit={onEdit} onReuse={onReuse} onRegenerate={onRegenerate} busy={busy} canSend={canSend} locale={locale} />)); }
-const named = (label: string): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button')].filter((button) => button.getAttribute('aria-label') === label);
+const named = (label: string): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button')].filter((button) => button.getAttribute('aria-label') === label || button.textContent === label);
 
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); onEdit.mockReset(); onReuse.mockReset(); onRegenerate.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -120,6 +120,10 @@ describe('MessageList', () => {
     expect(named(regenerate)).toHaveLength(1);
     expect(named(retry)).toHaveLength(0);
     render([turn('a'), turn('b', { status: 'error', error: 'Generation failed' })]);
+    // Retry is a labelled button right under the error, not one of the icons a mouse sees only on hover.
+    expect(named(retry)[0].textContent).toBe(retry);
+    expect(named(retry)[0].closest('.chat-message-actions')).toBeNull();
+    expect(named(retry)[0].previousElementSibling?.textContent).toBe('Generation failed');
     act(() => named(retry)[0].click());
     expect(onRegenerate).toHaveBeenCalledExactlyOnceWith('b');
     act(() => named(regenerate)[0].click());

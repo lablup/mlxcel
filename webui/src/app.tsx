@@ -114,6 +114,9 @@ export function App(): React.JSX.Element {
   const [overlay, setOverlay] = useState<Overlay>(null);
   const [authFailure, setAuthFailure] = useState<AuthFailure | null>(null);
   const authAttemptRef = useRef(0);
+  // Whether the open session has ended without the person clearing the key, which sign-in then says.
+  const signedInRef = useRef(false);
+  const [sessionEnded, setSessionEnded] = useState(false);
 
   useEffect(() => {
     return () => { authAttemptRef.current += 1; };
@@ -158,9 +161,12 @@ export function App(): React.JSX.Element {
     return () => document.removeEventListener('visibilitychange', applyVisibility);
   }, []);
   useEffect(() => {
-    if (snapshot.auth.status === 'authenticated') setAuthFailure(null);
+    if (snapshot.auth.status === 'authenticated') { signedInRef.current = true; setAuthFailure(null); setSessionEnded(false); }
+    if (snapshot.auth.status === 'signed-out') {
+      replaceConversations([]);
+      if (signedInRef.current) { signedInRef.current = false; setSessionEnded(true); }
+    }
   }, [snapshot.auth.status]);
-  useEffect(() => { if (snapshot.auth.status === 'signed-out') replaceConversations([]); }, [snapshot.auth.status]);
 
   const navigate = (next: RouteId): void => {
     setHashLocation({ route: next, section: DEFAULT_SETTINGS_SECTION });
@@ -183,6 +189,8 @@ export function App(): React.JSX.Element {
   };
   const logout = (): void => {
     authAttemptRef.current += 1;
+    signedInRef.current = false;
+    setSessionEnded(false);
     setAuthFailure(null);
     resetLibraryView();
     actions.logout();
@@ -231,7 +239,7 @@ export function App(): React.JSX.Element {
   useModelStartNotices(appearance.locale, snapshot, () => navigate('models'));
   const notices = useNotices();
   const reachability = shellReachability(appearance.locale, snapshot, { retry, signIn: () => navigate('models'), reload: () => window.location.reload() });
-  const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, login, logout, retry, recoverSchema });
+  const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, sessionEnded, login, logout, retry, recoverSchema });
   return (
     <ProductTheme family={appearance.themeFamily} scheme={scheme} locale={appearance.locale}>
       <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={connectionItems(appearance.locale, snapshot)} conversationOpen={currentConversation !== null} conversationLocked={conversationLocked} conversations={hasConversations && ConversationNav !== null ? (close) => <ConversationNav locale={appearance.locale} active={route === 'chat'} onRequest={(request) => { close(); askChat(request); }} /> : undefined} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
@@ -257,6 +265,7 @@ export function App(): React.JSX.Element {
 interface ProviderRouteContext {
   readonly snapshot: WebUiSnapshot;
   readonly authFailure: AuthFailure | null;
+  readonly sessionEnded: boolean;
   readonly login: (token: string) => void;
   readonly logout: () => void;
   readonly retry: () => void;
@@ -274,17 +283,17 @@ function renderRoute(at: HashLocation, appearance: AppearancePreferences, setApp
 
 function ModelsScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && props.context.snapshot.connection !== 'schema-mismatch') return <ModelsLibrary locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'models.title')} titleTestId={testId('models.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'models.title')} titleTestId={testId('models.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 function ChatScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && props.context.snapshot.connection !== 'schema-mismatch') return <Chat locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'chat.title')} titleTestId={testId('chat.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'chat.title')} titleTestId={testId('chat.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 function ActivityScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && !['schema-mismatch', 'forbidden', 'unauthorized'].includes(props.context.snapshot.connection)) return <ActivityPage locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'activity.title')} titleTestId={testId('activity.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'activity.title')} titleTestId={testId('activity.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 export { DEFAULT_APPEARANCE };

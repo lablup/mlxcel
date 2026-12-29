@@ -64,13 +64,13 @@ export interface ProductPalette {
  * The bundled fonts (../fonts/fonts.css), each followed by the local stand-in its text shows in
  * until the file arrives, then by the system font for the characters neither holds.
  */
-const TEXT_FONT = { family: 'Ubuntu Sans', fallbacks: 'Pretendard, "WebUI Latin Fallback", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' };
+const TEXT_FONT = { family: 'Ubuntu Sans', fallbacks: 'Pretendard, "WebUI Latin Fallback", "WebUI Korean Fallback", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", "Noto Sans CJK KR", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' };
 
 /** One family for every role. Headings get 500 from the `--text-heading-*-weight` tokens; the sizes and line heights are `TYPE_SCALE`. */
 export const productTypography: DefineThemeInput['typography'] = {
   body: TEXT_FONT,
   heading: TEXT_FONT,
-  code: { family: 'Ubuntu Sans Mono', fallbacks: '"WebUI Mono Fallback", Pretendard, "Apple SD Gothic Neo", "Malgun Gothic", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace' },
+  code: { family: 'Ubuntu Sans Mono', fallbacks: '"WebUI Mono Fallback", Pretendard, "WebUI Korean Fallback", "Apple SD Gothic Neo", "Malgun Gothic", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace' },
 };
 
 /**

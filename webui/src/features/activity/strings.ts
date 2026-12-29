@@ -6,7 +6,7 @@ export const activityStrings = [
   { key: 'activity.export', en: 'Export sanitized diagnostics', ko: '민감 정보 없는 진단 내보내기', test_id: 'activity-export' },
   { key: 'activity.refresh', en: 'Refresh observations', ko: '관측 새로고침', test_id: 'activity-refresh' },
   { key: 'activity.stale', en: 'Observations are stale. Last values are not current measurements.', ko: '관측이 최신 상태가 아닙니다. 마지막 값은 현재 측정값이 아닙니다.', test_id: 'activity-stale' },
-  { key: 'activity.updated', en: 'Last snapshot {time}.', ko: '마지막 스냅샷 {time}.', test_id: 'activity-updated' },
+  { key: 'activity.updated', en: 'Last snapshot {time}', ko: '마지막 스냅샷 {time}', test_id: 'activity-updated' },
   { key: 'activity.pending', en: 'Waiting for the first snapshot.', ko: '첫 스냅샷을 기다리는 중입니다.', test_id: 'activity-pending' },
   { key: 'activity.operations', en: 'Operations', ko: '작업', test_id: 'activity-operations' },
   { key: 'activity.operations.counts', en: '{active} active · {failed} failed', ko: '진행 중 {active}건 · 실패 {failed}건', test_id: 'activity-operations-counts' },

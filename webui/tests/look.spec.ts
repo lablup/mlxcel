@@ -1,8 +1,9 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // The look's measurable promises: fields in one row line up, the bundled fonts move nothing while
-// they load and are not needed for the page to work, and one running model needs no selection.
+// they load and are not needed for the page to work, one running model needs no selection, and
+// headings, row actions, tables, switches and touch targets keep one scale and one edge.
 import { expect, test, type Page } from '@playwright/test';
-import { bootGallery, bootProduct, installMockApi, loginWithMockApi, readyCatalog } from './browser-fixtures';
+import { bootGallery, bootProduct, installMockApi, loginWithMockApi, readyCatalog, submitSessionKey } from './browser-fixtures';
 import { expectAxeClean } from './browser-assertions';
 import { fixtureString } from './strings-fixture';
 import { runtimeForFirstCatalogEntry } from './ui-common-helpers';
@@ -134,4 +135,181 @@ test('the page works when no font file can be loaded', async ({ page }) => {
   expect(await page.evaluate(() => Array.from(document.fonts).filter((font) => font.status === 'loaded' && !font.family.includes('Fallback')).length)).toBe(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   await expectAxeClean(page);
+});
+
+interface CatalogItem { identity: { id: string; display_name: string; inference_id: string }; lifecycle: { state: string } }
+/** The ready catalog with a second model at rest, so running and stopped rows stand together. */
+function mixedCatalog(page: Parameters<typeof readyCatalog>[0]): ReturnType<typeof readyCatalog> {
+  const ready = readyCatalog(page);
+  const rest = structuredClone(ready.items[0]) as (typeof ready.items)[number] & CatalogItem;
+  rest.identity.id = `mdl_${'r'.repeat(43)}`; rest.identity.display_name = 'resting'; rest.identity.inference_id = 'resting'; rest.lifecycle.state = 'unloaded';
+  ready.items.push(rest);
+  return ready;
+}
+async function signedIn(page: Page, width: number, theme: 'light' | 'dark' = 'light'): Promise<void> {
+  await installMockApi(page, 'happy', { catalog: mixedCatalog });
+  const { body } = runtimeForFirstCatalogEntry({});
+  await page.route('**/ui-api/v1/runtime*', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }));
+  await bootProduct(page, { name: 'look', width, height: 900, signedIn: false, appearance: appearance(theme) });
+  await submitSessionKey(page, 'good-key');
+  await expect(page.getByTestId('models-table').locator('tbody tr')).toHaveCount(2);
+  await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
+}
+const go = (page: Page, route: string): Promise<void> => page.evaluate((next) => { window.location.hash = next; }, route);
+
+test('a heading looks the same wherever its role is the same', async ({ page }) => {
+  await signedIn(page, 1440);
+  const looks = (selector: string): Promise<string[]> => page.locator(selector).evaluateAll((nodes) => nodes.filter((node) => node.getBoundingClientRect().height > 0).map((node) => { const style = getComputedStyle(node); return `${style.fontSize} ${style.fontWeight}`; }));
+  await go(page, 'activity');
+  await expect(page.getByTestId('activity-title')).toBeVisible();
+  const activity = await looks('.activity-page h2:not(.sr-only)');
+  await go(page, 'settings/server');
+  await expect(page.getByTestId('settings-model-selector')).toBeVisible();
+  const settings = await looks('.settings-screen h2:not(.uic-error-state__title)');
+  await go(page, 'chat');
+  await page.getByRole('button', { name: fixtureString('en', 'chat.settings.title'), exact: true }).click();
+  await expect(page.getByTestId('chat-settings-drawer')).toBeVisible();
+  const title = await looks('[data-testid="chat-settings-drawer"] h2');
+  const sections = await looks('[data-testid="chat-settings-drawer"] h3');
+  expect(activity.length).toBeGreaterThan(0); expect(settings.length).toBeGreaterThan(0); expect(title).toHaveLength(1); expect(sections.length).toBeGreaterThan(1);
+  expect(new Set([...activity, ...settings, ...title]).size, JSON.stringify({ activity, settings, title })).toBe(1);
+  expect(new Set(sections).size).toBe(1);
+  expect(Number.parseFloat(title[0])).toBeGreaterThan(Number.parseFloat(sections[0]) * 1.15);
+});
+
+test('Settings works with the only running model without asking for a choice', async ({ page }) => {
+  await signedIn(page, 1440);
+  await go(page, 'settings/server');
+  await expect(page.getByTestId('settings-model-selector').getByRole('combobox')).toContainText('alpha');
+});
+
+for (const width of [1440, 390]) {
+  test(`Run, Stop, Inspect and the menu stand in their own columns at ${width}`, async ({ page }) => {
+    await signedIn(page, width);
+    const rows = await page.locator('[data-testid="models-table"] tbody tr .models-row-actions').evaluateAll((nodes) => nodes.map((node) => Array.from(node.querySelectorAll('button')).filter((button) => button.getBoundingClientRect().width > 0).map((button) => { const rect = button.getBoundingClientRect(); return { name: button.textContent, left: rect.left, right: rect.right }; })));
+    const [running, resting] = rows[0].length > rows[1].length ? rows : [rows[1], rows[0]];
+    expect(running).toHaveLength(3); expect(resting).toHaveLength(2);
+    for (const [index, control] of resting.entries()) {
+      expect(Math.abs(control.left - running[index].left), `${control.name ?? ''} left`).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(control.right - running[index].right), `${control.name ?? ''} right`).toBeLessThanOrEqual(0.5);
+    }
+  });
+}
+
+test('Activity starts every heading and table at one edge', async ({ page }) => {
+  await signedIn(page, 1440);
+  await go(page, 'activity');
+  const table = page.locator('.activity-operations table');
+  await expect(table).toBeVisible();
+  const edges = await page.evaluate(() => {
+    const text = (selector: string): number => { const node = document.querySelector(selector); if (node === null) throw new Error(`Missing ${selector}`); const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect().left; };
+    return { title: text('h1'), heading: text('.activity-operations-section h2'), head: text('.activity-operations th'), cell: text('.activity-operations tbody td'), line: document.querySelector('.activity-operations tbody td')?.getBoundingClientRect().left ?? 0 };
+  });
+  for (const [name, left] of Object.entries(edges)) expect(Math.abs(left - edges.heading), `${name} ${JSON.stringify(edges)}`).toBeLessThanOrEqual(1);
+});
+
+test('Korean text breaks between words, in the parts the package styles too', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: (served) => ({ ...served, items: [], pagination: { ...served.pagination, total_known: 0 } }) });
+  await bootProduct(page, { name: 'korean', width: 390, height: 844, signedIn: false, appearance: appearance('light', 'ko') });
+  await submitSessionKey(page, 'good-key');
+  await expect(page.getByTestId('models-empty')).toBeVisible();
+  const broken = await page.evaluate(() => [...document.querySelectorAll('body *')].filter((node) => node.checkVisibility() && [...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && /[가-힣]{2}/.test(child.textContent ?? ''))).filter((node) => { const style = getComputedStyle(node); return style.wordBreak !== 'keep-all' && style.whiteSpace !== 'nowrap'; }).map((node) => node.textContent));
+  expect(broken).toEqual([]);
+});
+
+for (const family of ['mlxcel', 'glass'] as const) for (const theme of ['light', 'dark'] as const) {
+  test(`an off switch keeps 3:1 against the page, with no outline of its own, and a grey control stands off the page (${family} ${theme})`, async ({ page }) => {
+    await bootProduct(page, { name: 'switch', width: 1440, height: 900, signedIn: false, appearance: { ...appearance(theme), themeFamily: family, colorScheme: theme } });
+    await go(page, 'settings/appearance');
+    const off = page.locator('.toggle input:not(:checked)').first();
+    await expect(off).toBeVisible();
+    const colors = await off.evaluate((element) => {
+      const canvas = document.createElement('canvas'); canvas.width = 1; canvas.height = 1;
+      const context = canvas.getContext('2d', { willReadFrequently: true }); if (context === null) throw new Error('No 2D context.');
+      const rgb = (value: string): number[] => { context.clearRect(0, 0, 1, 1); context.fillStyle = value; context.fillRect(0, 0, 1, 1); return Array.from(context.getImageData(0, 0, 1, 1).data.slice(0, 3)); };
+      const probe = document.body.appendChild(document.createElement('i')); probe.style.background = 'var(--mx-material-control-bg)';
+      return { control: rgb(getComputedStyle(probe).backgroundColor), track: rgb(getComputedStyle(element).backgroundColor), thumb: rgb(getComputedStyle(element, '::before').backgroundColor), page: rgb(getComputedStyle(document.body).backgroundColor), edge: getComputedStyle(element).borderTopColor };
+    });
+    const light = (rgb: number[]): number => { const [r, g, b] = rgb.map((part) => { const value = part / 255; return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const ratio = (a: number[], b: number[]): number => { const [high, low] = [light(a), light(b)].sort((x, y) => y - x); return (high + 0.05) / (low + 0.05); };
+    expect(ratio(colors.track, colors.page), JSON.stringify(colors)).toBeGreaterThanOrEqual(3);
+    expect(ratio(colors.thumb, colors.track), JSON.stringify(colors)).toBeGreaterThanOrEqual(3);
+    expect(colors.edge).toBe('rgba(0, 0, 0, 0)');
+    // Opaque material: a button, a chip and your own message are this grey, so it may not equal the page.
+    expect(ratio(colors.control, colors.page), JSON.stringify(colors)).toBeGreaterThanOrEqual(1.1);
+  });
+}
+
+/** Every control in view shorter or narrower than 44 px. A link inside a sentence is exempt; a select, a switch and the composer's field are measured by the box that answers the press. */
+const smallTargets = (page: Page): Promise<string[]> => page.evaluate(() => {
+  const root = document.querySelector('dialog[open]') ?? document.body;
+  return Array.from(root.querySelectorAll<HTMLElement>('button, input, summary, .astryx-side-nav-item, .brand-mark, .toggle, .astryx-selector')).flatMap((element) => {
+    if (element.matches('[role="combobox"], .toggle input, input[type="file"]') || element.closest('[inert], [hidden]')) return [];
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return [];
+    return rect.height < 43.5 || rect.width < 43.5 ? [`${element.tagName.toLowerCase()} ${element.getAttribute('aria-label') ?? element.textContent?.trim().slice(0, 30) ?? ''} ${Math.round(rect.width)}x${Math.round(rect.height)}`] : [];
+  });
+});
+for (const width of [390, 1000]) {
+  test(`every control is a 44 px target at ${width}`, async ({ page }) => {
+    await signedIn(page, width);
+    const small: Record<string, string[]> = { models: await smallTargets(page) };
+    for (const [route, ready] of [['activity', 'activity-title'], ['settings/appearance', 'settings-title'], ['settings/requests', 'settings-requests-server'], ['settings/model', 'settings-model-selector'], ['settings/server', 'settings-model-selector'], ['chat', 'chat-greeting']] as const) {
+      await go(page, route);
+      await expect(page.getByTestId(ready)).toBeVisible();
+      small[route] = await smallTargets(page);
+    }
+    await page.getByRole('button', { name: fixtureString('en', 'chat.settings.title'), exact: true }).click();
+    await expect(page.getByTestId('chat-settings-drawer')).toBeVisible();
+    small.parameters = await smallTargets(page);
+    await page.keyboard.press('Escape');
+    await page.getByTestId('toolbar-menu').click();
+    await expect(page.getByTestId('mobile-nav-sheet')).toBeVisible();
+    small.drawer = await smallTargets(page);
+    expect(Object.entries(small).filter(([, found]) => found.length > 0)).toEqual([]);
+  });
+}
+
+/** Pairs of visible controls that cover each other. */
+const overlaps = (page: Page, root: string): Promise<string[]> => page.locator(root).evaluate((element) => {
+  const boxes = Array.from(element.querySelectorAll<HTMLElement>('button, h1')).filter((node) => node.checkVisibility({ visibilityProperty: true })).map((node) => ({ name: node.getAttribute('aria-label') ?? node.textContent ?? '', rect: node.getBoundingClientRect() })).filter(({ rect }) => rect.width > 2 && rect.height > 2);
+  return boxes.flatMap((a, index) => boxes.slice(index + 1).filter((b) => Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 1 && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 1).map((b) => `${a.name} / ${b.name}`));
+});
+for (const width of [1440, 390]) {
+  test(`200% text covers and cuts no control at ${width}`, async ({ page }) => {
+    await signedIn(page, width);
+    await page.route('**/v1/chat/completions?autoload=false', (route) => route.fulfill({ status: 200, contentType: 'text/event-stream', body: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello.' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n` }));
+    await page.evaluate(() => { document.documentElement.setAttribute('data-test-text-scale', '200'); });
+    for (const row of await page.locator('.models-row-actions').all()) {
+      const pill = row.locator('.ds-button').first();
+      expect(await pill.evaluate((node) => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().height < 100)).toBe(true);
+    }
+    expect(await overlaps(page, '[data-testid="models-table"]')).toEqual([]);
+    if (width >= 1024) expect(await page.locator('.desktop-sidebar').getByRole('link', { name: 'New conversation' }).evaluate((node) => Array.from(node.querySelectorAll('span')).every((span) => span.scrollWidth <= span.clientWidth + 1))).toBe(true);
+    await go(page, 'chat');
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+    await composer.fill('A question whose title is longer than a phone is wide');
+    await composer.press('Enter');
+    await expect(page.locator('.chat-markdown')).toHaveText('Hello.');
+    await expect.poll(() => overlaps(page, '.app-header')).toEqual([]);
+    await go(page, 'settings/appearance');
+    await expect(page.getByTestId('settings-title')).toBeVisible();
+    const lines = await page.getByRole('tab').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().height));
+    expect(Math.max(...lines)).toBeLessThan(80);
+  });
+}
+
+test('forced colors still say what is selected and where the focus is', async ({ page }) => {
+  await signedIn(page, 1440);
+  await page.emulateMedia({ forcedColors: 'active' });
+  await go(page, 'settings/appearance');
+  await expect(page.getByTestId('settings-title')).toBeVisible();
+  const fill = (selector: string): Promise<string> => page.locator(selector).first().evaluate((node) => getComputedStyle(node).backgroundColor);
+  expect(await fill('[role="tab"][aria-selected="true"]')).not.toBe(await fill('[role="tab"][aria-selected="false"]'));
+  expect(await fill('.astryx-side-nav-item[aria-current]')).not.toBe(await fill('.astryx-side-nav-item:not([aria-current])'));
+  for (let presses = 0; presses < 12; presses += 1) {
+    await page.keyboard.press('Tab');
+    const ring = await page.evaluate(() => { const node = document.activeElement; if (node === null || node === document.body) return 'solid'; return getComputedStyle(node).outlineStyle; });
+    expect(ring).toBe('solid');
+  }
 });

@@ -6,7 +6,6 @@
 // bundle: no package import.
 import React from 'react';
 import { Button, StatusBadge } from './common-adapters';
-import { Icon } from './icons';
 import { Tooltip } from './common-overlays';
 import type { ConnectionPhase, ModelId, ModelLifecycleState } from '../api/types';
 
@@ -25,14 +24,14 @@ export interface ShellLoadedModel {
  * - `pending`: the endpoints are on and nothing has been measured yet, including before the
  *   first sample of a model just observed.
  * - `unavailable`: the server runs without the metrics or the slots endpoint, or the browser
- *   selected a model the server is not running; the bar then shows reachability and running
- *   models only, and `reason` says why on hover and focus.
+ *   selected a model the server is not running; `text` says there is no figure, and `reason`
+ *   says why on hover and focus.
  * - `hidden`: nothing to say (signed out, or no model is running).
  */
 export type ShellThroughput =
   | { readonly state: 'live'; readonly text: string; readonly busy: boolean; readonly label: string }
   | { readonly state: 'pending'; readonly text: string; readonly label: string }
-  | { readonly state: 'unavailable'; readonly reason: string; readonly label: string }
+  | { readonly state: 'unavailable'; readonly text: string; readonly reason: string }
   | { readonly state: 'hidden' };
 
 export type ReachabilityKind = 'live' | 'connecting' | 'signed-out' | 'offline' | 'stale' | 'unauthorized' | 'error';
@@ -141,9 +140,9 @@ function Throughput(props: { throughput: ShellThroughput }): React.JSX.Element |
   const throughput = props.throughput;
   if (throughput.state === 'hidden') return null;
   if (throughput.state === 'unavailable') {
-    // The reason is a tooltip on a focusable control, so keyboard and touch reach it too.
+    // The words say what is missing; the reason is a tooltip on them, a focusable control, so keyboard and touch reach it too.
     return <div className="status-throughput" data-state="unavailable" data-testid="status-bar-throughput">
-      <Tooltip content={throughput.reason}><Button tone="ghost" className="status-action status-info" aria-label={throughput.label} data-testid="status-bar-throughput-reason"><Icon name="info" /></Button></Tooltip>
+      <Tooltip content={throughput.reason}><Button tone="ghost" className="status-action status-reason" data-testid="status-bar-throughput-reason">{throughput.text}</Button></Tooltip>
     </div>;
   }
   return <div className="status-throughput" data-state={throughput.state} data-busy={throughput.state === 'live' && throughput.busy ? 'true' : undefined} data-testid="status-bar-throughput" title={throughput.label}>

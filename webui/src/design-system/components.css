@@ -28,13 +28,13 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-field small { font-size: var(--font-size-xs); }
 .ds-field small[data-tone="error"] { color: var(--color-text-error); }
 .ds-field small[data-tone="hint"] { color: var(--color-text-secondary); }
-.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: var(--text-supporting-size); font-weight: 700; border: 1px solid var(--color-border); }
+.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: var(--text-supporting-size); font-weight: 500; border: 1px solid var(--color-border); }
 .ds-status[data-state="ready"] { color: var(--color-success); background: var(--color-success-muted); }
 .ds-status[data-state="failed"] { color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-status[data-state="loading"], .ds-status[data-state="draining"], .ds-status[data-state="unloading"] { color: var(--color-warning); background: var(--color-warning-muted); }
 .ds-status[data-state="loading"]::before, .ds-status[data-state="draining"]::before, .ds-status[data-state="unloading"]::before { animation: pulse var(--mx-motion-mid) ease-in-out 6 alternate; }
 .ds-progress { display: grid; gap: var(--mx-gap-2); }
-.ds-progress [role="progressbar"] { height: 10px; overflow: hidden; border-radius: 999px; background: var(--color-background-muted); border: 1px solid var(--color-border); }
+.ds-progress [role="progressbar"] { overflow: hidden; border-radius: 999px; }
 /* Cards on the canvas: the container surface, a secondary-border hairline and the family's card shadow (none in the mlxcel family). */
 .surface-card, .ds-banner, .ds-table, .ds-list { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
 /* An empty state sits on the canvas or the surface it is in; it draws no box of its own. */
@@ -54,7 +54,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-dialog[data-size="fullscreen"] { width: calc(100vw - 2rem); height: calc(100% - 2rem); max-height: calc(100% - 2rem); }
 .ds-dialog::backdrop { background: var(--color-overlay, rgba(8, 10, 14, 0.42)); }
 .ds-dialog__header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--mx-gap-4); padding: var(--mx-padding-4) var(--mx-padding-4) var(--mx-padding-2) var(--mx-padding-6); }
-.ds-dialog__header h2 { min-width: 0; margin: 0; font-size: var(--text-body-size); font-weight: 600; line-height: 1.5715; overflow-wrap: anywhere; }
+.ds-dialog__header h2 { min-width: 0; overflow-wrap: anywhere; }
 .ds-dialog__tabs { flex: none; padding: var(--mx-padding-1) var(--mx-padding-6) var(--mx-padding-2); }
 .ds-dialog__body { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: var(--mx-padding-2) var(--mx-padding-6) var(--mx-padding-6); }
 .ds-dialog__body:focus-visible { outline: 2px solid var(--mx-color-accent); outline-offset: -2px; }
@@ -81,7 +81,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-search { position: relative; min-width: 0; }
 .ds-search > .ds-icon { position: absolute; inset-block: 0; inset-inline-start: var(--mx-gap-3); margin-block: auto; color: var(--color-text-secondary); pointer-events: none; }
 .ds-search .ds-field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.ds-search .ds-field > input { padding-inline-start: calc(2 * var(--mx-padding-3) + 18px); }
+.ds-search .ds-field > input { padding-inline-start: calc(2 * var(--mx-padding-3) + 18px); text-overflow: ellipsis; }
 /* Filter chips: grey pills, each with its count; the chosen one takes the accent tint and a check. */
 .ds-chips { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
 .ds-chip { min-height: var(--mx-control-height-sm); display: inline-flex; align-items: center; gap: var(--mx-gap-2); padding: 0 var(--mx-padding-3); border: 1px solid transparent; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; cursor: pointer; }
@@ -91,10 +91,11 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-chip[aria-pressed="true"] .ds-chip__count { color: inherit; }
 :root[data-high-contrast="on"] .ds-chip { border-color: currentColor; }
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-chip { border-color: currentColor; } }
-@media (max-width: 560px), (pointer: coarse) { .ds-chip { min-height: 44px; } }
 /* Sign-in: one narrow column in the middle of the window, with nothing around it. */
 .ds-login { width: 100%; max-width: var(--mx-width-form); margin: clamp(var(--mx-gap-6), 18dvh, 12rem) auto 0; display: grid; gap: var(--mx-gap-6); }
-.ds-login__title { font-size: var(--mx-font-size-figure); font-weight: var(--mx-font-weight-display); line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
+.ds-login__title { font-size: var(--mx-font-size-figure); font-weight: var(--mx-font-weight-display); line-height: 1.25; text-align: center; overflow-wrap: anywhere; }
+/* The reason belongs to the title above it, so it closes half of the form's gap. */
+.ds-login__notice { margin: calc(-1 * var(--mx-gap-3)) 0 0; text-align: center; overflow-wrap: anywhere; }
 .ds-login .dialog-actions { display: grid; }
 @keyframes pulse { to { opacity: 0.45; } }
 @keyframes slide { from { transform: translateX(-60%); } to { transform: translateX(120%); } }

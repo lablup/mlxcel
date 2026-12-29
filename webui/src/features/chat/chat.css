@@ -46,7 +46,7 @@
 /* Positioned, so the visually hidden labels inside scroll with the list instead of stretching the page under it. */
 .chat-messages { position: relative; min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; display: flex; flex-direction: column; gap: var(--mx-gap-6); padding-block: var(--mx-padding-6); padding-inline: max(var(--mx-padding-1), (100% - var(--mx-width-chat)) / 2); }
 .chat-messages:focus-visible { outline: none; box-shadow: inset var(--mx-focus-ring); }
-.chat-greeting { margin: 0 0 var(--mx-gap-6); font-size: var(--mx-font-size-display); font-weight: var(--mx-font-weight-display); line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
+.chat-greeting { margin: 0 0 var(--mx-gap-6); font-size: var(--mx-font-size-display); font-weight: var(--mx-font-weight-display); line-height: 1.25; text-align: center; overflow-wrap: anywhere; }
 .chat-jump.ds-button { position: absolute; inset-inline-start: 50%; translate: -50% 0; inset-block-end: var(--mx-gap-3); box-shadow: var(--mx-shadow-raised); background: var(--color-background-surface); }
 .chat-turn { min-width: 0; display: grid; gap: var(--mx-gap-3); overflow-wrap: anywhere; }
 .chat-message { min-width: 0; max-width: 100%; display: grid; gap: var(--mx-gap-1); }
@@ -67,7 +67,8 @@
 .chat-bubble--assistant { width: 100%; }
 .chat-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-attachments, .chat-waiting { color: var(--color-text-secondary); }
-.chat-turn-error { color: var(--color-text-error); font-weight: 600; }
+.chat-turn-error { margin-block: var(--mx-gap-2) 0; color: var(--color-text-error); }
+.chat-bubble > .chat-retry { margin-block-start: var(--mx-gap-3); }
 .chat-reasoning { margin-block: 0 var(--mx-gap-3); }
 .chat-reasoning summary { display: list-item; padding-block: var(--mx-padding-1); color: var(--color-text-secondary); cursor: pointer; }
 .chat-reasoning summary:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); border-radius: var(--mx-radius-md); }
@@ -79,6 +80,8 @@
 .chat-message-tools { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-1) var(--mx-gap-2); }
 .chat-message-actions { display: flex; flex-wrap: wrap; gap: var(--mx-gap-1); }
 .chat-copy-status { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
+/* Empty until something is copied, and then it takes no gap either: the time ends with the bubble. */
+.chat-copy-status:empty { margin-inline-start: calc(-1 * var(--mx-gap-2)); }
 .chat-details { width: 100%; box-sizing: border-box; padding: var(--mx-padding-3) 0; border-top: 1px solid var(--mx-color-border-secondary); }
 .chat-details[hidden] { display: none; }
 .chat-details p { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
@@ -92,9 +95,9 @@
 }
 
 /* The request error and the composer, on the same column as the messages. */
-.chat-footer { position: relative; min-width: 0; width: 100%; max-width: var(--mx-width-chat); box-sizing: border-box; margin-inline: auto; display: grid; gap: var(--mx-gap-3); padding-block: var(--mx-padding-2) var(--mx-padding-6); }
-/* Announcements are for a screen reader; the one that a draft is not final yet is shown to everyone, under the composer. */
-.chat-announcement { position: absolute; inset-block-end: 1px; inset-inline: 0; margin: 0; overflow: hidden; color: var(--color-text-secondary); font-size: var(--font-size-xs); text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+.chat-footer { position: relative; min-width: 0; width: 100%; max-width: var(--mx-width-chat); box-sizing: border-box; margin-inline: auto; display: grid; gap: var(--mx-gap-3); padding-block: var(--mx-padding-2) calc(var(--mx-padding-8) + var(--mx-padding-2)); }
+/* Announcements are for a screen reader; the one that a draft is not final yet is shown to everyone, centered in the room between the composer and the status bar. */
+.chat-announcement { position: absolute; inset-block-end: 0; inset-inline: 0; margin: 0; overflow: hidden; color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: calc(var(--mx-padding-8) + var(--mx-padding-2)); text-align: center; text-overflow: ellipsis; white-space: nowrap; }
 .chat-composer { position: relative; min-width: 0; display: grid; gap: var(--mx-gap-2); }
 /* One rounded bar: +, the message, the model, Send or Stop. It grows with the text; the controls stay at its last line. */
 .chat-composer-box { position: relative; min-width: 0; display: flex; align-items: flex-end; gap: var(--mx-gap-2); min-height: 4rem; padding: var(--mx-padding-3); background: var(--color-background-surface); border: var(--mx-field-border); border-radius: 2rem; box-shadow: var(--mx-shadow-composer); transition: border-color var(--mx-motion-fast); }
@@ -132,24 +135,25 @@
 .chat-list-more { color: var(--color-text-secondary); border-radius: var(--mx-radius-pill); font-size: var(--text-supporting-size); }
 .chat-list-limit { margin: 0; padding: var(--mx-padding-2) var(--mx-padding-3) var(--mx-padding-2) var(--mx-padding-6); color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 /* In the drawer every row is a 44 px target. */
-@media (width < 1024px) {
-  .app-sidebar .astryx-side-nav-item, .chat-row, .chat-row-select, .chat-row-rename { min-height: 44px; }
+@media (width < 1024px), (pointer: coarse) {
+  .chat-row, .chat-row-select, .chat-row-rename { min-height: 44px; }
   .chat-row .ds-icon-button { min-width: 44px; min-height: 44px; }
 }
 
 /* Parameters and privacy dialogs. */
 .chat-settings { min-width: 0; display: grid; gap: var(--mx-gap-6); }
 .chat-settings-section { min-width: 0; display: grid; gap: var(--mx-gap-3); }
-.chat-settings-section h3 { margin: 0; font-size: var(--text-heading-4-size); }
 .chat-settings-section h3:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); border-radius: var(--mx-radius-md); }
 .chat-settings-section p { margin: 0; }
 .chat-settings textarea { min-height: 7rem; max-height: 24rem; resize: vertical; font: inherit; }
 .chat-settings a[href^="#"] { display: inline-flex; align-items: center; min-height: 24px; min-width: 24px; }
 .chat-parameters { display: grid; gap: var(--mx-gap-3); }
+.chat-parameters > .ds-button { justify-self: start; }
 .chat-parameters p { margin: 0; color: var(--color-text-secondary); }
 .chat-parameter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: var(--mx-gap-3); }
 .chat-privacy { display: grid; gap: var(--mx-gap-3); }
 .chat-privacy p { margin: 0; }
+.chat-settings-section .chat-settings-problem { margin: 0; color: var(--color-text-error); }
 .chat-privacy .toggle, .chat-settings .toggle { min-height: 44px; }
 .chat-settings .toggle > small { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
@@ -179,10 +183,10 @@
 .chat-denoising .chat-markdown-note, .chat-reasoning-text .chat-markdown-note { display: block; margin-top: var(--mx-gap-2); }
 .chat-not-final { margin: var(--mx-gap-2) 0 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
-/* Touch, coarse pointers and narrow windows get 44px targets, as the shell does. */
-@media (max-width: 560px), (pointer: coarse) {
-  .chat-screen .ds-icon-button, .chat-composer .ds-icon-button { min-width: 44px; min-height: 44px; }
-  .chat-model .ds-common-select .astryx-selector, .chat-model .ds-button { min-height: 44px; }
+/* The compact layout and touch: the composer's own sizes reach the 44px target too, with the text centered on its buttons. */
+@media (width < 1024px), (pointer: coarse) {
+  .chat-composer .ds-icon-button { min-width: 44px; min-height: 44px; }
+  .chat-composer textarea { padding-block: calc((44px - 1.5715em) / 2); }
 }
 /* On a narrow window the message has the bar's whole width and the controls the row under it; the empty
    conversation keeps the composer at the bottom, where a thumb and an on-screen keyboard expect it. */
@@ -191,7 +195,6 @@
   .chat-composer textarea { flex: 1 1 100%; }
   .chat-composer-bar { flex: 1 1 0; max-width: none; justify-content: flex-end; }
   .chat-composer-picker { flex: 1 1 0; }
-  .chat-footer { padding-block-end: var(--mx-padding-6); }
   /* Room for the line about the model under the bar, which may take two lines here. */
   .chat-footer:has(.chat-model-status:not(:empty)) { padding-block-end: calc(var(--mx-padding-8) + var(--mx-padding-4)); }
 }

@@ -407,11 +407,12 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
               ]}
             />
             {/* The live region is always there, so a search that leaves one page is announced too. */}
-            <span className={pages > 1 ? undefined : 'sr-only'} role="status">
+            <span className="sr-only" role="status">
               {t(locale, 'models.library.page', { page: String(visiblePage + 1), pages: String(pages), count: String(rows.length) })}
             </span>
             {pages > 1 ? (
               <nav className="models-pagination" aria-label={t(locale, 'models.title')}>
+                <span aria-hidden="true">{t(locale, 'models.library.page_short', { page: String(visiblePage + 1), pages: String(pages) })}</span>
                 <Button disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}>
                   {t(locale, 'models.library.previous')}
                 </Button>

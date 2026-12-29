@@ -13,10 +13,8 @@ import { ConfirmAction, type Confirmation } from '../models/dialogs';
 import { loadErrorMessage, submitLoad } from '../models/load-action';
 import { canLoad, evictionCandidates, modelPending } from '../models/policy';
 import { useLoadProfile } from '../settings/load-profiles';
+import { hasChat, readyForChat } from './ready-model';
 
-const hasChat = (entry: CatalogEntry): boolean => entry.capabilities.some((cap) => cap.task === 'chat');
-/** Loaded and confirmed by the provider for chat: the only models Send accepts. */
-export const readyForChat = (entry: CatalogEntry): boolean => entry.lifecycle.state === 'ready' && entry.capabilities.some((cap) => cap.task === 'chat' && cap.phase === 'provider_ready' && cap.available);
 const byName = (a: CatalogEntry, b: CatalogEntry): number => a.identity.display_name.localeCompare(b.identity.display_name) || a.identity.id.localeCompare(b.identity.id);
 
 /**

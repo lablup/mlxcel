@@ -224,6 +224,8 @@ test('Activity and the status bar read one runtime source, without a selection',
   await expect(page.locator('.app-content').getByRole('combobox')).toContainText(fixtureString('en', 'activity.auto', { name: modelName }));
   // The slot occupancy comes from the same sample as the card.
   await expect(page.getByTestId('activity-slot-table').getByText(fixtureString('en', 'activity.slot_progress', { used: '512', total: '40,960' }), { exact: true })).toHaveCount(1);
+  // An empty bar shows no fill, not even a speck.
+  expect(await page.getByTestId('activity-slot-table').locator('[aria-valuenow="0"] .astryx-progress-bar-fill').evaluateAll((fills) => fills.map((fill) => fill.checkVisibility({ visibilityProperty: true })).filter(Boolean))).toEqual([]);
   // Selecting the observed model keeps its samples: the rate stays instead of starting over.
   await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();

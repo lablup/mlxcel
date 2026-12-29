@@ -545,6 +545,21 @@ describe('library row actions', () => {
     expect(detail()).toBeNull();
   });
 
+  it('says in the Stop dialog what is left to finish, only while something is, and the name once', async () => {
+    const dialog = (): string => document.querySelector('[data-testid="models-confirm"] .models-wrap')?.textContent ?? '';
+    const running = (activeRequests: number): ReturnType<typeof model> => { const entry = ready(model()); return { ...entry, lifecycle: { ...entry.lifecycle, active_requests: activeRequests } }; };
+    state = { ...state, catalog: [running(0)], selectedModelId: null };
+    render();
+    await act(async () => inRow('alpha', 'models-row-unload')?.click());
+    expect(dialog()).toBe(t('en', 'models.library.unload_body'));
+    const cancel = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="models-confirm"] button')].find((item) => item.textContent === t('en', 'models.library.cancel'));
+    await act(async () => cancel?.click());
+    state = { ...state, catalog: [running(3)] };
+    render();
+    await act(async () => inRow('alpha', 'models-row-unload')?.click());
+    expect(dialog()).toBe(`${t('en', 'models.library.unload_active', { count: '3' })} ${t('en', 'models.library.unload_body')}`);
+  });
+
   it('keeps a loading row in place with Load disabled, and hides lifecycle controls in single-model mode', () => {
     const loading = { ...model(), lifecycle: { ...model().lifecycle, state: 'loading' as const, busy: true } };
     state = { ...state, catalog: [loading], selectedModelId: null };
@@ -776,6 +791,8 @@ describe('library rows and view state', () => {
     state = { ...state, catalog: [...others, target], selectedModelId: null };
     render();
     expect(pager()).toBe(t('en', 'models.library.page', { page: '1', pages: '2', count: '30' }));
+    // On screen the count is in the summary beside it, so the pager only says the page.
+    expect(host.querySelector('.models-pagination > [aria-hidden="true"]')?.textContent).toBe('Page 1 of 2');
     const unload = requireValue(inRow('zz-ready', 'models-row-unload'));
     act(() => unload.focus());
     await act(async () => unload.click());
