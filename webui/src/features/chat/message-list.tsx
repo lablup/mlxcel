@@ -2,6 +2,7 @@
 // The conversation's messages: each turn is a user message (inline-end) and an assistant
 // message (inline-start), in the one scrolling region of the conversation pane.
 import React, { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { formatNumber, formatTokensPerSecond } from '../../design-system/format';
 import { ActionMenu, Badge, Button, IconButton } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
@@ -42,7 +43,7 @@ function Clock({ at, locale }: { at: number; locale: Locale }): React.JSX.Elemen
 function Elapsed({ startedAt, denoising, locale }: { startedAt: number; denoising: boolean; locale: Locale }): React.JSX.Element {
   const now = useNow(1000);
   const seconds = startedAt > 0 ? Math.max(0, Math.floor((now - startedAt) / 1000)) : 0;
-  return <Badge>{t(locale, 'chat.message.elapsed', { status: t(locale, denoising ? 'chat.transcript.status.denoising' : STATUS_KEYS.streaming), seconds: String(seconds) })}</Badge>;
+  return <>{t(locale, 'chat.message.elapsed', { status: t(locale, denoising ? 'chat.transcript.status.denoising' : STATUS_KEYS.streaming), seconds: String(seconds) })}</>;
 }
 
 function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: StringKey) => void] {
@@ -57,7 +58,7 @@ function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: S
 function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: ChatTurn; index: number; busy: boolean; locale: Locale; onEdit: (index: number) => void; onReuse: (index: number) => void }): React.JSX.Element {
   const [copyStatus, copy] = useCopy();
   return <div className="chat-message chat-message--user" data-role="user">
-    <div className="chat-message-meta"><span className="chat-role">{t(locale, 'chat.message.you')}</span><Clock at={turn.startedAt} locale={locale} /></div>
+    <span className="chat-role sr-only">{t(locale, 'chat.message.you')}</span>
     <div className="chat-bubble chat-bubble--user">
       <p className="chat-prompt">{turn.prompt}</p>
       {turn.images.length > 0 ? <p className="chat-attachments">{t(locale, 'chat.transcript.images', { count: String(turn.images.length) })}</p> : null}
@@ -68,6 +69,7 @@ function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: Cha
         <IconButton label={t(locale, 'chat.transcript.edit')} icon="edit" disabled={busy} onClick={() => onEdit(index)} />
         <ActionMenu label={t(locale, 'chat.message.more_prompt')} actions={[{ id: 'reuse', label: t(locale, 'chat.message.reuse_prompt'), disabled: busy, onSelect: () => onReuse(index) }]} />
       </div>
+      <Clock at={turn.startedAt} locale={locale} />
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
   </div>;
@@ -86,12 +88,12 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
   const thoughts = shown.reasoning.trim() !== '';
   const rate = decodeRate(turn);
   const unknown = t(locale, 'chat.transcript.unknown');
+  const retry = canRetry(turn, last);
   const finishedAt = turn.startedAt > 0 && turn.elapsedMs !== null ? turn.startedAt + Math.round(turn.elapsedMs) : turn.startedAt;
   return <div className="chat-message chat-message--assistant" data-role="assistant">
     <div className="chat-message-meta">
-      <Badge tone="accent">{turn.modelName}</Badge>
-      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} denoising={preview !== null} locale={locale} /> : <Badge>{t(locale, STATUS_KEYS[turn.status])}</Badge>}</span>
-      <Clock at={finishedAt} locale={locale} />
+      <span className="chat-model-name">{turn.modelName}</span>
+      <span className="chat-status" data-status={turn.status}>{streaming ? <Elapsed startedAt={turn.startedAt} denoising={preview !== null} locale={locale} /> : t(locale, STATUS_KEYS[turn.status])}</span>
     </div>
     <div className="chat-bubble chat-bubble--assistant">
       {/* Open while a snapshot is shown: the thinking is where most of the denoising happens. */}
@@ -107,17 +109,20 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: {
         </div>;
       })}
       {turn.error ? <p className="chat-turn-error" role="alert">{turn.error}</p> : null}
+      {/* Always on screen, unlike the icon buttons below, which a mouse sees on hover only. */}
+      {retry ? <Button className="chat-retry" icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)}>{t(locale, 'chat.message.retry')}</Button> : null}
     </div>
     <div className="chat-message-tools">
+      <Clock at={finishedAt} locale={locale} />
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.response_actions')}>
         <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" disabled={preview !== null} onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
-        {canRegenerate(turn) ? <IconButton label={t(locale, canRetry(turn, last) ? 'chat.message.retry' : 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
+        {canRegenerate(turn) && !retry ? <IconButton label={t(locale, 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
         <ActionMenu label={t(locale, 'chat.message.more_response')} actions={[{ id: 'details', label: t(locale, details ? 'chat.transcript.details_hide' : 'chat.transcript.details_show'), icon: 'details', onSelect: () => setDetails(!details) }]} />
       </div>
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
     <div className="chat-details" id={detailsId} role="region" aria-label={t(locale, 'chat.transcript.details')} hidden={!details}>
-      <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: String(turn.usage.prompt_tokens), completion: String(turn.usage.completion_tokens), total: String(turn.usage.total_tokens) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${Math.round(turn.ttftMs)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : `${rate.toFixed(1)} tokens/s`}</dd></dl>
+      <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: formatNumber(turn.usage.prompt_tokens, locale), completion: formatNumber(turn.usage.completion_tokens, locale), total: formatNumber(turn.usage.total_tokens, locale) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${formatNumber(Math.round(turn.ttftMs), locale)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : formatTokensPerSecond(rate, locale)}</dd></dl>
       <p>{t(locale, 'chat.transcript.metrics_note')}</p>
       <pre>{JSON.stringify(turn.parameters, null, 2)}</pre>
     </div>
@@ -175,7 +180,7 @@ export function MessageList({ turns, onEdit, onReuse, onRegenerate, busy, canSen
       if (!node) return;
       following.current = atEnd(node, node.clientHeight);
       setShowJump(!following.current);
-    }}>{turns.length ? turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />) : <p className="chat-empty">{t(locale, 'chat.transcript.empty')}</p>}</div>
+    }}>{turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />)}</div>
     {showJump ? <Button className="chat-jump" onClick={() => { following.current = true; if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; setShowJump(false); }}>{t(locale, 'chat.transcript.jump')}</Button> : null}
   </section>;
 }

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ActionButton, Badge, Button, Card, CountBadge, DataTable, StaticTable, DenseList, Dialog, EmptyState, ErrorBanner, Field, IconButton, LoadingStatus, LoginView, NoticeBanner, PageHeader, ProgressBar, SchemaMismatchView, Select, StatCard, StatCardRow, StatSummary, StatusBadge, Tabs, Timestamp, Toggle, Tooltip, actionVerb, notify, useButtonFeedback, useConfirm, useTabStrip, type DataTableColumn, type DialogSize } from './design-system/primitives';
-import { formatBytes, formatTokensPerSecond } from './design-system/format';
+import { ActionButton, Badge, Button, Card, CountBadge, DataTable, StaticTable, DenseList, Dialog, EmptyState, ErrorBanner, Field, FilterChips, IconButton, LoadingStatus, LoginView, NoticeBanner, PageHeader, ProgressBar, SchemaMismatchView, Select, StatCard, StatCardRow, StatSummary, StatusBadge, Tabs, Timestamp, Toggle, Tooltip, actionVerb, notify, useButtonFeedback, useConfirm, useTabStrip, type DataTableColumn, type DialogSize } from './design-system/primitives';
+import { formatBytes, formatTokensPerSecond, splitUnit } from './design-system/format';
 import type { Locale } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
 
@@ -36,6 +36,7 @@ function ControlPanel(props: { locale: Locale; value: string; onValueChange: (va
   const [answer, setAnswer] = useState<'gallery.confirm.none' | 'gallery.confirm.confirmed' | 'gallery.confirm.cancelled'>('gallery.confirm.none');
   const [name, setName] = useState('');
   const [enabled, setEnabled] = useState(true);
+  const [state, setState] = useState('ready');
   const [size, setSize] = useState<DialogSize | null>(null);
   const [section, setSection] = useState('overview');
   const [toasts, setToasts] = useState(0);
@@ -59,15 +60,19 @@ function ControlPanel(props: { locale: Locale; value: string; onValueChange: (va
       <Card>
         <h2>{t(locale, 'gallery.controls.title')}</h2>
         <div className="control-row"><Button tone="primary">{t(locale, 'gallery.controls.primary')}</Button><Button>{t(locale, 'gallery.controls.secondary')}</Button><Button tone="danger">{t(locale, 'gallery.controls.danger')}</Button><Button busy>{t(locale, 'gallery.controls.busy')}</Button></div>
-        <div className="control-row"><Button tone="ghost">{t(locale, 'gallery.buttons.ghost')}</Button><Button disabled>{t(locale, 'gallery.buttons.disabled')}</Button><Button feedback={saved.feedback} feedbackLabel={t(locale, 'feedback.success')} onClick={saved.run} data-testid="gallery-feedback-success">{t(locale, 'gallery.buttons.feedback')}</Button><Button feedback={failed.feedback} feedbackLabel={t(locale, 'feedback.error')} onClick={failed.run} data-testid="gallery-feedback-error">{t(locale, 'gallery.buttons.feedback_fail')}</Button><IconButton label={t(locale, 'header.more')} icon="more" /><IconButton label={t(locale, 'common.delete')} icon="trash" tone="danger" /></div>
+        <div className="control-row"><Button tone="ghost">{t(locale, 'gallery.buttons.ghost')}</Button><Button disabled>{t(locale, 'gallery.buttons.disabled')}</Button><Button feedback={saved.feedback} feedbackLabel={t(locale, 'feedback.success')} onClick={saved.run} data-testid="gallery-feedback-success">{t(locale, 'gallery.buttons.feedback')}</Button><Button feedback={failed.feedback} feedbackLabel={t(locale, 'feedback.error')} onClick={failed.run} data-testid="gallery-feedback-error">{t(locale, 'gallery.buttons.feedback_fail')}</Button><IconButton label={t(locale, 'header.more')} icon="more" /><IconButton label={t(locale, 'common.delete')} icon="trash" tone="danger" /><IconButton label={t(locale, 'common.send')} icon="send" tone="primary" /></div>
         <p className="sample-label">{t(locale, 'gallery.buttons.verbs')}</p>
         <div className="control-row"><ActionButton verb="stop" locale={locale} /><ActionButton verb="delete" locale={locale} /><ActionButton verb="remove" locale={locale} onClick={() => { void remove(); }} data-testid="gallery-confirm-open" /><ActionButton verb="disconnect" locale={locale} /><ActionButton verb="cancel" locale={locale} /></div>
         <p data-testid="gallery-confirm-result">{t(locale, 'gallery.confirm.result', { answer: t(locale, answer) })}</p>
         <Field label={t(locale, 'gallery.field.repo')} value={props.value} onChange={props.onValueChange} error={t(locale, 'gallery.field.repo_error')} hint={t(locale, 'gallery.field.repo_hint')} testId="gallery-field" />
-        <Field label={t(locale, 'gallery.field.empty')} value={name} onChange={setName} placeholder={t(locale, 'gallery.field.placeholder')} testId="gallery-field-plain" />
         <Field label={t(locale, 'gallery.field.disabled')} value="mlx-community" disabled />
         <Toggle label={t(locale, 'gallery.toggle')} checked={enabled} onChange={setEnabled} />
+        <FilterChips label={t(locale, 'gallery.data.status')} value={state} onChange={setState} chips={[{ value: 'ready', label: t(locale, 'models.status.ready'), count: '2' }, { value: 'unloaded', label: t(locale, 'models.status.unloaded'), count: '7' }]} testId="gallery-chips" />
+        {/* Side by side, a field and a select share height, border and baseline (tests/look.spec.ts measures this row). */}
+        <div className="gallery-field-row">
+        <Field label={t(locale, 'gallery.field.empty')} value={name} onChange={setName} placeholder={t(locale, 'gallery.field.placeholder')} testId="gallery-field-plain" />
         <Select locale={locale} label={t(locale, 'gallery.select.native')} value={props.selectValue} onChange={props.onSelectChange} options={[{ value: 'ready', label: t(locale, 'models.status.ready') }, { value: 'unloaded', label: t(locale, 'models.status.unloaded') }]} />
+        </div>
       </Card>
       <Card>
         <h2>{t(locale, 'gallery.overlays.title')}</h2>
@@ -93,7 +98,7 @@ function ControlPanel(props: { locale: Locale; value: string; onValueChange: (va
 function StatePanel(props: { locale: Locale }): React.JSX.Element {
   return (
     <div className="gallery-grid">
-      <LoginView title={t(props.locale, 'state.unauthorized.title')} body={t(props.locale, 'state.unauthorized.body')} tokenLabel={t(props.locale, 'login.token.label')} tokenHelp={t(props.locale, 'login.token.help')} submitLabel={t(props.locale, 'login.submit')} logoutLabel={t(props.locale, 'login.logout')} onSubmit={() => undefined} onLogout={() => undefined} testId="gallery-login" />
+      <LoginView sample title={t(props.locale, 'login.title')} tokenLabel={t(props.locale, 'login.token.label')} tokenHelp={t(props.locale, 'login.token.help')} submitLabel={t(props.locale, 'login.submit')} logoutLabel={t(props.locale, 'login.logout')} onSubmit={() => undefined} onLogout={() => undefined} testId="gallery-login" />
       <SchemaMismatchView title={t(props.locale, 'state.schema_mismatch.title')} body={t(props.locale, 'state.schema_mismatch.body')} actionLabel={t(props.locale, 'common.reload')} onRecover={() => undefined} />
       <EmptyState title={t(props.locale, 'models.empty.title')} body={t(props.locale, 'models.empty.body')} action={<Button tone="primary">{t(props.locale, 'common.add_model')}</Button>} testId="gallery-empty" />
       <ErrorBanner tone="warning" title={t(props.locale, 'gallery.states.load_failed')} body={t(props.locale, 'gallery.states.load_failed_body')} action={<Button>{t(props.locale, 'common.retry')}</Button>} />
@@ -133,8 +138,8 @@ function DataPanel(props: { locale: Locale }): React.JSX.Element {
         <h2>{t(locale, 'gallery.figures.title')}</h2>
         <StatSummary label={t(locale, 'gallery.figures.summary_label')} testId="gallery-stat-summary" items={[{ value: '12', label: t(locale, 'gallery.figures.summary_models') }, { value: '2', label: t(locale, 'gallery.figures.summary_running') }, { value: '1', label: t(locale, 'gallery.figures.summary_failed') }]} />
         <StatCardRow label={t(locale, 'gallery.figures.cards_label')} testId="gallery-stat-row">
-          <StatCard label={t(locale, 'activity.metric.active_requests')} value="3" hint={<Timestamp value={SAMPLE_INSTANT - 5 * 60_000} now={SAMPLE_INSTANT} locale={locale} />} />
-          <StatCard label={t(locale, 'activity.metric.decode_rate')} value={formatTokensPerSecond(39.4, locale)} hint={<Timestamp value={SAMPLE_INSTANT} locale={locale} form="exact" />} />
+          <StatCard label={t(locale, 'activity.metric.active_requests')} {...splitUnit(t(locale, 'activity.unit.requests', { value: '3' }))} hint={<Timestamp value={SAMPLE_INSTANT - 5 * 60_000} now={SAMPLE_INSTANT} locale={locale} />} />
+          <StatCard label={t(locale, 'activity.metric.decode_rate')} {...splitUnit(formatTokensPerSecond(39.4, locale))} hint={<Timestamp value={SAMPLE_INSTANT} locale={locale} form="exact" />} />
         </StatCardRow>
         <p className="gallery-count">{t(locale, 'gallery.figures.count')} <CountBadge count={12} label={t(locale, 'gallery.figures.count_label', { count: '12' })} testId="gallery-count-inline" /> <CountBadge count={128} label={t(locale, 'gallery.figures.count_label', { count: '128' })} /> <CountBadge count={3} label={t(locale, 'gallery.figures.count_label', { count: '3' })}><IconButton label={t(locale, 'nav.chat')} icon="chat" /></CountBadge></p>
         <p className="gallery-badges"><Badge>{t(locale, 'gallery.data.status')}</Badge> <Badge tone="accent">{t(locale, 'gallery.data.rate')}</Badge> <Badge tone="warning">{t(locale, 'gallery.sample.label')}</Badge></p>

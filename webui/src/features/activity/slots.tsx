@@ -58,7 +58,7 @@ export function SlotTable({ slots, locale }: { slots: RuntimeSlots; locale: Loca
   const unknown = t(locale, 'format.unknown');
   const scrollRegion = useOverflowRegion({ labelledBy: headingId });
   return <div className="activity-slots">
-    <h3 id={headingId}>{t(locale, 'activity.slots')}</h3>
+    <h2 id={headingId}>{t(locale, 'activity.slots')}</h2>
     <p className="activity-slot-meta">
       <span>{t(locale, 'activity.parallel', { effective: slots.effective_parallelism === null ? unknown : formatCount(slots.effective_parallelism, locale), configured: formatCount(slots.configured_parallelism, locale) })}</span>
       {/* No denominator (null or 0) reads unknown, as the occupancy cells do. */}

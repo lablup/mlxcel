@@ -7,7 +7,7 @@ import { DEFAULT_SORT, type InventoryFilter, type InventorySort } from './policy
 // trip keeps them. A reload starts over; nothing is persisted. The page number is not kept.
 // The view belongs to the server instance it was set against: another instance (a restarted
 // or different server, whose catalog may lack a remembered source or task) reads the
-// defaults, and logout clears it so the next session in this tab does not inherit it.
+// defaults, and the end of a session clears it so the next one in this tab does not inherit it.
 export type LibraryView = { readonly filter: InventoryFilter; readonly sort: InventorySort };
 type StoredView = LibraryView & { readonly instance: string | null };
 
@@ -37,7 +37,7 @@ export function setLibraryFilter(instance: string | null, filter: InventoryFilte
 export function setLibrarySort(instance: string | null, sort: InventorySort): void {
   publish({ ...current(instance), sort, instance });
 }
-/** Back to the defaults, as a reload would. Logout calls it; tests start from here. */
+/** Back to the defaults, as a reload would. The end of a session calls it; tests start from here. */
 export function resetLibraryView(): void {
   publish(INITIAL);
 }

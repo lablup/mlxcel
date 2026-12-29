@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { consumeNewConversationRequest, newConversation, replaceConversations, requestNewConversation, sessionGeneration, updateConversation, useNewConversationRequest } from './session';
+import { consumeChatRequest, newConversation, replaceConversations, requestChat, sessionGeneration, setCurrentConversation, updateConversation, useChatRequest, useCurrentConversation, useHasConversations } from './session';
 import type { ChatTurn } from './history';
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); replaceConversations([]); });
 afterEach(() => { replaceConversations([]); vi.unstubAllGlobals(); });
@@ -20,6 +20,17 @@ describe('bounded memory-only chat session', () => {
     updateConversation({ ...conversation, title: 'Updated' }); expect(sessionGeneration()).toBe(initial + 1);
     replaceConversations([]); expect(sessionGeneration()).toBe(initial + 2);
   });
+  it('tells the shell whether there is a conversation without rendering it again for every update of one', () => {
+    const seen: boolean[] = [];
+    const root = createRoot(document.createElement('div'));
+    act(() => root.render(createElement(() => { seen.push(useHasConversations()); return null; })));
+    const conversation = newConversation('Test conversation');
+    act(() => { updateConversation(conversation); });
+    for (const title of ['one', 'two', 'three']) act(() => { updateConversation({ ...conversation, title }); });
+    act(() => replaceConversations([]));
+    expect(seen).toEqual([false, true, false]);
+    act(() => root.unmount());
+  });
   it('refuses oversized replacements atomically without changing the active generation', () => {
     const initial = sessionGeneration();
     expect(() => replaceConversations(Array.from({ length: 51 }, () => newConversation('Test conversation')))).toThrow('memory limit');
@@ -34,36 +45,50 @@ describe('bounded memory-only chat session', () => {
     expect(updateConversation({ ...newConversation('Test conversation'), turns: [turn] })).toBe(false);
   });
 });
-describe('new-conversation requests', () => {
-  it('holds one pending request until it is consumed once', () => {
-    expect(consumeNewConversationRequest()).toBe(false);
-    requestNewConversation();
-    requestNewConversation();
-    expect(consumeNewConversationRequest()).toBe(true);
-    expect(consumeNewConversationRequest()).toBe(false);
+describe('requests from the sidebar and the shortcuts', () => {
+  it('holds only the newest request, until it is consumed once', () => {
+    expect(consumeChatRequest()).toBeNull();
+    requestChat({ kind: 'new' });
+    requestChat({ kind: 'select', id: 'a' });
+    expect(consumeChatRequest()).toEqual({ kind: 'select', id: 'a' });
+    expect(consumeChatRequest()).toBeNull();
   });
   it('is cleared by replacing the conversations, including logout', () => {
-    requestNewConversation();
+    requestChat({ kind: 'new' });
     replaceConversations([]);
-    expect(consumeNewConversationRequest()).toBe(false);
-    requestNewConversation();
+    expect(consumeChatRequest()).toBeNull();
+    requestChat({ kind: 'delete', id: 'a' });
     replaceConversations([newConversation('Imported')]);
-    expect(consumeNewConversationRequest()).toBe(false);
+    expect(consumeChatRequest()).toBeNull();
   });
-  it('notifies subscribers with a fresh token for every request and 0 for none', () => {
-    const seen: number[] = [];
-    function Probe(): null { seen.push(useNewConversationRequest()); return null; }
+  it('notifies subscribers of every request, also an identical one', () => {
+    const seen: unknown[] = [];
+    function Probe(): null { seen.push(useChatRequest()); return null; }
     const host = document.createElement('div');
     const root = createRoot(host);
     act(() => root.render(createElement(Probe)));
-    expect(seen.at(-1)).toBe(0);
-    act(() => requestNewConversation());
+    const idle = seen.at(-1);
+    act(() => requestChat({ kind: 'new' }));
     const first = seen.at(-1);
-    expect(first).toBeGreaterThan(0);
-    act(() => requestNewConversation());
-    expect(seen.at(-1)).toBeGreaterThan(first ?? 0);
+    expect(first).not.toBe(idle);
+    act(() => requestChat({ kind: 'new' }));
+    expect(seen.at(-1)).not.toBe(first);
     act(() => replaceConversations([]));
-    expect(seen.at(-1)).toBe(0);
+    expect(seen.at(-1)).toBe(idle);
+    act(() => root.unmount());
+  });
+  it('keeps the open conversation through a replacement that still holds it, and drops it otherwise', () => {
+    let current: string | null = null;
+    function Probe(): null { current = useCurrentConversation(); return null; }
+    const root = createRoot(document.createElement('div'));
+    act(() => root.render(createElement(Probe)));
+    const kept = newConversation('Kept');
+    act(() => { replaceConversations([kept]); setCurrentConversation(kept.id); });
+    expect(current).toBe(kept.id);
+    act(() => replaceConversations([kept]));
+    expect(current).toBe(kept.id);
+    act(() => replaceConversations([]));
+    expect(current).toBeNull();
     act(() => root.unmount());
   });
 });

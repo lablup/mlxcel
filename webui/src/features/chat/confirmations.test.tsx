@@ -14,7 +14,7 @@ import { Chat } from './chat';
 import { exportConversations, type ChatConversation } from './history';
 import type { MediaImageLimits } from './images';
 import { HistoryControls } from './privacy';
-import { replaceConversations, updateConversation, useConversations } from './session';
+import { replaceConversations, requestChat, updateConversation, useConversations } from './session';
 import { isDisabled } from '../../design-system/disabled';
 
 const repository = vi.hoisted(() => ({ setEnabled: vi.fn(), load: vi.fn(), save: vi.fn(), clear: vi.fn(), close: vi.fn() }));
@@ -42,7 +42,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 const settle = async (): Promise<void> => { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); }); };
 const dialog = (testId: string): HTMLDialogElement | null => document.querySelector<HTMLDialogElement>(`dialog[data-testid="${testId}"]`);
 function button(text: string): HTMLButtonElement {
-  const element = [...host.querySelectorAll('button')].find((item) => item.textContent === text);
+  const element = [...host.querySelectorAll('button')].find((item) => item.textContent === text || item.getAttribute('aria-label') === text);
   if (!element) throw new Error(`Button missing: ${text}`);
   return element;
 }
@@ -136,7 +136,7 @@ describe('edit turn confirmation', () => {
   });
   it('drops a stale answer when a different conversation now holds a turn at the same index', async () => {
     await press(edits()[0]);
-    await press(button(t('en', 'chat.new_conversation')));
+    await act(async () => { requestChat({ kind: 'new' }); });
     await send('Other conversation prompt');
     expect(host.querySelectorAll('article.chat-turn')).toHaveLength(1);
     await confirm('chat-edit-dialog');

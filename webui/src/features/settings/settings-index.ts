@@ -44,7 +44,7 @@ const requestRow = (field: GenerationField): StaticRow => ({ anchor: `requests.$
 export const REQUEST_ROWS: readonly StaticRow[] = [...REQUEST_MAIN_FIELDS.map(requestRow), { anchor: 'requests.reset', label: 'settings.generation.reset_open' }];
 export const REQUEST_ADVANCED_ROWS: readonly StaticRow[] = REQUEST_ADVANCED_FIELDS.map(requestRow);
 
-export const MODEL_SELECTOR_ROW = (section: 'model' | 'server'): StaticRow => ({ anchor: `${section}.selector`, label: 'settings.server.model', description: 'settings.server.model.hint' });
+export const MODEL_SELECTOR_ROW = (section: 'model' | 'server'): StaticRow => ({ anchor: `${section}.selector`, label: 'settings.server.model' });
 export const PROFILE_ROWS: readonly StaticRow[] = [
   { anchor: 'profile.scope', label: 'settings.profile.scope' },
   { anchor: 'profile.ctx_size', label: 'settings.profile.ctx_size', description: 'settings.profile.ctx_hint', raw: 'ctx_size' },

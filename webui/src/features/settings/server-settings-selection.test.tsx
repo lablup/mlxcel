@@ -6,7 +6,9 @@ import catalog from '../../../../tests/fixtures/webui/examples/catalog.page.json
 import { initialSnapshot } from '../../state/reducer';
 import type { BootstrapResponse, CatalogEntry, WebUiSnapshot } from '../../api/types';
 import { validateAgainstSchema } from '../../api/jsonSchema';
+import { DEFAULT_APPEARANCE } from '../../design-system/preferences';
 import { ModelSettings, ServerSettings } from './server-settings';
+import { SettingsScreen } from './settings-screen';
 const mocks = vi.hoisted(() => ({ snapshot: null as WebUiSnapshot | null, actions: { selectModel: vi.fn(), loadModel: vi.fn(), unloadModel: vi.fn(), getModelProps: vi.fn(), getSettings: vi.fn() } }));
 vi.mock('../../state', () => ({ useWebUi: () => mocks.snapshot, useWebUiActions: () => mocks.actions }));
 it('selects an opaque ready model through the sole provider authority without loading it', async () => {
@@ -33,7 +35,7 @@ it('selects an opaque ready model through the sole provider authority without lo
     mocks.snapshot = { ...mocks.snapshot, selectedModelId: ready.identity.id };
     await act(async () => root.render(<ServerSettings locale="en" />));
     expect(mocks.actions.getModelProps).toHaveBeenCalledWith(ready.identity.id, expect.any(AbortSignal));
-    expect(host.querySelector('[data-testid="settings-context-n-ctx"]')?.textContent).toBe('2048');
+    expect(host.querySelector('[data-testid="settings-context-n-ctx"]')?.textContent).toBe('2,048');
   } finally { act(() => root.unmount()); host.remove(); }
 });
 it('shows the /props-unavailable banner and falls back to "Unknown" context values when the probe fails', async () => {
@@ -83,4 +85,28 @@ it('keeps the model selector mounted through a stale phase and replaces only the
     expect(trigger()).toBeNull();
     expect(host.textContent).toContain('Server controls unavailable');
   } finally { act(() => root.unmount()); host.remove(); }
+});
+it('selects the only model ready to chat when Settings opens, as Chat does, and leaves every other case to the person', async () => {
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+  const entry = structuredClone(catalog.items[0]) as unknown as CatalogEntry;
+  const capability = { task: 'chat', phase: 'provider_ready', available: true } as CatalogEntry['capabilities'][number];
+  const model = (id: string, state: 'ready' | 'unloaded', chat = true): CatalogEntry => ({ ...entry, identity: { ...entry.identity, id }, lifecycle: { ...entry.lifecycle, state, worker_exit_observed: false }, capabilities: chat ? [{ ...entry.capabilities[0], ...capability }] : [{ ...entry.capabilities[0], ...capability, task: 'embedding' }] });
+  const base: WebUiSnapshot = { ...initialSnapshot(), auth: { status: 'authenticated', tokenPresent: true }, connection: 'ready', bootstrap: { ...bootstrap, server: { ...bootstrap.server, mode: 'router_pool' } } as unknown as BootstrapResponse };
+  mocks.actions.getSettings.mockResolvedValue({ schema: [], current: {}, fingerprint: 'a'.repeat(64) });
+  mocks.actions.getModelProps.mockResolvedValue({ nCtx: 2048, totalSlots: 1, kvCacheMode: 'fp16', geometry: null });
+  const selected = async (entries: CatalogEntry[], selectedModelId: string | null): Promise<unknown[][]> => {
+    mocks.actions.selectModel.mockClear();
+    mocks.snapshot = { ...base, catalog: entries, selectedModelId };
+    const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+    try { await act(async () => root.render(<SettingsScreen section="server" onSectionChange={() => undefined} appearance={{ ...DEFAULT_APPEARANCE, locale: 'en' }} setAppearance={() => undefined} />)); }
+    finally { act(() => root.unmount()); host.remove(); }
+    return [...mocks.actions.selectModel.mock.calls];
+  };
+  expect(await selected([model('one', 'ready'), model('two', 'unloaded'), model('vectors', 'ready', false)], null)).toEqual([['one']]);
+  expect(await selected([model('one', 'ready'), model('two', 'ready')], null)).toEqual([]);
+  expect(await selected([model('two', 'unloaded')], null)).toEqual([]);
+  expect(await selected([model('vectors', 'ready', false)], null)).toEqual([]);
+  // A selection that exists stays, also when that model is not running.
+  expect(await selected([model('one', 'ready'), model('two', 'unloaded')], 'two')).toEqual([]);
+  expect(mocks.actions.loadModel).not.toHaveBeenCalled();
 });

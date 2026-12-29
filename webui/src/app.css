@@ -8,6 +8,7 @@
  * imported their own sheets; they are collected here so a lazily loaded route cannot
  * reorder the cascade when its chunk arrives.
  */
+@import "./design-system/fonts/fonts.css";
 @import "./design-system/ua-baseline.css" layer(base);
 @import "./features/activity/activity.css" layer(components);
 @import "./features/models/models.css" layer(components);

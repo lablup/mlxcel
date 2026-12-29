@@ -18,7 +18,7 @@ import type { SettingKind, SettingsResponse, SettingSpec } from '../../api/setti
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { ServerSettings } from './server-settings';
 import { settingsStrings } from './strings';
-import { valueKeySegment } from './value-text';
+import { settingValueText, valueKeySegment } from './value-text';
 
 const mocks = vi.hoisted(() => ({ snapshot: null as WebUiSnapshot | null, actions: { selectModel: vi.fn(), loadModel: vi.fn(), unloadModel: vi.fn(), getModelProps: vi.fn(), getSettings: vi.fn() } }));
 vi.mock('../../state', () => ({ useWebUi: () => mocks.snapshot, useWebUiActions: () => mocks.actions }));
@@ -89,6 +89,11 @@ function enumSchema(round: number): SettingSpec[] {
 const allFields: SettingSpec[] = readOnlyFields.fields.map(({ name, sub_fields }) => {
   const value = sub_fields.length === 0 ? 1 : Object.fromEntries(sub_fields.map((sub) => [sub, 1]));
   return { name, type: sub_fields.length === 0 ? 'int' : 'object', default: value, mutable: false, allowed: null, help: 'Startup server configuration.', reason: 'restart required' };
+});
+
+it('groups the digits of a count, in its hint too, but not of a seed', () => {
+  const spec = (name: string): SettingSpec => ({ name, type: 'int_or_null', default: null, mutable: true, allowed: null, help: '' });
+  expect([settingValueText('en', spec('default_max_tokens'), 131072), settingValueText('ko', spec('default_seed'), 20261229)]).toEqual(['131,072', '20261229']);
 });
 
 describe('Settings > Server startup values', () => {
@@ -185,14 +190,14 @@ describe('Settings > Server startup values', () => {
       const rendered = await renderServerTab(locale, response([
         startup('serving_mode', 'str', 'future-mode'),
         startup('tensor_parallel', 'object', { tp_size: 2, moe_mode: 'future_mode' }),
-        // A byte count is data, not a spelling: it stays in the list as sent.
+        // A byte count is a number, not a spelling: it stays in the list, its digits grouped.
         startup('kv_cache_budget', 'str_or_null', '4294967296'),
         // A string at a path without spellings (a model name) is data too.
         startup('model_alias', 'str_or_null', 'qwen3-0.6b-4bit'),
       ]));
       cleanup = rendered.unmount;
       expect(visibleLabels(rendered.host)).toEqual([t(locale, 'settings.startup.tensor_parallel'), t(locale, 'settings.startup.tensor_parallel.tp_size'), t(locale, 'settings.startup.kv_cache_budget'), t(locale, 'settings.startup.model_alias')]);
-      expect(cell(rendered.host, 'kv_cache_budget')).toBe('4294967296');
+      expect(cell(rendered.host, 'kv_cache_budget')).toBe('4,294,967,296');
       expect(cell(rendered.host, 'model_alias')).toBe('qwen3-0.6b-4bit');
       const other = rendered.host.querySelector('[data-testid="settings-startup-other"]');
       expect(Array.from(other?.querySelectorAll('dt, dd') ?? []).map((node) => node.textContent)).toEqual(['serving_mode', 'future-mode']);

@@ -80,7 +80,7 @@ for (const width of [390, 1440]) {
     expect(await page.getByRole('main').evaluate((element) => /\bnull\b/.test((element as HTMLElement).innerText) || [...element.querySelectorAll('input, textarea')].some((field) => /\bnull\b/.test((field as HTMLInputElement).value)))).toBe(false);
     await expectAxeClean(page); await expectSafeLayout(page);
     await tab(page, 'Server').click();
-    await expect(page.getByTestId('settings-context-n-ctx')).toHaveText('2048');
+    await expect(page.getByTestId('settings-context-n-ctx')).toHaveText('2,048');
     // Startup values carry catalog labels; the raw field name is not a visible label (#2334).
     await expect(page.getByTestId('settings-startup-values')).toContainText(fixtureString('en', 'settings.startup.n_parallel'));
     await expect(page.getByTestId('settings-startup-values')).not.toContainText('n_parallel');

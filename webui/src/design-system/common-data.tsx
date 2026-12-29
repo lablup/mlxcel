@@ -20,8 +20,9 @@ import type { Locale } from '../i18n/catalog';
 //   are always decorative (aria-hidden); the caller owns one localized status for the whole
 //   waiting region (the LoadingStatus convention).
 // - sparkline is the package's trailing slot on the value line.
-export function StatCard(props: { label: string; value: string; hint?: React.ReactNode; className?: string; testId?: string; loading?: boolean; sparkline?: React.ReactNode }): React.JSX.Element {
-  return <CommonStatCard label={props.label} value={props.value} hint={props.hint} loading={props.loading} sparkline={props.sparkline} className={`ds-stat-card ${props.className ?? ''}`.trim()} testId={props.testId} />;
+// - unit is the small text after the figure ("tokens/s"); the figure itself is large and light.
+export function StatCard(props: { label: string; value: string; unit?: string; hint?: React.ReactNode; className?: string; testId?: string; loading?: boolean; sparkline?: React.ReactNode }): React.JSX.Element {
+  return <CommonStatCard label={props.label} value={props.value} valueSuffix={props.unit} ariaLabel={props.unit ? `${props.label}: ${props.value} ${props.unit}` : undefined} hint={props.hint} loading={props.loading} sparkline={props.sparkline} className={`ds-stat-card ${props.className ?? ''}`.trim()} testId={props.testId} />;
 }
 
 // Secondary metadata badge. Lifecycle state keeps using StatusBadge (StatusDot).

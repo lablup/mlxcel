@@ -5,11 +5,13 @@ import {
   Boxes,
   ChartNoAxesColumn,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleQuestionMark,
   Command,
   Copy,
+  CornerDownLeft,
   Ellipsis,
   FileCode,
   Info,
@@ -21,6 +23,7 @@ import {
   PanelLeft,
   Paperclip,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -28,17 +31,18 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Square,
+  SquarePen,
   SwatchBook,
   Trash,
   TriangleAlert,
   X,
 } from 'lucide-react';
 
-export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar' | 'forward' | 'back' | 'add' | 'parameters' | 'privacy';
+export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar' | 'forward' | 'back' | 'add' | 'parameters' | 'privacy' | 'compose' | 'run' | 'send' | 'expand';
 
 /**
  * The lucide glyph behind each name: the family the Astryx components draw their own icons with.
- * components.css draws every lucide svg at the contract's `--mx-icon-stroke` (1.25 px,
+ * components.css draws every lucide svg at the contract's `--mx-icon-stroke` (1.5 px,
  * non-scaling), so the `stroke-width` attribute lucide writes is only the fallback. One
  * horizontal ellipsis (`more`) is every overflow menu, a square (`stop`) is Stop and the trash
  * can is Delete (docs/webui/design-system.md#icons).
@@ -74,6 +78,10 @@ export const iconGlyphs: Readonly<Record<IconName, LucideIcon>> = {
   add: Plus,
   parameters: SlidersHorizontal,
   privacy: ShieldCheck,
+  compose: SquarePen,
+  run: Play,
+  send: CornerDownLeft,
+  expand: ChevronDown,
 };
 
 export function Icon(props: { name: IconName; className?: string }): React.JSX.Element {

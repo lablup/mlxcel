@@ -108,14 +108,15 @@ async function openActivityRuntime(page: Page, width: number): Promise<void> {
   await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // The waiting tiles already carry the labels; wait for a measured value (rounded on the card).
-  await expect(page.getByTestId('runtime-summary')).toContainText('98.8M tokens');
+  await expect(page.getByTestId('runtime-summary')).toContainText('98.8Mtokens');
 }
 
 test.describe('shared StatCard', () => {
   for (const width of [390, 1440]) {
     test(`Activity runtime tiles show full labels and values without hover lift at ${width}`, async ({ page }) => {
       await openActivityRuntime(page, width);
-      // The four counter cards; the tokens-per-second card leads the row.
+      // The four counters. This fixture's rate has a blocker, so one notice says why and no rate card repeats it.
+      await expect(page.getByTestId('activity-blocked')).toBeVisible();
       const tiles = page.getByTestId('runtime-summary').locator('.activity-metric:not(.activity-metric--rate)');
       await expect(tiles).toHaveCount(4);
       const report = await tiles.evaluateAll((elements) => elements.map((tile) => {
@@ -126,7 +127,7 @@ test.describe('shared StatCard', () => {
           transformed: leaves.filter((node) => window.getComputedStyle(node).textTransform !== 'none').map((node) => node.textContent),
         };
       }));
-      for (const [index, [label, value]] of [['Active requests', '2 requests'], ['Total completed requests', '1.2M requests'], ['Total completion tokens', '98.8M tokens'], ['Queued requests', '0 requests']].entries()) {
+      for (const [index, [label, value]] of [['Active requests', '2requests'], ['Total completed requests', '1.2Mrequests'], ['Total completion tokens', '98.8Mtokens'], ['Queued requests', '0requests']].entries()) {
         expect(report[index].text).toContain(label);
         expect(report[index].text).toContain(value);
         expect(report[index].clipped).toEqual([]);
@@ -136,7 +137,7 @@ test.describe('shared StatCard', () => {
       await expect(tiles.first()).toHaveCSS('transform', 'none');
       expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
       await expectAxeClean(page);
-      await expect(page.getByTestId('runtime-summary').locator('.activity-metric.uic-stat-card')).toHaveCount(5);
+      await expect(page.getByTestId('runtime-summary').locator('.activity-metric.uic-stat-card')).toHaveCount(4);
       // The exact values are in the details disclosure.
       await page.locator('details.activity-measurement-details > summary').click();
       await expect(page.locator('.activity-measurements')).toContainText('98,765,432 tokens');
@@ -190,9 +191,11 @@ test.describe('shared SmoothHeight', () => {
           const clipping: string[] = [];
           for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
             const style = window.getComputedStyle(node);
-            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
             const box = node.getBoundingClientRect();
-            if (rect.left - ring < box.left || rect.right + ring > box.right || rect.top - ring < box.top || rect.bottom + ring > box.bottom) clipping.push(node.className);
+            // Each axis for itself: `overflow-y: clip` beside `overflow-x: visible` cuts nothing sideways.
+            const sideways = style.overflowX !== 'visible' && (rect.left - ring < box.left || rect.right + ring > box.right);
+            const upright = style.overflowY !== 'visible' && (rect.top - ring < box.top || rect.bottom + ring > box.bottom);
+            if (sideways || upright) clipping.push(node.className);
           }
           return clipping;
         });
@@ -213,15 +216,15 @@ test.describe('shared Badge', () => {
       const row = page.getByTestId('models-table').locator('tbody tr').first();
       await expect(row.locator('td.models-col-name .truncate')).toHaveText('alpha');
       if (width >= 1100) {
-        await expect(row.locator('td.models-col-quantization')).toHaveText('4bit');
-        const tasks = row.locator('td.models-col-tasks .ds-badge');
-        await expect(tasks).toHaveText([text('models.task.chat'), text('models.task.rerank'), text('models.task.completion')]);
-        // One line: the row is no taller than its tallest control plus the cell padding.
-        expect((await row.boundingBox())?.height ?? 0).toBeLessThanOrEqual(48);
+        // The Format column: quantization, then the task tags.
+        const tasks = row.locator('td.models-col-quantization .ds-badge');
+        await expect(tasks).toHaveText(['4bit', text('models.task.chat'), text('models.task.rerank'), text('models.task.completion')]);
+        // The tags stay on one line, and the row is the name and its path, two lines, plus the cell padding.
+        expect(new Set(await tasks.evaluateAll((nodes) => nodes.map((node) => Math.round(node.getBoundingClientRect().top)))).size).toBe(1);
+        expect((await row.boundingBox())?.height ?? 0).toBeLessThanOrEqual(60);
         expect(await tasks.evaluateAll((nodes) => nodes.filter((node) => window.getComputedStyle(node).textTransform !== 'none').length)).toBe(0);
       } else {
-        // Narrow: tasks, size and quantization give way to the detail dialog; name, state and actions stay.
-        await expect(row.locator('td.models-col-tasks')).toBeHidden();
+        // Narrow: the format tags and the size give way to the detail dialog; name, state and actions stay.
         await expect(row.locator('td.models-col-quantization')).toBeHidden();
         await expect(row.locator('.models-name-state .ds-status')).toBeVisible();
         await expect(row.getByTestId('models-row-load')).toBeVisible();
