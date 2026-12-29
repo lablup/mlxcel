@@ -4,7 +4,7 @@
 // Both are the shared Dialog primitive, which keeps its body mounted while closed, so the
 // local-history persistence inside the privacy dialog keeps running.
 import React, { useId } from 'react';
-import { Dialog } from '../../design-system/primitives';
+import { Dialog, Link, TextAreaField } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import type { ChatConversation } from './history';
 import { MAX_PROMPT_CHARACTERS } from './stream';
@@ -35,10 +35,10 @@ export function ParametersDialog(props: ParametersDialogProps): React.JSX.Elemen
     <div className="chat-settings">
       <section className="chat-settings-section" aria-labelledby={conversationId}>
         <h3 id={conversationId}>{t(locale, 'chat.settings.summary')}</h3>
-        <label className="ds-field"><span>{t(locale, 'chat.settings.system_prompt')}</span><textarea value={conversation.systemPrompt} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} aria-describedby={props.problem === null ? undefined : problemId} onChange={(event) => props.onConversationChange({ ...conversation, systemPrompt: event.target.value })} /></label>
+        <TextAreaField label={t(locale, 'chat.settings.system_prompt')} value={conversation.systemPrompt} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} describedBy={props.problem === null ? undefined : problemId} onChange={(systemPrompt) => props.onConversationChange({ ...conversation, systemPrompt })} />
         {props.problem === null ? null : <p id={problemId} className="chat-settings-problem" role="alert">{props.problem}</p>}
         {props.denoising}
-        <p>{samplingBefore}<a href="#settings/requests">{t(locale, 'nav.settings')}</a>{samplingAfter}</p>
+        <p>{samplingBefore}<Link href="#settings/requests">{t(locale, 'nav.settings')}</Link>{samplingAfter}</p>
       </section>
       <section className="chat-settings-section" aria-labelledby={parametersId}>
         <h3 id={parametersId}>{t(locale, 'chat.params.summary')}</h3>

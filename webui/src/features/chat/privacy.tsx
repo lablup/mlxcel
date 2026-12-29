@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, ConfirmDialog, ErrorBanner, Toggle } from '../../design-system/primitives';
+import { Button, ConfirmDialog, ErrorBanner, FileField, Toggle } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { loadLocalImages, type MediaImageLimits } from './images';
 import { createHistoryRepository, exportConversations, importConversations, type ChatConversation } from './history';
@@ -90,6 +90,16 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
     const target = current.trigger;
     window.setTimeout(() => { const active = document.activeElement; if (target.isConnected && !target.matches(':disabled') && (active === null || active === document.body)) target.focus(); }, 0);
   };
+  const importFile = (file: File, trigger: HTMLElement): void => {
+    if (file.size > 16 * 1024 * 1024) { setMessage('chat.privacy.import_too_large'); return; }
+    const operation = ++epoch.current; setPendingState(true);
+    void file.text().then(async (text) => {
+      const imported = importConversations(text, { includeImages });
+      await validateImages(imported, limits);
+      if (operation !== epoch.current || busyRef.current) return;
+      ask({ kind: 'replace-import', imported, operation, trigger });
+    }).catch(() => { if (operation === epoch.current) setMessage('chat.privacy.import_rejected'); }).finally(() => { if (operation === epoch.current) setPendingState(false); });
+  };
   const dialog = (kind: Confirmation['kind'], title: StringKey, body: StringKey, confirmLabel: StringKey, testId: string): React.JSX.Element | null => confirmation?.kind === kind
     ? <ConfirmDialog open title={t(locale, title)} body={t(locale, body)} confirmLabel={t(locale, confirmLabel)} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} tone="danger" testId={testId} onConfirm={() => answer(true)} onClose={() => answer(false)} />
     : null;
@@ -105,19 +115,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
         const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'mlxcel-conversations.json'; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch { setMessage('chat.privacy.export_failed'); }
     }}>{t(locale, 'chat.privacy.export')}</Button><Button ref={clearButtonRef} disabled={busy || pending} onClick={() => ask({ kind: 'clear' })}>{t(locale, 'chat.privacy.clear')}</Button></div>
-    <label className="ds-field">{t(locale, 'chat.privacy.import')}<input type="file" accept="application/json,.json" disabled={busy || pending} onChange={(event) => {
-      const trigger = event.currentTarget;
-      const file = event.target.files?.[0]; event.target.value = '';
-      if (!file) return;
-      if (file.size > 16 * 1024 * 1024) { setMessage('chat.privacy.import_too_large'); return; }
-      const operation = ++epoch.current; setPendingState(true);
-      void file.text().then(async (text) => {
-        const imported = importConversations(text, { includeImages });
-        await validateImages(imported, limits);
-        if (operation !== epoch.current || busyRef.current) return;
-        ask({ kind: 'replace-import', imported, operation, trigger });
-      }).catch(() => { if (operation === epoch.current) setMessage('chat.privacy.import_rejected'); }).finally(() => { if (operation === epoch.current) setPendingState(false); });
-    }} /></label>
+    <FileField label={t(locale, 'chat.privacy.import')} accept="application/json,.json" disabled={busy || pending} onSelect={importFile} />
     {message ? <ErrorBanner tone="info" title={t(locale, 'chat.privacy.title')} body={t(locale, message)} /> : null}
   </div>
     {confirmation !== null ? createPortal(<>

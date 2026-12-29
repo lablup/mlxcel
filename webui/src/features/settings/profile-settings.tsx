@@ -3,7 +3,7 @@
 // changes (a saved profile is pending, never active, until an explicit run). The CLI view and the
 // import and export flow open in dialogs; Reset asks through the shared confirmation.
 import React, { useEffect, useRef, useState } from 'react';
-import { Button, Dialog, ErrorBanner, Select, useConfirm } from '../../design-system/primitives';
+import { Button, Dialog, ErrorBanner, Select, TextAreaField, useConfirm } from '../../design-system/primitives';
 import type { CatalogEntry } from '../../api/types';
 import { t, type Locale } from '../../i18n/catalog';
 import { KV_MODES, profileCli, useLoadProfile, validateLoadProfile } from './load-profiles';
@@ -67,7 +67,7 @@ export function ProfileSettings({ model, locale, single }: { model: CatalogEntry
         <code className="settings-cli" data-testid="settings-profile-cli">{cli}</code>
       </Dialog>
       <Dialog open={dialog === 'transfer'} title={t(locale, 'settings.profile.transfer')} closeLabel={t(locale, 'common.close')} onClose={close} testId="settings-profile-transfer-dialog" footer={<><Button onClick={() => setTransfer(store.exportJson())}>{t(locale, 'settings.profile.transfer.export')}</Button><Button tone="primary" onClick={() => runTransfer(() => store.importJson(transfer))}>{t(locale, 'settings.profile.transfer.import')}</Button></>}>
-        <label className="ds-field"><span>{t(locale, 'settings.profile.transfer.label')}</span><textarea value={transfer} onChange={(event) => setTransfer(event.currentTarget.value)} maxLength={65536} rows={6} /></label>
+        <TextAreaField label={t(locale, 'settings.profile.transfer.label')} value={transfer} onChange={setTransfer} maxLength={65536} rows={6} />
         {transferMessage ? <ErrorBanner tone="info" title={t(locale, 'settings.profile.result_title')} body={transferMessage} testId="settings-profile-result" /> : null}
       </Dialog>
       {confirm.dialog}

@@ -73,7 +73,7 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('button', { name: fixtureString('en', 'settings.live.apply'), exact: true })).toBeVisible();
     await expectAxeClean(page); await expectSafeLayout(page);
     await page.getByTestId('settings-level-back').click();
-    await expect(page.getByTestId('settings-drill-model-live-diffusion')).toBeFocused();
+    await expect(page.getByTestId('settings-drill-model-live-diffusion').getByRole('button')).toBeFocused();
     await expect(page.getByTestId('setting-default_seed-unset')).toBeChecked();
     await expect(page.getByTestId('setting-default_seed')).toHaveValue('');
     await expect(page.getByTestId('setting-default_seed')).toBeDisabled();
@@ -136,7 +136,7 @@ for (const [variant, locale] of [[productVariants[1], 'en'], [productVariants[3]
     await page.getByTestId('settings-model-selector').getByRole('combobox').click();
     await page.getByRole('option', { name: `${entry.identity.display_name} · ${fixtureString(locale, 'models.status.ready')}`, exact: true }).click();
     const values = page.getByTestId('settings-startup-values');
-    const cell = (field: string, sub?: string) => sub === undefined ? values.locator(`> [data-setting="${field}"] > dd`) : values.locator(`> [data-setting="${field}"] .settings-subvalues > [data-setting="${sub}"] > dd`);
+    const cell = (field: string, sub?: string) => sub === undefined ? values.locator(`> dl > [data-setting="${field}"] > dd`) : values.locator(`> dl > [data-setting="${field}"] .settings-subvalues > dl > [data-setting="${sub}"] > dd`);
     await expect(cell('serving_mode')).toHaveText(fixtureString(locale, 'settings.startup.serving_mode.values.hybrid'));
     await expect(cell('tensor_parallel', 'moe_mode')).toHaveText(fixtureString(locale, 'settings.startup.tensor_parallel.moe_mode.values.expert_parallel'));
     await expect(cell('cors_policy', 'origin_policy')).toHaveText(fixtureString(locale, 'settings.startup.cors_policy.origin_policy.values.allow_list'));

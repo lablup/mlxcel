@@ -64,7 +64,7 @@ describe('runtime summary tiles', () => {
   it('reads a measurement without an observation time as such, not "Observed at" an unknown time', async () => {
     observe({ active_requests: { ...measured(2, 'requests'), measured_at: null } });
     const element = mount('en');
-    await activate(element.querySelector('details.activity-measurement-details summary'));
+    await activate(element.querySelector('.activity-measurement-details > button'));
     const active = [...element.querySelectorAll('.activity-measurements li')][0];
     expect(active.textContent).toContain(t('en', 'activity.unknown_time'));
     expect(active.textContent).not.toContain(t('en', 'activity.observed_at', { time: '' }).trim());
@@ -227,17 +227,18 @@ describe('All measurements and sources', () => {
   it.each(['en', 'ko'] as const)('puts the %s unavailable count in the summary and renders the list only while open', async (locale) => {
     observe({ active_requests: measured(0, 'requests'), gpu_utilization: missing('percent', 'not measured by mlxcel'), ttft: missing('ms', 'request-send to first output token timing is not available in runtime counters') });
     const element = mount(locale);
-    const details = element.querySelector<HTMLDetailsElement>('details.activity-measurement-details');
-    const summary = details?.querySelector('summary');
+    const details = element.querySelector('.activity-measurement-details');
+    const summary = details?.querySelector(':scope > button > span:not([aria-hidden])');
     const badge = summary?.querySelector('.ds-badge');
     expect(badge?.textContent).toBe(t(locale, 'activity.unavailable_badge', { count: '2' }));
     expect(summary?.textContent).toBe(`${t(locale, 'activity.metric_details')} ${t(locale, 'activity.unavailable_badge', { count: '2' })}`);
     expect(element.textContent).not.toContain('Unavailable measurements');
-    // Closed: nothing but the summary is built.
-    expect(details?.open).toBe(false);
-    expect(details?.children).toHaveLength(1);
+    // Closed: nothing but the trigger is built; the region it controls stays empty.
+    const toggle = details?.querySelector(':scope > button');
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(details?.querySelector('.astryx-collapsible-content > div')?.childNodes).toHaveLength(0);
     await activate(badge);
-    expect(details?.open).toBe(true);
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
     const text = details?.textContent ?? '';
     expect(text).toContain(t(locale, 'activity.memory'));
     expect(text).toContain(t(locale, 'activity.timing'));
@@ -252,7 +253,7 @@ describe('All measurements and sources', () => {
   it('omits the badge when every measurement has a value', () => {
     observe({ active_requests: measured(0, 'requests') });
     const element = mount();
-    expect(element.querySelector('details.activity-measurement-details .ds-badge')).toBeNull();
+    expect(element.querySelector('.activity-measurement-details .ds-badge')).toBeNull();
   });
   it('falls back to the unknown scope label for a scope the schema has not caught up to', async () => {
     // Schema validation keeps `scope` to the known union today; this simulates a future
@@ -260,8 +261,8 @@ describe('All measurements and sources', () => {
     const future = { ...measured(1, 'requests'), scope: 'gpu' } as unknown as MeasuredValue;
     observe({ active_requests: future });
     const element = mount();
-    await activate(element.querySelector('details.activity-measurement-details summary'));
-    const text = element.querySelector('details.activity-measurement-details')?.textContent ?? '';
+    await activate(element.querySelector('.activity-measurement-details > button'));
+    const text = element.querySelector('.activity-measurement-details')?.textContent ?? '';
     expect(text).toContain(t('en', 'activity.scope', { scope: t('en', 'activity.scope.unknown') }));
     expect(text).not.toContain('undefined');
   });
@@ -309,9 +310,9 @@ describe('slot table', () => {
     slots({ available: false, reason: 'a brand new server reason', items: [] });
     element = mount(locale);
     expect(element.textContent).toContain(t(locale, 'activity.slots_reason.other'));
-    const details = [...element.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent === t(locale, 'activity.slots_reason.raw'));
+    const details = [...element.querySelectorAll('.ds-disclosure')].find((item) => item.querySelector(':scope > button')?.textContent === t(locale, 'activity.slots_reason.raw'));
     expect(details?.textContent).not.toContain('a brand new server reason');
-    await activate(details?.querySelector('summary'));
+    await activate(details?.querySelector(':scope > button'));
     expect(details?.textContent).toContain('a brand new server reason');
   });
   it('bounds the scroll region only past eight slots', () => {

@@ -26,7 +26,8 @@ it('keeps hints and validation errors out of the computed field name', () => {
       engine.utils.getFlattenedTree(document.documentElement);
       expect(engine.commons.text.accessibleText(input)).toBe('Context');
       const descriptions = input.getAttribute('aria-describedby')?.split(' ').map((id) => document.getElementById(id)?.textContent) ?? [];
-      expect(descriptions).toEqual(error === undefined ? ['Server-validated context tokens'] : ['Server-validated context tokens', error]);
+      // ui-common's error state adds its own short notice after the product's message.
+      expect(descriptions).toEqual(error === undefined ? ['Server-validated context tokens'] : ['Server-validated context tokens', error, 'Invalid value']);
       expect(input.labels?.[0].htmlFor).toBe(input.id);
     }
   } finally { act(() => root.unmount()); host.remove(); Reflect.deleteProperty(window, 'axe'); }

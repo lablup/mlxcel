@@ -21,10 +21,16 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-button-danger { color: white; background: var(--mx-button-danger-fill); border-color: var(--mx-button-danger-border); box-shadow: var(--mx-button-danger-shadow); }
 .ds-button-ghost { background: transparent; }
 .ds-field { display: grid; gap: var(--mx-gap-2); color: var(--color-text-secondary); }
-.ds-field > span { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
-/* Text fields and selects share one height, one border and one radius (common-components.css, Select), on the container surface. */
-.ds-field input, textarea { width: 100%; min-width: 0; min-height: var(--mx-field-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-lg); border: var(--mx-field-border); color: var(--color-text-primary); background: var(--color-background-surface); overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
-.ds-field input[aria-invalid="true"] { border-color: var(--color-error); }
+.ds-field > :is(label, span) { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
+/* Text fields and selects share one height, one border and one radius (common-components.css, Select), on the container surface. A ui-common field draws them on the box around its input. */
+.ds-field input[type="number"], textarea:where(:not(.astryx-text-area textarea)), .ds-field :is(.astryx-text-input, .astryx-text-area) { box-sizing: border-box; width: 100%; min-width: 0; height: auto; min-height: var(--mx-field-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-lg); border: var(--mx-field-border); color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: none; overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
+.ds-field .astryx-field { width: 100%; min-width: 0; }
+.ds-field :is(.astryx-text-input, .astryx-text-area):focus-within { outline: none; box-shadow: none; border-color: var(--mx-color-accent); }
+.ds-field :is(.astryx-text-input input, .astryx-text-area textarea) { width: 100%; min-width: 0; min-height: 24px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
+/* The input reaches over the box's border, so the whole box (44 px in the compact layout) is its target. */
+.ds-field .astryx-text-input { padding-block: 0; }
+.ds-field .astryx-text-input input { align-self: stretch; min-height: var(--mx-field-height); margin-block: -1px; }
+.ds-field input[type="number"][aria-invalid="true"], .ds-field :is(.astryx-text-input, .astryx-text-area):has([aria-invalid="true"]) { border-color: var(--color-error); }
 .ds-field small { font-size: var(--font-size-xs); }
 .ds-field small[data-tone="error"] { color: var(--color-text-error); }
 .ds-field small[data-tone="hint"] { color: var(--color-text-secondary); }
@@ -36,7 +42,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-progress { display: grid; gap: var(--mx-gap-2); }
 .ds-progress [role="progressbar"] { overflow: hidden; border-radius: 999px; }
 /* Cards on the canvas: the container surface, a secondary-border hairline and the family's card shadow (none in the mlxcel family). */
-.surface-card, .ds-banner, .ds-table, .ds-list { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
+.surface-card, .ds-banner { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
 /* An empty state sits on the canvas or the surface it is in; it draws no box of its own. */
 .ds-empty { display: grid; place-items: center; text-align: center; gap: var(--mx-gap-2); padding: var(--mx-padding-8) var(--mx-padding-6); }
 /* One 40 px icon, at rest: no tile behind it and no motion. */
@@ -68,26 +74,15 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-tabs [role="tablist"] { display: flex; flex-wrap: wrap; gap: var(--mx-gap-1); padding: var(--mx-padding-1); border: 0; border-radius: var(--mx-radius-pill); background: var(--color-background-muted); width: 100%; max-width: 100%; overflow: visible; }
 .ds-tabs [role="tab"] { flex: 1 1 4.5rem; min-width: 0; min-height: var(--mx-control-height-sm); border: 0; border-radius: var(--mx-radius-pill); padding: var(--mx-padding-1) var(--mx-padding-3); color: var(--color-text-secondary); background: transparent; font: inherit; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
 .ds-tabs [aria-selected="true"] { color: var(--color-text-primary); background: var(--mx-tab-selected-bg); box-shadow: inset 0 0 0 1px var(--color-border); }
-.ds-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; overflow: hidden; }
-.ds-table caption { text-align: left; padding: var(--mx-padding-2) var(--mx-padding-4); color: var(--color-text-secondary); }
-.ds-table th, .ds-table td { padding: var(--mx-padding-2) var(--mx-padding-4); text-align: left; border-bottom: 1px solid var(--mx-color-border-secondary); overflow: hidden; }
-.ds-table tr:last-child td { border-bottom: 0; }
-.ds-table th:first-child, .ds-table td:first-child { width: 52%; }
-.ds-table th:nth-child(2), .ds-table td:nth-child(2) { width: 22%; }
-.ds-table th:nth-child(3), .ds-table td:nth-child(3) { width: 26%; }
-.ds-table .truncate { max-width: 100%; }
-.ds-list { display: grid; gap: var(--mx-gap-2); list-style: none; padding: var(--mx-padding-4); margin: 0; }
 /* A search field: the icon inside the field's leading edge; the placeholder says what it searches, the label stays for a screen reader. */
 .ds-search { position: relative; min-width: 0; }
-.ds-search > .ds-icon { position: absolute; inset-block: 0; inset-inline-start: var(--mx-gap-3); margin-block: auto; color: var(--color-text-secondary); pointer-events: none; }
-.ds-search .ds-field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.ds-search .ds-field > input { padding-inline-start: calc(2 * var(--mx-padding-3) + 18px); text-overflow: ellipsis; }
-/* Filter chips: grey pills, each with its count; the chosen one takes the accent tint and a check. */
+.ds-search .astryx-text-input input { text-overflow: ellipsis; }
 .ds-chips { min-width: 0; display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
 .ds-chip { min-height: var(--mx-control-height-sm); display: inline-flex; align-items: center; gap: var(--mx-gap-2); padding: 0 var(--mx-padding-3); border: 1px solid transparent; border-radius: var(--mx-radius-pill); color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; cursor: pointer; }
 .ds-chip:hover { background: var(--color-overlay-hover); }
 .ds-chip[aria-pressed="true"] { color: var(--color-text-accent); background: var(--color-accent-muted); }
-.ds-chip__count { color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.ds-chip span { font-weight: var(--font-weight-normal); }
+.ds-chip__count { margin-inline-start: var(--mx-gap-1); color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
 .ds-chip[aria-pressed="true"] .ds-chip__count { color: inherit; }
 :root[data-high-contrast="on"] .ds-chip { border-color: currentColor; }
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-chip { border-color: currentColor; } }
@@ -105,3 +100,13 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .surface-card, :root:not([data-high-contrast="off"]) .ds-banner { border-width: 2px; } }
 /* On a narrow window each tab is as wide as its word needs, so a long one is not broken. */
 @media (max-width: 560px) { .ds-tabs [role="tab"] { flex-basis: auto; padding-inline: var(--mx-padding-2); } }
+/* Label and value rows (ui-common MetadataList): each screen lays its rows out; this removes the list's own spacing and type. */
+.ds-metadata { min-width: 0; }
+.ds-metadata > dl { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; }
+.ds-metadata > dl > div > :is(dt, dd) { margin: 0; min-width: 0; font: inherit; overflow-wrap: anywhere; }
+/* A disclosure: the chevron and its label as one button at the start. */
+.ds-disclosure { min-width: 0; }
+.ds-disclosure > button { display: flex; align-items: center; justify-content: flex-start; gap: var(--mx-gap-2); width: 100%; min-width: 0; min-height: 24px; padding: var(--mx-padding-1) 0; color: inherit; font: inherit; text-align: start; border-radius: var(--mx-radius-md); overflow-wrap: anywhere; cursor: pointer; }
+.ds-disclosure > button:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
+@media (width < 1024px), (pointer: coarse) { .ds-disclosure > button { min-height: 44px; } }
+

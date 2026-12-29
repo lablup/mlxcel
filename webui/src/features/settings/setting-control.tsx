@@ -3,7 +3,7 @@
 // person typed; parseSettingInput remains the only validator and runs on Apply.
 import React, { useId, useState } from 'react';
 import { formatSettingValue, type SettingSpec } from '../../api/settings';
-import { Field, IconButton, Select, Toggle, Tooltip } from '../../design-system/primitives';
+import { Field, IconButton, Select, TextAreaField, Toggle, Tooltip } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { LIVE_SETTING_KEYS, STARTUP_SETTING_KEYS } from './strings';
 import { settingValueText } from './value-text';
@@ -69,7 +69,7 @@ function JsonField(props: { label: string; value: string; onChange: (value: stri
   };
   return (
     <FieldShell id={id} label={props.label} aside={props.aside} hint={props.hint} error={error} innerDisabled={props.disabled}>
-      <textarea id={id} rows={2} spellCheck={false} aria-labelledby={`${id}-label`} value={props.value} disabled={props.disabled} aria-invalid={error ? 'true' : undefined} aria-describedby={describedBy(id, props.hint, error)} data-testid={props.testId} onChange={(event) => { setInvalid(false); props.onChange(event.currentTarget.value); }} onBlur={(event) => validate(event.currentTarget.value)} />
+      <TextAreaField id={id} labelledBy={`${id}-label`} label={props.label} rows={2} spellCheck={false} value={props.value} disabled={props.disabled} invalid={!!error} describedBy={describedBy(id, props.hint, error)} testId={props.testId} onChange={(value) => { setInvalid(false); props.onChange(value); }} onBlur={validate} />
     </FieldShell>
   );
 }

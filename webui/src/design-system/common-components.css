@@ -204,3 +204,5 @@
 /* The command palette, on the dialog and field rules: its results are rows, not pills. */
 .command-list .ds-button { justify-content: flex-start; width: 100%; border-radius: var(--mx-radius-md); background: transparent; font-weight: 400; text-align: start; }
 .command-list .ds-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }
+/* A palette result: a long model name wraps rather than widening the dialog. */
+.command-item { min-width: 0; overflow-wrap: anywhere; }

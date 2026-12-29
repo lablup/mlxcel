@@ -4,6 +4,9 @@ import { IconButton } from './common-adapters';
 import { SHELL_COMPACT_QUERY, ShellFrame, ShellMenuToggle, ShellNavItem, ShellNavSection, ShellNavSheet, ShellSideNav } from './common-app-shell';
 import { PageLayout } from './common-layout';
 import { Dialog } from './local-components';
+
+// MetadataList does not fit the first bundle beside the sign-in form; the connection details are behind it.
+const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata })));
 import { PageHeaderSlotContext, type PageHeaderSlot } from './shell-header';
 import { STATUS_BAR_MODEL_LIMIT, StatusBar, type ShellLoadedModel, type ShellReachability, type ShellThroughput, type StatusBarStrings } from './status-bar';
 import type { StringKey, Locale } from '../i18n/catalog';
@@ -237,7 +240,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       </ShellFrame>
       <StatusBar strings={statusStrings} models={models} throughput={props.throughput} reachability={props.reachability} onOpenModel={props.onOpenModel} onMore={props.onCommand} onConnection={props.connection ? () => setConnectionOpen(true) : undefined} />
       <Dialog open={connectionOpen && connected} title={t(props.locale, 'connection.footer.details')} onClose={() => setConnectionOpen(false)} testId="connection-dialog" closeLabel={t(props.locale, 'common.close')} size="small">
-        <dl className="connection-details">{props.connection?.map((entry) => <div key={entry.id}><dt>{entry.label}</dt><dd data-testid={`connection-${entry.id}`}>{entry.value}</dd></div>)}</dl>
+        <React.Suspense fallback={null}><Metadata className="connection-details" rows={(props.connection ?? []).map((entry) => ({ label: entry.label, value: <span data-testid={`connection-${entry.id}`}>{entry.value}</span> }))} /></React.Suspense>
       </Dialog>
     </PageHeaderSlotContext>
   );

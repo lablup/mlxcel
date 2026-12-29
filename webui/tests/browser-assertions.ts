@@ -26,7 +26,7 @@ export async function expectEmptyStateHeading(page: Page): Promise<void> {
 }
 
 export async function expectDataTableColumnsVisible(page: Page): Promise<void> {
-  const metrics = await page.locator('.ds-table').evaluate((table) => {
+  const metrics = await page.locator('.table-card table').evaluate((table) => {
     const element = table as HTMLElement;
     const headers = Array.from(element.querySelectorAll<HTMLElement>('th')).map((header) => header.getBoundingClientRect());
     return {
@@ -74,6 +74,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if (element.matches('.astryx-field, .astryx-skeleton')) return onlyCustom();
       // Astryx's text-size probe (theme/dynamicType, 0.7.17): one hidden, empty 1em box on <body>, only where `font: -apple-system-body` is supported (WebKit).
       if (element.matches('body > span[data-astryx-text-size-probe][aria-hidden="true"]:empty')) return element.style.visibility !== 'hidden' || element.style.position !== 'fixed' || element.style.pointerEvents !== 'none' || element.style.inlineSize !== '1em' || element.style.blockSize !== '1em';
+      // Slider (ui-common, the glass intensity): thumb and fill positions as its own custom properties. Ahead of the anchor-marker rule, which its empty decorative span also matches.
+      if (element.matches('.ds-slider .astryx-slider *')) return properties.some((key) => !key.startsWith('--_slider-'));
       // A layer's anchor marker: a decorative box placed for CSS anchor positioning. Since Astryx
       // 0.7.11 it carries its `anchor-name` only while its layer is shown.
       if (element.matches('span[aria-hidden="true"]:empty')) {
@@ -106,6 +108,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if (element.matches('.ds-count-badge .uic-count-badge__overlay')) return properties.some((key) => !key.startsWith('--count-badge-offset-'));
       // Shared SmoothHeight: the measured content height while active. Scoped to the product
       // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
+      // Switch (ui-common): the hit-area input is centred over the track through `--x-transform`.
+      if (element.matches('.toggle .astryx-switch-field input[role="switch"]')) return properties.some((key) => key !== '--x-transform');
       if (element.matches('.uic-smooth-height.ds-smooth-height')) return properties.join(',') !== 'height' || !/^\d+px$/.test(element.style.height);
       return true;
     }).map((element) => `${element.outerHTML.slice(0, 120)} [style: ${element.getAttribute('style')}]`),
@@ -113,6 +117,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       const rect = element.getBoundingClientRect();
       const style = window.getComputedStyle(element);
       if ((rect.width === 0 && rect.height === 0) || style.visibility === 'hidden' || style.display === 'none') return false;
+      // FileInput (ui-common) keeps its file input out of reach; the button over the box is the target.
+      if (element.matches('.ds-file input[type="file"][aria-hidden="true"][tabindex="-1"]')) return false;
       // AppShell's skip link is visually hidden until it has focus.
       if (element.matches('[data-testid="skip-to-content"]:not(:focus)')) return false;
       return rect.width < 24 || rect.height < 24;

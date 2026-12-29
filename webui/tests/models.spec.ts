@@ -618,10 +618,10 @@ test.describe('Models row actions', () => {
     // The Advanced tab holds the ids, reasons, roots and docs link inside the Details disclosure,
     // which nothing else on the page shows, so it and everything inside it must be in the Tab cycle.
     await dialog.getByRole('tab', { name: 'Advanced', exact: true }).click();
-    await dialog.locator('summary').focus();
-    await expect(dialog.locator('summary')).toHaveText('Details');
+    await dialog.locator('.models-details > button').focus();
+    await expect(dialog.locator('.models-details > button')).toHaveText('Details');
     await page.keyboard.press('Enter');
-    await expect(dialog.getByTestId('models-details')).toHaveJSProperty('open', true);
+    await expect(dialog.getByTestId('models-details').locator('> button')).toHaveAttribute('aria-expanded', 'true');
     // The body mounts from the async toggle event, a task after `open` flips; wait for it.
     await expect(dialog.getByRole('link', { name: 'API task documentation', exact: true })).toBeVisible();
     const reached: string[] = [];

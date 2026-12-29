@@ -119,7 +119,7 @@ for (const width of [1440, 390]) {
     await page.keyboard.press('Escape');
     await expect(privacy).toBeHidden(); await expect(privacyTool).toBeFocused();
     // No disclosure is left in the conversation column; only a message's own reasoning.
-    await expect(page.locator('.chat-screen details:not(.chat-reasoning)')).toHaveCount(0);
+    await expect(page.locator('.chat-screen .ds-disclosure:not(.chat-reasoning)')).toHaveCount(0);
     // Edit asks through the design-system dialog; Escape keeps the turn and returns focus.
     const edit = page.getByRole('button',{name:text('chat.transcript.edit'),exact:true});
     if (locale === 'ko') await expect(page.getByRole('button',{name:localizedPair(locale,'chat.transcript.edit').hidden,exact:true})).toHaveCount(0);
@@ -154,13 +154,13 @@ for (const width of [1440, 390]) {
       await testInfo.attach('chat-390-list.png',{body:await page.screenshot(),contentType:'image/png'});
     }
     // An empty conversation is not stored, so the list holds the one that was sent.
-    const rows = nav.getByRole('list',{name:text('chat.list.label'),exact:true}).locator('button.chat-row-select');
+    const rows = nav.getByRole('list',{name:text('chat.list.label'),exact:true}).locator('.chat-row > button');
     await expect(rows).toHaveCount(1);
     await rows.first().click();
     await expect(composer).toBeVisible();
     await expect(page.locator('.chat-turn')).toHaveCount(1);
     await openNav();
-    await expect(nav.locator('button.chat-row-select[aria-current="page"]')).toContainText('안녕하세요');
+    await expect(nav.locator('.chat-row > button[aria-current="page"]')).toContainText('안녕하세요');
     // At 1440 the pointer still rests on the row it just selected: a hovered current row keeps
     // its text readable (the hover tint must not stack on the current-row tint).
     await expectAxeClean(page);
@@ -463,3 +463,44 @@ for (const width of [1440, 390]) {
     await expect(page.locator('article.chat-turn')).toHaveCount(1);
   });
 }
+
+// The rename field and the system prompt are ui-common fields: a composing IME keeps its Enter and Escape.
+test('Korean composition survives in the rename field and the system prompt', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Composition is driven through the Chrome DevTools Protocol.');
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await runtimeRoute(page);
+  await page.route('**/v1/chat/completions?autoload=false', (route) => route.fulfill({ status: 200, contentType: 'text/event-stream', body: shortReply('ok') }));
+  await openChat(page, 1440);
+  const cdp = await page.context().newCDPSession(page);
+  const compose = async (field: Locator): Promise<void> => {
+    await field.focus();
+    for (const text of ['ㅎ', '하', '한']) await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    for (const key of ['Enter', 'Escape']) await field.dispatchEvent('keydown', { key, isComposing: true });
+    await cdp.send('Input.insertText', { text: '한' });
+  };
+  const picker = page.getByRole('combobox', { name: fixtureString('en', 'chat.model.label') });
+  await picker.click(); await page.getByRole('option', { name: `alpha ${fixtureString('en', 'chat.model.group.ready')}`, exact: true }).click();
+  const composer = page.getByRole('textbox', { name: fixtureString('en', 'chat.composer.label'), exact: true });
+  await composer.fill('hello'); await composer.press('Enter');
+  await expect(page.locator('.chat-status')).toBeVisible();
+  const row = page.locator('.chat-row').first();
+  await row.getByRole('button').last().click();
+  await page.getByRole('menuitem', { name: fixtureString('en', 'chat.list.rename'), exact: true }).click();
+  const rename = page.locator('.chat-row-rename input');
+  await rename.fill('');
+  await compose(rename);
+  await expect(rename).toHaveValue('한');
+  await expect(rename).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(rename).toHaveCount(0);
+  const tool = page.getByRole('button', { name: fixtureString('en', 'chat.settings.title'), exact: true });
+  await tool.click();
+  const drawer = page.getByTestId('chat-settings-drawer');
+  const prompt = drawer.getByLabel(fixtureString('en', 'chat.settings.system_prompt'), { exact: true });
+  await compose(prompt);
+  await expect(prompt).toHaveValue('한');
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(tool).toBeFocused();
+});

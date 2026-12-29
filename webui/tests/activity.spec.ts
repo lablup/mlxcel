@@ -122,7 +122,7 @@ test('Activity fits one 1440x900 screen with four idle slots and one operation',
 for (const width of [1440, 390]) {
   test(`Activity status page is keyboard ordered, focus visible, axe clean and reflowed at ${width}`, async ({ page }) => {
     const calls = await openStatusPage(page, width);
-    const summary = page.locator('details.activity-measurement-details > summary');
+    const summary = page.locator('.activity-measurement-details > button');
     await expect(summary.locator('.ds-badge')).toHaveText(fixtureString('en', 'activity.unavailable_badge', { count: '12' }));
     await expectAxeClean(page);
     await expectSafeLayout(page);
@@ -148,7 +148,7 @@ for (const width of [1440, 390]) {
     await expectVisibleFocus(summary);
     for (const target of [
       page.getByRole('button', { name: fixtureString('en', 'activity.session_help'), exact: true }),
-      page.locator('.activity-operation__details > summary'),
+      page.locator('.activity-operation__details > button'),
     ]) {
       await page.keyboard.press('Tab');
       await expectVisibleFocus(target);
@@ -156,9 +156,9 @@ for (const width of [1440, 390]) {
     // The retention note describes the help control; the badge sits inside the summary and opens the list.
     await expect(page.getByRole('button', { name: fixtureString('en', 'activity.session_help'), exact: true })).toHaveAccessibleDescription(fixtureString('en', 'activity.session'));
     await summary.locator('.ds-badge').click();
-    await expect(page.locator('details.activity-measurement-details')).toHaveAttribute('open', '');
+    await expect(page.locator('.activity-measurement-details > button')).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator('.activity-measurements li')).toHaveCount(19);
-    await expect(page.locator('details.activity-measurement-details')).toContainText('not measured by mlxcel');
+    await expect(page.locator('.activity-measurement-details')).toContainText('not measured by mlxcel');
     await expectAxeClean(page);
     await expectSafeLayout(page);
     expect(calls.every((call) => call.method === 'GET')).toBe(true);
@@ -185,7 +185,7 @@ test('Activity status page reads in Korean without English copy', async ({ page 
   const tiles = page.getByTestId('runtime-summary').locator('.activity-metric');
   await expect(tiles).toHaveCount(5);
   for (const [index, key] of ['status.throughput.label', 'activity.metric.active_requests', 'activity.metric.completed_requests_total', 'activity.metric.completion_tokens_total', 'activity.metric.queued_requests'].entries()) await expect(tiles.nth(index)).toContainText(fixtureString('ko', key));
-  await expect(page.locator('details.activity-measurement-details > summary')).toHaveText(`${fixtureString('ko', 'activity.metric_details')} ${fixtureString('ko', 'activity.unavailable_badge', { count: '12' })}`);
+  await expect(page.locator('.activity-measurement-details > button')).toHaveText(`${fixtureString('ko', 'activity.metric_details')} ${fixtureString('ko', 'activity.unavailable_badge', { count: '12' })}`);
   for (const key of ['activity.slots', 'activity.idle', 'activity.kind.model_load', 'activity.state.running', 'activity.occupancy']) {
     const { shown, hidden } = localizedPair('ko', key);
     await expect(page.getByText(shown, { exact: true }).first()).toBeVisible();

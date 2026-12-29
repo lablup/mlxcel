@@ -63,11 +63,10 @@ button { cursor: pointer; }
 .desktop-sidebar:not([data-collapsed="true"]) .astryx-side-nav-item, .sheet-sidebar .astryx-side-nav-item { padding-inline-start: var(--mx-padding-6); }
 .desktop-sidebar:not([data-collapsed="true"]) .astryx-side-nav-section > div:first-child, .sheet-sidebar .astryx-side-nav-section > div:first-child { padding-inline-start: var(--mx-padding-4); }
 /* The connection details, opened from the status bar. */
-.connection-details { margin: 0; }
-.connection-details > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--mx-gap-1) var(--mx-gap-4); padding-block: var(--mx-padding-2); border-bottom: 1px solid var(--mx-color-border-secondary); }
-.connection-details > div:last-child { border-bottom: 0; }
+.connection-details > dl > div { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: var(--mx-gap-1) var(--mx-gap-4); padding-block: var(--mx-padding-2); border-bottom: 1px solid var(--mx-color-border-secondary); }
+.connection-details > dl > div:last-child { border-bottom: 0; }
 .connection-details dt { color: var(--color-text-secondary); }
-.connection-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; text-align: end; }
+.connection-details dd { text-align: end; }
 .connection-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--color-text-secondary); }
 .connection-dot[data-state="ready"], .connection-dot[data-state="streaming"], .connection-dot[data-state="polling"] { background: var(--color-success); }
 .connection-dot[data-state="bootstrapping"], .connection-dot[data-state="stale"] { background: var(--color-warning); }
@@ -121,29 +120,30 @@ h1 { margin: 0; }
 .truncate { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-screen { min-height: 100%; }
 .transcript { display: grid; gap: var(--mx-gap-3); }
-.transcript details { border: 1px solid var(--color-border); border-radius: var(--mx-radius-lg); padding: var(--mx-padding-3); }
+.transcript :is(details, .ds-disclosure) { border: 1px solid var(--color-border); border-radius: var(--mx-radius-lg); padding: var(--mx-padding-3); }
 .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--mx-gap-3); align-items: end; }
 .composer textarea { min-height: 88px; resize: vertical; }
 .toggle { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-height: max(36px, var(--mx-control-height)); color: var(--color-text-primary); }
 /* An on/off choice is a switch: the native checkbox drawn as a track with a thumb, so state, keyboard and forced colors stay native. */
-.toggle input { appearance: none; flex: none; position: relative; width: 3rem; height: 1.75rem; margin: 0; border: 1px solid transparent; border-radius: var(--mx-radius-pill); background: var(--mx-switch-track) border-box; cursor: pointer; }
-.toggle input::before { content: ''; position: absolute; inset-block: 3px; inset-inline-start: 3px; aspect-ratio: 1; border-radius: var(--mx-radius-pill); background: var(--mx-switch-thumb); transition: transform var(--mx-motion-fast); }
-.toggle input:checked { background-color: var(--mx-color-accent); }
-.toggle input:checked::before { transform: translateX(1.25rem); background: var(--mx-switch-thumb-on); }
-:root[data-high-contrast="on"] .toggle input { border-color: currentColor; }
-@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .toggle input { border-color: currentColor; } }
-.toggle input:disabled { cursor: not-allowed; opacity: 0.56; }
 /* Forced colors drop every tint and shadow: a selection takes the system's selection colors, a bar shows its track, and focus is an outline. */
 @media (forced-colors: active) {
   :focus-visible:not([data-dialog-focus-fallback]) { outline: 2px solid Highlight !important; outline-offset: 2px; }
-  .chat-row-select:focus-visible { outline-offset: -2px; }
-  [data-current] > .chat-row-select:focus-visible { outline-color: HighlightText !important; }
+  .chat-row > button:focus-visible { outline-offset: -2px; }
+  [data-current] > button:focus-visible { outline-color: HighlightText !important; }
   .ds-tabs .ds-tabs__list [role="tab"][aria-selected="true"], .app-sidebar :is(.astryx-side-nav-item[aria-current], .chat-row[data-current]) { forced-color-adjust: none; color: HighlightText; background: Highlight; }
   .app-sidebar :is(.astryx-side-nav-item[aria-current], .chat-row[data-current]) :is(svg, button) { color: inherit; }
   .ds-progress [role="progressbar"] { border: 1px solid CanvasText; }
   .ds-progress .astryx-progress-bar-fill { forced-color-adjust: none; background: Highlight; }
 }
-@media (forced-colors: active) { .toggle input { border-color: ButtonText; background: ButtonFace; } .toggle input::before { background: ButtonText; } .toggle input:checked { background: Highlight; } .toggle input:checked::before { background: HighlightText; } }
+/* The switch is ui-common's: its box, label and pressed states. The product's track and thumb colors keep 3:1 (#4611). */
+.toggle .astryx-switch { background: var(--mx-switch-track); border-color: transparent; }
+.toggle .astryx-switch[data-checked] { background: var(--mx-color-accent); }
+.toggle .astryx-switch-thumb { background: var(--mx-switch-thumb); }
+.toggle .astryx-switch-thumb[data-checked] { background: var(--mx-switch-thumb-on); }
+:root[data-high-contrast="on"] .toggle .astryx-switch { border-color: currentColor; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .toggle .astryx-switch { border-color: currentColor; } }
+@media (forced-colors: active) { .toggle .astryx-switch { border-color: ButtonText; background: ButtonFace; } .toggle .astryx-switch-thumb { background: ButtonText; } .toggle .astryx-switch[data-checked] { background: Highlight; } .toggle .astryx-switch-thumb[data-checked] { background: HighlightText; } }
+.toggle .astryx-switch-label { color: var(--color-text-primary); font: inherit; overflow-wrap: anywhere; }
 .toggle > small { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .command-section { display: grid; gap: var(--mx-gap-2); margin-top: var(--mx-gap-4); }
 .command-section h3 { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
@@ -154,7 +154,7 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
 .table-card { overflow: auto; }
 .sample-label { color: var(--color-text-secondary); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
 .surface-card, .ds-field, .ds-tabs, .ds-tabs [role="tablist"] { min-width: 0; max-width: 100%; }
-.surface-card h2, .surface-card p, .ds-field span, .ds-field small { overflow-wrap: anywhere; }
+.surface-card h2, .surface-card p, .ds-field :is(label, span), .ds-field small { overflow-wrap: anywhere; }
 .control-row, .dialog-actions { align-items: stretch; }
 .control-row > *, .dialog-actions > * { min-width: 0; max-width: 100%; }
 @media (max-width: 1180px) { .dense-gallery { grid-template-columns: 1fr; } }
@@ -177,9 +177,7 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
   .app-status-bar .ds-button.status-model, .app-status-bar .ds-button.status-action { flex: none; min-width: 44px; min-height: 44px; }
   .app-status-bar .ds-button.status-model { max-width: min(16rem, 80%); }
 }
-/* A disclosure's summary is a target like any button, its text in the middle of it. */
-@media (width < 1024px), (pointer: coarse) { summary { min-height: 44px; align-content: center; } }
-@media (max-width: 560px) { .app-content-grid { padding: var(--mx-padding-4); } .gallery-grid { grid-template-columns: minmax(0, 1fr); } .surface-card { padding: var(--mx-padding-4); } .ds-table { min-width: 520px; } .composer { grid-template-columns: 1fr; } }
+@media (max-width: 560px) { .app-content-grid { padding: var(--mx-padding-4); } .gallery-grid { grid-template-columns: minmax(0, 1fr); } .surface-card { padding: var(--mx-padding-4); } .composer { grid-template-columns: 1fr; } }
 /* In a bar under 360 px (25.7rem, so sooner with larger text) the server state keeps only its dot beside the running models; the words stay in the button's name. */
 .app-status-bar { container: status-bar / inline-size; }
 @container status-bar (width < 25.7rem) { .app-status-bar[data-primary="models"] .status-reachability .status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); } }

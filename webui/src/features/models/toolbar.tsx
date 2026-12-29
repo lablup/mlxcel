@@ -37,8 +37,7 @@ export function LibraryToolbar({ locale, catalog, filter, onChange }: LibraryToo
   return (
     <div className="models-toolbar">
       <div className="ds-search">
-        <Icon name="search" />
-        <Field label={t(locale, 'models.library.search')} placeholder={t(locale, 'models.library.search')} value={filter.query} onChange={(query) => onChange({ query })} testId="models-search" />
+        <Field icon={<Icon name="search" />} isLabelHidden label={t(locale, 'models.library.search')} placeholder={t(locale, 'models.library.search')} value={filter.query} onChange={(query) => onChange({ query })} testId="models-search" />
       </div>
       <FilterChips label={t(locale, 'models.library.status')} chips={chips('status', present.status, (value) => stateLabel(locale, value))} value={filter.status} onChange={(status) => onChange({ status })} testId="models-filter-status" />
       <FilterChips label={t(locale, 'models.library.source')} chips={chips('source', present.source, (value) => sourceLabel(locale, value))} value={filter.source} onChange={(source) => onChange({ source })} testId="models-filter-source" />

@@ -14,12 +14,12 @@ interface FieldBox { readonly top: number; readonly height: number; readonly bor
 
 /** Every visible text field and select trigger under the root, with the text baseline measured by a probe in the same font box. */
 async function fields(page: Page, root: string): Promise<FieldBox[]> {
-  return page.locator(root).evaluate((element) => Array.from(element.querySelectorAll<HTMLElement>('.ds-field > input, .ds-common-select .astryx-selector'))
+  return page.locator(root).evaluate((element) => Array.from(element.querySelectorAll<HTMLElement>('.ds-field > input, .ds-field .astryx-text-input, .ds-common-select .astryx-selector'))
     .filter((node) => node.getBoundingClientRect().height > 0)
     .map((node) => {
       const rect = node.getBoundingClientRect();
       const style = window.getComputedStyle(node);
-      const text = node instanceof HTMLInputElement ? node : node.querySelector<HTMLElement>('[role="combobox"]') ?? node;
+      const text = node instanceof HTMLInputElement ? node : node.querySelector<HTMLElement>('[role="combobox"], input') ?? node;
       const font = window.getComputedStyle(text);
       // Both controls center one line of text, so the baseline follows from the box's middle and the font's own metrics.
       const context = document.createElement('canvas').getContext('2d');
@@ -242,7 +242,7 @@ test('a conversation is renamed in the sidebar, where a bracket is a character a
   await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.type('notes [draft]');
   await page.keyboard.press('Enter');
-  await expect(row.locator('.chat-row-select')).toHaveText('notes [draft]');
+  await expect(row.locator('> button')).toHaveText('notes [draft]');
   expect(new URL(page.url()).hash).toBe('#chat');
 });
 
@@ -260,13 +260,14 @@ for (const family of ['mlxcel', 'glass'] as const) for (const theme of ['light',
     await bootProduct(page, { name: 'switch', width: 1440, height: 900, signedIn: false, appearance: { ...appearance(theme), themeFamily: family, colorScheme: theme } });
     await go(page, 'settings/appearance');
     const off = page.locator('.toggle input:not(:checked)').first();
+    // The track and thumb are drawn beside the checkbox (ui-common Switch).
     await expect(off).toBeVisible();
     const colors = await off.evaluate((element) => {
       const canvas = document.createElement('canvas'); canvas.width = 1; canvas.height = 1;
       const context = canvas.getContext('2d', { willReadFrequently: true }); if (context === null) throw new Error('No 2D context.');
       const rgb = (value: string): number[] => { context.clearRect(0, 0, 1, 1); context.fillStyle = value; context.fillRect(0, 0, 1, 1); return Array.from(context.getImageData(0, 0, 1, 1).data.slice(0, 3)); };
       const probe = document.body.appendChild(document.createElement('i')); probe.style.background = 'var(--mx-material-control-bg)';
-      return { control: rgb(getComputedStyle(probe).backgroundColor), track: rgb(getComputedStyle(element).backgroundColor), thumb: rgb(getComputedStyle(element, '::before').backgroundColor), page: rgb(getComputedStyle(document.body).backgroundColor), edge: getComputedStyle(element).borderTopColor };
+      return { control: rgb(getComputedStyle(probe).backgroundColor), track: rgb(getComputedStyle(element.nextElementSibling as Element).backgroundColor), thumb: rgb(getComputedStyle((element.nextElementSibling as Element).firstElementChild as Element).backgroundColor), page: rgb(getComputedStyle(document.body).backgroundColor), edge: getComputedStyle(element.nextElementSibling as Element).borderTopColor };
     });
     const light = (rgb: number[]): number => { const [r, g, b] = rgb.map((part) => { const value = part / 255; return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
     const ratio = (a: number[], b: number[]): number => { const [high, low] = [light(a), light(b)].sort((x, y) => y - x); return (high + 0.05) / (low + 0.05); };
@@ -281,7 +282,7 @@ for (const family of ['mlxcel', 'glass'] as const) for (const theme of ['light',
 /** Every control in view shorter or narrower than 44 px. A link inside a sentence is exempt; a select, a switch and the composer's field are measured by the box that answers the press. */
 const smallTargets = (page: Page): Promise<string[]> => page.evaluate(() => {
   const root = document.querySelector('dialog[open]') ?? document.body;
-  return Array.from(root.querySelectorAll<HTMLElement>('button, input, summary, .astryx-side-nav-item, .brand-mark, .toggle, .astryx-selector')).flatMap((element) => {
+  return Array.from(root.querySelectorAll<HTMLElement>('button, input, .astryx-side-nav-item, .brand-mark, .toggle, .astryx-selector')).flatMap((element) => {
     if (element.matches('[role="combobox"], .toggle input, input[type="file"]') || element.closest('[inert], [hidden]')) return [];
     const rect = element.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return [];
