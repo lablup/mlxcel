@@ -28,5 +28,10 @@ it('leaves unfinished streaming code plain and copies via the shared ui-common b
 });
 it('bounds display of large input and pathological unmatched delimiters', async () => {
   await render('['.repeat(100_000)); expect(host.textContent?.length).toBeLessThan(66_000); expect(host.textContent).toContain('Display truncated');
-  await render('line\n'.repeat(600)); expect(host.querySelectorAll('.chat-markdown > p')).toHaveLength(513);
+  await render('line\n\n'.repeat(4000)); expect(host.querySelectorAll('.chat-markdown p:not(.chat-markdown-note)')).toHaveLength(2048); expect(host.textContent).toContain('Display truncated');
+});
+it('draws tables and ordered lists, and keeps raw HTML in a table cell as text', async () => {
+  await render('| a | b |\n|---|---|\n| <i>x</i> | 2 |\n\n1. one\n2. two');
+  expect(host.querySelectorAll('table')).toHaveLength(1); expect(host.querySelectorAll('ol > li')).toHaveLength(2);
+  expect(host.querySelector('i')).toBeNull(); expect(host.querySelector('td')?.textContent).toBe('<i>x</i>');
 });

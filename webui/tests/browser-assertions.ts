@@ -110,6 +110,10 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
       // Switch (ui-common): the hit-area input is centred over the track through `--x-transform`.
       if (element.matches('.toggle .astryx-switch-field input[role="switch"]')) return properties.some((key) => key !== '--x-transform');
+      // Markdown (ui-common), an answer in the transcript: its measure and its table's scroll state.
+      if (element.matches('.chat-markdown :is(.astryx-markdown-list, .astryx-markdown-table, .astryx-markdown-blockquote, .astryx-table-header-cell)')) return properties.some((key) => !['--x-maxWidth', '--x-minWidth'].includes(key));
+      if (element.matches('.chat-markdown .astryx-table-scroll-wrapper')) return properties.some((key) => !['--x-overflowX', '--x-overflowY', 'overscroll-behavior-x'].includes(key));
+      if (element.matches('.chat-markdown [data-scroll-content]')) return element.style.cssText !== 'overflow: visible;';
       if (element.matches('.uic-smooth-height.ds-smooth-height')) return properties.join(',') !== 'height' || !/^\d+px$/.test(element.style.height);
       return true;
     }).map((element) => `${element.outerHTML.slice(0, 120)} [style: ${element.getAttribute('style')}]`),

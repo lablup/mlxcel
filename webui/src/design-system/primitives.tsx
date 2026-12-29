@@ -34,3 +34,4 @@ export type { IconName } from './icons';
 export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';
 export { Dialog, ConfirmDialog, useConfirm, AuthGate, LoginView, SchemaMismatchView } from './local-components';
 export type { ConfirmDialogProps, ConfirmRequest, DialogProps, DialogSize, DialogTabs } from './local-components';
+export { Markdown, type MarkdownComponents } from './common-markdown';
