@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Time MIR's decode modes and self-speculation block lengths on this device.
 
-usage: bench_mir_modes.py MLXCEL_BINARY MODEL_DIR [--tokens 160] [--reps 1] [--blocks 8,16,32]
+usage: bench_mir_modes.py MLXCEL_BINARY MODEL_DIR [--tokens 128] [--reps 1] [--blocks 8,16,32]
 
 Each row is one `mlxcel generate` process, so any backend the binary was built
 for can be measured. Runs are greedy, and `same as ar` compares the token ids
@@ -9,6 +9,7 @@ with the autoregressive ones: a near-tie can differ, a lossy change differs
 early and everywhere. On a shared GPU, run it under that host's GPU lock.
 """
 import argparse
+import itertools
 import os
 import re
 import statistics
@@ -26,21 +27,21 @@ def run(args, prompt, extra):
     command = [args.binary, "generate", "-m", args.model, "-p", prompt, "-n", str(args.tokens),
                "--temp", "0", *extra]
     env = {**os.environ, "MLXCEL_PRINT_TOKEN_IDS": "1"}
-    done = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
+    done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
+                          check=False, env=env)
     text = done.stdout + done.stderr
     speed = re.search(r"Generated \d+ tokens in [\d.]+s = ([\d.]+) tok/s", text)
-    if done.returncode or not speed:
+    ids = re.findall(r"\[token ids \(\d+\): ([\d ]*)\]", text)
+    if done.returncode or not speed or not ids:
         raise SystemExit(f"failed: {' '.join(command)}\n{text[-2000:]}")
-    ids = [line for line in text.splitlines() if "token ids" in line]
-    numbers = re.findall(r"\d+", ids[-1].split(":", 1)[-1]) if ids else []
-    return float(speed[1]), numbers
+    return float(speed[1]), ids[-1].split()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("binary")
     parser.add_argument("model")
-    parser.add_argument("--tokens", type=int, default=160)
+    parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--blocks", default="8,16,32")
     args = parser.parse_args()
@@ -55,8 +56,9 @@ def main():
             runs = [run(args, prompt, extra) for _ in range(args.reps)]
             speed, ids = statistics.median(r[0] for r in runs), runs[0][1]
             base = base or (speed, ids)
-            same = next((i for i, (a, b) in enumerate(zip(ids, base[1])) if a != b), None)
-            verdict = "no ids" if not ids else "yes" if same is None else f"to token {same}"
+            pairs = enumerate(itertools.zip_longest(ids, base[1]))
+            differs = next((i for i, (a, b) in pairs if a != b), None)
+            verdict = "yes" if differs is None else f"to token {differs}"
             print(f"| {name} | {mode} | {speed:.1f} | {speed / base[0]:.2f} | {verdict} |", flush=True)
 
 

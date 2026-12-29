@@ -27,7 +27,10 @@ use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::generate::{Canvas, FillRule};
-use super::{MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, is_mir_checkpoint};
+use super::{
+    MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, default_block_length,
+    is_mir_checkpoint,
+};
 use crate::models::DeepSeekV4Model;
 use crate::models::deepseek_v4::canvas::CanvasSequence;
 use crate::models::deepseek_v4::deepseek_v4_tests::{
@@ -100,6 +103,22 @@ fn mir_is_recognized_by_vocabulary_and_mask_token() {
     write_checkpoint(dir.path(), "deepseek_v4", VOCAB_SIZE, MASK_TOKEN_ID);
     std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
     assert!(!is_mir_checkpoint(dir.path()));
+}
+
+/// The short self-speculation block belongs to the Apple GPU, not to every Mac:
+/// `MLXCEL_DEVICE=cpu` keeps the length the checkpoint is served with.
+#[test]
+fn only_self_speculation_on_an_apple_gpu_defaults_to_the_short_block() {
+    let _guard = mlx_test_guard();
+    let gpu = mlxcel_core::default_device_is_gpu();
+    let speculative = || default_block_length(NldGenerationMode::LinearSpeculative);
+    let short = gpu && mlxcel_core::metal_is_available();
+    assert_eq!(speculative(), if short { 8 } else { 16 });
+    assert_eq!(default_block_length(NldGenerationMode::Diffusion), 16);
+    mlxcel_core::set_default_device(false);
+    let on_cpu = speculative();
+    mlxcel_core::set_default_device(gpu);
+    assert_eq!(on_cpu, 16);
 }
 
 // The canvas rule.

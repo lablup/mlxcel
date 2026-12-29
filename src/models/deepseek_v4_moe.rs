@@ -63,7 +63,7 @@ use super::{ModelArgs, ScoringFunc, get_weight_copy};
 /// `silu(min(gate, limit)) * clip(up, -limit, limit)` (`_limited_swiglu`).
 /// A non-positive limit disables clamping, as in the reference.
 ///
-/// Used by: DeepSeekV4 (`LimitedSwitchGlu` and `LimitedMlp` here),
+/// Used by: DeepSeekV4 (`LimitedSwitchGlu`, `SingleExpert` and `LimitedMlp` here),
 /// DeepSeekV4.1 (`deepseek_v41_moe.rs`) and Glm5Next (`glm5_next.rs` dense
 /// MLP and MoE, `vision/encoders/glm5_next.rs` block MLP and merger).
 /// Ricursive takes the same clamp through [`limited_swiglu_f32_silu`].
@@ -365,9 +365,11 @@ impl LimitedMlp {
 ///
 /// Every token selects expert 0, and a normalised weight over one expert is 1:
 /// exactly so for `softmax`, and `s / (s + 1e-20)` otherwise, which rounds to 1
-/// for any score above about 1e-13. The gate, the gather and the weighted sum
-/// then only cost time, and `gather_mm` runs one vector product per token
-/// where a matrix product serves the whole block.
+/// for any score above about 4e-13. MIR scores with `sqrtsoftplus`, which falls
+/// below that at a gate logit under -57, and the norms of its gate and FFN-norm
+/// weights keep every logit within 29 of zero whatever the input. The gate, the
+/// gather and the weighted sum then only cost time, and `gather_mm` runs one
+/// vector product per token where a matrix product serves the whole block.
 ///
 /// Used by: MIR-11B (`n_routed_experts: 1`).
 struct SingleExpert {
@@ -405,6 +407,8 @@ impl SingleExpert {
         })
     }
 
+    /// The scaled expert output in `x`'s dtype, as [`moe_weighted_sum`]
+    /// returns it.
     fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let [gate, up, down] = &self.projs;
         let h = limited_swiglu(
@@ -412,12 +416,11 @@ impl SingleExpert {
             &mlxcel_core::matmul(x, up),
             self.limit,
         );
-        let out = mlxcel_core::matmul(&h, down);
-        if self.scale == 1.0 {
-            out
-        } else {
-            mlxcel_core::multiply_scalar(&out, self.scale)
+        let mut out = mlxcel_core::matmul(&h, down);
+        if self.scale != 1.0 {
+            out = mlxcel_core::multiply_scalar(&out, self.scale);
         }
+        mlxcel_core::astype(&out, mlxcel_core::array_dtype(x))
     }
 }
 

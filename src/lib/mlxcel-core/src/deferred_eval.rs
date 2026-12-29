@@ -78,7 +78,8 @@ pub fn eval_all_or_defer(arrays: &[&MlxArray]) {
 
 /// [`eval_all_or_defer`] without waiting for the result.
 ///
-/// Used by: DeepSeek-V4 (`models::deepseek_v4`, the cache-state barrier)
+/// Used by: DeepSeek-V4 (`models::deepseek_v4`, the cache-state barrier), and
+/// MIR's self-speculation (`models::mir::generate`)
 pub fn async_eval_all_or_defer(arrays: &[&MlxArray]) {
     let pointers: Vec<*const MlxArray> = arrays.iter().map(|&a| std::ptr::from_ref(a)).collect();
     // SAFETY: `arrays` keeps every pointee borrowed past this call.

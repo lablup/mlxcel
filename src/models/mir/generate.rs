@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mlxcel_core::generate::LanguageModel;
+use mlxcel_core::memory::{cache_clear_interval, should_clear_cache_crossing};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{
@@ -369,10 +370,6 @@ impl Best {
     }
 }
 
-/// The rounds of self-speculation between two releases of unused buffers.
-/// Each release makes the next pass allocate its buffers again.
-const ROUNDS_PER_CACHE_CLEAR: usize = 32;
-
 /// Read what [`Best`] holds, in one evaluation.
 ///
 /// A failed evaluation, an allocation during a long prompt for example, ends
@@ -607,6 +604,7 @@ impl DeepSeekV4Model {
                 // yet. The block keeps its trained length even when fewer
                 // tokens are wanted; `emit` cuts the surplus.
                 let round = run.stats.blocks + 1;
+                let emitted = run.stats.generated_tokens;
                 let mut block =
                     Canvas::masked(self.first_slot_mask(), run.options.block_length).tokens;
                 block[0] = next;
@@ -619,6 +617,7 @@ impl DeepSeekV4Model {
                 let drafted = mlxcel_core::utils::slice_axis(&draft.tokens, 1, 1, length);
                 let head = mlxcel_core::from_slice_i32(&[next], &[1, 1]);
                 let input = mlxcel_core::concatenate(&head, &drafted, 1);
+                run.check_cancelled()?;
                 let (logits, rows) = self.read_causal(&input, sequence);
                 let verified = run.start_best(logits);
 
@@ -639,7 +638,12 @@ impl DeepSeekV4Model {
                 run.preview(round, Vec::new)?;
                 self.commit(rows, accepted, sequence);
                 next = verified[accepted - 1];
-                if round.is_multiple_of(ROUNDS_PER_CACHE_CLEAR) {
+                // Each release makes the next pass allocate its buffers again.
+                if should_clear_cache_crossing(
+                    emitted,
+                    run.stats.generated_tokens,
+                    cache_clear_interval(),
+                ) {
                     mlxcel_core::clear_memory_cache();
                 }
             }

@@ -677,6 +677,12 @@ fn single_routed_expert_matches_the_gated_path() {
             1e-6,
             "single expert",
         );
+        // The residual keeps its dtype when the expert ships a wider one.
+        let narrow = mlxcel_core::astype(&x, mlxcel_core::dtype::BFLOAT16);
+        let (shortcut, general) = moe.routed_both_ways(&narrow, &ids);
+        for out in [&shortcut.expect("shortcut"), &general] {
+            assert_eq!(mlxcel_core::array_dtype(out), mlxcel_core::dtype::BFLOAT16);
+        }
     }
 
     let args = tiny_args();
@@ -685,8 +691,10 @@ fn single_routed_expert_matches_the_gated_path() {
     assert!(moe.routed_both_ways(&x, &ids).0.is_none());
 }
 
-/// The fused kernels against the graph ops, at the real iteration count, for
-/// several rows and more channels than one threadgroup has threads.
+/// The fused kernels against the graph ops at the real iteration count: for
+/// several rows and more channels than one threadgroup has threads, for a
+/// single narrow row, whose `post` MLX passes in another address space, and
+/// for the `hc_eps` of 0 that GLM5-Next configs may declare.
 #[test]
 fn fused_hyper_connection_kernels_match_graph_ops() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -694,15 +702,19 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
         eprintln!("skipped: no fused HyperConnection kernel on this backend");
         return;
     }
-    let (b, l, d) = (2, 3, 1032);
+    for (b, l, d, eps) in [(2, 3, 1032, 1e-6), (1, 1, 8, 1e-6), (2, 3, 16, 0.0)] {
+        check_fused_hyper_connection(b, l, d, eps);
+    }
+    // MLX passes fewer than 8 elements as `constant`, which `hc_expand` cannot
+    // load as vectors.
+    let narrow = mlxcel_core::from_slice_f32(&[1.0; 16], &[1, 1, 4, 4]);
+    assert!(!hyper::fused_state_eligible(&narrow));
+}
+
+fn check_fused_hyper_connection(b: i32, l: i32, d: i32, eps: f32) {
     let noise = |n: i32, scale: f32, seed: u32| -> Vec<f32> {
-        let mut s = seed;
-        (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale
-            })
-            .collect()
+        let unit = noise(n as usize, seed);
+        unit.iter().map(|v| v * 2.0 * scale).collect()
     };
     let mut w = WeightMap::new();
     let mut put = |name: &str, v: &[f32], shape: &[i32]| {
@@ -712,7 +724,7 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
     put("hc.base", &noise(24, 4.0, 2), &[24]);
     put("hc.scale", &[0.7, 1.3, 0.9], &[3]);
     let load = |w: &WeightMap| {
-        hyper::HyperConnection::from_weights(w, "hc", d, 4, 20, 1e-6, 1e-6).expect("hc loads")
+        hyper::HyperConnection::from_weights(w, "hc", d, 4, 20, eps, 1e-6).expect("hc loads")
     };
     let hc = load(&w);
     // GLM5-Next ships `fn` in bf16.
@@ -730,6 +742,8 @@ fn fused_hyper_connection_kernels_match_graph_ops() {
         let state = cast(&noise(b * l * 4 * d, 3.0, 3), &[b, l, 4, d]);
         let v =
             |a: &MlxArray| array_to_vec_f32(&mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32));
+        // `hc_expand` takes its kernel on the same condition.
+        assert!(hyper::fused_state_eligible(&state));
         for hc in [&narrow, &hc] {
             assert!(hc.fused_eligible(&state));
             let (got, post, comb) = hc.forward(&state);

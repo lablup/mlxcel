@@ -54,6 +54,9 @@ constexpr const char* HC_COLLAPSE_SOURCE = R"(
     if (simdgroup_index_in_threadgroup == 0) {
         const device float* mix = (const device float*)mixes + row * 24;
         const float on = lane < 4 ? 1.0f : 0.0f;
+        // Added to the row sum, which is 0 past lane 4: without it an `eps` of
+        // 0 divides 0 by 0 there, and `simd_sum` spreads the NaN.
+        const float idle = 1.0f - on;
         const uint i = metal::min(lane, 3u);
 
         float pre_z = mix[i] * scale[0] + base[i];
@@ -72,7 +75,7 @@ constexpr const char* HC_COLLAPSE_SOURCE = R"(
         r = (r / (r.x + r.y + r.z + r.w) + e_ps) * on;
         r /= float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + e_ps;
         for (int iter = 1; iter < ITERS; ++iter) {
-            r /= r.x + r.y + r.z + r.w + e_ps;
+            r /= r.x + r.y + r.z + r.w + e_ps + idle;
             r /= float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + e_ps;
         }
         if (lane < 4) {
@@ -225,9 +228,10 @@ mlx::core::array hc_expand(
     auto& kernel = mlxcel::select_kernel_port(
         "hc_expand", "the graph ops in deepseek_v4_hyper.rs", hc_expand_ports());
     require(
-        x.ndim() == 3 && x.shape(2) > 0 && x.shape(2) % 4 == 0 &&
+        x.ndim() == 3 && x.shape(2) >= 8 && x.shape(2) % 4 == 0 &&
             issubdtype(x.dtype(), floating) && x.size() > 0,
-        "[hc_expand] x must be a non-empty floating [B, L, D] with D divisible by 4");
+        "[hc_expand] x must be a non-empty floating [B, L, D] with D divisible by 4 and "
+        "at least 8");
     const int B = x.shape(0), L = x.shape(1), D = x.shape(2);
     require(
         residual.shape() == Shape{B, L, HC, D} && residual.dtype() == x.dtype() &&

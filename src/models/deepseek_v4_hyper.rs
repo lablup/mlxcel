@@ -244,14 +244,16 @@ impl HyperConnection {
 }
 
 /// Whether a widened `[B, L, hc, D]` state fits the fused kernels here: a
-/// Metal GPU, a width of 4 and whole float4 columns.
-fn fused_state_eligible(state: &MlxArray) -> bool {
+/// Metal GPU, a width of 4 and at least two whole float4 columns, the least
+/// `hc_expand_fused` takes.
+pub(super) fn fused_state_eligible(state: &MlxArray) -> bool {
     use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
     let shape = mlxcel_core::array_shape(state);
     shape.len() == 4
         && shape.iter().all(|&n| n > 0)
         && shape[2] == 4
         && shape[3] % 4 == 0
+        && shape[3] >= 8
         && [BFLOAT16, FLOAT16, FLOAT32].contains(&mlxcel_core::array_dtype(state))
         && mlxcel_core::hc_kernels_available()
 }

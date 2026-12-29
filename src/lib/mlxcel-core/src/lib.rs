@@ -2245,6 +2245,7 @@ mod raw_ffi {
 
         /// `post * x + comb^T @ residual` in one kernel, computed in f32 and
         /// returned as `[B, L, 4, D]` in `x`'s dtype, which `residual` shares.
+        /// `D` is at least 8.
         fn hc_expand_fused(
             x: &MlxArray,
             residual: &MlxArray,

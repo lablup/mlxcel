@@ -54,9 +54,10 @@ pub const DEFAULT_BLOCK_LENGTH: usize = 16;
 /// Korean. `scripts/bench_mir_modes.py` measures another device.
 pub const METAL_SPECULATIVE_BLOCK_LENGTH: usize = 8;
 
-/// The block length `mode` uses on this backend when none is asked for.
+/// The block length `mode` uses on this device when none is asked for.
 pub fn default_block_length(mode: NldGenerationMode) -> usize {
-    if mode == NldGenerationMode::LinearSpeculative && mlxcel_core::metal_is_available() {
+    let apple_gpu = mlxcel_core::metal_is_available() && mlxcel_core::default_device_is_gpu();
+    if mode == NldGenerationMode::LinearSpeculative && apple_gpu {
         METAL_SPECULATIVE_BLOCK_LENGTH
     } else {
         DEFAULT_BLOCK_LENGTH

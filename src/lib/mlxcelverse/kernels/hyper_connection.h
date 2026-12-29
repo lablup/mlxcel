@@ -54,6 +54,8 @@ std::vector<mlx::core::array> hc_collapse(
 
 // Inputs: `x` `[B, L, D]`, `residual` `[B, L, 4, D]` of the same dtype, and
 // `post` / `comb` of `hc_collapse`. Output: `[B, L, 4, D]` in `x`'s dtype.
+// `D` is at least 8: MLX passes an array of fewer than 8 elements in the
+// `constant` address space, and the kernel reads `x` as `device` vectors.
 mlx::core::array hc_expand(
     const mlx::core::array& x,
     const mlx::core::array& residual,
