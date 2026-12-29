@@ -5,18 +5,20 @@
 import React, { memo, useMemo, useState } from 'react';
 import { t, type Locale } from '../../i18n/catalog';
 import { changedSegments } from './denoising-diff';
-import { MAX_MARKDOWN_CHARS } from './markdown';
+import type { ChatTurn } from './history';
+import { drawnText } from './markdown';
 
-/** `live` marks changes; a stopped or failed turn keeps its last snapshot unmarked. */
-export const DenoisingText = memo(function DenoisingText({ text, live, locale }: { text: string; live: boolean; locale: Locale }): React.JSX.Element {
-  const shown = text.slice(0, MAX_MARKDOWN_CHARS);
-  // The snapshot on screen before this one. State, not a ref: a re-render with the same text
-  // (the elapsed clock, another turn's change) must keep the marks.
-  const [pair, setPair] = useState({ previous: '', shown });
-  if (pair.shown !== shown) setPair({ previous: pair.shown, shown });
+/** One channel of a snapshot. `live` marks changes; a stopped or failed turn keeps its last snapshot unmarked. */
+export const DenoisingText = memo(function DenoisingText({ snapshot, channel, live, locale }: { snapshot: NonNullable<ChatTurn['preview']>; channel: 'content' | 'reasoning'; live: boolean; locale: Locale }): React.JSX.Element {
+  const shown = drawnText(snapshot[channel]);
+  // The text on screen before this snapshot. State, not a ref: a re-render with the same snapshot
+  // (the elapsed clock, another turn's change) must keep the marks, and a new snapshot that changed
+  // only the other channel must clear them.
+  const [pair, setPair] = useState({ snapshot, previous: '', shown });
+  if (pair.snapshot !== snapshot) setPair({ snapshot, previous: pair.shown, shown });
   const segments = useMemo(() => live ? changedSegments(pair.previous, pair.shown) : [{ text: pair.shown, changed: false }], [live, pair]);
   return <>
     <span className="chat-denoising-text" data-testid="chat-denoising-text">{segments.map((segment, index) => segment.changed ? <mark key={index}>{segment.text}</mark> : <React.Fragment key={index}>{segment.text}</React.Fragment>)}</span>
-    {text.length > MAX_MARKDOWN_CHARS ? <span className="chat-markdown-note">{t(locale, 'chat.markdown.truncated')}</span> : null}
+    {shown.length < snapshot[channel].length ? <span className="chat-markdown-note">{t(locale, 'chat.denoising.truncated')}</span> : null}
   </>;
 });

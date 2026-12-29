@@ -45,9 +45,9 @@ export class WebUiHttpError extends Error {
 
 const maxJsonBytes = 2 * 1024 * 1024;
 
-// A denoising preview repeats the whole answer in each frame, its reasoning twice, so a frame can
-// be far larger than one delta. The feature that reads the stream bounds the text itself.
-const MAX_STREAM_FRAME_BYTES = 4 * 1024 * 1024;
+// Chat completions only. A denoising preview repeats the whole answer in each frame, its reasoning
+// twice, so a frame can be far larger than one delta; chat bounds the text it shows (chat/stream.ts).
+export const MAX_CHAT_FRAME_BYTES = 4 * 1024 * 1024;
 
 export class WebUiApiClient {
   readonly apiBase: string;
@@ -162,7 +162,7 @@ export class WebUiApiClient {
   }
 
   async chatCompletions(inferenceModelId: string, body: unknown, handlers: ChatStreamHandlers, signal?: AbortSignal): Promise<void> {
-    await this.sse(apiPath(this.apiBase, '/v1/chat/completions', { autoload: false }), { method: 'POST', body: withInferenceModel(body, inferenceModelId), signal, headers: { Accept: 'text/event-stream' } }, handlers);
+    await this.sse(apiPath(this.apiBase, '/v1/chat/completions', { autoload: false }), { method: 'POST', body: withInferenceModel(body, inferenceModelId), signal, headers: { Accept: 'text/event-stream' } }, handlers, MAX_CHAT_FRAME_BYTES);
   }
 
   async responses(inferenceModelId: string, body: unknown, handlers: ChatStreamHandlers, signal?: AbortSignal): Promise<void> {
@@ -180,13 +180,13 @@ export class WebUiApiClient {
     }
   }
 
-  private async sse(url: string, options: RequestOptions, handlers: ChatStreamHandlers): Promise<void> {
+  private async sse(url: string, options: RequestOptions, handlers: ChatStreamHandlers, maxFrameBytes?: number): Promise<void> {
     const fetched = await this.fetchWithAuth(url, options);
     try {
       const response = fetched.response;
       if (!response.ok) await this.throwHttp(response, fetched.signal);
       if (response.body === null) throw new Error('WebUI event stream response has no body.');
-      const parser = new SseParser({ maxFrameBytes: MAX_STREAM_FRAME_BYTES, onDone: handlers.onDone, onMessage: handlers.onFrame });
+      const parser = new SseParser({ maxFrameBytes, onDone: handlers.onDone, onMessage: handlers.onFrame });
       const reader = response.body.getReader();
       try {
         for (;;) {

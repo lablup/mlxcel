@@ -1,5 +1,5 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { changedSegments } from './denoising-diff';
 
 const joined = (previous: string, next: string): string => changedSegments(previous, next).map((segment) => segment.text).join('');
@@ -18,7 +18,9 @@ describe('changedSegments', () => {
     ['a removed end', 'Hello there, you', 'Hello there', []],
     ['everything removed', 'Hello', '', []],
     ['Korean text', '오늘 날씨가 좋아요', '오늘 날씨는 좋아요', ['는']],
+    ['decomposed Korean text', '날씨가 좋아요'.normalize('NFD'), '날씨는 좋아요'.normalize('NFD'), ['는'.normalize('NFD')]],
     ['Chinese text without spaces', '今天天气很好', '今天天气不好', ['不']],
+    ['a letter that gained an accent', 'a cafe here', 'a cafe\u0301 here', ['e\u0301']],
     ['only a space', 'a b', 'a  b', []],
   ] as const)('marks %s', (_name, previous, next, expected) => {
     expect(joined(previous, next)).toBe(next);
@@ -47,5 +49,24 @@ describe('changedSegments', () => {
     expect(marked(`${head}${'a b '.repeat(3_000)}`, `${head}${'c d '.repeat(3_000)}`)).toHaveLength(1);
     // A long unchanged head does not stop a small change from being compared.
     expect(marked(`${head}old`, `${head}new`)).toEqual(['new']);
+  });
+  it('marks no settled text around a large difference without spaces, and cuts no emoji there', () => {
+    const settled = '今天天气很好'.repeat(50);
+    const [old, fresh] = ['旧'.repeat(600), '新'.repeat(600)];
+    expect(marked(`${settled}${old}${settled}`, `${settled}${fresh}${settled}`)).toEqual([fresh]);
+    // The two families share everything but their last person.
+    const family = '👨‍👩‍👧'; const other = '👨‍👩‍👦';
+    expect(marked(`x${family.repeat(40)}${'a'.repeat(5000)}`, `x${family.repeat(39)}${other}${'b'.repeat(5000)}`)).toEqual([`${other}${'b'.repeat(5000)}`]);
+  });
+  it('still loads and compares in a browser without Intl.Segmenter', async () => {
+    vi.resetModules();
+    vi.stubGlobal('Intl', Object.fromEntries(Object.getOwnPropertyNames(Intl).filter((name) => name !== 'Segmenter').map((name) => [name, Reflect.get(Intl, name) as unknown])));
+    try {
+      expect('Segmenter' in Intl).toBe(false);
+      const fallback = await import('./denoising-diff');
+      const runs = fallback.changedSegments('ok 😀 오늘 날씨가', 'ok 😁 오늘 날씨는');
+      expect(runs.filter((run) => run.changed).map((run) => run.text)).toEqual(['😁', '는']);
+      expect(runs.map((run) => run.text).join('')).toBe('ok 😁 오늘 날씨는');
+    } finally { vi.unstubAllGlobals(); vi.resetModules(); }
   });
 });

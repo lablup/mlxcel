@@ -10,8 +10,10 @@ const MAX_COMPARED_CELLS = 250_000;
 /** How far the changed region grows to reach whitespace, so words are compared whole. */
 const MAX_WORD_CHARACTERS = 64;
 
-const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-const graphemes = (text: string): string[] => Array.from(graphemeSegmenter.segment(text), (item) => item.segment);
+// Firefox 114 to 124, which the build targets, have no Segmenter. This module loads with Chat, so
+// it must not throw there: code points stand in, and only a joined emoji or accent can be cut.
+const graphemeSegmenter = 'Segmenter' in Intl ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const graphemes = (text: string): string[] => graphemeSegmenter === null ? Array.from(text) : Array.from(graphemeSegmenter.segment(text), (item) => item.segment);
 const WORD = /^[\p{L}\p{N}\p{M}_]+$/u;
 // Scripts written without spaces: each character is its own unit.
 const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
@@ -52,15 +54,15 @@ function insideWord(previous: string, next: string): Segment[] {
   ];
 }
 
-/** Longest common subsequence over units; a word replaced by one other word is compared by character. */
-function compareRegion(previous: string, next: string): Segment[] {
+/** Longest common subsequence over units; a word replaced by one other word is compared by character. Null when it would cost too much. */
+function compareRegion(previous: string, next: string): Segment[] | null {
   if (!next) return [];
-  const whole = [{ text: next, changed: true }];
-  if (!previous || previous.length + next.length > MAX_COMPARED_CHARACTERS) return whole;
+  if (!previous) return [{ text: next, changed: true }];
+  if (previous.length + next.length > MAX_COMPARED_CHARACTERS) return null;
   const before = units(previous);
   const after = units(next);
   const width = after.length + 1;
-  if ((before.length + 1) * width > MAX_COMPARED_CELLS) return whole;
+  if ((before.length + 1) * width > MAX_COMPARED_CELLS) return null;
   const lengths = new Uint16Array((before.length + 1) * width);
   for (let row = before.length - 1; row >= 0; row--) {
     for (let column = after.length - 1; column >= 0; column--) {
@@ -103,7 +105,21 @@ function withoutOuterSpace(run: Segment): Segment[] {
   return [{ text: run.text.slice(0, start), changed: false }, { text, changed: true }, { text: run.text.slice(start + text.length), changed: false }];
 }
 
-const isLowSurrogate = (text: string, index: number): boolean => { const code = text.charCodeAt(index); return code >= 0xdc00 && code <= 0xdfff; };
+/** The grapheme of `text` that holds position `index`, found in a short window around it. */
+function graphemeAt(text: string, index: number): readonly [start: number, end: number] {
+  let start = Math.max(0, index - MAX_WORD_CHARACTERS);
+  for (const { length } of graphemes(text.slice(start, index + MAX_WORD_CHARACTERS))) {
+    if (start + length > index) return [start, start + length];
+    start += length;
+  }
+  return [index, index];
+}
+/** The lengths of the unchanged start and end of `next`, shortened so that neither cuts a grapheme. */
+function wholeGraphemes(next: string, start: number, end: number): readonly [start: number, end: number] {
+  const stop = next.length - end;
+  const [from, to] = graphemeAt(next, stop);
+  return [graphemeAt(next, start)[0], from === stop ? end : next.length - to];
+}
 
 /**
  * `next` cut into runs that did or did not change since `previous`. The runs joined are exactly
@@ -115,15 +131,22 @@ export function changedSegments(previous: string, next: string): Segment[] {
   while (start < shortest && previous.charCodeAt(start) === next.charCodeAt(start)) start++;
   let end = 0;
   while (end < shortest - start && previous.charCodeAt(previous.length - 1 - end) === next.charCodeAt(next.length - 1 - end)) end++;
-  // Grow the region to whole words, and never leave half a surrogate pair outside it.
-  for (let step = 0; start > 0 && step < MAX_WORD_CHARACTERS && !SPACE.test(next[start - 1]); step++) start--;
-  if (start > 0 && isLowSurrogate(next, start)) start--;
-  for (let step = 0; end > 0 && step < MAX_WORD_CHARACTERS && !SPACE.test(next[next.length - end]); step++) end--;
-  if (end > 0 && isLowSurrogate(next, next.length - end)) end--;
+  // Compare whole words: grow the region to the nearest space on both sides.
+  let wordStart = start;
+  let wordEnd = end;
+  for (let step = 0; wordStart > 0 && step < MAX_WORD_CHARACTERS && !SPACE.test(next[wordStart - 1]); step++) wordStart--;
+  for (let step = 0; wordEnd > 0 && step < MAX_WORD_CHARACTERS && !SPACE.test(next[next.length - wordEnd]); step++) wordEnd--;
+  [wordStart, wordEnd] = wholeGraphemes(next, wordStart, wordEnd);
+  let region = compareRegion(previous.slice(wordStart, previous.length - wordEnd), next.slice(wordStart, next.length - wordEnd));
+  if (region === null) {
+    // Too much to compare: one changed run, without the unchanged text it was grown by.
+    [wordStart, wordEnd] = wholeGraphemes(next, start, end);
+    region = [{ text: next.slice(wordStart, next.length - wordEnd), changed: true }];
+  }
   const runs: Segment[] = [
-    { text: next.slice(0, start), changed: false },
-    ...compareRegion(previous.slice(start, previous.length - end), next.slice(start, next.length - end)),
-    { text: next.slice(next.length - end), changed: false },
+    { text: next.slice(0, wordStart), changed: false },
+    ...region,
+    { text: next.slice(next.length - wordEnd), changed: false },
   ];
   return merge(merge(runs).flatMap(withoutOuterSpace));
 }

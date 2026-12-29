@@ -2750,8 +2750,8 @@
     },
     {
       "key": "chat.denoising.not_final",
-      "en": "Not final. This is the last draft before the answer stopped. It is not copied, saved or sent with your next message.",
-      "ko": "최종 답변이 아닙니다. 답변이 멈추기 전의 마지막 초안이며, 복사하거나 저장하지 않고 다음 메시지에도 포함하지 않습니다.",
+      "en": "Not final. This is the last draft before the answer stopped. The copy button is off, and the draft is not saved or sent with your next message.",
+      "ko": "최종 답변이 아닙니다. 답변이 멈추기 전의 마지막 초안입니다. 복사 버튼을 쓸 수 없고, 저장하지 않으며 다음 메시지에도 포함하지 않습니다.",
       "test_id": "chat-denoising-not-final"
     },
     {
@@ -2765,6 +2765,24 @@
       "en": "Denoising. The text keeps changing until the answer is final.",
       "ko": "디노이징하는 중입니다. 답변이 확정될 때까지 글이 계속 바뀝니다.",
       "test_id": "chat-announce-denoising"
+    },
+    {
+      "key": "chat.denoising.truncated",
+      "en": "Only the beginning of this draft is shown, for performance.",
+      "ko": "성능을 위해 초안의 앞부분만 표시합니다.",
+      "test_id": "chat-denoising-truncated"
+    },
+    {
+      "key": "chat.error.denoising_failed",
+      "en": "Generation failed or disconnected before the answer was final. Check context limits, authentication and server availability; nothing was retried.",
+      "ko": "답변이 확정되기 전에 생성에 실패했거나 연결이 끊겼습니다. 컨텍스트 한도, 인증, 서버 상태를 확인하세요. 자동으로 다시 시도하지 않았습니다.",
+      "test_id": "chat-error-denoising-failed"
+    },
+    {
+      "key": "chat.announce.denoising_failed",
+      "en": "Generation failed before the answer was final.",
+      "ko": "답변이 확정되기 전에 생성에 실패했습니다.",
+      "test_id": "chat-announce-denoising-failed"
     },
     {
       "key": "settings.server.privacy.body",

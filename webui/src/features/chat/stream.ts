@@ -1,11 +1,9 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
+import { MAX_CHAT_FRAME_BYTES } from '../../api/client';
 import type { ChatTurn } from './history';
 
 export const MAX_TURN_CHARACTERS = 256_000;
 export const MAX_PROMPT_CHARACTERS = 32_000;
-// A preview frame carries the whole text so far, its reasoning twice (`reasoning` repeats
-// `reasoning_content`), JSON-escaped. The text itself stays under MAX_TURN_CHARACTERS.
-const MAX_PREVIEW_FRAME_CHARACTERS = 4 * MAX_TURN_CHARACTERS;
 const record = (value: unknown): Record<string, unknown> => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Malformed chat stream.');
   return value as Record<string, unknown>;
@@ -24,21 +22,29 @@ function count(value: unknown): number {
  * The text of a turn after one choice. Ordinary deltas append. On a turn that asked for denoising
  * previews each one replaces the text, and only the choice with a finish reason is the answer: a
  * choice without text changes nothing, and nothing after the finish does.
+ *
+ * A preview always carries both channels, an empty one as an empty string. A first text in one
+ * channel alone is an ordinary delta from a server that ignored the request (it restarted in
+ * another mode, say), so the turn appends from there as if it had not asked.
  */
 function withText(turn: ChatTurn, delta: Record<string, unknown>, finished: boolean): ChatTurn {
   const thoughts = delta.reasoning_content ?? delta.reasoning;
   const content = optionalText(delta.content);
   const reasoning = optionalText(thoughts);
-  if (turn.preview === undefined) return { ...turn, content: turn.content + content, reasoning: turn.reasoning + reasoning };
-  if (turn.preview === null) return turn;
-  if (finished) return { ...turn, content, reasoning, preview: null };
-  if (typeof delta.content !== 'string' && typeof thoughts !== 'string') return turn;
-  return { ...turn, preview: { content, reasoning } };
+  const { preview } = turn;
+  if (preview === undefined) return { ...turn, content: turn.content + content, reasoning: turn.reasoning + reasoning };
+  if (preview === null) return turn;
+  if (typeof delta.content !== 'string' || typeof thoughts !== 'string') {
+    if (!content && !reasoning) return turn;
+    if (!preview.content && !preview.reasoning) return { ...turn, preview: undefined, content, reasoning };
+  }
+  return finished ? { ...turn, content, reasoning, preview: null } : { ...turn, preview: { content, reasoning } };
 }
 
 /** Accept one OpenAI frame. Never execute tool calls or infer token counts from words. */
 export function appendFrame(turn: ChatTurn, data: string, elapsedMs: number): ChatTurn {
-  if (data.length > (turn.preview === undefined ? MAX_TURN_CHARACTERS : MAX_PREVIEW_FRAME_CHARACTERS)) throw new Error('Chat frame exceeds the display limit.');
+  // A preview frame repeats and JSON-escapes the text, so only the transport bounds it; the text itself is checked below.
+  if (data.length > (turn.preview === undefined ? MAX_TURN_CHARACTERS : MAX_CHAT_FRAME_BYTES)) throw new Error('Chat frame exceeds the display limit.');
   const frame = record(JSON.parse(data));
   if (frame.error !== undefined) throw new Error('The server reported a generation error. No automatic retry was made.');
   let next = { ...turn };
@@ -82,7 +88,8 @@ export function appendFrame(turn: ChatTurn, data: string, elapsedMs: number): Ch
 
 export function completeTurn(turn: ChatTurn, elapsedMs: number): ChatTurn {
   if (turn.finishReason === null || (!turn.content && !turn.reasoning && turn.tools.length === 0)) throw new Error('The server returned an empty or unfinished response.');
-  return { ...turn, status: 'complete', elapsedMs };
+  // Tool calls alone can complete a turn; a draft that was never committed goes with the previews.
+  return { ...turn, ...(turn.preview ? { preview: null } : {}), status: 'complete', elapsedMs };
 }
 
 export function buildMessages(systemPrompt: string, turns: readonly ChatTurn[]): unknown[] {

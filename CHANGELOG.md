@@ -61,6 +61,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 ### Changed
 
 - WebUI Chat no longer shows an empty Reasoning section when a model sends only line breaks as its reasoning (#4602).
+- WebUI Chat keeps the end of a conversation in view when the message field or the status line below it grows (#4602).
 - `--host` takes a comma-separated list and listens on every address in it (#4562).
 - The llama-server compatibility manifest is pinned to v1.2.0 (binaries `b13368`) instead of b10621. See [what changes](docs/llama-server-compat.md#moving-from-b10621-to-v120) and #4563 for the v1.2.0 features not served yet (#4562).
 - `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4562).

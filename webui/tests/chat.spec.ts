@@ -351,6 +351,44 @@ test('a 30-turn conversation at 1440x900 keeps the composer pinned and only the 
   await testInfo.attach('chat-1440-30-turns.png', { body: await page.screenshot(), contentType: 'image/png' });
 });
 
+// Every model: only a reader at the end is kept there when the composer under the list grows.
+test('a growing draft keeps the end of the conversation in view, but not a place opened above it', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await runtimeRoute(page);
+  const line = (word: string): string => Array.from({ length: 60 }, (_, index) => `${word} ${index}`).join('\n');
+  await page.route('**/v1/chat/completions?autoload=false', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse([{ choices: [{ index: 0, delta: { reasoning_content: line('Thought') }, finish_reason: null }] }, { choices: [{ index: 0, delta: { content: line('- Answer') }, finish_reason: 'stop' }] }]) });
+  });
+  await openChat(page, 1440);
+  await page.getByRole('combobox', { name: 'Model for next turn' }).click();
+  await page.getByRole('option', { name: 'alpha Ready to chat', exact: true }).click();
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  await composer.fill('Go');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.locator('.chat-status')).toHaveText('Done');
+  const list = page.locator('.chat-messages');
+  const place = (): Promise<{ top: number; left: number }> => list.evaluate((node) => ({ top: Math.round(node.scrollTop), left: Math.round(node.scrollHeight - node.scrollTop - node.clientHeight) }));
+  await expect.poll(async () => (await place()).left).toBeLessThanOrEqual(1);
+  const start = (await place()).top;
+  const grown = Array.from({ length: 8 }, (_, index) => `line ${index}`).join('\n');
+  await composer.fill(grown);
+  await expect(composer).toHaveAttribute('rows', '8');
+  await expect.poll(async () => { const now = await place(); return [now.left <= 1, now.top > start]; }).toEqual([true, true]);
+  // The details open at the end of the list, below what is on screen.
+  await composer.fill('');
+  await expect.poll(async () => (await place()).left).toBeLessThanOrEqual(1);
+  await page.locator('.chat-message--assistant').hover();
+  await page.getByRole('button', { name: 'More response actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Show response details', exact: true }).click();
+  await expect(page.locator('.chat-details')).toBeVisible();
+  const opened = await place();
+  expect(opened.left).toBeGreaterThan(80);
+  await composer.fill(grown);
+  await expect(composer).toHaveAttribute('rows', '8');
+  await page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
+  expect((await place()).top).toBe(opened.top);
+});
+
 test('the capacity dialog opens its eviction select inside the modal dialog', async ({ page }) => {
   const unloadedId = `mdl_${'u'.repeat(43)}`;
   await installMockApi(page, 'happy', { catalog: (fixture: CatalogPage) => {

@@ -35,7 +35,7 @@ describe('denoising previews', () => {
   });
   it('keeps the snapshot through chunks without text', () => {
     const drafts = play([snapshot('Draft', 'maybe')]);
-    for (const data of [usage, frame({}), frame({ role: 'assistant' }), frame({ content: null, reasoning_content: null })]) expect(appendFrame(drafts, data, 20).preview).toEqual({ content: 'Draft', reasoning: 'maybe' });
+    for (const data of [usage, frame({}), frame({ role: 'assistant' }), frame({ content: null, reasoning_content: null }), frame({ role: 'assistant', content: '' }), frame({ reasoning_content: '' })]) expect(appendFrame(drafts, data, 20).preview).toEqual({ content: 'Draft', reasoning: 'maybe' });
   });
   it('appends tool calls, which are not part of a snapshot', () => {
     const value = play([snapshot('Looking'), frame({ tool_calls: [{ index: 0, id: 'call', function: { name: 'get', arguments: '{"a":' } }] }), frame({ tool_calls: [{ index: 0, function: { arguments: '1}' } }] }), snapshot('Looking it up.', '', 'tool_calls')]);
@@ -45,11 +45,31 @@ describe('denoising previews', () => {
     const drafts = play([snapshot('Draft')]);
     expect(() => completeTurn(drafts, 20)).toThrow();
     // An append-only stream's finish chunk has no text: the draft must not pass for an answer.
-    expect(() => completeTurn(appendFrame(drafts, frame({}, 'stop'), 20), 30)).toThrow();
+    const bare = appendFrame(drafts, frame({}, 'stop'), 20);
+    expect(() => completeTurn(bare, 30)).toThrow();
+    // It stays on screen, under the note that it is not final.
+    expect(bare).toMatchObject({ content: '', preview: { content: 'Draft' } });
+    // Tool calls complete a turn without text; the draft goes.
+    expect(completeTurn(play([frame({ tool_calls: [{ index: 0, id: 'call', function: { name: 'get', arguments: '{}' } }] }), frame({}, 'tool_calls')], drafts), 30)).toMatchObject({ content: '', preview: null, status: 'complete' });
     expect(() => appendFrame(drafts, JSON.stringify({ error: { message: 'x' } }), 20)).toThrow();
     expect(() => appendFrame(drafts, frame({ content: 3 }), 20)).toThrow();
   });
+  // Its catalog entry was stale, say: the server restarted in a mode without previews.
+  it('appends the deltas of a server that ignored the request', () => {
+    const role = frame({ role: 'assistant' });
+    const value = completeTurn(play([role, frame({ reasoning_content: 'Let me ', reasoning: 'Let me ' }), frame({ reasoning_content: 'think' }), frame({ content: 'One ' }), frame({ content: 'two' }), frame({}, 'stop'), usage]), 90);
+    expect(value).toMatchObject({ content: 'One two', reasoning: 'Let me think', status: 'complete', finishReason: 'stop', ttftMs: 20 });
+    expect(value.preview).toBeUndefined();
+    expect(exportConversations([{ id: 'c', title: 'T', systemPrompt: '', turns: [value], updatedAt: 1 }])).toContain('One two');
+    // Its frames are bounded like those of any other appending turn.
+    expect(() => appendFrame(play([frame({ content: 'One ' })]), frame({ content: 'x'.repeat(MAX_TURN_CHARACTERS) }), 20)).toThrow('Chat frame');
+    // One answer in the finish chunk alone, and a snapshot stream that later drops a channel.
+    expect(play([frame({ content: 'All at once' }, 'stop')])).toMatchObject({ content: 'All at once', finishReason: 'stop' });
+    expect(play([snapshot('Draft', 'maybe'), frame({ content: 'Shorter' })]).preview).toEqual({ content: 'Shorter', reasoning: '' });
+  });
   it('bounds the shown text, not the repeated and escaped frame around it', () => {
+    const escaped = '\u0001'.repeat(100_000);
+    expect(play([snapshot('', escaped)]).preview?.reasoning).toBe(escaped);
     const half = '\n'.repeat(MAX_TURN_CHARACTERS / 2 - 10);
     expect(play([snapshot(half, half)]).preview?.reasoning).toHaveLength(half.length);
     expect(() => play([snapshot(half, `${half}${'x'.repeat(100)}`)])).toThrow('display limit');

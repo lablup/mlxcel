@@ -48,6 +48,12 @@ async function snapshot(content: string, reasoning = '', finish: string | null =
 const control = (): HTMLInputElement | null => document.querySelector('[data-testid="chat-show-denoising"]');
 const shown = (): string => host.querySelector('.chat-denoising')?.textContent ?? '';
 const marks = (): string[] => [...host.querySelectorAll('.chat-denoising mark')].map((node) => node.textContent ?? '');
+const frame = async (delta: unknown, finish: string | null = null): Promise<void> => {
+  await act(async () => {
+    stream?.handlers.onFrame({ data: JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] }), event: 'message', id: null, retry: null });
+    await vi.advanceTimersByTimeAsync(50);
+  });
+};
 const announcement = (): string => host.querySelector('.chat-announcement')?.textContent ?? '';
 
 beforeEach(() => {
@@ -131,6 +137,34 @@ describe('Show denoising', () => {
     expect(details()?.open).toBe(false);
     expect(details()?.textContent).toContain('Thought');
   });
+  it('marks a channel only in the snapshot that changed it', async () => {
+    mount([chat, previews]);
+    await send();
+    const thinking = (): string[] => [...host.querySelectorAll('.chat-reasoning mark')].map((node) => node.textContent ?? '');
+    await snapshot('', 'Let me think'); await snapshot('Mars', 'Let me see');
+    expect([thinking(), marks()]).toEqual([['see'], ['Mars']]);
+    await snapshot('Mars is red', 'Let me see');
+    expect([thinking(), marks()]).toEqual([[], ['is red']]);
+  });
+  it('appends the answer of a server that ignores the request', async () => {
+    mount([chat, previews]);
+    await send();
+    await frame({ role: 'assistant' }); await frame({ content: 'One **two** ' });
+    expect(host.querySelector('.chat-status')?.textContent).toContain(t('en', 'chat.transcript.status.streaming'));
+    expect(host.querySelector('.chat-markdown strong')?.textContent).toBe('two');
+    await frame({ content: 'three' }); await frame({}, 'stop'); await act(async () => stream?.finish());
+    expect(host.querySelector('.chat-markdown')?.textContent).toBe('One two three');
+    expect(host.querySelector('[data-testid="chat-not-final"]')).toBeNull();
+    expect(isDisabled(named('Copy response'))).toBe(false);
+    expect(announcement()).toBe(t('en', 'chat.announce.complete'));
+  });
+  it('says that a long draft is cut, without offering a copy, and cuts no emoji', async () => {
+    mount([chat, previews]);
+    await send();
+    await snapshot(`${'x'.repeat(65_535)}😀 and more`);
+    expect(host.querySelector('[data-testid="chat-denoising-text"]')?.textContent).toBe('x'.repeat(65_535));
+    expect(host.querySelector('.chat-denoising .chat-markdown-note')?.textContent).toBe(t('en', 'chat.denoising.truncated'));
+  });
   it('shows no reasoning section for a thinking block that holds only line breaks', async () => {
     mount([chat, previews]);
     await send();
@@ -149,9 +183,39 @@ describe('Show denoising', () => {
     expect(host.querySelector('[data-testid="chat-not-final"]')?.textContent).toBe(t('en', 'chat.denoising.not_final'));
     expect(host.querySelector('.chat-status')?.textContent).toBe(t('en', end === 'stop' ? 'chat.transcript.status.cancelled' : 'chat.transcript.status.error'));
     expect(isDisabled(named('Copy response'))).toBe(true);
+    // No message promises that partial output is preserved.
+    if (end === 'error') expect([host.querySelector('.chat-turn-error')?.textContent, announcement()]).toEqual([t('en', 'chat.error.denoising_failed'), t('en', 'chat.announce.denoising_failed')]);
     // The next request does not carry the draft.
     await send('Next');
     expect((mocked.stream.mock.calls[1][1] as { messages: unknown }).messages).toEqual([{ role: 'user', content: 'Hello' }, { role: 'user', content: 'Next' }]);
+  });
+  it('retries a failed draft with a fresh request in its place', async () => {
+    mount([chat, previews]);
+    await send();
+    await snapshot('Broken draft'); await act(async () => stream?.fail());
+    await act(async () => named('Retry response').click());
+    expect(mocked.stream.mock.calls[1][1]).toEqual(mocked.stream.mock.calls[0][1]);
+    expect(host.textContent).not.toContain('Broken draft');
+    await snapshot('Answer', '', 'stop'); await act(async () => stream?.finish());
+    expect(host.querySelectorAll('.chat-turn')).toHaveLength(1);
+    expect(host.querySelector('.chat-markdown')?.textContent).toBe('Answer');
+  });
+  it('keeps a running turn as it was sent when the option or the model changes', async () => {
+    mount([chat, previews]);
+    await send();
+    await snapshot('First');
+    act(() => control()?.click());
+    await snapshot('Second');
+    expect(shown()).toBe('Second');
+    // The provider reloaded without previews, or another model was selected.
+    mount([chat]);
+    expect(control()).toBeNull();
+    await snapshot('Third');
+    expect(shown()).toBe('Third');
+    await snapshot('Done', '', 'stop'); await act(async () => stream?.finish());
+    expect(host.querySelector('.chat-markdown')?.textContent).toBe('Done');
+    await send('Next');
+    expect(mocked.stream.mock.calls[1][1]).not.toHaveProperty('diffusing');
   });
   it.each(['system', 'settings'] as const)('redraws more slowly under reduced motion from the %s, and shows the committed answer at once', async (source) => {
     if (source === 'settings') document.documentElement.dataset.reduceMotion = 'true';

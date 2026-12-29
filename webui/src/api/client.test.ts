@@ -74,6 +74,19 @@ describe('WebUI API client', () => {
     expect(frames[0]).toMatchObject({ choices: [{ delta: { content: 'Hello', reasoning_content: 'Because', tool_calls: [{ function: { name: 'lookup' } }] } }] });
     expect(frames[1]).toMatchObject({ usage: { total_tokens: 3 } });
   });
+
+  // A denoising preview repeats the whole answer; no other stream needs a frame past 1 MiB.
+  it('accepts a large frame from chat completions only', async () => {
+    const stream = (bytes: number): typeof fetch => async () => new Response(`data: "${'x'.repeat(bytes)}"\n\ndata: [DONE]\n\n`, { status: 200 });
+    const received: number[] = [];
+    const onFrame = (message: { data: string }): void => { received.push(message.data.length); };
+    await new WebUiApiClient({ fetchImpl: stream(3 * 1024 * 1024) }).chatCompletions('m', {}, { onFrame });
+    expect(received).toEqual([3 * 1024 * 1024 + 2]);
+    await expect(new WebUiApiClient({ fetchImpl: stream(5 * 1024 * 1024) }).chatCompletions('m', {}, { onFrame })).rejects.toThrow('byte limit');
+    await expect(new WebUiApiClient({ fetchImpl: stream(2 * 1024 * 1024) }).responses('m', {}, { onFrame })).rejects.toThrow('byte limit');
+    await expect(new WebUiApiClient({ fetchImpl: stream(2 * 1024 * 1024) }).events({ onEvent: () => undefined })).rejects.toThrow('byte limit');
+    expect(received).toHaveLength(1);
+  });
 });
 
 describe('WebUI API client security edges', () => {

@@ -251,21 +251,23 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     active.current = request; statusEpoch.current++; setBusy(true); setError(null);
     if (fromComposer) { setDraft(''); setImages([]); }
     request.flush(); setAnnouncement(localized(denoising ? 'chat.announce.denoising' : 'chat.announce.generating'));
-    const flushMs = denoising && reducedMotion() ? REDUCED_MOTION_PREVIEW_MS : FLUSH_MS;
+    const previewMs = reducedMotion() ? REDUCED_MOTION_PREVIEW_MS : FLUSH_MS;
     try {
       await actions.streamChatCompletions(turn.modelId, body, {
         onFrame: (frame) => {
           if (controller.signal.aborted) return;
           request.turn = appendFrame(request.turn, frame.data, performance.now() - started);
-          if (timer === null) timer = setTimeout(request.flush, flushMs);
+          if (timer === null) timer = setTimeout(request.flush, request.turn.preview ? previewMs : FLUSH_MS);
         },
       }, controller.signal);
       if (!controller.signal.aborted) { request.turn = completeTurn(request.turn, performance.now() - started); setAnnouncement(localized('chat.announce.complete')); }
     } catch {
       if (!controller.signal.aborted) {
         controller.abort();
-        request.turn = { ...request.turn, status: 'error', elapsedMs: performance.now() - started, error: localized('chat.error.generation_failed') };
-        setAnnouncement(localized('chat.announce.failed'));
+        // A draft is not an answer, so the messages for one do not promise that partial output is kept.
+        const drafting = Boolean(request.turn.preview);
+        request.turn = { ...request.turn, status: 'error', elapsedMs: performance.now() - started, error: localized(drafting ? 'chat.error.denoising_failed' : 'chat.error.generation_failed') };
+        setAnnouncement(localized(drafting ? 'chat.announce.denoising_failed' : 'chat.announce.failed'));
       }
     } finally {
       request.flush();

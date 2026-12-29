@@ -174,7 +174,7 @@
 .chat-denoising-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat-denoising-text mark { color: var(--color-text-primary); background: var(--color-accent-muted); text-decoration: underline; text-decoration-color: var(--color-accent); text-underline-offset: 0.2em; }
 .chat-denoising .chat-markdown-note, .chat-reasoning-text .chat-markdown-note { display: block; margin-top: var(--mx-gap-2); }
-.chat-not-final { margin: var(--mx-gap-2) 0 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); font-style: italic; }
+.chat-not-final { margin: var(--mx-gap-2) 0 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
 /* Touch, coarse pointers and narrow windows get 44px targets, as the shell does. */
 @media (max-width: 560px), (pointer: coarse) {

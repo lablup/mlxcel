@@ -173,8 +173,10 @@ for a single request. The server clamps the step count to its configured limit
 With `"stream": true, "diffusing": true`, each SSE update replaces the previous
 text rather than appending to it. On chat streams, replace both
 `choices[0].delta.reasoning_content` and `choices[0].delta.content`; on raw
-completions, replace `choices[0].text`. A provisional canvas can shrink or move
-text between reasoning and answer. Identical previews are skipped. The chunk
+completions, replace `choices[0].text`. A chat preview always carries both
+fields, an empty string for an empty one, while an append-only delta has text in
+one of them. A provisional canvas can shrink or move text between reasoning and
+answer. Identical previews are skipped. The chunk
 with a non-null `finish_reason` carries the committed result, even if no
 preview was due. Omit `diffusing` for ordinary append-only streaming;
 non-streaming requests and autoregressive models ignore it.
