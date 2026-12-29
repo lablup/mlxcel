@@ -110,6 +110,7 @@ impl<M: LanguageModel> Engine<M> {
     pub fn prefill(&mut self, step: &PrefillStep<'_>) -> Result<PrefillOutcome, EngineError> {
         // A model that picks its RoPE table from the sequence length must not
         // count the pads this piece carries.
+        let _phase = crate::fp4_runtime::prefill();
         let padding = crate::prefill_span::announce_padding(step.trim_excess);
         let request = LayerStateForward::tokens(step.input)
             .with_embeddings(step.embeddings)
@@ -241,6 +242,7 @@ impl<M: LanguageModel> Engine<M> {
         mask: Option<&MlxArray>,
         row_last_pos: Option<&[usize]>,
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let _phase = crate::fp4_runtime::prefill();
         let Some(positions) = row_last_pos else {
             return self.forward_cohort(seq_ids, input, mask, None);
         };

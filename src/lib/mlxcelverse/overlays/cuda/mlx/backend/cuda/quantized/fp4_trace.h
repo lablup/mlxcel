@@ -136,7 +136,9 @@ inline void execution_once(
     int cc_minor,
     const char* kernel,
     const char* effective_mode,
-    const char* fallback_reason) {
+    const char* fallback_reason,
+    const char* phase = nullptr,
+    const char* requested = nullptr) {
   if (!enabled()) {
     return;
   }
@@ -144,7 +146,8 @@ inline void execution_once(
   if (std::string_view(format) == "mxfp4") {
     site <<= 32;
   }
-  if (execution_sites().fetch_or(site, std::memory_order_relaxed) & site) {
+  // A precision trial can change the request at the same kernel site.
+  if ((execution_sites().fetch_or(site, std::memory_order_relaxed) & site) && !phase) {
     return;
   }
   std::fprintf(
@@ -152,21 +155,22 @@ inline void execution_once(
       "{\"mlxcel_fp4_trace\":1,\"stage\":\"execution\",\"format\":\"%s\",\"op\":\"%s\","
       "\"shape\":{\"batch\":%d,\"rows\":%d,\"out\":%d,\"in\":%d},"
       "\"requested_mode\":\"%s\",\"effective_mode\":\"%s\",\"device\":\"sm_%d%d\","
-      "\"kernel\":\"%s\",\"fallback_reason\":%s%s%s}\n",
+      "\"kernel\":\"%s\",\"fallback_reason\":%s%s%s%s%s%s}\n",
       format,
       op,
       batch,
       rows,
       output_width,
       input_width,
-      requested_mode(),
+      requested ? requested : requested_mode(),
       effective_mode,
       cc_major,
       cc_minor,
       kernel,
       fallback_reason ? "\"" : "",
       fallback_reason ? fallback_reason : "null",
-      fallback_reason ? "\"" : "");
+      fallback_reason ? "\"" : "",
+      phase ? ",\"phase\":\"" : "", phase ? phase : "", phase ? "\"" : "");
 }
 
 } // namespace mlx::core::fp4_trace

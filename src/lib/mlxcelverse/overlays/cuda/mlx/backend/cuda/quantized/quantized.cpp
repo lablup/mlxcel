@@ -51,6 +51,7 @@
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/dtype_utils.h"
+#include "mlx/ops.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
 #include "mlx/ops.h"
@@ -288,6 +289,37 @@ void run_batch_chunked(
 
 } // namespace
 
+// Keep the decision on the lazy node. Evaluation can happen on a different
+// worker long after the request has left its Rust precision scope.
+namespace {
+class PrecisionQmm final : public QuantizedMatmul {
+ public:
+  PrecisionQmm(Stream stream, int group, QuantizationMode mode, bool enabled,
+               std::string phase)
+      : QuantizedMatmul(stream, group, 4, mode, true),
+        enabled(enabled), phase(std::move(phase)) {}
+  bool is_equivalent(const Primitive&) const override { return false; }
+  const bool enabled;
+  const std::string phase;
+};
+} // namespace
+
+MLX_API array mlxcel_precision_qmm(
+    const array& x, const array& w, const array& scales, bool mx,
+    bool enabled, const std::string& phase) {
+  const int group = mx ? 32 : 16;
+  // Use MLX for shape, dtype and input validation before specializing.
+  auto checked = quantized_matmul(
+      x, w, scales, std::nullopt, true, group, 4, mx ? "mxfp4" : "nvfp4");
+  return array(
+      checked.shape(), checked.dtype(),
+      std::make_shared<PrecisionQmm>(
+          checked.primitive().stream(), group,
+          mx ? QuantizationMode::Mxfp4 : QuantizationMode::Nvfp4,
+          enabled, phase),
+      checked.inputs());
+}
+
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("QuantizedMatmul::eval_gpu");
   auto& s = stream();
@@ -335,6 +367,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const char* fp4_format = mode_ == QuantizationMode::Nvfp4
       ? "nvfp4"
       : mode_ == QuantizationMode::Mxfp4 ? "mxfp4" : nullptr;
+  const auto* trial = fp4_format ? dynamic_cast<const PrecisionQmm*>(this) : nullptr;
   auto trace_fp4 = [&](uint64_t site,
                        const char* kernel,
                        const char* effective,
@@ -354,7 +387,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         encoder.device().compute_capability_minor(),
         kernel,
         effective,
-        fallback ? fp4_trace::w4a16_reason() : nullptr);
+        trial ? (fallback && trial->enabled ? "w4a4_path_unavailable" : nullptr)
+              : (fallback ? fp4_trace::w4a16_reason() : nullptr),
+        trial ? trial->phase.c_str() : nullptr,
+        trial ? (trial->enabled ? "w4a4" : "w4a16") : nullptr);
   };
 
   // MXFP4 owns group-32 UE8M0 scales on both operands. Unlike NVFP4 there is
@@ -364,7 +400,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // activations to CUTLASS's native MX block-scaled MMA. `auto` deliberately
   // declines this path until the epic's final policy issue changes defaults.
   {
-    static const bool w4a4 = fp4_policy::dense_w4a4_forced();
+    static const bool process_w4a4 = fp4_policy::dense_w4a4_forced();
+    const bool w4a4 = trial ? trial->enabled : process_w4a4;
     const int64_t rows = static_cast<int64_t>(x.size()) / K;
     if (w4a4 && mode_ == QuantizationMode::Mxfp4 && inputs.size() == 3 &&
         transpose_ && w.ndim() == 2 && group_size_ == 32 && bits_ == 4 &&
@@ -420,10 +457,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // vLLM serves ModelOpt NVFP4 checkpoints (CUTLASS block-scaled GEMM on FP4
   // activations); it changes the numerics, so it is off by default.
   {
-    static const bool w4a4_decode =
+    static const bool process_w4a4_decode =
         fp4_policy::dense_w4a4("MLXCEL_NVFP4_W4A4_DECODE");
     const int64_t rows = static_cast<int64_t>(x.size()) / K;
-    if (w4a4_decode && rows >= 1 && rows <= 32 &&
+    if ((trial ? trial->enabled : process_w4a4_decode) && rows >= 1 && rows <= 32 &&
         mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
         w.ndim() == 2 && group_size_ == 16 &&
         (x.dtype() == bfloat16 || x.dtype() == float16) &&
@@ -497,8 +534,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // lose precision), so it is off by default. Same row threshold as the
   // dequantize path below.
   {
-    static const bool w4a4 =
+    static const bool process_w4a4 =
         fp4_policy::dense_w4a4("MLXCEL_NVFP4_W4A4_PREFILL");
+    const bool w4a4 = trial ? trial->enabled : process_w4a4;
     static const int w4a4_min_rows = [] {
       const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
       if (!e || !*e) {
@@ -903,6 +941,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           quantization_mode_to_string(mode_)));
 }
 
+// A routed fallback is still part of the trial. Preserve MLX's validated
+// input order and both sorted flags, including native tensor-scale gathers.
+namespace {
+class TrialGather final : public GatherQMM {
+ public:
+  TrialGather(Stream stream, int group, int bits, QuantizationMode mode,
+              bool transpose, bool left, bool right, std::string phase)
+      : GatherQMM(stream, group, bits, mode, transpose, left, right),
+        phase(std::move(phase)) {}
+  bool is_equivalent(const Primitive&) const override { return false; }
+  const std::string phase;
+};
+} // namespace
+
+MLX_API array mlxcel_trace_gather(array checked, const std::string& phase) {
+  if (phase.empty() || !fp4_trace::enabled()) {
+    return checked;
+  }
+  const auto* op = dynamic_cast<const GatherQMM*>(&checked.primitive());
+  if (!op) {
+    return checked;
+  }
+  auto [group, bits, mode, transpose, left, right] = op->state();
+  return array(
+      checked.shape(), checked.dtype(),
+      std::make_shared<TrialGather>(
+          checked.primitive().stream(), group, bits, mode, transpose, left, right, phase),
+      checked.inputs());
+}
+
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("GatherQMM::eval_gpu");
   auto& s = stream();
@@ -952,6 +1020,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (!fp4_format || !fp4_trace::enabled()) {
       return;
     }
+    const auto* trial = dynamic_cast<const TrialGather*>(this);
     fp4_trace::execution_once(
         site,
         fp4_format,
@@ -964,7 +1033,9 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         encoder.device().compute_capability_minor(),
         kernel,
         "w4a16",
-        fp4_trace::w4a16_reason());
+        trial ? nullptr : fp4_trace::w4a16_reason(),
+        trial ? trial->phase.c_str() : nullptr,
+        trial ? "w4a16" : nullptr);
   };
 
   auto supports = [&](auto&& f) {

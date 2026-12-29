@@ -6739,3 +6739,50 @@ fn fp_qmv_multirow_matches_per_row_bitwise() {
         }
     }
 }
+
+#[test]
+fn fp4_trial_lazy_dense_node_keeps_its_own_phase() {
+    use crate::autotune::precision::{InferencePhase, PhaseModes, PrecisionCandidate, RowRules};
+    use crate::fp4_policy::{Fp4Format, Fp4Mode};
+    use crate::fp4_runtime::{enter, with_candidate};
+    if !nvfp4_dense_w4a4_available()
+        || !fp4_trace_test_enabled()
+        || crate::fp4_policy::fp4_mode().mode == Fp4Mode::W4a16
+    {
+        return;
+    }
+    let prefix = "model.layers.0.mlp.up_proj";
+    let weight = unsafe { random_normal(&[256, 256], dtype::FLOAT32, std::ptr::null()) };
+    let q = quantize_weights_with_mode(&weight, 16, 4, "nvfp4");
+    let mut weights = crate::weights::WeightMap::new();
+    weights.insert(format!("{prefix}.weight"), quantized_weights_w(&q));
+    weights.insert(format!("{prefix}.scales"), quantized_weights_scales(&q));
+    let linear =
+        crate::layers::UnifiedLinear::from_weights_with_mode(&weights, prefix, 16, 4, "nvfp4")
+            .unwrap();
+    let x = astype(
+        &*unsafe { random_normal(&[64, 256], dtype::FLOAT32, std::ptr::null()) },
+        dtype::BFLOAT16,
+    );
+    let c = PrecisionCandidate::new(
+        Fp4Format::NvFp4,
+        PhaseModes::prefill_only(),
+        RowRules::all(),
+        vec![],
+    )
+    .unwrap();
+    let build = |phase| {
+        with_candidate(&c, || {
+            let _phase = enter(phase);
+            linear.forward(&x)
+        })
+    };
+    let pre = build(InferencePhase::Prefill);
+    let dec = build(InferencePhase::Decode);
+    fp4_trace_reset_execution_mask();
+    eval(&dec);
+    assert_eq!(fp4_trace_execution_mask() & TRACE_DENSE_W4A4, 0);
+    fp4_trace_reset_execution_mask();
+    eval(&pre);
+    assert_ne!(fp4_trace_execution_mask() & TRACE_DENSE_W4A4, 0);
+}

@@ -323,6 +323,7 @@ impl GptOssSwitchGLU {
         // The native grouped MXFP4 path needs expert-contiguous rows even for
         // narrow decode. `auto` stays on the legacy threshold and W4A16 path;
         // only an explicit eligible W4A4 projection forces the device sort.
+        let _rows = mlxcel_core::fp4_runtime::routed_rows(n_tokens);
         let do_sort = total >= 64
             || self.gate_proj.uses_grouped_mxfp4_w4a4()
             || self.up_proj.uses_grouped_mxfp4_w4a4()

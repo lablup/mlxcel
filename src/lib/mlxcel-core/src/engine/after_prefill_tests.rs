@@ -46,6 +46,7 @@ enum Event {
 #[derive(Default)]
 struct HookModel {
     events: RefCell<Vec<Event>>,
+    phases: RefCell<Vec<crate::autotune::precision::InferencePhase>>,
     failed_prefill_logits: bool,
 }
 
@@ -63,6 +64,7 @@ impl HookModel {
 
     fn record(&self, event: Event) {
         self.events.borrow_mut().push(event);
+        self.phases.borrow_mut().push(crate::fp4_runtime::phase());
     }
 
     fn append(caches: &mut [KVCache], n: i32) {
@@ -298,4 +300,59 @@ fn text_generation_never_runs_after_prefill() {
         "{:?}",
         model.events()
     );
+}
+
+#[test]
+fn fp4_trial_generation_stamps_forwards_and_restores_worker() {
+    use crate::autotune::precision::{InferencePhase::*, PrecisionCandidate};
+    use crate::fp4_policy::Fp4Format;
+    use crate::fp4_runtime::{enter, phase, with_candidate};
+    let model = HookModel::default();
+    let candidate = PrecisionCandidate::w4a16(Fp4Format::MxFp4);
+    with_candidate(&candidate, || {
+        let generate = || {
+            MlxInferenceSession::new(2).generate(&model, &[3, 5, 1], 3, &SamplingConfig::greedy())
+        };
+        assert_eq!(generate(), vec![1, 1, 1]);
+        let phases = model.phases.take();
+        assert_eq!(phases[0], Prefill);
+        assert!(phases.contains(&Decode));
+        assert_eq!(phase(), Unknown);
+        let _batch = enter(MixedBatch);
+        assert_eq!(generate(), vec![1, 1, 1]);
+        assert!(model.phases.borrow().iter().all(|p| *p == MixedBatch));
+    });
+    assert_eq!(phase(), Unknown);
+}
+
+#[test]
+fn fp4_trial_verify_and_chunk_keep_distinct_phases() {
+    use crate::autotune::precision::InferencePhase::*;
+    use crate::fp4_runtime::{enter, phase};
+    let mut engine = Engine::with_capacity(HookModel::default(), 2);
+    let id = engine.open(SequenceSpec::default()).unwrap();
+    let input = from_slice_i32(&[3, 5], &[1, 2]);
+    {
+        let _phase = enter(ChunkedPrefill);
+        engine
+            .prefill(&PrefillStep {
+                seq_id: id,
+                input: &input,
+                embeddings: None,
+                mask: None,
+                last_pos: 1,
+                trim_excess: 0,
+                eval: true,
+            })
+            .unwrap()
+            .eval
+            .unwrap();
+    }
+    let logits = engine.verify(id, &input).unwrap();
+    ffi::eval(&logits);
+    assert_eq!(
+        engine.model().phases.take(),
+        [ChunkedPrefill, SpeculativeVerify]
+    );
+    assert_eq!(phase(), Unknown);
 }

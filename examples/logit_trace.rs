@@ -268,7 +268,34 @@ fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let args: Vec<String> = std::env::args().collect();
+    use mlxcel_core::{autotune::precision::InferencePhase, fp4_runtime};
+    let mut args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--precision-candidate")
+    {
+        let file = args
+            .get(2)
+            .context("missing precision candidate JSON file")?;
+        let candidate = serde_json::from_slice(&std::fs::read(file)?)?;
+        anyhow::ensure!(
+            args.get(3).is_some_and(|arg| arg == "--phase"),
+            "expected --phase after precision candidate"
+        );
+        let phase = InferencePhase::ALL
+            .into_iter()
+            .find(|p| args.get(4).is_some_and(|arg| arg == p.as_str()))
+            .context("invalid or missing inference phase")?;
+        args.drain(1..5);
+        return fp4_runtime::with_candidate(&candidate, || {
+            let _phase = fp4_runtime::enter(phase);
+            run_trace(&args)
+        });
+    }
+    run_trace(&args)
+}
+
+fn run_trace(args: &[String]) -> Result<()> {
     let model_dir = args
         .get(1)
         .context("usage: logit_trace MODEL_DIR TEXT_FILE [CHUNK_TOKENS] [MAX_CHUNKS] [TOPK]")?;
@@ -700,6 +727,9 @@ fn main() -> Result<()> {
         // 0 at the corpus head) still gets the anchor alone, so the traced
         // forward keeps the chunk's width and `target_offset` stays 0.
         if prefill > 0 && (!contiguous || c == 0) {
+            let _warm = mlxcel_core::fp4_runtime::enter(
+                mlxcel_core::autotune::precision::InferencePhase::Prefill,
+            );
             let ctx_from = start.saturating_sub(prefill);
             let mut ctx: Vec<i32> = bos_prefix.clone();
             ctx.extend_from_slice(&ids[ctx_from..start]);

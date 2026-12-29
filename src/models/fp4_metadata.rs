@@ -200,11 +200,45 @@ impl Fp4CheckpointMetadata {
         })
     }
 
+    /// A packed expert bank must honor every original exclusion. Stacking
+    /// removes the expert number and GPT-OSS splits a gate/up projection.
+    pub(crate) fn excludes_bank(&self, prefix: &str, experts: i32) -> bool {
+        if self.exclusions.is_empty() {
+            return false;
+        }
+        let matches = |name: &str| {
+            let aliases = projection_aliases(name);
+            self.exclusions
+                .iter()
+                .any(|pattern| pattern.matches(&aliases))
+        };
+        let bank = prefix
+            .replace(".switch_glu.", ".experts.")
+            .replace(".switch_mlp.", ".experts.");
+        let Some((root, leaf)) = bank.rsplit_once(".experts.") else {
+            return matches(prefix);
+        };
+        let excluded = |leaf: &str| {
+            matches(&format!("{root}.experts.{leaf}"))
+                || (0..experts).any(|i| matches(&format!("{root}.experts.{i}.{leaf}")))
+        };
+        matches(prefix)
+            || excluded(leaf)
+            || (matches!(leaf, "gate_proj" | "up_proj") && excluded("gate_up_proj"))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.groups.is_empty() && self.modules.is_empty() && self.exclusions.is_empty()
     }
 
     fn parse_declaration(&mut self, declaration: &Value) -> Result<(), String> {
+        for key in ["ignore", "exclude_modules"] {
+            if let Some(patterns) = declaration.get(key).and_then(Value::as_array) {
+                for pattern in patterns.iter().filter_map(Value::as_str) {
+                    self.exclusions.push(PrefixPattern::new(pattern, false)?);
+                }
+            }
+        }
         let vendor = declaration.get("config_groups").is_some()
             || declaration.get("quantized_layers").is_some()
             || text(declaration, "quant_method").is_some()
@@ -218,13 +252,6 @@ impl Fp4CheckpointMetadata {
     }
 
     fn parse_vendor(&mut self, declaration: &Value) -> Result<(), String> {
-        for key in ["ignore", "exclude_modules"] {
-            if let Some(patterns) = declaration.get(key).and_then(Value::as_array) {
-                for pattern in patterns.iter().filter_map(Value::as_str) {
-                    self.exclusions.push(PrefixPattern::new(pattern, false)?);
-                }
-            }
-        }
         let root_hint = format_hint(declaration);
         let compressed_tensors = text(declaration, "quant_method")
             .is_some_and(|method| method.eq_ignore_ascii_case("compressed-tensors"));
