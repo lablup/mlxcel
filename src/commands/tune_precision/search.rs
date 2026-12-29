@@ -39,7 +39,7 @@ fn cost(t: &TimingMeasurement, objective: PrecisionObjective) -> f64 {
 
 // Prefer the unchanged process when improvement falls inside either arm's
 // measured noise. Memory breaks near ties between candidates.
-fn promotion(
+pub(in crate::commands) fn promotion(
     trial: &TimingMeasurement,
     baseline: &TimingMeasurement,
     objective: PrecisionObjective,
@@ -49,7 +49,8 @@ fn promotion(
         .max(trial.relative_spread)
         .max(baseline.relative_spread);
     let (a, b) = (cost(trial, objective), cost(baseline, objective));
-    a.is_finite()
+    b.is_finite()
+        && a.is_finite()
         && a > 0.0
         && b.is_finite()
         && a < b * (1.0 - margin)

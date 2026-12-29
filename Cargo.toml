@@ -163,6 +163,7 @@ webui = ["dep:rust-embed", "dep:mime_guess"]
 voicechat-mic = ["dep:cpal"]
 
 [dependencies]
+tempfile = "3"
 # MLX - mlxcel-core (direct C++ bindings via cxx)
 mlxcel-core = { path = "src/lib/mlxcel-core", default-features = false }
 
@@ -434,7 +435,6 @@ should_implement_trait = "allow"
 
 [dev-dependencies]
 ctor = "1.0.13"
-tempfile = "3"
 # `#[tokio::test(start_paused = true)]` for the socket-timeout unit tests
 # (#1432); `full` does not include the test clock.
 tokio = { version = "1.52", features = ["full", "test-util"] }

@@ -88,6 +88,17 @@ const OTHER_MODES: [&str; 10] = [
     "context",
 ];
 
+const COMBINED_CONFLICTS: [&str; 8] = [
+    "kernels",
+    "serving",
+    "ops",
+    "rocm_qmm",
+    "rocm_qmm_exact",
+    "show_profile",
+    "serve_args",
+    "context",
+];
+
 #[derive(Args, Debug)]
 pub(crate) struct TuneArgs {
     /// Ops to tune. Repeat the flag for several; omit to tune every op that
@@ -214,56 +225,70 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) quick: bool,
 
+    /// Tune kernels and serving together. Add --include-numeric and a quality
+    /// budget to search FP4 precision before the final serving comparison.
+    #[arg(long, group = "quality_mode", requires = "model", conflicts_with_all = COMBINED_CONFLICTS)]
+    pub(crate) all: bool,
+
+    // Internal serving worker: use the same token counts as the final comparison.
+    #[arg(long, hide = true, requires = "serving", conflicts_with = "all")]
+    pub(crate) combined_serving: bool,
+
+    // Internal precision worker: load only the explicitly staged profile.
+    #[arg(long, hide = true, requires = "precision", conflicts_with = "all")]
+    pub(crate) combined_profile: bool,
+
     /// Search FP4 activation precision for `-m` within a quality budget. The
     /// flag itself is the consent to change arithmetic, so `--include-numeric`
     /// is not needed. Use `--dry-run` for a metadata-only plan.
     #[arg(
         long,
         requires = "model",
+        group = "quality_mode",
         conflicts_with_all = OTHER_MODES
     )]
     pub(crate) precision: bool,
 
-    /// `--precision`: largest perplexity increase over W4A16 to accept, as a
+    /// `--precision` / `--all`: largest perplexity increase over W4A16 to accept, as a
     /// percentage with its sign, e.g. `2%`. There is no default.
     #[arg(
         long,
         value_name = "PERCENT",
-        requires = "precision",
-        conflicts_with_all = OTHER_MODES,
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS,
         allow_hyphen_values = true,
         value_parser = super::tune_precision::parse_ppl_budget
     )]
     pub(crate) max_ppl_increase: Option<QualityBudget>,
 
-    /// `--precision`: local UTF-8 text the quality of every candidate is
+    /// `--precision` / `--all`: local UTF-8 text the quality of every candidate is
     /// measured on. There is no default; profiles record only its hash.
     #[arg(
         long,
         value_name = "FILE",
-        requires = "precision",
-        conflicts_with_all = OTHER_MODES
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS
     )]
     pub(crate) eval_corpus: Option<PathBuf>,
 
-    /// `--precision`: most candidates to measure, 1 to 256 (default 16). The
+    /// `--precision` / `--all`: most candidates to measure, 1 to 256 (default 16). The
     /// two baseline runs are not counted.
     #[arg(
         long,
         value_name = "N",
-        requires = "precision",
-        conflicts_with_all = OTHER_MODES,
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS,
         value_parser = clap::value_parser!(u32).range(1..=256)
     )]
     pub(crate) max_trials: Option<u32>,
 
-    /// `--precision`: what to improve (default: latency with one client,
+    /// `--precision` / `--all`: what to improve (default: latency with one client,
     /// throughput with more).
     #[arg(
         long,
         value_enum,
-        requires = "precision",
-        conflicts_with_all = OTHER_MODES
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS
     )]
     pub(crate) objective: Option<super::tune_precision::ObjectiveArg>,
 
@@ -303,7 +328,8 @@ pub(crate) struct TuneArgs {
     pub(crate) knobs: Vec<String>,
 
     /// `--serving` / `--kernels`: also search knobs and launch tactics that
-    /// change arithmetic (split counts, reduction order), not only speed.
+    /// change arithmetic (split counts, reduction order). With --all, enable
+    /// the quality-gated FP4 search.
     #[arg(long)]
     pub(crate) include_numeric: bool,
 
@@ -637,6 +663,9 @@ fn report(
 
 /// Entry point for `mlxcel tune`.
 pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
+    if args.all {
+        return super::tune_all::run(&args);
+    }
     if args.show_profile {
         return show_profile(args.model.as_deref());
     }
