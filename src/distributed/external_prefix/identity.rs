@@ -159,7 +159,7 @@ impl ModelIdentity {
             hash.update(&digest);
             hash.update(adapter.scale.to_le_bytes());
         }
-        Ok(format!("fused-sha256:{}", super::fs_io::hex(&hash.finalize())).into_bytes())
+        Ok(format!("fused-sha256:{}", content_digest::hex(&hash.finalize())).into_bytes())
     }
 
     pub(crate) fn adapter_digest(adapter_dir: Option<&Path>) -> Result<Vec<u8>> {
