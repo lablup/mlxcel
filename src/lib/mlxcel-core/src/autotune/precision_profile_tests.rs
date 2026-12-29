@@ -608,15 +608,21 @@ fn decode(entry: &Value) -> Result<PrecisionEntry, PrecisionError> {
 fn repeated_decode_shapes_consume_distinct_reference_histories() {
     let identity = entry_for(&checkpoint(["one", "two"])).identity;
     let mut measured = report();
-    let mut later = measured.trials[0].quality[0].clone();
+    let mut later = measured.trials[0].quality[0];
     later.nll_sum *= 2.0;
-    measured.trials[1].quality.push(later.clone());
+    measured.trials[1].quality.push(later);
     let build = |report: &PrecisionReport| {
         PrecisionEntry::from_report(identity.clone(), report, "2026-12-29")
     };
     assert!(build(&measured).is_err());
     measured.trials[0].quality.push(later);
-    build(&measured).unwrap();
+    // The reported increase pools both histories. Comparing the second one
+    // with the first control would show an absurd number.
+    let split = later.split;
+    let once = build(&report()).unwrap().ppl_increase(split).unwrap();
+    let pooled = build(&measured).unwrap().ppl_increase(split).unwrap();
+    assert!(once > 0.0);
+    assert!((pooled - (once.ln_1p() / 2.0).exp_m1()).abs() < 1e-9);
 }
 
 #[test]

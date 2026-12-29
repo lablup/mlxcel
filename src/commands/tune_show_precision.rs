@@ -20,8 +20,7 @@ use std::path::Path;
 
 use mlxcel_core::autotune::precision::{
     DigestCache, EvaluationSplit, ExecutionIdentity, InferencePhase, KvStorage, PrecisionLookup,
-    PrecisionSelection, PrecisionWorkload, ProcessSetup, RowRange, TrialArm, WeightHashing,
-    lookup_precision,
+    PrecisionSelection, PrecisionWorkload, ProcessSetup, RowRange, WeightHashing, lookup_precision,
 };
 use mlxcel_core::autotune::profile_file::printable;
 use mlxcel_core::cache::{BatchKvQuantConfig, KVCacheMode};
@@ -125,29 +124,16 @@ fn selection_lines(found: &PrecisionSelection) -> Vec<String> {
     lines
 }
 
-/// The largest perplexity increase over forced W4A16 on each split.
+/// The perplexity increase over forced W4A16 on each split.
 fn quality(found: &PrecisionSelection) -> String {
-    let trials = &found.entry.report.trials;
-    let arm = |wanted: &TrialArm| {
-        trials
-            .iter()
-            .find(|trial| trial.arm == *wanted)
-            .map_or(&[][..], |trial| &trial.quality)
-    };
-    let winner = arm(&TrialArm::Candidate(found.candidate.clone()));
-    let reference = arm(&TrialArm::ForcedW4a16);
     [
         (EvaluationSplit::HeldOut, "held out"),
         (EvaluationSplit::Tuning, "tuning"),
     ]
     .into_iter()
     .filter_map(|(split, label)| {
-        winner
-            .iter()
-            .filter(|q| q.split == split)
-            .filter_map(|q| reference.iter().find_map(|r| q.ppl_increase_over(r)))
-            .max_by(f64::total_cmp)
-            .map(|increase| format!("{} {label}", percent(increase)))
+        let increase = found.entry.ppl_increase(split)?;
+        Some(format!("{} {label}", percent(increase)))
     })
     .collect::<Vec<_>>()
     .join(", ")
