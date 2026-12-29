@@ -267,6 +267,14 @@ test('a conversation is renamed in the sidebar, where a bracket is a character a
   await page.keyboard.type('notes [draft]');
   await page.keyboard.press('Enter');
   await expect(row.locator('> button')).toHaveText('notes [draft]');
+  // Enter and Escape both hand the focus back to the row, with its ring.
+  await expect(row.locator('> button')).toBeFocused();
+  await row.getByRole('button', { name: /^Actions for / }).click();
+  await page.getByRole('menuitem', { name: fixtureString('en', 'chat.list.rename'), exact: true }).click();
+  await expect(row.getByRole('textbox')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(row.locator('> button')).toBeFocused();
+  expect(await row.locator('> button').evaluate((element) => { const style = window.getComputedStyle(element); return element.matches(':focus-visible') && (style.outlineStyle !== 'none' || style.boxShadow !== 'none'); })).toBe(true);
   expect(new URL(page.url()).hash).toBe('#chat');
 });
 
