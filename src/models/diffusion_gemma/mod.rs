@@ -43,7 +43,7 @@ pub(crate) mod generate;
 
 pub use generate::{
     DiffusionFinishReason, DiffusionGenerateOptions, DiffusionGenerationStats,
-    DiffusionSamplerKind, diffusion_debug_canvas_enabled,
+    DiffusionSamplerKind, SnapshotCallback, diffusion_debug_canvas_enabled,
 };
 
 use crate::models::gemma4::{

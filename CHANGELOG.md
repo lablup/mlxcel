@@ -56,6 +56,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 ### New Features
 
 - Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
+- `mlxcel generate --diffusing`, and one-shot `mlxcel run --diffusing`, show the denoising in the terminal: the open block of DiffusionGemma, or of MIR in its two diffusion modes, is redrawn in place with the changed characters underlined. `--diffusing-interval N` updates it every N steps (#4606).
 
 ### Changed
 

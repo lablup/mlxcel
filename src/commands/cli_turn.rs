@@ -32,6 +32,8 @@ use mlxcel::server::in_process::{ChatDelta, ChatTurn, InProcessServer};
 
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
+/// The number on every supported platform.
+pub(super) const SIGINT: i32 = 2;
 
 /// How a streamed turn is shown.
 #[derive(Debug, Clone, Copy)]
@@ -169,21 +171,23 @@ fn in_flight() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(None))
 }
 
-/// Die of SIGINT the way the default disposition does, without running
+/// Die of `signal` the way the default disposition does, without running
 /// `atexit` handlers or static destructors on this signal thread while the
 /// model worker may still hold the GPU. On Unix the default handler is
-/// restored and the signal re-raised, so the parent sees a SIGINT death.
+/// restored and the signal re-raised, so the parent sees a death by it.
 /// Windows' default Ctrl-C handling is itself an orderly process exit, so
-/// there the process exits with status 130.
-fn terminate_on_interrupt() -> ! {
+/// there the process exits with status 128 plus the number.
+///
+/// Used by: the Ctrl-C handling below and `denoising_output`.
+pub(super) fn terminate_by_signal(signal: i32) -> ! {
     #[cfg(unix)]
     {
         // SAFETY: `signal` and `raise` are async-signal-safe libc calls with
-        // no Rust-side invariants; resetting SIGINT to `SIG_DFL` and raising
-        // it terminates the process as an unhandled Ctrl-C does.
+        // no Rust-side invariants; resetting the signal to `SIG_DFL` and
+        // raising it terminates the process as an unhandled one does.
         unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::raise(libc::SIGINT);
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
     }
     // Reached only where the re-raise is unavailable or did not terminate.
@@ -191,10 +195,10 @@ fn terminate_on_interrupt() -> ! {
     // is the point; no Rust state is touched afterwards.
     #[cfg(unix)]
     unsafe {
-        libc::_exit(130)
+        libc::_exit(128 + signal)
     }
     #[cfg(not(unix))]
-    std::process::exit(130)
+    std::process::exit(128 + signal)
 }
 
 /// What one Ctrl-C does.
@@ -222,7 +226,7 @@ fn interrupt_action(in_flight: Option<&AtomicBool>) -> InterruptAction {
 /// Install the process's Ctrl-C handling once: during a turn it cancels that
 /// turn through the worker (a second Ctrl-C of the same turn terminates the
 /// process); outside a turn it terminates the process as the default handler
-/// did ([`terminate_on_interrupt`]). The line editor reads in
+/// did ([`terminate_by_signal`]). The line editor reads in
 /// raw mode, where Ctrl-C reaches it as a key rather than a signal, so the
 /// REPL prompt keeps its own `^C` handling.
 fn install_interrupt_handler() {
@@ -241,7 +245,7 @@ fn install_interrupt_handler() {
                     while tokio::signal::ctrl_c().await.is_ok() {
                         let flag = in_flight().lock().ok().and_then(|guard| guard.clone());
                         if interrupt_action(flag.as_deref()) == InterruptAction::Terminate {
-                            terminate_on_interrupt();
+                            terminate_by_signal(SIGINT);
                         }
                     }
                 });

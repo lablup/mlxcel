@@ -23,6 +23,10 @@ mod chat_transcript;
 mod cli_server;
 mod cli_turn;
 pub(crate) mod decide;
+mod denoising_output;
+#[cfg(test)]
+mod denoising_test_terminal;
+mod denoising_view;
 pub(crate) mod detect;
 pub(crate) mod download;
 pub(crate) mod embed;

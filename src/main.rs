@@ -1477,6 +1477,23 @@ pub(crate) struct DiffusionCliOptions {
     )]
     pub(crate) generation_mode: Option<String>,
 
+    /// Show the block being denoised in the terminal, redrawn in place with
+    /// the changed characters underlined (DiffusionGemma, and MIR's
+    /// diffusion and linear_speculative modes; other models generate as
+    /// usual). No effect when stdout is not a terminal
+    #[arg(long = "diffusing", default_value_t = false)]
+    pub(crate) diffusing: bool,
+
+    /// With `--diffusing`, update the shown block every N denoising steps,
+    /// or every N rounds of MIR's self-speculation
+    #[arg(
+        long = "diffusing-interval",
+        value_name = "N",
+        default_value = "1",
+        requires = "diffusing"
+    )]
+    pub(crate) diffusing_interval: std::num::NonZeroUsize,
+
     #[command(flatten)]
     pub(crate) nld: NldDiffusionCliOptions,
 }
@@ -1632,6 +1649,8 @@ impl Default for DiffusionCliOptions {
             diffusion_max_canvas_length: None,
             diffusion_full_canvas: false,
             generation_mode: None,
+            diffusing: false,
+            diffusing_interval: std::num::NonZeroUsize::MIN,
             nld: NldDiffusionCliOptions::default(),
         }
     }

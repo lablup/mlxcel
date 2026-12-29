@@ -380,7 +380,7 @@ impl DeepSeekV4Model {
     /// `snapshots` additionally receives, every given number of denoising
     /// passes (or speculative rounds), the committed tokens followed by the
     /// block as it stands. It never contains a mask or a stop id.
-    pub(crate) fn generate_mir(
+    pub fn generate_mir(
         &self,
         prompt_tokens: &[i32],
         mode: NldGenerationMode,

@@ -1611,15 +1611,16 @@ fn build_cli_sampling_config_with_flags(
 /// ends with a newline and the reply starts on its own line. Without one (raw
 /// completion, `--no-chat-template`, or a checkpoint without a template) the
 /// reply continues the prompt text, so no newline is added and the prompt and
-/// completion read as one passage.
-pub(super) fn print_generation_preamble(user_prompt: &str, reply_is_new_turn: bool) -> Result<()> {
+/// completion read as one passage. Returns the echo.
+pub(super) fn print_generation_preamble(
+    user_prompt: &str,
+    reply_is_new_turn: bool,
+) -> Result<String> {
+    let echo = generation_preamble_echo(user_prompt, reply_is_new_turn);
     println!("Generating...");
-    print!(
-        "{}",
-        generation_preamble_echo(user_prompt, reply_is_new_turn)
-    );
+    print!("{echo}");
     io::stdout().flush()?;
-    Ok(())
+    Ok(echo)
 }
 
 fn generation_preamble_echo(user_prompt: &str, reply_is_new_turn: bool) -> String {
@@ -3411,6 +3412,9 @@ pub(crate) fn run_generate(mut args: GenerateArgs) -> Result<()> {
                 !args.prompt_lookup.prompt_lookup,
                 "--prompt-lookup requires a one-shot -p/--prompt run (not interactive chat)"
             );
+            if args.generation.diffusion.diffusing {
+                super::denoising_output::note_diffusing_ignored();
+            }
             let opts = chat_options_from_args(&args)?;
             return crate::commands::run_chat(opts);
         }
@@ -3523,6 +3527,8 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         &args.model.model,
         args.generation.reasoning_effort.as_deref(),
     )?;
+
+    super::denoising_output::note_without_denoising(&args.model.model, &args.generation.diffusion);
 
     // Nemotron VoiceChat (issue #1374) is a full-duplex speech model with
     // its own timeline loop: `-p` is its system prompt and the output length

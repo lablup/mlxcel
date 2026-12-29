@@ -84,6 +84,40 @@ and [MIR](#mir) decode modes are refused for every other model.
 | `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
 | `--diffusion-block-length 8\|16\|32` | 16 | MIR's `diffusion` and `linear_speculative` modes only. |
 | `--diffusion-edit-threshold FLOAT` | off | MIR block diffusion only; see [MIR](#mir). |
+| `--diffusing`, `--diffusing-interval N` | off, `1` | Show the open block in the terminal; see [Watching the denoising in the terminal](#watching-the-denoising-in-the-terminal). |
+
+### Watching the denoising in the terminal
+
+`--diffusing` on `mlxcel generate`, and on `mlxcel run` with `-p`, redraws the
+block being denoised in place after the final text. Characters that changed
+since the last frame are underlined and colored; `NO_COLOR` keeps the underline
+only. The answer and its token ids are the ones of a run without the flag.
+
+```bash
+mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." \
+  --generation-mode diffusion --diffusing
+```
+
+| Model | `--diffusing` in the terminal |
+|-------|-------------------------------|
+| DiffusionGemma | the canvas after each denoising step |
+| MIR, `--generation-mode diffusion` | the block after each denoising step |
+| MIR, `--generation-mode linear_speculative` | the draft of each round, then its verified tokens |
+| MIR in `ar`, Nemotron-Labs-Diffusion, LLaDA-2 MoE, autoregressive models | a notice on stderr, then ordinary output |
+
+- `--diffusing-interval N` updates the block every N denoising steps, or every
+  N rounds of self-speculation, like the server option of the same name.
+- At most about 30 frames per second are drawn. States in between are skipped,
+  so a slow terminal does not slow generation.
+- A block taller than the window shows the rows that fit. The rest appears once
+  it is final.
+- Control characters in the answer are shown as symbols such as `␛`, and tabs
+  as spaces.
+- Ctrl+C removes the open block and keeps the final text.
+- When stdout is not a terminal, or `TERM=dumb`, the output is the same as
+  without the flag.
+- Typing while a block is redrawn can leave stray characters on the screen,
+  because the terminal echoes them. The answer itself is not affected.
 
 ## Throughput
 

@@ -1,0 +1,376 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `denoising_view` drawn into a small terminal model.
+
+use super::super::denoising_test_terminal::Terminal;
+use super::*;
+
+const NARROW: Size = Size { rows: 6, cols: 10 };
+
+/// A view and the terminal it draws to.
+struct Session {
+    view: DenoisingView,
+    terminal: Terminal,
+    size: Size,
+}
+
+impl Session {
+    fn new(size: Size) -> Self {
+        Self::after(size, "")
+    }
+
+    fn after(size: Size, before: &str) -> Self {
+        let mut terminal = Terminal::new(size.rows, size.cols);
+        terminal.feed(&before.replace('\n', "\r\n"));
+        Self {
+            view: DenoisingView::new(true, size, before),
+            terminal,
+            size,
+        }
+    }
+
+    fn step(&mut self, committed: &str, open: &str) {
+        if let Some(frame) = self.view.frame(committed, open, true, self.size) {
+            self.terminal.feed(&frame);
+        }
+        assert!(self.terminal.attributes_are_reset());
+    }
+
+    fn resize(&mut self, rows: usize, cols: usize) {
+        self.size = Size { rows, cols };
+        self.terminal.resize(rows, cols);
+    }
+
+    fn finish(&mut self, committed: &str, own_line: bool) {
+        let frame = self.view.finish(committed, own_line, self.size);
+        self.terminal.feed(&frame);
+        assert!(self.terminal.attributes_are_reset());
+    }
+}
+
+/// The terminal after `text` was printed without a view.
+fn printed(size: Size, text: &str) -> Terminal {
+    let mut terminal = Terminal::new(size.rows, size.cols);
+    terminal.feed(&text.replace('\n', "\r\n"));
+    terminal
+}
+
+#[test]
+fn a_block_is_replaced_in_place_and_wraps() {
+    let mut session = Session::new(NARROW);
+    session.step("", "one two three four");
+    assert_eq!(session.terminal.all_rows(), ["one two th", "ree four"]);
+    session.step("", "one 222 three");
+    assert_eq!(session.terminal.all_rows(), ["one 222 th", "ree"]);
+    session.step("one 222 ", "3");
+    assert_eq!(session.terminal.all_rows(), ["one 222 3"]);
+    session.finish("done\n", false);
+    assert_eq!(session.terminal.all_rows(), ["one 222 do", "ne", ""]);
+    assert_eq!(session.terminal.cursor(), (2, 0));
+}
+
+#[test]
+fn double_width_text_wraps_whole() {
+    let mut session = Session::new(NARROW);
+    // The fifth syllable does not fit into the one column left.
+    session.step("", "x가나다라마바");
+    assert_eq!(session.terminal.all_rows(), ["x가나다라", "마바"]);
+    session.step("x가나다라", "사");
+    assert_eq!(session.terminal.all_rows(), ["x가나다라", "사"]);
+    session.step("", "아자");
+    assert_eq!(session.terminal.all_rows(), ["x가나다라", "아자"]);
+    session.step("마", "");
+    session.finish("", false);
+    assert_eq!(session.terminal.all_rows(), ["x가나다라", "마"]);
+}
+
+/// The next piece of text can still join the last final character.
+#[test]
+fn a_character_is_never_cut_between_final_and_open_text() {
+    let family = "👨\u{200d}👩\u{200d}👧";
+    let mut session = Session::new(NARROW);
+    session.step("a👨", "\u{200d}👩");
+    assert_eq!(session.terminal.all_rows(), ["a👨\u{200d}👩"]);
+    session.step("\u{200d}👩\u{200d}👧e", "\u{301}!");
+    assert_eq!(session.terminal.all_rows(), [format!("a{family}e\u{301}!")]);
+    session.step("", "?");
+    assert_eq!(session.terminal.all_rows(), [format!("a{family}e?")]);
+    session.finish("\u{301}", false);
+    assert_eq!(session.terminal.all_rows(), [format!("a{family}e\u{301}")]);
+}
+
+#[test]
+fn a_block_taller_than_the_window_leaves_nothing_provisional_behind() {
+    let size = Size { rows: 4, cols: 10 };
+    let mut session = Session::new(size);
+    session.step("start\n", &"draft\n".repeat(20));
+    assert_eq!(
+        session.terminal.all_rows(),
+        ["start", "draft", "draft", "draft"]
+    );
+    session.step("", &"other\n".repeat(20));
+    assert_eq!(
+        session.terminal.all_rows(),
+        ["start", "other", "other", "other"]
+    );
+    let last: String = (0..20).map(|n| format!("line {n}\n")).collect();
+    session.step(&last, "");
+    session.finish("", false);
+    let want = printed(size, &format!("start\n{last}"));
+    assert_eq!(session.terminal.all_rows(), want.all_rows());
+}
+
+#[test]
+fn shrinking_text_leaves_no_old_rows() {
+    let mut session = Session::new(NARROW);
+    session.step("> ", "a long block of several rows");
+    session.step("", "short");
+    assert_eq!(session.terminal.all_rows(), ["> short"]);
+    session.step("", "");
+    assert_eq!(session.terminal.all_rows(), [">"]);
+    session.step("", "\n\nx");
+    session.step("", "y");
+    assert_eq!(session.terminal.all_rows(), ["> y"]);
+}
+
+#[test]
+fn a_resize_leaves_no_old_rows() {
+    let mut session = Session::new(NARROW);
+    session.step("final text ", "of a block that is open");
+    for (rows, cols) in [(12, 8), (12, 30), (5, 30), (12, 9), (12, 60), (6, 23)] {
+        session.resize(rows, cols);
+        session.step("", &format!("at {cols}"));
+        let want = printed(session.size, &format!("final text at {cols}"));
+        assert_eq!(session.terminal.all_rows(), want.all_rows(), "{cols}");
+        session.step("", "of a block that is open");
+    }
+    session.resize(12, 9);
+    session.finish("is done", true);
+    assert_eq!(session.terminal.text(), "final text is done");
+    assert_eq!(session.terminal.cursor().1, 0);
+}
+
+#[test]
+fn control_characters_are_shown_and_not_sent() {
+    let mut session = Session::new(Size { rows: 6, cols: 40 });
+    // The terminal model panics on any sequence the view does not use.
+    let hostile = "\x1b]0;title\x07\x1b[2J\x08\x7f\u{9b}5m\r!";
+    let shown = "␛]0;title␇␛[2J␈␡\u{FFFD}5m␍!";
+    session.step("", hostile);
+    assert_eq!(session.terminal.all_rows(), [shown]);
+    session.step(hostile, "");
+    session.finish("", false);
+    assert_eq!(session.terminal.all_rows(), [shown]);
+    assert_eq!(session.terminal.cursor(), (0, shown.width()));
+}
+
+#[test]
+fn a_tab_goes_to_the_next_stop() {
+    let mut session = Session::new(Size { rows: 6, cols: 20 });
+    session.step("a\tb", "\tc\td");
+    assert_eq!(session.terminal.all_rows(), ["a       b       c", "d"]);
+    session.step("\r\nx", "");
+    assert_eq!(session.terminal.all_rows(), ["a       b", "x"]);
+}
+
+#[test]
+fn only_changed_characters_are_marked() {
+    let mut session = Session::new(Size { rows: 6, cols: 60 });
+    session.step("", "the cat sat");
+    assert_eq!(session.terminal.marked(), "thecatsat");
+    session.step("", "the dog sat");
+    assert_eq!(session.terminal.marked(), "dog");
+    // An insertion does not mark what it moved.
+    session.step("", "the big dog sat");
+    assert_eq!(session.terminal.marked(), "big");
+    session.step("", "the big dogs sat");
+    assert_eq!(session.terminal.marked(), "s");
+    assert!(session.terminal.any_color());
+    // Final text is in the normal style, and a new frame without a new
+    // snapshot keeps the marks of the rest.
+    let frame = session
+        .view
+        .frame("the", " big dogs sat", false, session.size);
+    session.terminal.feed(&frame.expect("a frame"));
+    assert_eq!(session.terminal.marked(), "s");
+    session.step(" big dogs", " sat");
+    assert_eq!(session.terminal.marked(), "");
+    session.step("", " 앉았다");
+    assert_eq!(session.terminal.marked(), "앉았다");
+}
+
+#[test]
+fn a_very_different_long_block_is_marked_whole() {
+    let before: Vec<String> = (0..600).flat_map(|n| [n.to_string(), " ".into()]).collect();
+    let after: Vec<String> = (600..1200)
+        .flat_map(|n| [n.to_string(), " ".into()])
+        .collect();
+    let after: Vec<&str> = after.iter().map(String::as_str).collect();
+    let marks = changed(&before, &after);
+    assert!(
+        marks
+            .iter()
+            .zip(&after)
+            .all(|(&mark, &c)| mark == (c != " "))
+    );
+}
+
+#[test]
+fn without_color_changes_are_still_underlined() {
+    let mut view = DenoisingView::new(false, NARROW, "");
+    let mut terminal = Terminal::new(NARROW.rows, NARROW.cols);
+    terminal.feed(&view.frame("", "new", true, NARROW).expect("a frame"));
+    assert_eq!(terminal.marked(), "new");
+    assert!(!terminal.any_color());
+}
+
+#[test]
+fn an_unchanged_state_draws_nothing() {
+    let mut view = DenoisingView::new(true, NARROW, "");
+    assert!(view.frame("", "same", true, NARROW).is_some());
+    // The marks go away once, then there is nothing left to do.
+    assert!(view.frame("", "same", true, NARROW).is_some());
+    assert_eq!(view.frame("", "same", true, NARROW), None);
+    let wider = Size { rows: 6, cols: 20 };
+    assert!(view.frame("", "same", true, wider).is_some());
+}
+
+/// The answer to a raw prompt goes on in the prompt's last line.
+#[test]
+fn a_block_starts_where_the_prompt_ended() {
+    for prompt in ["Once upon", "Once upon ", "a line\nOnce upon a time"] {
+        let mut session = Session::after(NARROW, prompt);
+        session.step("", "xx yy zz");
+        session.step("", "ab");
+        session.step("abc", " d");
+        session.finish(" e", true);
+        let want = printed(NARROW, &format!("{prompt}abc e\n"));
+        assert_eq!(session.terminal.all_rows(), want.all_rows(), "{prompt:?}");
+    }
+}
+
+/// The terminal shows Ctrl+C as `^C` at the cursor before the signal comes.
+#[test]
+fn an_interrupt_removes_the_block_and_the_echo() {
+    for final_text in ["", "12345678", "123456789", "1234567890", "12345678901"] {
+        let mut session = Session::new(NARROW);
+        session.step(final_text, "an open block of text");
+        session.terminal.feed("^C");
+        session.finish("", true);
+        let want = printed(NARROW, final_text).text();
+        assert_eq!(session.terminal.text(), want);
+        assert_eq!(session.terminal.cursor().1, 0, "{final_text:?}");
+    }
+}
+
+#[test]
+fn a_stopped_and_resumed_run_leaves_the_shell_output_alone() {
+    let mut session = Session::new(NARROW);
+    session.step("one ", "two");
+    session.terminal.feed("^Z\r\nshell\r\n");
+    session.view.restart();
+    session.step("", "three");
+    session.finish("four", false);
+    let rows = session.terminal.all_rows();
+    // The shell may have written over the last final character.
+    assert_eq!(rows.last().map(String::as_str), Some(" four"));
+    assert!(rows.contains(&"shell".to_string()), "{rows:?}");
+}
+
+#[test]
+fn a_tiny_window_shows_only_final_text() {
+    let mut session = Session::new(Size { rows: 3, cols: 4 });
+    session.step("abcdef", "draft");
+    assert_eq!(session.terminal.all_rows(), ["abcd", "e"]);
+    session.finish("g", false);
+    assert_eq!(session.terminal.all_rows(), ["abcd", "efg"]);
+}
+
+/// Random blocks, commits and resizes. Whatever happened, the terminal ends
+/// up as if the final text had been printed at once.
+#[test]
+fn random_runs_end_like_plain_output() {
+    const PIECES: [&str; 14] = [
+        "a",
+        "word ",
+        "가",
+        "한국어 ",
+        "漢字",
+        "👨\u{200d}👩\u{200d}👧",
+        "e\u{301}",
+        "\u{302}",
+        "\n",
+        "\n\n",
+        " ",
+        "0123456789",
+        "🇰🇷",
+        "\u{200d}",
+    ];
+    let mut state = 1u64;
+    let mut random = |below: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    for run in 0..3000 {
+        let resizes = run % 2 == 1;
+        let size = Size {
+            rows: 2 + random(8),
+            cols: 8 + random(16),
+        };
+        let mut session = Session::new(size);
+        let mut all = String::new();
+        for _ in 0..1 + random(12) {
+            let mut text = |pieces: usize| -> String {
+                (0..random(pieces))
+                    .map(|_| PIECES[random(PIECES.len())])
+                    .collect()
+            };
+            let (committed, open) = (text(6), text(if resizes { 4 } else { 30 }));
+            all.push_str(&committed);
+            session.step(&committed, &open);
+            if resizes {
+                session.resize(40, 8 + random(30));
+            } else {
+                let plain = printed(size, &all);
+                let gone = session.terminal.scrolled_away();
+                let rows = plain.all_rows();
+                assert!(gone.len() <= rows.len(), "run {run}");
+                // The last final character may still be in the region.
+                for (row, want) in gone.iter().zip(&rows) {
+                    assert_eq!(row, want, "run {run}: {all:?} + {open:?}");
+                }
+            }
+        }
+        session.finish("", false);
+        if resizes {
+            let want = printed(session.size, &all).text();
+            assert_eq!(session.terminal.text(), want, "run {run}: {all:?}");
+        } else {
+            let want = printed(size, &all);
+            assert_eq!(
+                session.terminal.all_rows(),
+                want.all_rows(),
+                "run {run}: {all:?}"
+            );
+            assert_eq!(
+                session.terminal.cursor(),
+                want.cursor(),
+                "run {run}: {all:?}"
+            );
+        }
+    }
+}
