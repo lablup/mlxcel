@@ -127,6 +127,20 @@ impl PrecisionEntry {
         self.report.selected.as_ref()
     }
 
+    /// Perplexity increase of the winner over forced W4A16 on `split`, over
+    /// all its measurements together, as the budget is checked.
+    #[must_use]
+    pub fn ppl_increase(&self, split: EvaluationSplit) -> Option<f64> {
+        let trial = |wanted: &dyn Fn(&TrialArm) -> bool| {
+            self.report.trials.iter().find(|trial| wanted(&trial.arm))
+        };
+        pooled_ppl_increase(
+            trial(&|arm| matches!(arm, TrialArm::Candidate(_)))?,
+            trial(&|arm| matches!(arm, TrialArm::ForcedW4a16))?,
+            split,
+        )
+    }
+
     /// Check the parts and that they agree. Every entry that is read or
     /// written passes through this.
     pub fn validate(&self) -> Result<(), PrecisionError> {

@@ -298,7 +298,13 @@ class PrecisionQmm final : public QuantizedMatmul {
                std::string phase)
       : QuantizedMatmul(stream, group, 4, mode, true),
         enabled(enabled), phase(std::move(phase)) {}
-  bool is_equivalent(const Primitive&) const override { return false; }
+  // The decision is a parameter of the node: a captured decode graph answers
+  // a step only where every node asked for the same mode in the same phase.
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* o = dynamic_cast<const PrecisionQmm*>(&other);
+    return o != nullptr && o->enabled == enabled && o->phase == phase &&
+        QuantizedMatmul::is_equivalent(other);
+  }
   const bool enabled;
   const std::string phase;
 };

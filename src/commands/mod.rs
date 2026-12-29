@@ -64,6 +64,7 @@ pub(crate) mod tune;
 mod tune_kernels;
 mod tune_precision;
 mod tune_serving;
+mod tune_show_precision;
 
 pub(crate) use chat::{ChatOptions, run_chat};
 pub(crate) use decide::{DecideArgs, run_decide};

@@ -135,7 +135,8 @@ Freeze the arithmetic tolerance above and the decision margin (`2.0` logits here
 ### Trial diagnostics
 
 [Scoped precision trials](tuning-profiles.md#running-an-isolated-precision-trial)
-can change precision between forwards. With `MLXCEL_FP4_TRACE=1`, dense and
+can change precision between forwards, and so can a start that follows a
+[precision entry](tuning-profiles.md#applying-an-entry). With `MLXCEL_FP4_TRACE=1`, dense and
 grouped MXFP4 decisions emit `stage=plan` records with logical rows, phase,
 layer, projection, requested mode, planned mode and resolver reason. Inspect
 `stage=execution` to confirm the actual kernel. Phase-tagged dispatches are

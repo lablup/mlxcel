@@ -30,6 +30,7 @@ use mlxcel_core::generate::LanguageModel;
 
 use crate::LoadedModel;
 use crate::SamplingConfig;
+use crate::precision_startup::PARTIAL_MODEL;
 use crate::server::full_model_drafter_load::load_full_model_drafter;
 // The backend-neutral serve contract (#449 M3 Stage 2c). The MLX scheduler and the
 // OpenXLA worker are both driven through `BatchEngine::serve`.
@@ -304,6 +305,116 @@ fn warn_budget_above_model_context_once(
     false
 }
 
+fn log_precision_notice(notice: &crate::precision_startup::PrecisionNotice) {
+    use crate::precision_startup::PrecisionNotice;
+    match notice {
+        PrecisionNotice::Applied(_) => tracing::info!("{notice}"),
+        PrecisionNotice::NotApplied(_) => tracing::warn!("{notice}"),
+    }
+}
+
+/// The adapters a load fuses into the weights, in load order: the single
+/// `adapter_path`, or the specifications that are applied.
+fn fused_adapters(
+    adapter_path: Option<&std::path::Path>,
+    specs: &[crate::lora::LoraAdapterSpec],
+) -> Vec<mlxcel_core::autotune::precision::AdapterFiles> {
+    use mlxcel_core::autotune::precision::AdapterFiles;
+    match adapter_path {
+        Some(path) => vec![AdapterFiles {
+            path: path.to_path_buf(),
+            scale: 1.0,
+        }],
+        None => specs
+            .iter()
+            .filter(|spec| spec.apply)
+            .map(|spec| AdapterFiles {
+                path: spec.path.clone(),
+                scale: spec.scale,
+            })
+            .collect(),
+    }
+}
+
+/// What the batched worker tells the precision lookup about itself (#4593).
+fn precision_start<'a>(
+    model_path: &'a std::path::Path,
+    adapter_path: Option<&std::path::Path>,
+    config: &WorkerSchedulerConfig,
+) -> crate::precision_startup::PrecisionStart<'a> {
+    crate::precision_startup::PrecisionStart {
+        model_dir: model_path,
+        adapters: fused_adapters(adapter_path, &config.lora_adapters),
+        kv: mlxcel_core::autotune::precision::KvStorage::resolve(
+            config.kv_cache_mode,
+            &config.batch_kv_quant,
+        ),
+        blocker: precision_blocker(
+            config.pipeline_parallel_runtime.is_some()
+                || config.tensor_parallel.tp_size > 1
+                || config.serving_mode != crate::distributed::disaggregated::ServingMode::Hybrid,
+            config.lora_runtime.is_some(),
+            &config.speculative_dispatch,
+        ),
+    }
+}
+
+/// Why this server cannot follow a precision entry all the time, if so.
+/// `partial`: it holds only a part of the model. `runtime_lora`: a request can
+/// change adapter scales, and with them what the entry was measured on.
+fn precision_blocker(
+    partial: bool,
+    runtime_lora: bool,
+    dispatch: &super::super::speculative_dispatch::SpeculativeDispatch,
+) -> Option<&'static str> {
+    use super::super::speculative_dispatch::SpeculativeDispatch;
+    if partial {
+        return Some(PARTIAL_MODEL);
+    }
+    if runtime_lora {
+        return Some(
+            "a request may change the adapters or their scales (--lora-fuse fixes them at load)",
+        );
+    }
+    match dispatch {
+        SpeculativeDispatch::Disabled | SpeculativeDispatch::PromptLookup { .. } => None,
+        SpeculativeDispatch::Mtp { .. }
+        | SpeculativeDispatch::DFlash { .. }
+        | SpeculativeDispatch::FullModel { .. } => Some(crate::precision_startup::DRAFT_MODEL),
+    }
+}
+
+/// Why the loaded model cannot keep the selection it was loaded under.
+fn precision_unsuited(model: &LoadedModel, config: &WorkerSchedulerConfig) -> Option<String> {
+    if fp8_kv_declined(
+        config.kv_cache_mode,
+        config.batch_kv_quant.is_enabled(),
+        kv_in_pool(model, config.decode_storage_backend),
+    ) {
+        return Some("it was measured with fp8 KV and this model stores fp16 here".to_string());
+    }
+    crate::precision_startup::own_loop_reason(model, config.nld_generation_mode.as_deref())
+}
+
+/// Whether a start looked its entry up with fp8 KV and `decide_paged_fp8` will
+/// not give it that. With batch quantization the lookup did not name fp8.
+fn fp8_kv_declined(
+    mode: mlxcel_core::cache::KVCacheMode,
+    batch_kv_quant: bool,
+    in_pool: bool,
+) -> bool {
+    mode.is_paged_fp8() && !batch_kv_quant && !in_pool
+}
+
+/// Whether the model's KV lives in the scheduler's paged pool, the only
+/// storage that can hold fp8 (#3666).
+fn kv_in_pool(model: &LoadedModel, storage: crate::server::DecodeStorageBackend) -> bool {
+    use mlxcel_core::cache::SequenceStateBackend;
+    model.supports_paged_sliding_state()
+        || (model.sequence_state_layout().backend == SequenceStateBackend::DenseKvCache
+            && storage != crate::server::DecodeStorageBackend::Dense)
+}
+
 pub(crate) fn spawn_model_worker_with_batch_config(
     model_path: PathBuf,
     adapter_path: Option<PathBuf>,
@@ -350,9 +461,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // The external prefix tier (issue #3699) is opened once per
             // worker: a scheduler rebuilt on an idle-sleep wake reuses its I/O
             // thread, staging budget and request-generation counter.
-            let mut external_prefix_runtime: Option<
+            let mut external_prefix_runtime: Option<(
                 Arc<crate::server::batch::scheduler::external_prefix::ExternalPrefixRuntime>,
-            > = None;
+                Option<String>,
+            )> = None;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
@@ -379,7 +491,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // no runtime dispatch. The pipeline-parallel branch below is its
                 // own distributed loader and does not go through the seam.
                 let backend = crate::backend::select_backend();
-                let result =
+                let load_model = || {
                     if let Some(ref pipeline_runtime) = sched_config.pipeline_parallel_runtime {
                         match pipeline_runtime {
                 crate::server::PipelineParallelRuntimeConfig::InProcess {
@@ -429,7 +541,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         )
                     } else {
                         backend.load_model(&model_path)
-                    };
+                    }
+                };
+                // Issue #4593: a measured precision entry is in force on this
+                // thread from before the weights load until this pass of the
+                // loop ends. An idle-sleep wake loads the checkpoint again, so
+                // it looks again.
+                let (precision, result) = crate::precision_startup::load_with_precision(
+                    &precision_start(&model_path, adapter_path.as_deref(), &sched_config),
+                    log_precision_notice,
+                    load_model,
+                    |(model, _)| precision_unsuited(model, &sched_config),
+                );
+                let precision_key = precision.cache_key();
 
                 let (model, tokenizer) = match result {
                     Ok((model, tokenizer)) => {
@@ -956,11 +1080,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // and the dense decode
                 // backend stay f16, so they are planned at two bytes and the
                 // pool is left native.
-                let kv_in_pool = model.supports_paged_sliding_state()
-                    || (model.sequence_state_layout().backend
-                        == mlxcel_core::cache::SequenceStateBackend::DenseKvCache
-                        && sched_config.decode_storage_backend
-                            != crate::server::DecodeStorageBackend::Dense);
+                let kv_in_pool = kv_in_pool(&model, sched_config.decode_storage_backend);
                 // #3666: decide fp8 once, before the plan, so the halved plan,
                 // the block budget and the pool dtype cannot disagree. A
                 // disaggregated node (its handoff ships f16 blocks without
@@ -1373,15 +1493,20 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         );
                         return;
                     }
-                    let runtime = match external_prefix_runtime.clone() {
-                        Some(runtime) => runtime,
+                    // The tier's identity names the precision selection, which
+                    // a wake may find changed (#4593).
+                    external_prefix_runtime.take_if(|(_, key)| *key != precision_key);
+                    let runtime = match external_prefix_runtime.as_ref() {
+                        Some((runtime, _)) => Arc::clone(runtime),
                         None => match scheduler.open_external_prefix(
                             config,
                             &model_path,
                             adapter_path.as_deref(),
+                            precision_key.as_deref(),
                         ) {
                             Ok(runtime) => {
-                                external_prefix_runtime = Some(Arc::clone(&runtime));
+                                external_prefix_runtime =
+                                    Some((Arc::clone(&runtime), precision_key.clone()));
                                 runtime
                             }
                             Err(message) => {
@@ -1942,18 +2067,36 @@ pub(crate) fn spawn_legacy_model_worker(
             // Route model loading through the compute-backend seam (issue #338);
             // folds to the MLX backend under default features.
             let backend = crate::backend::select_backend();
-            let result = if tensor_parallel.tp_size > 1 {
-                backend.load_model_with_tensor_parallel(
-                    &model_path,
-                    adapter_path.as_deref(),
-                    &tensor_parallel,
-                )
-            } else if let Some(adapter) = adapter_path {
-                tracing::info!("Loading LoRA adapter from {:?}", adapter);
-                backend.load_model_with_adapter(&model_path, &adapter)
-            } else {
-                backend.load_model(&model_path)
+            let load_model = || {
+                if tensor_parallel.tp_size > 1 {
+                    backend.load_model_with_tensor_parallel(
+                        &model_path,
+                        adapter_path.as_deref(),
+                        &tensor_parallel,
+                    )
+                } else if let Some(adapter) = adapter_path.as_ref() {
+                    tracing::info!("Loading LoRA adapter from {:?}", adapter);
+                    backend.load_model_with_adapter(&model_path, adapter)
+                } else {
+                    backend.load_model(&model_path)
+                }
             };
+            // Issue #4593: in force until this thread is done with the model.
+            // This worker stores fp16 KV and takes one fused adapter at most.
+            let (_precision, result) = crate::precision_startup::load_with_precision(
+                &crate::precision_startup::PrecisionStart {
+                    model_dir: &model_path,
+                    adapters: fused_adapters(adapter_path.as_deref(), &[]),
+                    kv: mlxcel_core::autotune::precision::KvStorage::resolve(
+                        mlxcel_core::cache::KVCacheMode::Fp16,
+                        &Default::default(),
+                    ),
+                    blocker: (tensor_parallel.tp_size > 1).then_some(PARTIAL_MODEL),
+                },
+                log_precision_notice,
+                load_model,
+                |(model, _)| crate::precision_startup::own_loop_reason(model, None),
+            );
 
             let (model, tokenizer) = match result {
                 Ok((model, tokenizer)) => {
