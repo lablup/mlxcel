@@ -315,7 +315,7 @@ fn log_precision_notice(notice: &crate::precision_startup::PrecisionNotice) {
 
 /// The adapters a load fuses into the weights, in load order: the single
 /// `adapter_path`, or the specifications that are applied.
-fn fused_adapters(
+pub(crate) fn fused_adapters(
     adapter_path: Option<&std::path::Path>,
     specs: &[crate::lora::LoraAdapterSpec],
 ) -> Vec<mlxcel_core::autotune::precision::AdapterFiles> {
@@ -1501,7 +1501,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         None => match scheduler.open_external_prefix(
                             config,
                             &model_path,
-                            adapter_path.as_deref(),
+                            &fused_adapters(adapter_path.as_deref(), &sched_config.lora_adapters),
                             precision_key.as_deref(),
                         ) {
                             Ok(runtime) => {

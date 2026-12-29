@@ -381,12 +381,39 @@ pub(super) fn cold(prompt: &[i32], max_tokens: usize) -> (GenerationResult, usiz
 /// without one keeps the key it always had (issue #4593).
 #[test]
 fn a_precision_selection_separates_stored_kv_and_its_absence_changes_no_key() {
+    let none = BTreeMap::new();
     for regime in ["checkpoint", "rope-override:linear"] {
-        assert_eq!(super::numeric_regime(regime.into(), None), regime);
-        let a = super::numeric_regime(regime.into(), Some("a"));
-        assert_ne!(a, regime);
-        assert_ne!(a, super::numeric_regime(regime.into(), Some("b")));
+        assert_eq!(super::numeric_regime(regime.into(), &none, None), regime);
+        let a = super::numeric_regime(regime.into(), &none, Some("a"));
+        assert_eq!(a, format!("{regime};precision:a"));
+        assert_ne!(a, super::numeric_regime(regime.into(), &none, Some("b")));
     }
+}
+
+/// Settings that select the arithmetic separate stored KV too (issue #4620).
+#[test]
+fn numeric_settings_separate_stored_kv() {
+    use mlxcel_core::autotune::precision::PRECISION_SETTINGS;
+    let key = |settings: &[(&str, &str)]| {
+        let settings = settings
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        super::numeric_regime("checkpoint".into(), &settings, None)
+    };
+    let mut keys = vec![
+        key(&[]),
+        key(&[("MLXCEL_FP4_MODE", "w4a16")]),
+        key(&[("MLXCEL_FP4_MODE", "w4a4")]),
+        // One value that looks like two settings is not two settings.
+        key(&[("A", "1\";B=\"2")]),
+        key(&[("A", "1"), ("B", "2")]),
+    ];
+    for name in PRECISION_SETTINGS {
+        keys.push(key(&[(name, "1")]));
+    }
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
 }
 
 #[path = "external_prefix_fault_tests.rs"]

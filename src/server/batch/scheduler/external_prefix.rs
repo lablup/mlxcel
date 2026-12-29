@@ -44,18 +44,27 @@ use crate::distributed::external_prefix::identity::{ModelIdentity, PoolGeometry,
 use crate::distributed::external_prefix::metrics::ExternalPrefixMetrics;
 use crate::distributed::external_prefix::worker::{PrefixWorker, WorkerLimits};
 use crate::server::prompt_cache::{ApcHashAlgo, BlockHashChain, MultimodalDigest};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 /// The identity's position regime with what else changes the numbers a stored
-/// KV block holds: the precision selection the model runs under (#4593).
-/// Without one it is `regime` unchanged, so keys written before stay valid.
-fn numeric_regime(regime: String, precision: Option<&str>) -> String {
-    match precision {
-        Some(key) => format!("{regime};precision:{key}"),
-        None => regime,
+/// KV block holds: the settings that select its arithmetic (#4620) and the
+/// precision selection the model runs under (#4593). A start with neither
+/// keeps `regime` unchanged, so keys written before stay valid.
+fn numeric_regime(
+    mut regime: String,
+    settings: &BTreeMap<String, String>,
+    precision: Option<&str>,
+) -> String {
+    for (name, value) in settings {
+        // Quoted, so that no value can pass for another setting.
+        regime.push_str(&format!(";{name}={value:?}"));
     }
+    if let Some(key) = precision {
+        regime.push_str(&format!(";precision:{key}"));
+    }
+    regime
 }
 
 /// Chunks one lookup may name; longer prompts ask for their first chunks.
@@ -288,12 +297,13 @@ impl BatchScheduler {
     ///
     /// An error is fatal to serving: the operator asked for the tier, and
     /// silently serving without it would hide the misconfiguration.
+    /// `adapters` are the ones fused into the weights, in load order, and
     /// `precision` is `PrecisionScope::cache_key` of the loaded model.
     pub(crate) fn open_external_prefix(
         &self,
         config: ExternalPrefixConfig,
         model_dir: &std::path::Path,
-        adapter: Option<&std::path::Path>,
+        adapters: &[mlxcel_core::autotune::precision::AdapterFiles],
         precision: Option<&str>,
     ) -> Result<Arc<ExternalPrefixRuntime>, String> {
         let flag = config.directory_flag();
@@ -307,18 +317,23 @@ impl BatchScheduler {
             Some(rope) => format!("rope-override:{}", rope.describe()),
             None => "checkpoint".to_string(),
         };
-        let regime = numeric_regime(regime, precision);
+        let unknown = |why: String| {
+            format!("{flag}: the model identity is unknown, so external reuse is refused: {why}")
+        };
+        let settings = mlxcel_core::autotune::precision::current_settings()
+            .map_err(|err| unknown(err.to_string()))?;
+        let regime = numeric_regime(regime, &settings, precision);
         let started = Instant::now();
-        let identity = ModelIdentity::from_model_dir(
+        let mut identity = ModelIdentity::from_model_dir(
             model_dir,
             &config.namespace,
             config.weights_revision.as_deref(),
-            adapter,
+            None,
             &regime,
         )
-        .map_err(|err| {
-            format!("{flag}: the model identity is unknown, so external reuse is refused: {err:#}")
-        })?;
+        .map_err(|err| unknown(format!("{err:#}")))?;
+        identity.adapter_revision = ModelIdentity::fused_adapters_revision(adapters)
+            .map_err(|err| unknown(format!("{err:#}")))?;
         tracing::info!(
             seconds = started.elapsed().as_secs_f64(),
             weights_revision = %String::from_utf8_lossy(&identity.weights_revision),

@@ -22,7 +22,9 @@
 //! * tokenizer: SHA-256 over the tokenizer files present;
 //! * template: SHA-256 over the chat-template files present (the per-request
 //!   rendering inputs are bound separately through the prompt key);
-//! * adapter: SHA-256 over the adapter directory, or the fixed `base`;
+//! * adapter: SHA-256 over the adapter directory, or the fixed `base`, or for
+//!   any other set of fused adapters a SHA-256 over their digests and scales
+//!   in load order;
 //! * position regime: supplied by the caller.
 //!
 //! A directory with no weight or tokenizer file has an unknown identity,
@@ -36,6 +38,7 @@
 
 use super::codec::{Identity, Layout};
 use anyhow::{Context, Result, bail, ensure};
+use mlxcel_core::autotune::precision::AdapterFiles;
 use mlxcel_core::content_digest;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -139,6 +142,24 @@ impl ModelIdentity {
             adapter_revision: adapter,
             position_regime: position_regime.as_bytes().to_vec(),
         })
+    }
+
+    /// The revision of the adapters fused into the weights, in load order. No
+    /// adapter, and one at scale 1.0, keep the revision they always had.
+    pub fn fused_adapters_revision(adapters: &[AdapterFiles]) -> Result<Vec<u8>> {
+        match adapters {
+            [] => return Self::adapter_digest(None),
+            [one] if one.scale == 1.0 => return Self::adapter_digest(Some(&one.path)),
+            _ => {}
+        }
+        let mut hash = Sha256::new();
+        for adapter in adapters {
+            let digest = Self::adapter_digest(Some(&adapter.path))?;
+            hash.update((digest.len() as u64).to_le_bytes());
+            hash.update(&digest);
+            hash.update(adapter.scale.to_le_bytes());
+        }
+        Ok(format!("fused-sha256:{}", super::fs_io::hex(&hash.finalize())).into_bytes())
     }
 
     pub(crate) fn adapter_digest(adapter_dir: Option<&Path>) -> Result<Vec<u8>> {
@@ -303,6 +324,45 @@ mod tests {
         ] {
             assert_eq!(String::from_utf8(digest).unwrap(), golden);
         }
+    }
+
+    /// Fused adapters change every KV value, so each set of them has its own
+    /// revision, and the two that had one keep it (issue #4620).
+    #[test]
+    fn fused_adapters_are_named_with_their_scales_and_order() {
+        let adapter = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("adapters.safetensors"), body).unwrap();
+            dir
+        };
+        let (a, b, c) = (adapter("a"), adapter("b"), adapter("c"));
+        let revision = |set: &[(&tempfile::TempDir, f32)]| {
+            let set: Vec<AdapterFiles> = set
+                .iter()
+                .map(|(dir, scale)| AdapterFiles {
+                    path: dir.path().to_path_buf(),
+                    scale: *scale,
+                })
+                .collect();
+            ModelIdentity::fused_adapters_revision(&set).unwrap()
+        };
+        assert_eq!(revision(&[]), b"base");
+        assert_eq!(
+            revision(&[(&a, 1.0)]),
+            ModelIdentity::adapter_digest(Some(a.path())).unwrap()
+        );
+        let all = [
+            revision(&[]),
+            revision(&[(&a, 1.0)]),
+            revision(&[(&a, 0.5)]),
+            revision(&[(&a, 0.25)]),
+            revision(&[(&a, 1.0), (&b, 1.0)]),
+            revision(&[(&b, 1.0), (&a, 1.0)]),
+            revision(&[(&a, 1.0), (&b, 0.5)]),
+            revision(&[(&a, 1.0), (&c, 1.0)]),
+        ];
+        let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
     }
 
     #[test]
