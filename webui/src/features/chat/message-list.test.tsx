@@ -22,6 +22,37 @@ beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); onEdit.mockR
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('MessageList', () => {
+  it('hides reasoning that is only line breaks, and leaves an opened Reasoning section open while the answer streams', () => {
+    const streaming = (patch: Partial<ChatTurn>): ChatTurn => turn('a', { status: 'streaming', content: '', finishReason: null, elapsedMs: null, ...patch });
+    const reasoning = (): HTMLDetailsElement | null => host.querySelector('.chat-reasoning');
+    render([streaming({ reasoning: '\n\n' })]);
+    expect(reasoning()).toBeNull();
+    expect(host.querySelector('.chat-waiting')?.textContent).toBe(t('en', 'chat.transcript.waiting'));
+    render([streaming({ reasoning: '\n\nFirst' })]);
+    expect(reasoning()?.open).toBe(false);
+    expect(host.querySelector('.chat-reasoning-text')?.textContent).toBe('\n\nFirst');
+    reasoning()?.setAttribute('open', '');
+    render([streaming({ reasoning: '\n\nFirst thought', content: 'Answer' })]);
+    render([turn('a', { reasoning: '\n\nFirst thought', content: 'Answer' })]);
+    expect(reasoning()?.open).toBe(true);
+    expect(host.querySelector('.chat-denoising, .chat-not-final')).toBeNull();
+  });
+  it('keeps the end in view when the list shrinks, but not a place the reader opened above it', () => {
+    let resized = (): void => undefined;
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resized = callback; } observe(): void { /* The test resizes. */ } disconnect(): void { /* Nothing to release. */ } });
+    render([turn('a')]);
+    const list = host.querySelector<HTMLElement>('.chat-messages');
+    if (!list) throw new Error('Missing list');
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    for (const key of ['scrollHeight', 'clientHeight'] as const) Object.defineProperty(list, key, { configurable: true, get: () => size[key] });
+    resized(); list.scrollTop = 600;
+    size.clientHeight = 300; resized();
+    expect(list.scrollTop).toBe(1000);
+    // Opening the reasoning of the last answer moves the end away without a scroll event.
+    list.scrollTop = 700; size.scrollHeight = 1600;
+    size.clientHeight = 260; resized();
+    expect(list.scrollTop).toBe(700);
+  });
   it('renders each turn as a user message and an assistant message with distinct role markup', () => {
     render([turn('a')]);
     const article = host.querySelector('article.chat-turn');

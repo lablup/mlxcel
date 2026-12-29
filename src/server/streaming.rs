@@ -131,6 +131,21 @@ impl IntoKeepAlive for SseKeepAlive {
     }
 }
 
+/// How many events an SSE response queues for a client that reads slower than
+/// the model writes. `previews` says that the request's events are replacement
+/// previews (`"diffusing": true` on a model that answers it).
+///
+/// A preview repeats the whole text, so the ordinary queue would hold a long
+/// answer a hundred times over and send all of those drafts before the answer.
+/// Once the short queue is full, previews wait in their
+/// [`PreviewSlot`](crate::server::model_provider::PreviewSlot), which keeps
+/// the newest one only.
+///
+/// Used by: chat.rs, completions.rs
+pub(crate) fn sse_queue_events(previews: bool) -> usize {
+    if previews { 2 } else { 100 }
+}
+
 type SsePayload = Result<String, Infallible>;
 
 /// A cancellation token shared between the SSE sender and the scheduler.

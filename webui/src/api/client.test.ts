@@ -74,6 +74,48 @@ describe('WebUI API client', () => {
     expect(frames[0]).toMatchObject({ choices: [{ delta: { content: 'Hello', reasoning_content: 'Because', tool_calls: [{ function: { name: 'lookup' } }] } }] });
     expect(frames[1]).toMatchObject({ usage: { total_tokens: 3 } });
   });
+
+  // A server that sends faster than the page works must leave room for Stop, input and drawing.
+  it.each([['one frame per read', 1], ['every frame in one read', 200]])('lets the page run while frames wait: %s', async (_, together) => {
+    const frame = `data: "${'x'.repeat(2_000)}"\n\n`;
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({ pull: (controller) => {
+      if (sent === 200) { controller.close(); return; }
+      sent += together; controller.enqueue(new TextEncoder().encode(frame.repeat(together)));
+    } });
+    let received = 0;
+    const controller = new AbortController();
+    const stop = setTimeout(() => controller.abort(), 30);
+    const busy = (): void => { received++; const until = performance.now() + 2; while (performance.now() < until) { /* The work of a frame. */ } };
+    const client = new WebUiApiClient({ fetchImpl: async () => new Response(body, { status: 200 }) });
+    await expect(client.chatCompletions('m', {}, { onFrame: busy }, controller.signal)).rejects.toThrow(/abort/i);
+    clearTimeout(stop);
+    expect(received).toBeGreaterThan(0); expect(received).toBeLessThan(200);
+  });
+
+  it('delivers every frame in order across those pauses', async () => {
+    // One read far larger than what is parsed between two looks at the clock.
+    const frames = Array.from({ length: 100 }, (_, index) => `data: ${JSON.stringify({ index, text: '안녕'.repeat(500) })}\n\n`);
+    const client = new WebUiApiClient({ fetchImpl: async () => new Response(`${frames.join('')}data: [DONE]\n\n`, { status: 200 }) });
+    const received: number[] = [];
+    let done = 0;
+    await client.chatCompletions('m', {}, { onFrame: (frame) => { received.push((JSON.parse(frame.data) as { index: number }).index); const until = performance.now() + 1; while (performance.now() < until) { /* The work of a frame. */ } }, onDone: () => { done++; } });
+    expect(received).toEqual(frames.map((_, index) => index));
+    expect(done).toBe(1);
+  });
+
+  // A denoising preview repeats the whole answer; no other stream needs a frame past 1 MiB.
+  it('accepts a large frame from chat completions only', async () => {
+    const stream = (bytes: number): typeof fetch => async () => new Response(`data: "${'x'.repeat(bytes)}"\n\ndata: [DONE]\n\n`, { status: 200 });
+    const received: number[] = [];
+    const onFrame = (message: { data: string }): void => { received.push(message.data.length); };
+    await new WebUiApiClient({ fetchImpl: stream(3 * 1024 * 1024) }).chatCompletions('m', {}, { onFrame });
+    expect(received).toEqual([3 * 1024 * 1024 + 2]);
+    await expect(new WebUiApiClient({ fetchImpl: stream(5 * 1024 * 1024) }).chatCompletions('m', {}, { onFrame })).rejects.toThrow('byte limit');
+    await expect(new WebUiApiClient({ fetchImpl: stream(2 * 1024 * 1024) }).responses('m', {}, { onFrame })).rejects.toThrow('byte limit');
+    await expect(new WebUiApiClient({ fetchImpl: stream(2 * 1024 * 1024) }).events({ onEvent: () => undefined })).rejects.toThrow('byte limit');
+    expect(received).toHaveLength(1);
+  });
 });
 
 describe('WebUI API client security edges', () => {

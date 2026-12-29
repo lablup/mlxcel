@@ -5,6 +5,12 @@ import { t, type Locale } from '../../i18n/catalog';
 const HighlightedCode = lazy(() => import('./code-highlight'));
 const MAX_MARKDOWN_CHARS = 65_536;
 const MAX_BLOCKS = 512;
+/** The part of a long text that is drawn, never ending in half a surrogate pair. Used by: SafeMarkdown, DenoisingText. */
+export function drawnText(text: string): string {
+  if (text.length <= MAX_MARKDOWN_CHARS) return text;
+  const code = text.charCodeAt(MAX_MARKDOWN_CHARS - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_MARKDOWN_CHARS - 1 : MAX_MARKDOWN_CHARS);
+}
 
 // Rendered with the WebUI's own components on the type scale and the code surface (chat.css);
 // no rendering package. A deliberately small Markdown subset, not CommonMark: paragraphs, headings,
@@ -46,7 +52,7 @@ const CodeBlock = memo(function CodeBlock({ code, language, complete, locale }: 
   return <div className="chat-code-block"><div className="chat-code-toolbar"><span className="chat-code-language">{language || t(locale, 'chat.code.plain')}</span><Button tone="ghost" icon="copy" feedback={feedback} feedbackLabel={t(locale, feedback === 'error' ? 'feedback.error' : 'feedback.success')} onClick={run}>{t(locale, 'chat.code.copy')}</Button></div><pre>{complete ? <Suspense fallback={<code>{code}</code>}><HighlightedCode code={code} language={language} /></Suspense> : <code>{code}</code>}</pre></div>;
 });
 export const SafeMarkdown = memo(function SafeMarkdown({ text, streaming = false, locale }: { text: string; streaming?: boolean; locale: Locale }) {
-  const lines = text.slice(0, MAX_MARKDOWN_CHARS).split('\n');
+  const lines = drawnText(text).split('\n');
   const blocks: ReactNode[] = [];
   let cursor = 0;
   while (cursor < lines.length && blocks.length < MAX_BLOCKS) {

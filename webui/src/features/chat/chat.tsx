@@ -7,13 +7,13 @@
 // picker and dialogs are presentational; every guard stays here.
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { isPrimaryModifier } from '../../design-system/keyboard';
-import { Button, ConfirmDialog, ErrorBanner, IconButton, PageHeader, Tooltip, useConfirm } from '../../design-system/primitives';
+import { Button, ConfirmDialog, ErrorBanner, IconButton, PageHeader, Toggle, Tooltip, useConfirm } from '../../design-system/primitives';
 import { useWebUi, useWebUiActions } from '../../state';
 import { t, testId, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatConversation, ChatTurn } from './history';
 import { loadLocalImages, validateRequestImages } from './images';
 import { appendFrame, buildMessages, completeTurn, MAX_PROMPT_CHARACTERS } from './stream';
-import { consumeNewConversationRequest, newConversation, replaceConversations, updateConversation, useConversations, useNewConversationRequest, sessionGeneration } from './session';
+import { consumeNewConversationRequest, newConversation, replaceConversations, setShowDenoising, updateConversation, useConversations, useNewConversationRequest, useShowDenoising, sessionGeneration } from './session';
 import { MessageList, canRegenerate } from './message-list';
 import { ConversationList, TITLE_LIMIT } from './conversation-list';
 import { Composer } from './composer';
@@ -51,6 +51,11 @@ interface SendSource {
 }
 
 type Pane = 'list' | 'conversation';
+/** How often a running turn is redrawn. Under reduced motion denoising snapshots, which rewrite text in place, come slower. */
+const FLUSH_MS = 50;
+const REDUCED_MOTION_PREVIEW_MS = 500;
+/** Asked of the system, or in Settings (preferences.ts writes the attribute). */
+const reducedMotion = (): boolean => document.documentElement.dataset.reduceMotion === 'true' || (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 interface PendingTurn { readonly conversationId: string; readonly turnId: string; readonly index: number }
 
 export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
@@ -59,6 +64,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const { defaults } = useGenerationDefaults();
   const [parameterDraft, setParameterDraft] = useState<TurnParameterDraft>({});
   const conversations = useConversations();
+  const showDenoising = useShowDenoising();
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [images, setImages] = useState<ChatTurn['images']>([]);
@@ -95,6 +101,8 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const connected = ['ready', 'streaming', 'polling'].includes(snapshot.connection);
   const canChat = connected && model?.lifecycle.state === 'ready' && model.capabilities.some((cap) => cap.task === 'chat' && cap.phase === 'provider_ready' && cap.available);
   const canImage = canChat && snapshot.bootstrap !== null && Object.values(snapshot.bootstrap.media_limits).every((limit) => limit > 0) && model?.capabilities.some((cap) => cap.task === 'vision_input' && cap.phase === 'provider_ready' && cap.available);
+  // Confirmed by the running provider: a MIR server in `ar` mode, for one, does not offer it.
+  const canPreview = canChat && model.capabilities.some((cap) => cap.task === 'denoising_preview' && cap.phase === 'provider_ready' && cap.available);
   const locked = busy || historyBusy || imagesBusy;
   const atLimit = conversations.length >= CONVERSATION_LIMIT;
   const hasDraft = draft.trim() !== '' || images.length > 0;
@@ -211,12 +219,14 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     const controller = new AbortController();
     const started = performance.now();
     const turn: ChatTurn = { id: crypto.randomUUID(), modelId: model.identity.id, inferenceId: model.identity.inference_id, modelName: model.identity.display_name, modelRevision: model.identity.revision, prompt, content: '', reasoning: '', tools: [], status: 'streaming', finishReason: null, usage: null, ttftMs: null, elapsedMs: null, error: null, parameters, images: source.images.map((image) => ({ ...image })), startedAt: Date.now() };
+    const denoising = canPreview && showDenoising;
+    if (denoising) turn.preview = { content: '', reasoning: '' };
     conversation = { ...conversation, title: conversation.turns.length === 0 && DEFAULT_TITLES.has(conversation.title) ? prompt.slice(0, 80) : conversation.title, turns: [...conversation.turns, turn], updatedAt: Date.now() };
     try {
       if (!snapshot.bootstrap) throw new Error('Limits unavailable');
       validateRequestImages(conversation.turns.flatMap((item) => item.images), snapshot.bootstrap.media_limits);
     } catch { setError(localized('chat.error.images_exceed')); return; }
-    const body = { ...turn.parameters, model: turn.inferenceId, stream: true, messages: buildMessages(conversation.systemPrompt, conversation.turns), stream_options: { include_usage: true } };
+    const body = { ...turn.parameters, model: turn.inferenceId, stream: true, messages: buildMessages(conversation.systemPrompt, conversation.turns), stream_options: { include_usage: true }, ...(denoising ? { diffusing: true } : {}) };
     const bodyBudget = Math.min(snapshot.bootstrap?.media_limits.max_body_bytes ?? 0, 16 * 1024 * 1024);
     if (new TextEncoder().encode(JSON.stringify(body)).byteLength > bodyBudget) { setError(localized('chat.error.body_limit')); return; }
     if (!updateConversation(conversation)) { setError(localized('chat.error.memory_budget')); return; }
@@ -240,21 +250,24 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     setParameterDraft({});
     active.current = request; statusEpoch.current++; setBusy(true); setError(null);
     if (fromComposer) { setDraft(''); setImages([]); }
-    request.flush(); setAnnouncement(localized('chat.announce.generating'));
+    request.flush(); setAnnouncement(localized(denoising ? 'chat.announce.denoising' : 'chat.announce.generating'));
+    const previewMs = reducedMotion() ? REDUCED_MOTION_PREVIEW_MS : FLUSH_MS;
     try {
       await actions.streamChatCompletions(turn.modelId, body, {
         onFrame: (frame) => {
           if (controller.signal.aborted) return;
           request.turn = appendFrame(request.turn, frame.data, performance.now() - started);
-          if (timer === null) timer = setTimeout(request.flush, 50);
+          if (timer === null) timer = setTimeout(request.flush, request.turn.preview ? previewMs : FLUSH_MS);
         },
       }, controller.signal);
       if (!controller.signal.aborted) { request.turn = completeTurn(request.turn, performance.now() - started); setAnnouncement(localized('chat.announce.complete')); }
     } catch {
       if (!controller.signal.aborted) {
         controller.abort();
-        request.turn = { ...request.turn, status: 'error', elapsedMs: performance.now() - started, error: localized('chat.error.generation_failed') };
-        setAnnouncement(localized('chat.announce.failed'));
+        // A draft is not an answer, so the messages for one do not promise that partial output is kept.
+        const drafting = Boolean(request.turn.preview);
+        request.turn = { ...request.turn, status: 'error', elapsedMs: performance.now() - started, error: localized(drafting ? 'chat.error.denoising_failed' : 'chat.error.generation_failed') };
+        setAnnouncement(localized(drafting ? 'chat.announce.denoising_failed' : 'chat.announce.failed'));
       }
     } finally {
       request.flush();
@@ -335,7 +348,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   // is the button's accessible description, so the name stays the same in every state.
   const overrides = GENERATION_FIELDS.filter((name) => (parameterDraft[name] ?? '').trim() !== '');
   const systemPromptSet = (current?.systemPrompt.trim() ?? '') !== '';
-  const parametersChanges = [overrides.length ? t(locale, 'chat.overrides', { keys: overrides.join(', ') }) : null, systemPromptSet ? t(locale, 'chat.params.changed_system') : null].filter((part): part is string => part !== null);
+  const parametersChanges = [overrides.length ? t(locale, 'chat.overrides', { keys: overrides.join(', ') }) : null, systemPromptSet ? t(locale, 'chat.params.changed_system') : null, canPreview && !showDenoising ? t(locale, 'chat.denoising.hidden') : null].filter((part): part is string => part !== null);
   const parametersChanged = parametersChanges.length > 0;
   const headerActions = <>
     <span className="chat-scope-tool" data-changed={parametersChanged || undefined}>
@@ -379,6 +392,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       </section>
     </div>
     <ParametersDialog open={parametersOpen} onClose={() => setParametersOpen(false)} locale={locale} conversation={current} disabled={locked} onConversationChange={updateConversation}
+      denoising={canPreview ? <Toggle label={t(locale, 'chat.denoising.show')} hint={t(locale, 'chat.denoising.hint')} checked={showDenoising} onChange={setShowDenoising} testId="chat-show-denoising" /> : null}
       parameters={<TurnParameters defaults={defaults} draft={parameterDraft} onChange={setParameterDraft} locale={locale} />} />
     <PrivacyDialog open={privacyOpen} onClose={() => setPrivacyOpen(false)} locale={locale}>
       <HistoryControls conversations={conversations} busy={busy || imagesBusy} onPending={setHistoryBusy} limits={snapshot.bootstrap?.media_limits} onReplace={(next) => { replaceConversations(next); setCurrentId(null); }} onChanged={setPrivacyChanged} locale={locale} />

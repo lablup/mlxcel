@@ -20,6 +20,12 @@ export interface ChatTurn {
   images: Array<{ name: string; type: string; dataUrl: string }>;
   /** Wall-clock send time in epoch milliseconds; 0 marks a turn imported from a version-1 payload, whose start is unknown. */
   startedAt: number;
+  /**
+   * Present only on a turn that asked for denoising previews: the newest snapshot, or null once
+   * the committed result arrived in `content` and `reasoning`. It is shown, never saved,
+   * exported, copied or sent back.
+   */
+  preview?: { readonly content: string; readonly reasoning: string } | null;
 }
 export interface ChatConversation {
   id: string;
@@ -179,8 +185,16 @@ function validatePayload(value: unknown, options: HistoryOptions, version: Paylo
   if (bytes(JSON.stringify(result)) > HISTORY_LIMITS.jsonBytes) return invalid();
   return result;
 }
+/** The conversations without their denoising snapshots, which the payload has no field for. */
+function committed(value: ChatConversation[]): ChatConversation[] {
+  return value.map((conversation) => ({ ...conversation, turns: conversation.turns.map((turn) => {
+    const saved = { ...turn };
+    delete saved.preview;
+    return saved;
+  }) }));
+}
 export function exportConversations(value: ChatConversation[], options: HistoryOptions = {}): string {
-  const json = JSON.stringify({ version: PAYLOAD_VERSION, conversations: validateConversations(value, options) });
+  const json = JSON.stringify({ version: PAYLOAD_VERSION, conversations: validateConversations(committed(value), options) });
   if (bytes(json) > HISTORY_LIMITS.jsonBytes) return invalid();
   return json;
 }

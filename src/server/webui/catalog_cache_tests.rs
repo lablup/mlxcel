@@ -50,6 +50,7 @@ fn catalog_cache_uses_epoch_and_projects_fresh_provider_lifecycle() {
     same_epoch.provider_capabilities = Some(RouterCatalogProviderCapabilities {
         image_input: true,
         audio_input: false,
+        denoising_previews: false,
     });
     let cached = get_catalog_entry_with_cache(&cache, vec![same_epoch], &id).unwrap();
     assert!(cached.complete, "same epoch must reuse cached metadata");

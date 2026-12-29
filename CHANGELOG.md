@@ -56,9 +56,14 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 ### New Features
 
 - Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
+- WebUI Chat shows the denoising process of diffusion models (DiffusionGemma, and MIR in its two diffusion modes): the draft is refined in place with the changed characters highlighted, and the committed answer replaces it. **Show denoising** in Conversation parameters turns it off. The catalog reports support as the new `denoising_preview` capability (#4602).
 
 ### Changed
 
+- WebUI Chat no longer shows an empty Reasoning section when a model sends only line breaks as its reasoning (#4602).
+- WebUI Chat keeps the end of a conversation in view when the message field or the status line below it grows (#4602).
+- In the WebUI, Stop works while a server sends faster than the page can process, and a stream no longer fails when a busy browser hands over many events at once, as WebKit does (#4602).
+- A `diffusing: true` stream queues two previews, not up to 100, for a client that reads slowly, and a newer preview replaces one that waits. The committed answer, tool calls, usage and errors are all still sent (#4602).
 - `--host` takes a comma-separated list and listens on every address in it (#4562).
 - The llama-server compatibility manifest is pinned to v1.2.0 (binaries `b13368`) instead of b10621. See [what changes](docs/llama-server-compat.md#moving-from-b10621-to-v120) and #4563 for the v1.2.0 features not served yet (#4562).
 - `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4562).

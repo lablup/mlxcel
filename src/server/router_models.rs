@@ -389,6 +389,19 @@ impl RouterModelEntry {
 pub struct RouterCatalogProviderCapabilities {
     pub image_input: bool,
     pub audio_input: bool,
+    /// `"diffusing": true` is answered with replacement previews in the mode
+    /// the provider runs in.
+    pub denoising_previews: bool,
+}
+
+impl From<&AppState> for RouterCatalogProviderCapabilities {
+    fn from(state: &AppState) -> Self {
+        Self {
+            image_input: state.media_support.image,
+            audio_input: state.media_support.audio,
+            denoising_previews: state.denoising_previews,
+        }
+    }
 }
 
 /// Read-only model data projected to WebUI catalog adapters.
@@ -1308,12 +1321,10 @@ impl RouterPool {
             .map(|entry| {
                 let provider_capabilities = entry.state.lock().ok().and_then(|guard| {
                     guard.app.as_ref().and_then(|app| {
-                        app.state.model_provider.is_loaded().then_some(
-                            RouterCatalogProviderCapabilities {
-                                image_input: app.state.media_support.image,
-                                audio_input: app.state.media_support.audio,
-                            },
-                        )
+                        app.state
+                            .model_provider
+                            .is_loaded()
+                            .then(|| RouterCatalogProviderCapabilities::from(&app.state))
                     })
                 });
                 RouterCatalogModel {
