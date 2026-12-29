@@ -73,7 +73,7 @@ pub(crate) mod moe;
 mod attention;
 
 #[path = "deepseek_v4_sanitize.rs"]
-mod sanitize;
+pub(crate) mod sanitize;
 
 #[path = "deepseek_v4_layer_state.rs"]
 mod layer_state;
@@ -100,6 +100,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::bailing_moe::TokenIdField;
+use crate::models::rope_utils::printable_label;
 
 use attention::V4Attention;
 pub(crate) use attention::sparse_pooled_attention;
@@ -146,6 +147,52 @@ pub struct QuantOverride {
     pub bits: i32,
     #[serde(default)]
     pub mode: Option<String>,
+}
+
+impl QuantOverride {
+    /// `(group_size, bits, mode)`; an entry without a mode is affine.
+    pub(crate) fn params(&self) -> (i32, i32, &str) {
+        let mode = self.mode.as_deref().unwrap_or("affine");
+        (self.group_size, self.bits, mode)
+    }
+}
+
+impl QuantizationV4 {
+    /// The parameters declared for the module `path`, whose entry mlx-vlm
+    /// writes under [`sanitize::MLX_VLM_PREFIX`]. A `true` or `false` entry
+    /// declares none.
+    ///
+    /// Used by: DeepSeek-V4, DeepSeek-V4.1
+    pub(crate) fn override_for(&self, path: &str) -> Option<QuantOverride> {
+        [path, &format!("{}{path}", sanitize::MLX_VLM_PREFIX)]
+            .into_iter()
+            .filter_map(|name| self.overrides.get(name))
+            .find(|value| value.is_object())
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    /// Refuse a block that declares two different sets of parameters for one
+    /// module, one of them under [`sanitize::MLX_VLM_PREFIX`].
+    ///
+    /// Used by: DeepSeek-V4, DeepSeek-V4.1
+    pub(crate) fn check_override_names(&self) -> Result<(), String> {
+        let declared = |name: &str| -> Option<QuantOverride> {
+            serde_json::from_value(self.overrides.get(name)?.clone()).ok()
+        };
+        for name in self.overrides.keys() {
+            if let Some(path) = name.strip_prefix(sanitize::MLX_VLM_PREFIX)
+                && let (Some(plain), Some(prefixed)) = (declared(path), declared(name))
+                && plain.params() != prefixed.params()
+            {
+                return Err(format!(
+                    "`{}` has different parameters with and without `{}`",
+                    printable_label(path).escape_debug(),
+                    sanitize::MLX_VLM_PREFIX
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,11 +409,7 @@ impl ModelArgs {
     /// The explicit per-module-path quantization override for `path`, if the
     /// config declares one (object-valued entries only).
     pub fn quantization_override(&self, path: &str) -> Option<QuantOverride> {
-        let overrides = &self.quantization_block()?.overrides;
-        let value = overrides
-            .get(path)
-            .or_else(|| overrides.get(&format!("{}{path}", sanitize::MLX_VLM_PREFIX)))?;
-        serde_json::from_value(value.clone()).ok()
+        self.quantization_block()?.override_for(path)
     }
 
     /// `(group_size, bits, mode)` for one routed-expert projection: the
@@ -374,8 +417,8 @@ impl ModelArgs {
     /// mode inferred from the plane's bias presence at the call site.
     pub(crate) fn expert_quantization(&self, path: &str) -> (i32, i32, String) {
         if let Some(o) = self.quantization_override(path) {
-            let mode = o.mode.unwrap_or_else(|| "affine".to_string());
-            return (o.group_size, o.bits, mode);
+            let (group_size, bits, mode) = o.params();
+            return (group_size, bits, mode.to_string());
         }
         let mode = self
             .quantization_block()
@@ -638,6 +681,8 @@ impl ModelArgs {
                         .map_err(|e| format!("DeepSeek-V4 quantization override `{path}`: {e}"))?;
                 }
             }
+            q.check_override_names()
+                .map_err(|e| format!("DeepSeek-V4 quantization: {e}"))?;
         }
         Ok(())
     }

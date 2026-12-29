@@ -852,7 +852,8 @@ fn report_unusable_rope_scaling_once(model_label: &str, rope_type: &str, reason:
 ///
 /// Used by: this module's warning, `gemma3::ModelArgs::global_rope_scale`, and
 /// `dynamic_ntk_rope` (InternLM3 / InternLM2), all of whose load errors name the
-/// same checkpoint-controlled `rope_type` string.
+/// same checkpoint-controlled `rope_type` string, and the DeepSeek-V4 and
+/// DeepSeek-V4.1 loaders for tensor and module names.
 pub(crate) fn printable_label(label: &str) -> String {
     const MAX_CHARS: usize = 64;
 

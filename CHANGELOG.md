@@ -58,7 +58,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
 - WebUI Chat shows the denoising process of diffusion models (DiffusionGemma, and MIR in its two diffusion modes): the draft is refined in place with the changed characters highlighted, and the committed answer replaces it. **Show denoising** in Conversation parameters turns it off. The catalog reports support as the new `denoising_preview` capability (#4602).
 - `mlxcel generate --diffusing`, and one-shot `mlxcel run --diffusing`, show the denoising in the terminal: the open block of DiffusionGemma, or of MIR in its two diffusion modes, is redrawn in place with the changed characters underlined. `--diffusing-interval N` updates it every N steps (#4606).
-- DeepSeek-V4 and MIR checkpoints saved by mlx-vlm, which names every tensor `language_model.*`, now load, for example `kwonhan/MIR-11B-preview-MLX-BF16`.
+- DeepSeek-V4 and MIR checkpoints saved by mlx-vlm, which names every tensor `language_model.*`, now load, for example `kwonhan/MIR-11B-preview-MLX-BF16` (#4632).
 
 ### Changed
 
@@ -73,6 +73,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - The native completion routes accept `repetition_penalty` as an alias of `repeat_penalty` (#4562).
 - DeepSeek-V4 output changes: tokens decoded one at a time, and prompts prefilled in chunks, now see the same compressed context as one full forward. On DeepSeek-V4-Flash 4-bit, single-token decode raised perplexity by 41.7% over one full forward and now stays within 0.4% (#4601).
 - DeepSeek-V4 decodes about twice as fast, because its caches are evaluated together once per token instead of one tensor at a time. On an M3 Ultra, DeepSeek-V4-Flash 4-bit went from 8.5 to 18.9 tok/s and MIR-11B from 8.4 to 14.3 tok/s (#4601).
+- DeepSeek-V4, DeepSeek-V4.1 and MIR checkpoints that hold two tensors for one name, two different quantization settings for one module, or an expert quantization of another input width are refused at load. Before, a hash map's order chose the tensor, and the wrong width aborted the process at the first token (#4632).
 - MIR-11B never predicts a mask id and scores logits in f32, in `ar` too (#4601).
 - MIR-11B chat requests now render through the checkpoint's own chat template instead of the DeepSeek-V4 prompt encoder, whose role tokens are plain text to its vocabulary (#4601).
 - Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before. DiffusionGemma previews end before a stop string or an incomplete last character, and a client that reads slowly receives the newest preview instead of every one (#4601).

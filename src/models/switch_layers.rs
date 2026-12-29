@@ -1434,7 +1434,8 @@ impl SwitchLinear {
     /// dense projection: a mismatch would abort inside `gather_qmm` /
     /// `gather_mm` at the first routed forward pass.
     ///
-    /// Used by: [`SwitchGLU::check_input_widths`], [`SwitchGLU::check_shapes`]
+    /// Used by: [`SwitchGLU::check_input_widths`], [`SwitchGLU::check_shapes`],
+    /// `LimitedSwitchGlu::check_input_widths` (DeepSeekV4, DeepSeekV4.1)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized {
