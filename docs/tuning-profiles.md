@@ -384,3 +384,52 @@ MLXCEL_FP4_TRACE=1 MLX_ENABLE_TF32=0 cargo run --profile test-fast --features cu
   --example logit_trace -- --precision-candidate candidate.json --phase prefill \
   models/gpt-oss-20b-mxfp4 README.md 512 2 8 > prefill.jsonl 2> prefill.trace
 ```
+
+### Measuring a candidate with retained KV
+
+Use the `precision_quality` example in a fresh CUDA process with exclusive
+access to the model and its dispatch counters. Supply a candidate JSON object
+as in the trial above. The fourth argument is the allowed fractional increase
+in perplexity, so `0.02` here has the same meaning as `--max-ppl-increase 2%`
+in the tuner. Leave the global FP4 and legacy route overrides unset.
+
+```sh
+cargo build --features cuda --profile test-fast --example precision_quality
+MLX_ENABLE_TF32=0 MLXCEL_DECODE_GRAPHS=0 MLXCEL_FP4_TRACE=1 \
+  target/test-fast/examples/precision_quality models/gpt-oss-20b-mxfp4 \
+  README.md candidate.json 0.02 tuning > quality.json 2> quality.trace
+```
+
+Use `held_out` in place of `tuning` only after choosing a finalist. A rejected
+candidate writes its measurements and reason to stdout and exits with an
+error. A worker failure or missing evidence also exits with an error. No
+profile is written. On a shared GB10 run the command under `gpu-lock`.
+
+The worker encodes the corpus once without special tokens, splits the token
+sequence in half and uses nonoverlapping histories from each half. With the
+default plan, provide at least 1,252 tokens. Each history starts with the
+tokenizer's BOS when defined. The report records the BOS, corpus and scored
+history fingerprints, logits dtype, plan and tolerances. Only the tuning
+half supplies ranking prompts. Keep the checkpoint, tokenizer and plan fixed
+when comparing reports.
+
+Each arm starts with a fresh cache for each history. One prompt is 32 tokens
+and one is 512 tokens in chunks of 128. Each prompt feeds 32 single-token
+decode steps and two four-token verification forwards. These continuations
+reuse the exact KV state that arm produced, including the last chunk. The
+worker scores the final logit row of every prompt piece and all continuation
+rows against the next corpus token. The W4A16 control, its repeat, the
+unmodified default and the candidate see the same histories. Full vocabulary
+logits supply the per-forward p99 and maximum absolute errors.
+
+The gate pools negative log likelihood by token count and compares perplexity
+with forced W4A16. It also reports the change from the unmodified default.
+The fixed thresholds require at least eight reference positions with a
+top-two gap of 2.0 or more, zero flips at those positions, exact W4A16
+repeatability and no non-finite logits or losses. Missing dispatch evidence,
+a requested phase falling back entirely to W4A16 or unexpected W4A4 also
+disqualifies the trial. The per-forward mask identifies kernel sites, so a
+guarded projection alongside an eligible W4A4 projection is allowed.
+Inspect the execution trace for individual backend names and fallback
+details. This check measures numerical quality. Run latency trials separately
+with verbose tracing off.
