@@ -27,6 +27,8 @@
 //! <https://huggingface.co/lablup/MIR-11B-preview>, by Lablup Inc.,
 //! Apache License 2.0). See the top-level NOTICE.
 
+use std::cell::OnceCell;
+
 use mlxcel_core::layers::{RotatingKVCache, UnifiedLinear};
 use mlxcel_core::utils::create_sliding_window_prefill_mask;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
@@ -63,7 +65,14 @@ pub(crate) struct MirHead {
     mask_token_id: i32,
     vocab: usize,
     banned: BannedIds,
+    /// The head's weight in f32, made by the first pass that needs it.
+    widened: OnceCell<UniquePtr<MlxArray>>,
 }
+
+/// Rows up to which the head is scored from its own half-precision weight on
+/// Metal. Beyond that `matmul` with an f32 copy is faster: a block of 32
+/// decoded 4% slower without one on an M3 Ultra.
+const UNWIDENED_ROWS: i32 = 16;
 
 impl MirHead {
     fn new(mask_token_id: i32, vocab: usize) -> Self {
@@ -71,24 +80,40 @@ impl MirHead {
             mask_token_id,
             vocab,
             banned: BannedIds::new(vocab, mask_token_id as usize..vocab),
+            widened: OnceCell::new(),
         }
     }
 
     pub(super) fn suppress(&self, logits: &MlxArray) -> UniquePtr<MlxArray> {
         self.banned.suppress(logits)
     }
-}
 
-/// Logits of the f32 hidden rows `h` from a plain dense head, without
-/// widening its weight. `None` for another kind of head and off Metal.
-pub(super) fn score_f32(head: &UnifiedLinear, h: &MlxArray) -> Option<UniquePtr<MlxArray>> {
-    let UnifiedLinear::Regular(linear) = head else {
-        return None;
-    };
-    if linear.bias.is_some() || head.has_active_runtime_lora() {
-        return None;
+    /// Logits in f32 of the f32 hidden rows `h`. The f32 copy of a plain dense
+    /// head is made only for a pass that needs it, and is evaluated here so
+    /// that no pass leaves the work behind.
+    pub(super) fn score(&self, head: &UnifiedLinear, h: &MlxArray) -> UniquePtr<MlxArray> {
+        let linear = match head {
+            UnifiedLinear::Regular(linear)
+                if linear.bias.is_none() && !head.has_active_runtime_lora() =>
+            {
+                linear
+            }
+            _ => return head.forward(h),
+        };
+        let shape = mlxcel_core::array_shape(h);
+        if shape[..shape.len() - 1].iter().product::<i32>() <= UNWIDENED_ROWS
+            && let Some(logits) = mlxcel_core::row_invariant::score_f32(h, &linear.weight)
+        {
+            return logits;
+        }
+        let widened = self.widened.get_or_init(|| {
+            let widened =
+                mlxcel_core::transpose(&mlxcel_core::astype(&linear.weight, dtype::FLOAT32));
+            mlxcel_core::eval(&widened);
+            widened
+        });
+        mlxcel_core::matmul(h, widened)
     }
-    mlxcel_core::row_invariant::score_f32(h, &linear.weight)
 }
 
 /// A sequence owned by a model-owned decode loop.
@@ -164,8 +189,8 @@ impl DeepSeekV4Model {
                 indexer.exact = true;
             }
         }
-        // Metal scores in f32 from the weight as it is ([`score_f32`]);
-        // elsewhere `matmul` needs it widened.
+        // Without the kernel every pass needs the f32 weight ([`MirHead::score`]),
+        // so it replaces the original instead of being held beside it.
         if let Some(UnifiedLinear::Regular(head)) = &mut self.lm_head
             && !mlxcel_core::row_invariant::available()
         {
@@ -263,5 +288,43 @@ impl DeepSeekV4Model {
             layer.attn.commit(staged, n as i32, cache);
         }
         eval_cache_state(&sequence.caches, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::embedding_test_support::mlx_test_guard;
+    use mlxcel_core::layers::Linear;
+    use mlxcel_core::utils::{array_to_vec_f32, slice_axis};
+
+    /// Only a pass of more than [`UNWIDENED_ROWS`] rows makes the f32 copy on
+    /// Metal, and its scores are those of narrow passes.
+    #[test]
+    fn a_wide_pass_scores_like_narrow_ones() {
+        let _guard = mlx_test_guard();
+        let wave = |rows: i32, step: f32| {
+            let data: Vec<f32> = (0..rows * 64).map(|i| (i as f32 * step).sin()).collect();
+            mlxcel_core::from_slice_f32(&data, &[rows, 64])
+        };
+        let weight = mlxcel_core::astype(&wave(600, 0.37), dtype::FLOAT16);
+        let head = UnifiedLinear::Regular(Linear::new(weight, None));
+        let rows = UNWIDENED_ROWS + 1;
+        let h = mlxcel_core::reshape(&wave(rows, 0.11), &[1, rows, 64]);
+        let mir = MirHead::new(599, 600);
+
+        let narrow = mir.score(&head, &slice_axis(&h, 1, 0, UNWIDENED_ROWS));
+        if mlxcel_core::row_invariant::available() {
+            assert!(mir.widened.get().is_none());
+        }
+        let wide = mir.score(&head, &h);
+        assert!(mir.widened.get().is_some());
+        for logits in [&narrow, &wide] {
+            assert_eq!(mlxcel_core::array_dtype(logits), dtype::FLOAT32);
+        }
+        let wide = array_to_vec_f32(&slice_axis(&wide, 1, 0, UNWIDENED_ROWS));
+        for (a, b) in array_to_vec_f32(&narrow).iter().zip(&wide) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
     }
 }

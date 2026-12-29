@@ -989,11 +989,10 @@ impl DeepSeekV4Model {
         };
         let h = self.norm.forward(&h);
         let logits = match &self.lm_head {
-            Some(head) => self
-                .mir
-                .as_ref()
-                .and_then(|_| canvas::score_f32(head, &h))
-                .unwrap_or_else(|| head.forward(&h)),
+            Some(head) => match &self.mir {
+                Some(mir) => mir.score(head, &h),
+                None => head.forward(&h),
+            },
             None => self.embed_tokens.as_linear(&h),
         };
         match &self.mir {

@@ -520,12 +520,12 @@ per cell, in tokens per second:
 
 | Prompt | `ar` | Mode | block 8 | block 16 | block 32 |
 |--------|-----:|------|--------:|---------:|---------:|
-| Code | 23.5 | `linear_speculative` | 42.6 | 39.3 | 40.2 |
-| | | `diffusion` | 17.4 | 14.7 | 14.4 |
-| English | 22.3 | `linear_speculative` | 29.7 | 24.3 | 22.6 |
-| | | `diffusion` | 17.4 | 14.9 | 14.6 |
-| Korean | 23.4 | `linear_speculative` | 26.8 | 21.8 | 20.6 |
-| | | `diffusion` | 16.9 | 14.3 | 14.9 (repeats) |
+| Code | 23.9 | `linear_speculative` | 47.1 | 39.6 | 38.9 |
+| | | `diffusion` | 19.7 | 15.0 | 14.5 |
+| English | 24.6 | `linear_speculative` | 33.6 | 24.5 | 22.4 |
+| | | `diffusion` | 19.1 | 15.0 | 14.5 |
+| Korean | 24.5 | `linear_speculative` | 29.5 | 22.6 | 20.9 |
+| | | `diffusion` | 19.2 | 14.9 | 14.9 (repeats) |
 
 `linear_speculative` returned the token ids of `ar` in every cell. `diffusion`
 writes its own answer, and at the default threshold it settled about one token

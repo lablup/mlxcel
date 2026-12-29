@@ -77,6 +77,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before. DiffusionGemma previews end before a stop string or an incomplete last character, and a client that reads slowly receives the newest preview instead of every one (#4601).
 - MIR-11B decodes faster on Apple GPUs, with the same tokens: on an M3 Ultra `ar` went from 14.1 to 23.6 tok/s, and `linear_speculative` on a code prompt from 18.9 to 42.5 tok/s. The hyper-connections, shared with DeepSeek-V4 and GLM5-Next, run as two Metal kernels (one forward pass of GLM-5.3-Flash 4-bit went from about 230 to 188 ms), and a layer with a single routed expert multiplies its weights directly on every backend (#4616).
 - `linear_speculative` for MIR drafts blocks of 8 tokens by default on Apple GPUs instead of 16. This changes the speed only. `--diffusion-block-length 16` restores the old length; block diffusion, CUDA and ROCm keep 16 (#4616).
+- On Apple GPUs, MIR scores its logits from the half-precision head instead of an f32 copy. On an M3 Ultra self-speculation at block 8 is about 10% faster and `ar` about 4%, with 1.16 GB less memory; a block of 32 makes the copy when it first needs it (#4629).
 
 ## [v0.10.0-rc.1] - 2026-12-25
 
