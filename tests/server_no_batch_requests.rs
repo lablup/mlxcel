@@ -90,6 +90,7 @@ fn generate(port: u16, path: &str, stream: bool) {
         json!({"prompt": "The capital of France is", "n_predict": 8, "stream": stream})
     } else {
         json!({
+            "model": MODEL,
             "messages": [{"role": "user", "content": "Say hello."}],
             "max_tokens": 8,
             "stream": stream,
