@@ -14,6 +14,7 @@ import type { ChatConversation, ChatTurn } from './history';
 import { loadLocalImages, validateRequestImages } from './images';
 import { appendFrame, buildMessages, completeTurn, MAX_PROMPT_CHARACTERS } from './stream';
 import { consumeChatRequest, newConversation, replaceConversations, setChatLocked, setCurrentConversation, setShowDenoising, updateConversation, useChatRequest, useConversations, useCurrentConversation, useShowDenoising, sessionGeneration } from './session';
+import { redrawnLength } from './markdown';
 import { MessageList, canRegenerate } from './message-list';
 import { CONVERSATION_LIMIT } from './conversation-nav';
 import { Composer } from './composer';
@@ -41,6 +42,8 @@ interface SendSource {
 /** How often a running turn is redrawn. Under reduced motion denoising snapshots, which rewrite text in place, come slower. */
 const FLUSH_MS = 50;
 const REDUCED_MOTION_PREVIEW_MS = 500;
+/** Only the last part of an answer is redrawn (markdown.tsx), so one very long list or table is redrawn less often: 64K characters about three times a second. */
+const flushDelay = (content: string): number => Math.max(FLUSH_MS, redrawnLength(content) / 200);
 /** Asked of the system, or in Settings (preferences.ts writes the attribute). */
 const reducedMotion = (): boolean => document.documentElement.dataset.reduceMotion === 'true' || (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 interface PendingTurn { readonly conversationId: string; readonly turnId: string; readonly index: number }
@@ -213,7 +216,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
         onFrame: (frame) => {
           if (controller.signal.aborted) return;
           request.turn = appendFrame(request.turn, frame.data, performance.now() - started);
-          if (timer === null) timer = setTimeout(request.flush, request.turn.preview ? previewMs : FLUSH_MS);
+          if (timer === null) timer = setTimeout(request.flush, request.turn.preview ? previewMs : flushDelay(request.turn.content));
         },
       }, controller.signal);
       if (!controller.signal.aborted) { request.turn = completeTurn(request.turn, performance.now() - started); setAnnouncement(localized('chat.announce.complete')); }

@@ -12,6 +12,13 @@ import { t, testId } from '../i18n/catalog';
 
 export type { ShellLoadedModel, ShellReachability, ShellThroughput } from './status-bar';
 
+// Fetched after sign-in: a fresh load does not show the connection details. A plain list stands in for
+// a chunk that fails to arrive, as an error thrown here would unmount the whole root.
+const Metadata = React.lazy(() => import('./common-metadata').then((module) => ({ default: module.Metadata }), () => ({ default: PlainMetadata })));
+function PlainMetadata(props: { rows: ReadonlyArray<{ label: string; value: React.ReactNode }>; className?: string }): React.JSX.Element {
+  return <div className={props.className}><dl>{props.rows.map((entry) => <div key={entry.label}><dt>{entry.label}</dt><dd>{entry.value}</dd></div>)}</dl></div>;
+}
+
 export type RouteId = 'models' | 'chat' | 'activity' | 'settings' | 'gallery';
 
 type NavItem = { id: RouteId; key: StringKey; icon: 'models' | 'chat' | 'activity' | 'settings' | 'gallery' };
@@ -237,7 +244,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       </ShellFrame>
       <StatusBar strings={statusStrings} models={models} throughput={props.throughput} reachability={props.reachability} onOpenModel={props.onOpenModel} onMore={props.onCommand} onConnection={props.connection ? () => setConnectionOpen(true) : undefined} />
       <Dialog open={connectionOpen && connected} title={t(props.locale, 'connection.footer.details')} onClose={() => setConnectionOpen(false)} testId="connection-dialog" closeLabel={t(props.locale, 'common.close')} size="small">
-        <dl className="connection-details">{props.connection?.map((entry) => <div key={entry.id}><dt>{entry.label}</dt><dd data-testid={`connection-${entry.id}`}>{entry.value}</dd></div>)}</dl>
+        <React.Suspense fallback={null}><Metadata className="connection-details" rows={(props.connection ?? []).map((entry) => ({ label: entry.label, value: <span data-testid={`connection-${entry.id}`}>{entry.value}</span> }))} /></React.Suspense>
       </Dialog>
     </PageHeaderSlotContext>
   );

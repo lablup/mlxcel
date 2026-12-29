@@ -50,6 +50,34 @@ use super::indexer::{IndexRowRefs, IndexRows, Indexer, force_dense_pooled};
 use super::rope::V4Rope;
 use super::{ModelArgs, OVERLAP_COMPRESS_RATIO, V4LayerCache, get_weight_copy};
 
+/// Queries scored against one run of local keys (#4628). Fewer rows leave
+/// fewer masked keys in a run but launch more of them; on an M3 Ultra 64 rows
+/// read a long prompt no faster.
+pub(super) const BAND_ROWS: i32 = 128;
+
+/// Longest chunk scored in one piece. Splitting saves little below this, and
+/// the extra launches made such prompts 1 to 7% slower on an M3 Ultra.
+pub(super) const MAX_UNSPLIT_ROWS: i32 = BAND_ROWS * 3 / 2;
+
+/// Splits `length` queries that follow `history` retained keys into bands of
+/// `rows`, as `(first query, end query, first key)`: the first key is the
+/// oldest one the band's first query sees through a sliding `window`, and the
+/// band's last key is its own last query, at `history + end - 1`. `window` and
+/// `rows` are at least 1, which config validation ensures for the window.
+///
+/// Used by: DeepSeek-V4 (MIR included) and DeepSeek-V4.1 prefill attention.
+pub(crate) fn window_bands(
+    length: i32,
+    history: i32,
+    window: i32,
+    rows: i32,
+) -> impl Iterator<Item = (i32, i32, i32)> {
+    (0..length).step_by(rows as usize).map(move |start| {
+        let end = start.saturating_add(rows).min(length);
+        (start, end, (history + start + 1 - window).max(0))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttnKind {
     Local,
@@ -376,7 +404,12 @@ impl V4Attention {
     /// pooled ones: densely while they are few, over the indexer's `topk`
     /// beyond `index_topk`. `mask` is the additive local mask and `pool_mask`
     /// the `[L, Np]` pooled one; both are `None` when every row is visible.
-    fn attend(
+    ///
+    /// The mask is the causal sliding one, which hides every local key further
+    /// back than the window. A long chunk is therefore scored in bands of
+    /// queries, each against the keys its own rows can see, rather than all of
+    /// its queries against all of its keys. Without a mask nothing is split.
+    pub(super) fn attend(
         &self,
         q: &MlxArray,
         kv: &MlxArray,
@@ -386,10 +419,45 @@ impl V4Attention {
         pool_mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let mask = mask.map(|m| align_local_mask(m, mlxcel_core::array_shape(kv)[2]));
+        let l = mlxcel_core::array_shape(q)[2];
+        let Some(mask) = mask.as_deref().filter(|_| l > MAX_UNSPLIT_ROWS) else {
+            return self.attend_rows(q, kv, mask.as_deref(), pooled, topk, pool_mask);
+        };
+        let slice = mlxcel_core::utils::slice_axis;
+        let history = mlxcel_core::array_shape(kv)[2] - l;
+        let bands: Vec<_> = window_bands(l, history, self.window, BAND_ROWS)
+            .map(|(start, end, first)| {
+                let last = history + end;
+                self.attend_rows(
+                    &slice(q, 2, start, end),
+                    &slice(kv, 2, first, last),
+                    Some(&slice(&slice(mask, 0, start, end), 1, first, last)),
+                    pooled,
+                    topk.map(|t| slice(t, 1, start, end)).as_deref(),
+                    pool_mask.map(|m| slice(m, 0, start, end)).as_deref(),
+                )
+            })
+            .collect();
+        let bands: Vec<&MlxArray> = bands.iter().map(|band| &**band).collect();
+        mlxcel_core::concatenate_many(&bands, 2)
+    }
+
+    /// [`Self::attend`] for queries that share one run of local keys. `mask`,
+    /// `topk` and `pool_mask` cover exactly the rows of `q`, and `mask` the
+    /// keys of `kv`.
+    pub(super) fn attend_rows(
+        &self,
+        q: &MlxArray,
+        kv: &MlxArray,
+        mask: Option<&MlxArray>,
+        pooled: Option<&MlxArray>,
+        topk: Option<&MlxArray>,
+        pool_mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let sinks = mlxcel_core::astype(&self.attn_sink, mlxcel_core::array_dtype(q));
         let np = pooled.map_or(0, |p| mlxcel_core::array_shape(p)[1]);
         let Some(pooled) = pooled.filter(|_| np > 0) else {
-            return self.dense_sdpa(q, kv, mask.as_deref(), &sinks);
+            return self.dense_sdpa(q, kv, mask, &sinks);
         };
         let sparse = self
             .indexer
@@ -400,7 +468,7 @@ impl V4Attention {
             // local + pooled. `force_dense_pooled` extends this past
             // `index_topk` for A/B against the sparse path.
             let kv_full = mlxcel_core::concatenate(kv, &mlxcel_core::expand_dims(pooled, 1), 2);
-            let full_mask = mask.as_ref().map(|m| extend_mask(m, pool_mask, np));
+            let full_mask = mask.map(|m| extend_mask(m, pool_mask, np));
             return self.dense_sdpa(q, &kv_full, full_mask.as_deref(), &sinks);
         }
         let topk = topk.expect(
@@ -419,7 +487,7 @@ impl V4Attention {
             kv,
             pooled,
             topk,
-            mask.as_deref(),
+            mask,
             sparse_mask.as_deref(),
             self.scale,
             &sinks,
@@ -596,6 +664,8 @@ impl V4Attention {
 /// sink. Scores are computed in float32; `sinks` arrives in the activation
 /// dtype exactly as the reference passes it (the `logaddexp` against the f32
 /// normalizer promotes it), and the output is cast back to `q`'s dtype.
+///
+/// Used by: DeepSeek-V4 (MIR included) and DeepSeek-V4.1.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sparse_pooled_attention(
     q: &MlxArray,

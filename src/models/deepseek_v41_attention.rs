@@ -321,9 +321,9 @@ pub(super) fn attend_window(
     let length = mlxcel_core::array_shape(q)[1];
     let history = mlxcel_core::array_shape(kv)[1] - length;
     let mut chunks = Vec::new();
-    for start in (0..length).step_by(window as usize) {
-        let end = start.saturating_add(window).min(length);
-        let first = (history + start - window + 1).max(0);
+    for (start, end, first) in
+        super::super::deepseek_v4::window_bands(length, history, window, window)
+    {
         let kv_rows = mlxcel_core::utils::slice_axis(kv, 1, first, history + end);
         let keys = mlxcel_core::expand_dims(&kv_rows, 1);
         let rows = mlxcel_core::utils::slice_axis(q, 1, start, end);

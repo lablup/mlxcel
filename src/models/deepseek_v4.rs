@@ -102,7 +102,7 @@ use serde::Deserialize;
 use crate::models::bailing_moe::TokenIdField;
 
 use attention::V4Attention;
-pub(crate) use attention::sparse_pooled_attention;
+pub(crate) use attention::{sparse_pooled_attention, window_bands};
 use compress::PoolingCache;
 use hyper::{HyperConnection, HyperHead, hc_expand};
 use layer_state::LentV4Caches;

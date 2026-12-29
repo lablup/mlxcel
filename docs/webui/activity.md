@@ -1,6 +1,6 @@
 # Activity and runtime observations
 
-Activity consumes the authenticated shared WebUI provider; it does not create another fetch client, timer, or model registry. Loading a screen, opening a chart, or selecting a model does not load a provider or touch inference LRU state. Controls use the `@lablup/ui-common@0.3.0` adapters (see [ui-common.md](ui-common.md)). Native disclosure elements and the active-request sparkline (an SVG of one bar per sample over a base line, drawn as a single path in the Active requests tile) are product-specific compositions, not replacement control libraries.
+Activity consumes the authenticated shared WebUI provider; it does not create another fetch client, timer, or model registry. Loading a screen, opening a chart, or selecting a model does not load a provider or touch inference LRU state. Controls use the `@lablup/ui-common@0.3.2` adapters (see [ui-common.md](ui-common.md)). The active-request sparkline (an SVG of one bar per sample over a base line, drawn as a single path in the Active requests tile) is a product-specific composition, not a replacement control library.
 
 The page is a dashboard ([screen kinds](design-system.md#screen-kinds)) without boxes: the model picker with the time of the shown snapshot, one row of figures, the slot table and the operations table. When metrics are off or the observed model is not running, one notice with the reason replaces the whole row of figures. The slot table is left out while its reason is the one already shown.
 

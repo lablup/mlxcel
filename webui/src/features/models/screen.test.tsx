@@ -173,7 +173,7 @@ describe('Models workflows', () => {
     expect(body.classList.contains('models-wrap')).toBe(true);
     expect(dialog.querySelector('code')?.textContent).toBe(model().identity.id);
     const field = requireValue(dialog.querySelector<HTMLInputElement>('[data-testid="models-confirm-name"]'));
-    const label = document.getElementById(requireValue(field.getAttribute('aria-labelledby')))?.textContent ?? '';
+    const label = requireValue(field.getAttribute('aria-labelledby')).split(' ').map((id) => document.getElementById(id)?.textContent ?? '').join('');
     expect(label).toContain('model ID');
     expect(label).toContain('mdl_');
     expect(label).not.toMatch(/model name/i);
@@ -369,10 +369,10 @@ describe('reviewed asynchronous recovery paths', () => {
     expect(actionError.matches('.models-top .ds-banner[role="alert"]')).toBe(true);
     expect(actionError.textContent).toContain(t('en', 'models.library.error'));
     // The server's own message is not user copy: it sits in the closed Details disclosure.
-    const reason = requireValue(actionError.querySelector<HTMLDetailsElement>('details.models-error-details'));
-    expect(reason.open).toBe(false);
+    const reason = requireValue(actionError.querySelector<HTMLElement>('.models-error-details'));
+    expect(reason.querySelector(':scope > button')?.getAttribute('aria-expanded')).toBe('false');
     expect(reason.querySelector('p')?.textContent).toBe('catalog refresh already running');
-    const retry = requireValue(actionError.querySelector<HTMLButtonElement>('button'));
+    const retry = requireValue(actionError.querySelector<HTMLButtonElement>('.models-error-actions > button'));
     expect(retry.textContent).toBe('Refresh server state');
     await act(async () => retry.click());
     expect(actions.refresh).toHaveBeenCalledOnce();
@@ -382,9 +382,9 @@ describe('reviewed asynchronous recovery paths', () => {
     const stale = requireValue(host.querySelector<HTMLElement>('[data-testid="connection-error-title"]'));
     expect(stale.matches('.models-top .ds-banner[role="alert"]')).toBe(true);
     expect(stale.textContent).toContain(t('en', 'models.library.stale'));
-    expect(stale.querySelector('details.models-error-details p')?.textContent).toBe('server restarted');
+    expect(stale.querySelector('.models-error-details p')?.textContent).toBe('server restarted');
     expect(isDisabled(button('models-rescan'))).toBe(true);
-    await act(async () => requireValue(stale.querySelector<HTMLButtonElement>('button')).click());
+    await act(async () => requireValue(stale.querySelector<HTMLButtonElement>('.models-error-actions > button')).click());
     expect(actions.refresh).toHaveBeenCalledTimes(2);
     expect(host.querySelectorAll('.ds-banner')).toHaveLength(1);
   });
@@ -397,7 +397,7 @@ describe('reviewed asynchronous recovery paths', () => {
     expect(summary.textContent).toBe('2 models3 KiB on disk');
     expect(summary.parentElement?.classList.contains('models-foot')).toBe(true);
     // How many run is the count on the Running chip.
-    const states = [...host.querySelectorAll('[data-testid="models-filter-status"] .ds-chip')].map((chip) => chip.textContent);
+    const states = [...host.querySelectorAll('[data-testid="models-filter-status"] .ds-chip')].map((chip) => chip.getAttribute('aria-label'));
     expect(states).toContain('Running 1');
     // One page has no pager.
     expect(host.querySelector('.models-pagination')).toBeNull();
@@ -689,7 +689,7 @@ describe('library row actions', () => {
     const speech = { ...model(), identity: { ...model().identity, id: 'id_speech', display_name: 'speech', source: 'models_dir' as const }, capabilities: [{ task: 'audio_transcription' as const, phase: 'pre_load' as const, available: true, reason: null }] };
     state = { ...state, catalog: [model(), speech] };
     render();
-    const chips = (filter: string): string[] => [...host.querySelectorAll(`[data-testid="models-filter-${filter}"] .ds-chip`)].map((chip) => chip.textContent ?? '');
+    const chips = (filter: string): string[] => [...host.querySelectorAll(`[data-testid="models-filter-${filter}"] .ds-chip`)].map((chip) => chip.getAttribute('aria-label') ?? '');
     expect(chips('source')).toEqual([`${t('en', 'models.source.cache')} 1`, `${t('en', 'models.source.models_dir')} 1`]);
     expect(chips('task').join(' ')).toContain(t('en', 'models.task.audio_transcription'));
     expect(chips('task').join(' ')).not.toMatch(/audio_transcription|models_dir/);
@@ -716,8 +716,8 @@ describe('library row actions', () => {
     expect(names()).toEqual(['a', 'b']);
     expect(chip('source', 'cache').getAttribute('aria-pressed')).toBe('true');
     // The other groups count within the choice; the chosen group keeps counting its alternatives.
-    expect(chip('status', 'unloaded').textContent).toBe(`${t('en', 'models.state.stopped')} 1`);
-    expect(chip('source', 'models_dir').textContent).toBe(`${t('en', 'models.source.models_dir')} 1`);
+    expect(chip('status', 'unloaded').getAttribute('aria-label')).toBe(`${t('en', 'models.state.stopped')} 1`);
+    expect(chip('source', 'models_dir').getAttribute('aria-label')).toBe(`${t('en', 'models.source.models_dir')} 1`);
     await act(async () => chip('source', 'models_dir').click());
     expect(names()).toEqual(['c']);
     await act(async () => chip('source', 'models_dir').click());
@@ -986,11 +986,11 @@ describe('detail dialog Details disclosure', () => {
     for (const value of [entry.identity.id, loadOp.operation_id, ...Object.values(reasons)]) expect(page()).not.toContain(value);
     expect(page()).not.toMatch(/mdl_|op_/);
     await act(async () => {
-      requireValue(host.querySelector<HTMLElement>('[data-testid="models-details"] summary')).click();
+      requireValue(host.querySelector<HTMLElement>('[data-testid="models-details"] > button')).click();
       // The toggle event is queued as a task after the attribute flips.
       await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
-    expect(host.querySelector<HTMLDetailsElement>('[data-testid="models-details"]')?.open).toBe(true);
+    expect(host.querySelector('[data-testid="models-details"] > button')?.getAttribute('aria-expanded')).toBe('true');
     for (const value of [entry.identity.id, ...Object.values(reasons)]) expect(page()).toContain(value);
     // Operation history belongs to Activity: the library never prints operation ids.
     expect(page()).not.toContain(loadOp.operation_id);
