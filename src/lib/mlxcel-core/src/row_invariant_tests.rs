@@ -72,6 +72,36 @@ fn check(n: i32, k: i32, dt: i32) {
     }
 }
 
+/// The f32 scores of a half-precision head, for one row, a full run, a run
+/// with one row left over, and a batch: each row equals its one-row product,
+/// and the values match `matmul` with a widened weight.
+#[test]
+fn f32_scores_need_no_widened_weight() {
+    let w = array(1030, 64, 3, crate::dtype::FLOAT16);
+    if !available() {
+        assert!(score_f32(&array(1, 64, 7, FLOAT32), &w).is_none());
+        return;
+    }
+    let wide = crate::transpose(&crate::astype(&w, FLOAT32));
+    for shape in [[1, 1, 64], [1, 8, 64], [1, 17, 64], [2, 6, 64]] {
+        let rows = shape[0] * shape[1];
+        let x = array(rows, 64, 7, FLOAT32);
+        let scores = score_f32(&crate::reshape(&x, &shape), &w).expect("Metal");
+        assert_eq!(crate::array_shape(&scores), [shape[0], shape[1], 1030]);
+        assert_eq!(crate::array_dtype(&scores), FLOAT32);
+        let scores = crate::reshape(&scores, &[rows, 1030]);
+        for r in 0..rows {
+            let row = |a: &MlxArray| crate::utils::slice_axis(a, 0, r, r + 1);
+            let one = matvec(&row(&x), &w, FLOAT32).unwrap();
+            assert_eq!(bytes(&row(&scores)), bytes(&one), "{rows} rows, row {r}");
+        }
+        let want = array_to_vec_f32(&crate::matmul(&x, &wide));
+        for (got, want) in array_to_vec_f32(&scores).iter().zip(&want) {
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+    }
+}
+
 #[test]
 fn every_row_matches_its_one_row_product() {
     if !available() {

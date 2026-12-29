@@ -79,6 +79,18 @@ impl MirHead {
     }
 }
 
+/// Logits of the f32 hidden rows `h` from a plain dense head, without
+/// widening its weight. `None` for another kind of head and off Metal.
+pub(super) fn score_f32(head: &UnifiedLinear, h: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+    let UnifiedLinear::Regular(linear) = head else {
+        return None;
+    };
+    if linear.bias.is_some() || head.has_active_runtime_lora() {
+        return None;
+    }
+    mlxcel_core::row_invariant::score_f32(h, &linear.weight)
+}
+
 /// A sequence owned by a model-owned decode loop.
 pub(crate) struct CanvasSequence {
     pub(super) caches: Vec<V4LayerCache>,
@@ -152,7 +164,11 @@ impl DeepSeekV4Model {
                 indexer.exact = true;
             }
         }
-        if let Some(UnifiedLinear::Regular(head)) = &mut self.lm_head {
+        // Metal scores in f32 from the weight as it is ([`score_f32`]);
+        // elsewhere `matmul` needs it widened.
+        if let Some(UnifiedLinear::Regular(head)) = &mut self.lm_head
+            && !mlxcel_core::row_invariant::available()
+        {
             head.weight = mlxcel_core::astype(&head.weight, dtype::FLOAT32);
             mlxcel_core::eval(&head.weight);
         }
