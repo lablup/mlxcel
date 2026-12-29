@@ -62,7 +62,8 @@ pub(super) const MAX_UNSPLIT_ROWS: i32 = BAND_ROWS * 3 / 2;
 /// Splits `length` queries that follow `history` retained keys into bands of
 /// `rows`, as `(first query, end query, first key)`: the first key is the
 /// oldest one the band's first query sees through a sliding `window`, and the
-/// band's last key is its own last query, at `history + end - 1`.
+/// band's last key is its own last query, at `history + end - 1`. `window` and
+/// `rows` are at least 1, which config validation ensures for the window.
 ///
 /// Used by: DeepSeek-V4 (MIR included) and DeepSeek-V4.1 prefill attention.
 pub(crate) fn window_bands(

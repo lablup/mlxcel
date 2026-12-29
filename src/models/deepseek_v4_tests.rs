@@ -693,7 +693,10 @@ fn single_routed_expert_matches_the_gated_path() {
 }
 
 /// Every query lands in one band, and a band starts at the oldest key any of
-/// its queries sees: position `p` sees the keys in `(p - window, p]`.
+/// its queries sees: position `p` sees the keys in `(p - window, p]`. That
+/// holds for the smallest and the largest window a config may declare; an i32
+/// that wraps would hand `slice_axis` a negative index, which it counts from
+/// the end.
 #[test]
 fn window_bands_cover_every_query_and_its_window() {
     for (length, history, window) in [
@@ -702,14 +705,16 @@ fn window_bands_cover_every_query_and_its_window() {
         (257, 31, 32),
         (128, 5, 256),
         (900, 255, 256),
+        (300, 0, 1),
+        (300, 40, i32::MAX),
     ] {
-        for rows in [2, 128] {
+        for rows in [2, 128, i32::MAX] {
             let mut next = 0;
             for (start, end, first) in super::window_bands(length, history, window, rows) {
                 assert_eq!(start, next);
                 assert!(end > start && end - start <= rows);
                 let oldest = (0..history + end)
-                    .find(|key| (start..end).any(|query| key + window > history + query));
+                    .find(|key| (start..end).any(|query| history + query - key < window));
                 assert_eq!(
                     Some(first),
                     oldest,
@@ -720,17 +725,19 @@ fn window_bands_cover_every_query_and_its_window() {
             assert_eq!(next, length);
         }
     }
+    let last = super::window_bands(300, i32::MAX - 300, 1, BAND_ROWS).last();
+    assert_eq!(last, Some((256, 300, i32::MAX - 44)));
 }
 
 /// A long prefill chunk is scored in bands (#4628), which must return what
 /// one pass over all of the keys returns: for a window narrower and wider than
-/// a band, fresh and continued, a last band of one to eight rows, two
-/// sequences, and pooled rows that are absent, attended densely, or picked by
-/// `index_topk`.
+/// a band and at both ends of the accepted range, fresh and continued, a last
+/// band of one to eight rows, two sequences, and pooled rows that are absent,
+/// attended densely, or picked by `index_topk`.
 #[test]
 fn banded_attention_matches_one_pass_over_all_keys() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    for window in [32, BAND_ROWS + 72] {
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
         let mut args = tiny_args();
         args.sliding_window = window as usize;
         let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).unwrap();
@@ -740,9 +747,11 @@ fn banded_attention_matches_one_pass_over_all_keys() {
             for (b, l, history) in [
                 (1, 2 * BAND_ROWS + 1, 0),
                 (2, 2 * BAND_ROWS + 44, 5),
-                (1, 3 * BAND_ROWS, window - 1),
-                (1, 3 * BAND_ROWS + 8, window - 1),
+                (1, 3 * BAND_ROWS, BAND_ROWS + 71),
+                (1, 3 * BAND_ROWS + 8, BAND_ROWS + 71),
             ] {
+                // The cache keeps at most `window - 1` rows.
+                let history = history.min(window - 1);
                 // Wide enough that one missing key moves some output of every
                 // case by 3.6e-3 or more, so the tolerance can leave room for
                 // CUDA's TF32 matmuls.
@@ -805,7 +814,7 @@ fn tiny_model_long_chunk_matches_chunks_shorter_than_a_band() {
         .map(|v| (v * 7 + v / 31) % 31)
         .collect();
     let ids = mlxcel_core::from_slice_i32(&ids, &[2, head + len]);
-    for window in [32, BAND_ROWS + 72] {
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
         args.sliding_window = window as usize;
         let model = DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).unwrap();
         let run = |ends: &[i32]| {
