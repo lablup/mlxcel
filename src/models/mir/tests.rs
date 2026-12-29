@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mlxcel_core::cache::LayerStateForward;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::utils::array_to_vec_f32;
+use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::generate::{Canvas, FillRule};
 use super::{MASK_TOKEN_ID, MirGenerateOptions, MirStepTrace, VOCAB_SIZE, is_mir_checkpoint};
@@ -75,6 +76,11 @@ fn write_checkpoint(dir: &Path, model_type: &str, vocab: usize, mask_id: i32) {
         "model": { "type": "BPE", "vocab": {}, "merges": [] },
     });
     std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+}
+
+/// `ids` as the `[1, L]` input of a causal read.
+fn row_ids(ids: &[i32]) -> UniquePtr<MlxArray> {
+    mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32])
 }
 
 #[test]
@@ -201,7 +207,7 @@ fn reads_leave_the_sequence_unchanged() {
             let mut sequence = filled(&model, &tokens);
             let before = sequence.tensors();
             mlxcel_core::eval(&model.read_block(&canvas, &sequence));
-            let (logits, rows) = model.read_causal(&canvas, &sequence);
+            let (logits, rows) = model.read_causal(&row_ids(&canvas), &sequence);
             mlxcel_core::eval(&logits);
             drop(rows);
             assert_eq!(sequence.tensors(), before, "{len} tokens");
@@ -222,7 +228,7 @@ fn a_committed_prefix_equals_an_ordinary_forward() {
         let block: Vec<i32> = (0..16).map(|v| (v * 5 + 2) % 30).collect();
         for n in [1usize, 2, 7, 16] {
             let mut read = filled(&model, &tokens);
-            let (logits, rows) = model.read_causal(&block, &read);
+            let (logits, rows) = model.read_causal(&row_ids(&block), &read);
             let mut ordinary = filled(&model, &tokens);
             let last = array_to_vec_f32(&model.append(&block[..n], &mut ordinary));
             let gap = largest_gap(&row(&logits, n as i32 - 1), &last);
@@ -248,7 +254,7 @@ fn block_slots_see_later_slots_and_causal_rows_do_not() {
 
     let first = |ids: &[i32]| row(&model.read_block(ids, &sequence), 0);
     assert!(largest_gap(&first(&block), &first(&changed)) > 1e-6);
-    let first = |ids: &[i32]| row(&model.read_causal(ids, &sequence).0, 0);
+    let first = |ids: &[i32]| row(&model.read_causal(&row_ids(ids), &sequence).0, 0);
     assert_eq!(first(&block), first(&changed));
 }
 

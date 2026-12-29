@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use super::nld::nld_finish_reason_str;
 use super::{DiffusionServeDefaults, StreamRequest, serve_streaming_request};
 use crate::models::DeepSeekV4Model;
-use crate::models::mir::{DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, MirGenerateOptions};
+use crate::models::mir::{DEFAULT_THRESHOLD, MirGenerateOptions, default_block_length};
 use crate::models::nemotron_labs_diffusion::{
     MODE_REFUSAL_ADVICE, NldGenerationMode, refuse_sampled_mir_mode,
 };
@@ -61,7 +61,9 @@ pub(super) fn mir_options_from_server(
     let stop_ids = options.sampling.stop_token_ids.iter().chain(config_eos);
     Ok(MirGenerateOptions {
         max_new_tokens: options.max_tokens,
-        block_length: settings.block_length.unwrap_or(DEFAULT_BLOCK_LENGTH),
+        block_length: settings
+            .block_length
+            .unwrap_or_else(|| default_block_length(mode)),
         threshold: request
             .diffusion_threshold
             .or(defaults.threshold_override)

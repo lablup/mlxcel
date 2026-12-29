@@ -323,7 +323,14 @@ impl Run<'_, '_> {
 
     /// Each row's most likely token.
     fn best(&self, logits: UniquePtr<MlxArray>) -> Result<Vec<i32>, End> {
-        Ok(read_best(&self.allowed(logits))?.0)
+        Ok(self.start_best(logits).read()?.0)
+    }
+
+    /// [`Self::best`] started on the GPU but not waited for.
+    fn start_best(&self, logits: UniquePtr<MlxArray>) -> Best {
+        let best = Best::new(&self.allowed(logits));
+        mlxcel_core::async_eval_all_or_defer(&[&best.tokens, &best.scores]);
+        best
     }
 
     /// Each row's most likely token and its probability.
@@ -331,7 +338,7 @@ impl Run<'_, '_> {
         &self,
         logits: UniquePtr<MlxArray>,
     ) -> Result<(Vec<i32>, Vec<f32>), End> {
-        read_best(&mlxcel_core::softmax_precise(&self.allowed(logits), -1))
+        Best::new(&mlxcel_core::softmax_precise(&self.allowed(logits), -1)).read()
     }
 
     fn allowed(&self, logits: UniquePtr<MlxArray>) -> UniquePtr<MlxArray> {
@@ -342,22 +349,41 @@ impl Run<'_, '_> {
     }
 }
 
-/// The position and the value of each row's maximum, in one evaluation.
+/// The position (int32) and the value of each row's maximum.
+struct Best {
+    tokens: UniquePtr<MlxArray>,
+    scores: UniquePtr<MlxArray>,
+}
+
+impl Best {
+    fn new(scores: &MlxArray) -> Self {
+        let tokens = mlxcel_core::argmax(scores, -1, false);
+        Self {
+            tokens: mlxcel_core::astype(&tokens, mlxcel_core::dtype::INT32),
+            scores: mlxcel_core::max_axis(scores, -1, false),
+        }
+    }
+
+    fn read(&self) -> Result<(Vec<i32>, Vec<f32>), End> {
+        read_best(&self.tokens, &self.scores)
+    }
+}
+
+/// The rounds of self-speculation between two releases of unused buffers.
+/// Each release makes the next pass allocate its buffers again.
+const ROUNDS_PER_CACHE_CLEAR: usize = 32;
+
+/// Read what [`Best`] holds, in one evaluation.
 ///
 /// A failed evaluation, an allocation during a long prompt for example, ends
 /// this generation instead of the process. So does a maximum that is not a
 /// finite number: its position means nothing, and the loop would go on with
 /// token 0 up to the token budget.
-fn read_best(scores: &MlxArray) -> Result<(Vec<i32>, Vec<f32>), End> {
+fn read_best(best: &MlxArray, value: &MlxArray) -> Result<(Vec<i32>, Vec<f32>), End> {
     let failed = |e: String| End::Failed(format!("MIR: the forward pass failed: {e}"));
-    let best = mlxcel_core::astype(
-        &mlxcel_core::argmax(scores, -1, false),
-        mlxcel_core::dtype::INT32,
-    );
-    let value = mlxcel_core::max_axis(scores, -1, false);
-    mlxcel_core::try_eval_all(&[&best, &value]).map_err(|e| failed(e.to_string()))?;
-    let best = mlxcel_core::try_array_to_raw_bytes(&best).map_err(|e| failed(e.to_string()))?;
-    let value = mlxcel_core::utils::try_array_to_vec_f32(&value).map_err(failed)?;
+    mlxcel_core::try_eval_all(&[best, value]).map_err(|e| failed(e.to_string()))?;
+    let best = mlxcel_core::try_array_to_raw_bytes(best).map_err(|e| failed(e.to_string()))?;
+    let value = mlxcel_core::utils::try_array_to_vec_f32(value).map_err(failed)?;
     if value.iter().any(|v| !v.is_finite()) {
         return Err(End::Failed(
             "MIR: the model produced scores that are not finite numbers".to_string(),
@@ -586,14 +612,21 @@ impl DeepSeekV4Model {
                 block[0] = next;
 
                 run.check_cancelled()?;
-                let draft = run.best(self.read_block(&block, sequence))?;
-                block[1..].copy_from_slice(&draft[1..]);
+                let draft = run.start_best(self.read_block(&block, sequence));
+                // The draft goes into the verification on the GPU. Preparing
+                // that pass overlaps the draft, and nothing waits in between.
+                let length = block.len() as i32;
+                let drafted = mlxcel_core::utils::slice_axis(&draft.tokens, 1, 1, length);
+                let head = mlxcel_core::from_slice_i32(&[next], &[1, 1]);
+                let input = mlxcel_core::concatenate(&head, &drafted, 1);
+                let (logits, rows) = self.read_causal(&input, sequence);
+                let verified = run.start_best(logits);
+
+                block[1..].copy_from_slice(&draft.read()?.0[1..]);
                 run.stats.canvas_passes += 1;
                 run.preview(round, || block[1..].to_vec())?;
-
                 run.check_cancelled()?;
-                let (logits, rows) = self.read_causal(&block, sequence);
-                let verified = run.best(logits)?;
+                let verified = verified.read()?.0;
                 run.stats.causal_passes += 1;
                 run.stats.blocks = round;
                 let accepted = accept_length(&verified, &block, block.len());
@@ -606,7 +639,9 @@ impl DeepSeekV4Model {
                 run.preview(round, Vec::new)?;
                 self.commit(rows, accepted, sequence);
                 next = verified[accepted - 1];
-                mlxcel_core::clear_memory_cache();
+                if round.is_multiple_of(ROUNDS_PER_CACHE_CLEAR) {
+                    mlxcel_core::clear_memory_cache();
+                }
             }
         };
         let Err(end) = rounds();

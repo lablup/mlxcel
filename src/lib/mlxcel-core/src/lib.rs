@@ -2222,6 +2222,36 @@ mod raw_ffi {
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
 
+        /// Whether [`hc_collapse_fused`] and [`hc_expand_fused`] run here: a
+        /// Metal build with the GPU as the default device.
+        fn hc_kernels_available() -> bool;
+
+        /// DeepSeek-V4 HyperConnection gate and collapse in one kernel:
+        /// `x` `[B, L, 4, D]` (`D` divisible by 4), f32 `mixes` `[B, L, 24]`,
+        /// `scale` `[3]` and `base` `[24]` give `collapsed` `[B, L, D]` in
+        /// `x`'s dtype, f32 `post` `[B, L, 4]` and f32 `comb` `[B, L, 4, 4]`.
+        #[allow(clippy::too_many_arguments)]
+        fn hc_collapse_fused(
+            x: &MlxArray,
+            mixes: &MlxArray,
+            scale: &MlxArray,
+            base: &MlxArray,
+            sinkhorn_iters: i32,
+            eps: f32,
+            collapsed_out: &mut UniquePtr<MlxArray>,
+            post_out: &mut UniquePtr<MlxArray>,
+            comb_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<()>;
+
+        /// `post * x + comb^T @ residual` in one kernel, computed in f32 and
+        /// returned as `[B, L, 4, D]` in `x`'s dtype, which `residual` shares.
+        fn hc_expand_fused(
+            x: &MlxArray,
+            residual: &MlxArray,
+            post: &MlxArray,
+            comb: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
         /// `new_residual = residual + rms_norm(h, w1)` and
         /// `normed = rms_norm(new_residual, w2)` in one kernel. Returns false,

@@ -360,12 +360,75 @@ impl LimitedMlp {
     }
 }
 
+/// The routed branch of a checkpoint with exactly one routed expert, as plain
+/// matrix products.
+///
+/// Every token selects expert 0, and a normalised weight over one expert is 1:
+/// exactly so for `softmax`, and `s / (s + 1e-20)` otherwise, which rounds to 1
+/// for any score above about 1e-13. The gate, the gather and the weighted sum
+/// then only cost time, and `gather_mm` runs one vector product per token
+/// where a matrix product serves the whole block.
+///
+/// Used by: MIR-11B (`n_routed_experts: 1`).
+struct SingleExpert {
+    /// `[in, out]` transposed views of the expert's gate, up and down planes.
+    projs: [UniquePtr<MlxArray>; 3],
+    scale: f32,
+    limit: f32,
+}
+
+impl SingleExpert {
+    /// `None` unless there is one unquantized expert with a normalised weight.
+    fn new(gate: &MoEGate, experts: &LimitedSwitchGlu) -> Option<Self> {
+        let normalised = gate.scoring == ScoringFunc::Softmax || gate.norm_topk_prob;
+        let plane = |proj: &SwitchLinear| match proj {
+            SwitchLinear::Regular { weight }
+                if matches!(mlxcel_core::array_shape(weight)[..], [1, _, _]) =>
+            {
+                Some(mlxcel_core::transpose(&mlxcel_core::squeeze_axis(
+                    weight, 0,
+                )))
+            }
+            _ => None,
+        };
+        if !normalised || mlxcel_core::array_shape(&gate.weight)[0] != 1 {
+            return None;
+        }
+        Some(Self {
+            projs: [
+                plane(&experts.gate_proj)?,
+                plane(&experts.up_proj)?,
+                plane(&experts.down_proj)?,
+            ],
+            scale: gate.routed_scaling_factor,
+            limit: experts.limit,
+        })
+    }
+
+    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let [gate, up, down] = &self.projs;
+        let h = limited_swiglu(
+            &mlxcel_core::matmul(x, gate),
+            &mlxcel_core::matmul(x, up),
+            self.limit,
+        );
+        let out = mlxcel_core::matmul(&h, down);
+        if self.scale == 1.0 {
+            out
+        } else {
+            mlxcel_core::multiply_scalar(&out, self.scale)
+        }
+    }
+}
+
 /// One V4 FFN block: hash/biased gate, routed limited-SwiGLU experts, plus
 /// the always-on shared expert.
 pub(crate) struct DeepseekV4MoE {
     gate: MoEGate,
     pub(crate) switch_mlp: LimitedSwitchGlu,
     shared_experts: LimitedMlp,
+    /// Set when the routed branch is one dense expert.
+    single: Option<SingleExpert>,
 }
 
 impl DeepseekV4MoE {
@@ -411,14 +474,16 @@ impl DeepseekV4MoE {
         let up_proj = projs.pop().expect("three projections pushed");
         let gate_proj = projs.pop().expect("three projections pushed");
 
+        let switch_mlp = LimitedSwitchGlu {
+            gate_proj,
+            up_proj,
+            down_proj,
+            limit: args.swiglu_limit,
+        };
         Ok(Self {
+            single: SingleExpert::new(&gate, &switch_mlp),
             gate,
-            switch_mlp: LimitedSwitchGlu {
-                gate_proj,
-                up_proj,
-                down_proj,
-                limit: args.swiglu_limit,
-            },
+            switch_mlp,
             shared_experts: LimitedMlp::from_weights(
                 weights,
                 args,
@@ -428,10 +493,29 @@ impl DeepseekV4MoE {
     }
 
     pub(crate) fn forward(&self, x: &MlxArray, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let routed = match &self.single {
+            Some(expert) => expert.forward(x),
+            None => self.routed(x, input_ids),
+        };
+        mlxcel_core::add(&routed, &self.shared_experts.forward(x))
+    }
+
+    /// The routed branch through the gate and the expert gather.
+    fn routed(&self, x: &MlxArray, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
         let (inds, scores) = self.gate.forward(x, input_ids);
         let y = self.switch_mlp.forward(x, &inds);
-        let routed = moe_weighted_sum(&y, &scores, mlxcel_core::array_dtype(x));
-        let shared = self.shared_experts.forward(x);
-        mlxcel_core::add(&routed, &shared)
+        moe_weighted_sum(&y, &scores, mlxcel_core::array_dtype(x))
+    }
+
+    /// The routed branch by its shortcut, if this block has one, and by the
+    /// general path.
+    #[cfg(test)]
+    pub(super) fn routed_both_ways(
+        &self,
+        x: &MlxArray,
+        input_ids: &MlxArray,
+    ) -> (Option<UniquePtr<MlxArray>>, UniquePtr<MlxArray>) {
+        let shortcut = self.single.as_ref().map(|e| e.forward(x));
+        (shortcut, self.routed(x, input_ids))
     }
 }

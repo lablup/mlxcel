@@ -82,7 +82,7 @@ and [MIR](#mir) decode modes are refused for every other model.
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
 | `--generation-mode ar\|diffusion\|linear_speculative` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion and [MIR](#mir), whose default is `ar`. Other models refuse `diffusion` and `linear_speculative`. |
 | `--diffusion-transfer-sampler NAME`, `--diffusion-min-threshold FLOAT`, `--diffusion-scaling-factor FLOAT`, `--diffusion-num-to-transfer N`, `--diffusion-max-transfer-per-step N`, `--ar-weight FLOAT` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion block diffusion only; see [Samplers](#samplers). |
-| `--diffusion-block-length 8\|16\|32` | 16 | MIR's `diffusion` and `linear_speculative` modes only. |
+| `--diffusion-block-length 8\|16\|32` | 16; 8 for `linear_speculative` on Apple GPUs | MIR's `diffusion` and `linear_speculative` modes only. |
 | `--diffusion-edit-threshold FLOAT` | off | MIR block diffusion only; see [MIR](#mir). |
 | `--diffusing`, `--diffusing-interval N` | off, `1` | Show the open block in the terminal; see [Watching the denoising in the terminal](#watching-the-denoising-in-the-terminal). |
 
@@ -201,7 +201,7 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
 | `--generation-mode`, `--diffusion-transfer-sampler`, `--diffusion-min-threshold`, `--diffusion-scaling-factor`, `--diffusion-num-to-transfer`, `--diffusion-max-transfer-per-step`, `--ar-weight` | checkpoint, then reference defaults | Nemotron-Labs-Diffusion only; see [its server section](#server). |
-| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16, off | MIR only; see [MIR](#mir). |
+| `--diffusion-block-length`, `--diffusion-edit-threshold` | 16 (8 for `linear_speculative` on Apple GPUs), off | MIR only; see [MIR](#mir). |
 | `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps, or every N rounds of MIR's self-speculation (positive integers only). |
 
 On both OpenAI endpoints, `max_denoising_steps` (positive integer),
@@ -469,8 +469,9 @@ tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
 | `diffusion` | Block diffusion. |
 | `linear_speculative` | Self-speculation: a drafted block, verified autoregressively. |
 
-Both extra modes run a block of `--diffusion-block-length` slots (16 by
-default; 8 and 32 also work) after the committed text. In a denoising pass the
+Both extra modes run a block of `--diffusion-block-length` slots (8, 16 or 32)
+after the committed text. The default is 16, and 8 for `linear_speculative` on
+Apple GPUs; see [Speed of the MIR modes](#speed-of-the-mir-modes). In a denoising pass the
 slots see each other in both directions, the committed text inside the sliding
 window, and the compressed entries that closed before the block. Such a pass
 writes nothing to the caches. A mask id is never predicted, shown or returned.
@@ -484,10 +485,10 @@ unset, or setting it to 0, turns editing off.
 `--max-denoising-steps` caps the passes per block; the last one fills every
 slot. A finished block is written to the caches by one causal pass.
 
-**Self-speculation.** One denoising pass drafts the 15 tokens after the last
-exact one. One causal pass reads the draft and keeps the longest prefix it
-would have produced itself, plus its own next token, so a round emits 1 to 16
-tokens. Every token is the causal argmax, so the output is that of
+**Self-speculation.** One denoising pass drafts the tokens after the last exact
+one, a block less one. One causal pass reads the draft and keeps the longest
+prefix it would have produced itself, plus its own next token, so a round emits
+between 1 token and a full block. Every token is the causal argmax, so the output is that of
 `--generation-mode ar --temp 0`, except where the two best tokens are within
 floating-point rounding of each other. `--diffusion-threshold`,
 `--diffusion-edit-threshold` and `--max-denoising-steps` have no effect here.
@@ -508,6 +509,30 @@ mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 ```
 
 `--profile` prints the passes and the tokens per pass.
+
+### Speed of the MIR modes
+
+In `linear_speculative` the block length changes the speed, not the answer: a
+longer block costs more per pass and pays only when more of the draft is
+accepted. The best length therefore depends on the device and on the text.
+Measured on an M3 Ultra with the bf16 checkpoint, greedy, 128 tokens, one run
+per cell, in tokens per second:
+
+| Prompt | `ar` | block 8 | block 16 |
+|--------|-----:|--------:|---------:|
+| Code | 23.6 | 42.5 | 39.3 |
+| English | 23.6 | 30.3 | 24.3 |
+| Korean | 23.6 | 26.9 | 22.6 |
+
+Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
+16. To measure a device, build mlxcel for it and run:
+
+```bash
+python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
+```
+
+It times `ar` and self-speculation at every block length, and reports whether
+the token ids match those of `ar`.
 
 ### MIR in the server
 

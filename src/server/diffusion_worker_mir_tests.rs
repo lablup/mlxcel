@@ -358,3 +358,28 @@ fn media_and_constrained_output_are_refused() {
         assert_eq!(answers[2].end.as_ref().unwrap().completion_tokens, 4);
     }
 }
+
+#[test]
+fn self_speculation_has_its_own_default_block_length() {
+    let length = |settings: &MirServeOptions| {
+        mir_options_from_server(
+            &server_options(json!({})),
+            NldGenerationMode::LinearSpeculative,
+            &DiffusionServeDefaults::default(),
+            settings,
+            &[],
+        )
+        .unwrap()
+        .block_length
+    };
+    let metal = mlxcel_core::metal_is_available();
+    assert_eq!(
+        length(&MirServeOptions::default()),
+        if metal { 8 } else { 16 }
+    );
+    let given = MirServeOptions {
+        block_length: Some(32),
+        ..MirServeOptions::default()
+    };
+    assert_eq!(length(&given), 32);
+}

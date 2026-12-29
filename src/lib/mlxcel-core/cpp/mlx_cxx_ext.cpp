@@ -10,6 +10,7 @@
 #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
 #include "paged_decode_split.h"     // CUDA single-query paged decode.
 #include "fused_norm.h"
+#include "hyper_connection.h"      // fused DeepSeek-V4 HyperConnection kernels.
 #include "head_norm_rope.h"        // per-head norm + RoPE for batched decode (CUDA).
 #include "kernel_tactics.h"        // per-row-bucket launch tactics.
 #include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
@@ -405,6 +406,36 @@ void fused_add_rms_norm(
 
 bool fused_add_rms_norm_available() {
     return mlxcel::turbo::fused_add_rms_norm_available();
+}
+
+bool hc_kernels_available() {
+    return mlxcel::turbo::hc_kernels_available();
+}
+
+void hc_collapse_fused(
+    const MlxArray& x,
+    const MlxArray& mixes,
+    const MlxArray& scale,
+    const MlxArray& base,
+    int32_t sinkhorn_iters,
+    float eps,
+    std::unique_ptr<MlxArray>& collapsed_out,
+    std::unique_ptr<MlxArray>& post_out,
+    std::unique_ptr<MlxArray>& comb_out) {
+    auto outs = mlxcel::turbo::hc_collapse(
+        x.inner, mixes.inner, scale.inner, base.inner, sinkhorn_iters, eps);
+    collapsed_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    post_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    comb_out = std::make_unique<MlxArray>(std::move(outs[2]));
+}
+
+std::unique_ptr<MlxArray> hc_expand_fused(
+    const MlxArray& x,
+    const MlxArray& residual,
+    const MlxArray& post,
+    const MlxArray& comb) {
+    return std::make_unique<MlxArray>(
+        mlxcel::turbo::hc_expand(x.inner, residual.inner, post.inner, comb.inner));
 }
 
 bool gemma_norm_add_norm(

@@ -652,6 +652,94 @@ fn hc_expand_folds_output_back_into_widened_residual() {
     assert_close(&got, &expected, 2e-4, "hc_expand");
 }
 
+/// With one routed expert the branch skips the gate and the gather, and must
+/// return what they return. More experts keep the general path.
+#[test]
+fn single_routed_expert_matches_the_gated_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("json");
+    cfg["n_routed_experts"] = serde_json::json!(1);
+    cfg["num_experts_per_tok"] = serde_json::json!(1);
+    let args: ModelArgs = serde_json::from_value(cfg).expect("config");
+    let args = args.normalized().expect("valid");
+    let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let ids = mlxcel_core::from_slice_i32(&[3, 1, 4, 1, 5, 9], &[2, 3]);
+    let x = mlxcel_core::from_slice_f32(&noise(48, 77), &[2, 3, 8]);
+    for layer in 1..3 {
+        let prefix = format!("model.layers.{layer}.ffn");
+        let moe = DeepseekV4MoE::from_weights(&weights, &args, &prefix, layer).expect("moe");
+        let (shortcut, general) = moe.routed_both_ways(&x, &ids);
+        let shortcut = shortcut.expect("one dense expert takes the shortcut");
+        assert_eq!(mlxcel_core::array_shape(&shortcut), [2, 3, 8]);
+        assert_close(
+            &array_to_vec_f32(&shortcut),
+            &array_to_vec_f32(&general),
+            1e-6,
+            "single expert",
+        );
+    }
+
+    let args = tiny_args();
+    let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let moe = DeepseekV4MoE::from_weights(&weights, &args, "model.layers.1.ffn", 1).expect("moe");
+    assert!(moe.routed_both_ways(&x, &ids).0.is_none());
+}
+
+/// The fused kernels against the graph ops, at the real iteration count, for
+/// several rows and more channels than one threadgroup has threads.
+#[test]
+fn fused_hyper_connection_kernels_match_graph_ops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::hc_kernels_available() {
+        eprintln!("skipped: no fused HyperConnection kernel on this backend");
+        return;
+    }
+    let (b, l, d) = (2, 3, 1032);
+    let noise = |n: i32, scale: f32, seed: u32| -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale
+            })
+            .collect()
+    };
+    let mut w = WeightMap::new();
+    let mut put = |name: &str, v: &[f32], shape: &[i32]| {
+        w.insert(name.to_string(), mlxcel_core::from_slice_f32(v, shape));
+    };
+    put("hc.fn", &noise(24 * 4 * d, 0.1, 1), &[24, 4 * d]);
+    put("hc.base", &noise(24, 4.0, 2), &[24]);
+    put("hc.scale", &[0.7, 1.3, 0.9], &[3]);
+    let hc =
+        hyper::HyperConnection::from_weights(&w, "hc", d, 4, 20, 1e-6, 1e-6).expect("hc loads");
+    for (dtype, tol) in [
+        (mlxcel_core::dtype::FLOAT32, 1e-5),
+        (mlxcel_core::dtype::BFLOAT16, 1.6e-2),
+        (mlxcel_core::dtype::FLOAT16, 2e-3),
+    ] {
+        let cast = |v: &[f32], shape: &[i32]| {
+            mlxcel_core::astype(&mlxcel_core::from_slice_f32(v, shape), dtype)
+        };
+        let state = cast(&noise(b * l * 4 * d, 3.0, 3), &[b, l, 4, d]);
+        let (got, post, comb) = hc.forward(&state);
+        let (want, want_post, want_comb) = hc.forward_ops(&state);
+        assert_eq!(mlxcel_core::array_dtype(&got), dtype);
+        assert_eq!(mlxcel_core::array_shape(&got), [b, l, d]);
+        let v =
+            |a: &MlxArray| array_to_vec_f32(&mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32));
+        assert_close(&v(&got), &v(&want), tol, "collapsed");
+        assert_close(&v(&post), &v(&want_post), 1e-5, "post");
+        assert_close(&v(&comb), &v(&want_comb), 1e-5, "comb");
+
+        let out = cast(&noise(b * l * d, 2.0, 4), &[b, l, d]);
+        let got = hyper::hc_expand(&out, &state, &post, &comb);
+        let want = hyper::hc_expand_ops(&out, &state, &post, &comb);
+        assert_eq!(mlxcel_core::array_dtype(&got), dtype);
+        assert_close(&v(&got), &v(&want), tol, "expanded");
+    }
+}
+
 #[test]
 fn hyper_head_collapse_is_sigmoid_gated_sum() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -2090,17 +2178,25 @@ fn routed_and_shared_experts_clamp_swiglu_identically() {
         mlxcel_core::dtype::INT32,
     );
 
-    let got = array_to_vec_f32(&moe.forward(&x, &ids));
     let shared_only = array_to_vec_f32(&shared.forward(&x));
-    let scale = 1.0 + args.routed_scaling_factor;
-    assert_eq!(got.len(), shared_only.len());
-    for (i, (g, s)) in got.iter().zip(shared_only.iter()).enumerate() {
-        let want = scale * s;
-        assert!(
-            (g - want).abs() < 1e-4,
-            "channel {i}: routed and shared clamp differently, got {g}, expected \
-             {scale} * {s} = {want}"
-        );
+    // One dense expert takes a shortcut in `forward`, so check the gated path
+    // on its own too.
+    let scale = args.routed_scaling_factor;
+    let gated = moe.routed_both_ways(&x, &ids).1;
+    for (path, out, scale) in [
+        ("block", moe.forward(&x, &ids), 1.0 + scale),
+        ("gated experts", gated, scale),
+    ] {
+        let got = array_to_vec_f32(&out);
+        assert_eq!(got.len(), shared_only.len());
+        for (i, (g, s)) in got.iter().zip(shared_only.iter()).enumerate() {
+            let want = scale * s;
+            assert!(
+                (g - want).abs() < 1e-4,
+                "{path}, channel {i}: routed and shared clamp differently, got {g}, expected \
+                 {scale} * {s} = {want}"
+            );
+        }
     }
     // Guard the guard: an unclamped block would land far from this value, so
     // the identity above is only meaningful if the clamp actually bound.

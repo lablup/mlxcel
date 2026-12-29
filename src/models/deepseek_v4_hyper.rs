@@ -35,11 +35,11 @@
 //!   dtype. The reference `cast_predicate` excludes these tensors from
 //!   checkpoint-time casting for the same reason.
 //!
-//! The reference also carries a fused Metal kernel
-//! (`_hc_sinkhorn_collapse_kernel`). This port implements the pure-ops path
-//! (`_hc_ops` / `_hc_split_sinkhorn_ops`) only: the ops path is the
-//! correctness baseline the reference itself uses off-Metal and in training;
-//! the fused kernel is a follow-up optimization, out of scope for the port.
+//! On Metal, [`HyperConnection::forward`] and [`hc_expand`] each run as one
+//! fused kernel (`src/lib/mlxcelverse/kernels/hyper_connection.cpp`, after the
+//! reference's `_hc_sinkhorn_collapse_kernel`) when the width is 4. The graph
+//! ops here are the fallback everywhere else and the baseline the kernels are
+//! tested against. [`HyperConnection::coefficients`] always runs the ops.
 
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
@@ -112,6 +112,17 @@ impl HyperConnection {
         })
     }
 
+    /// The f32 gate input `rms_norm(flatten(x)) @ fn^T`, `[B, L, mix]`.
+    fn mixes(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l, h, d) = (shape[0], shape[1], shape[2], shape[3]);
+        debug_assert_eq!(h, self.hc_mult);
+        let y = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+        let z = mlxcel_core::reshape(&y, &[b, l, h * d]);
+        let z = mlxcel_core::fast_rms_norm_no_weight(&z, self.norm_eps);
+        mlxcel_core::matmul(&z, &mlxcel_core::transpose(&self.fn_weight))
+    }
+
     /// The sublayer's `(pre, post, comb)` coefficients, without collapsing.
     ///
     /// V4.1 consumes the previous sublayer's `pre` and this sublayer's
@@ -125,15 +136,9 @@ impl HyperConnection {
         UniquePtr<MlxArray>,
     ) {
         let shape = mlxcel_core::array_shape(x);
-        let (b, l, h, d) = (shape[0], shape[1], shape[2], shape[3]);
+        let (b, l) = (shape[0], shape[1]);
         let hc = self.hc_mult;
-        debug_assert_eq!(h, hc);
-
-        let y = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
-        let z = mlxcel_core::reshape(&y, &[b, l, h * d]);
-        let z = mlxcel_core::fast_rms_norm_no_weight(&z, self.norm_eps);
-        let fn_t = mlxcel_core::transpose(&self.fn_weight);
-        let mixes = mlxcel_core::matmul(&z, &fn_t);
+        let mixes = self.mixes(x);
 
         let s0 = mlxcel_core::utils::slice_axis(&self.scale, 0, 0, 1);
         let s1 = mlxcel_core::utils::slice_axis(&self.scale, 0, 1, 2);
@@ -186,6 +191,45 @@ impl HyperConnection {
         UniquePtr<MlxArray>,
         UniquePtr<MlxArray>,
     ) {
+        if self.fused_eligible(x) {
+            let mut collapsed = UniquePtr::null();
+            let mut post = UniquePtr::null();
+            let mut comb = UniquePtr::null();
+            mlxcel_core::hc_collapse_fused(
+                x,
+                &self.mixes(x),
+                &self.scale,
+                &self.base,
+                self.sinkhorn_iters,
+                self.hc_eps,
+                &mut collapsed,
+                &mut post,
+                &mut comb,
+            )
+            .expect("fused_eligible() checked the port, shapes and dtypes");
+            return (collapsed, post, comb);
+        }
+        self.forward_ops(x)
+    }
+
+    /// Whether `x` can take the fused collapse kernel here.
+    fn fused_eligible(&self, x: &MlxArray) -> bool {
+        let f32 = mlxcel_core::dtype::FLOAT32;
+        fused_state_eligible(x)
+            && [&self.fn_weight, &self.scale, &self.base]
+                .iter()
+                .all(|w| mlxcel_core::array_dtype(w) == f32)
+    }
+
+    /// [`Self::forward`] as graph ops.
+    pub(super) fn forward_ops(
+        &self,
+        x: &MlxArray,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
         let x_dtype = mlxcel_core::array_dtype(x);
         let y = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
         let (pre, post, comb) = self.coefficients(x);
@@ -198,6 +242,19 @@ impl HyperConnection {
     }
 }
 
+/// Whether a widened `[B, L, hc, D]` state fits the fused kernels here: a
+/// Metal GPU, a width of 4 and whole float4 columns.
+fn fused_state_eligible(state: &MlxArray) -> bool {
+    use mlxcel_core::dtype::{BFLOAT16, FLOAT16, FLOAT32};
+    let shape = mlxcel_core::array_shape(state);
+    shape.len() == 4
+        && shape.iter().all(|&n| n > 0)
+        && shape[2] == 4
+        && shape[3] % 4 == 0
+        && [BFLOAT16, FLOAT16, FLOAT32].contains(&mlxcel_core::array_dtype(state))
+        && mlxcel_core::hc_kernels_available()
+}
+
 /// Fold a sublayer output back into the widened residual:
 /// `post[..., None] * x[:, :, None, :] + comb.T @ residual`, computed in f32
 /// and cast back to `x`'s dtype.
@@ -205,6 +262,22 @@ impl HyperConnection {
 /// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_dspark.rs`), Glm5Next
 /// (`glm5_next.rs`)
 pub(crate) fn hc_expand(
+    x: &MlxArray,
+    residual: &MlxArray,
+    post: &MlxArray,
+    comb: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    if mlxcel_core::array_dtype(x) == mlxcel_core::array_dtype(residual)
+        && fused_state_eligible(residual)
+    {
+        return mlxcel_core::hc_expand_fused(x, residual, post, comb)
+            .expect("fused_state_eligible() checked the port, shapes and dtypes");
+    }
+    hc_expand_ops(x, residual, post, comb)
+}
+
+/// [`hc_expand`] as graph ops.
+pub(super) fn hc_expand_ops(
     x: &MlxArray,
     residual: &MlxArray,
     post: &MlxArray,
