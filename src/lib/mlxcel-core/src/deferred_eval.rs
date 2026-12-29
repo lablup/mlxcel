@@ -67,14 +67,18 @@ pub(crate) fn async_eval_or_defer(arr: &MlxArray) {
 /// failure is kept for the next [`try_eval`] on this thread, as in
 /// [`async_eval_or_defer`]: a cache barrier sits inside an infallible forward.
 ///
+/// Returns whether the arrays hold their values. After a failed GPU command
+/// MLX counts them as evaluated although nothing was written, so a caller that
+/// keeps one beyond the request must drop it on `false`.
+///
 /// Used by: DeepSeek-V4 (`models::deepseek_v4`, the cache-state barrier and
 /// the MIR head)
-pub fn eval_all_or_defer(arrays: &[&MlxArray]) {
+pub fn eval_all_or_defer(arrays: &[&MlxArray]) -> bool {
     let pointers: Vec<*const MlxArray> = arrays.iter().map(|&a| std::ptr::from_ref(a)).collect();
     // SAFETY: `arrays` keeps every pointee borrowed past this call.
-    if let Err(err) = unsafe { ffi::try_eval_all(&pointers) } {
-        keep_first(&err);
-    }
+    unsafe { ffi::try_eval_all(&pointers) }
+        .inspect_err(keep_first)
+        .is_ok()
 }
 
 /// [`eval_all_or_defer`] without waiting for the result.
@@ -167,7 +171,16 @@ mod tests {
         let _ = take_deferred_eval_error();
         let one = ffi::full_f32(&[2], 1.0, crate::dtype::FLOAT32);
         let huge = ffi::contiguous(&ffi::broadcast_to(&one, &[1 << 20, 1 << 21, 2]), false);
-        for eval in [eval_all_or_defer, async_eval_all_or_defer] {
+        assert!(!eval_all_or_defer(&[&one, &huge]), "the arrays are lost");
+        assert!(try_eval(&one).is_err());
+        assert!(eval_all_or_defer(&[&one]));
+        let evals: [fn(&[&MlxArray]); 2] = [
+            |arrays| {
+                eval_all_or_defer(arrays);
+            },
+            async_eval_all_or_defer,
+        ];
+        for eval in evals {
             eval(&[&one, &huge]);
             assert!(try_eval(&one).is_err(), "the failure is reported");
             eval(&[&one]);

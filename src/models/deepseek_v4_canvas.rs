@@ -102,6 +102,11 @@ impl MirHead {
     /// `h @ weight^T` in f32. The f32 copy of the weight is made only for a
     /// pass that needs it, and is evaluated here so that no pass leaves the
     /// work behind.
+    ///
+    /// A copy that failed is not kept: every later request would read whatever
+    /// its buffer holds. The failure ends a request at the next `try_eval`, but
+    /// a batch may go on with its other rows, so this pass is scored without
+    /// the copy. The next wide pass makes it again.
     fn product(&self, weight: &MlxArray, h: &MlxArray) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(h);
         if shape[..shape.len() - 1].iter().product::<i32>() <= UNWIDENED_ROWS
@@ -109,12 +114,17 @@ impl MirHead {
         {
             return logits;
         }
-        let widened = self.widened.get_or_init(|| {
-            let widened = mlxcel_core::transpose(&mlxcel_core::astype(weight, dtype::FLOAT32));
-            mlxcel_core::eval_all_or_defer(&[&widened]);
-            widened
-        });
-        mlxcel_core::matmul(h, widened)
+        if let Some(widened) = self.widened.get() {
+            return mlxcel_core::matmul(h, widened);
+        }
+        let widened = mlxcel_core::transpose(&mlxcel_core::astype(weight, dtype::FLOAT32));
+        if mlxcel_core::eval_all_or_defer(&[&widened]) {
+            return mlxcel_core::matmul(h, self.widened.get_or_init(|| widened));
+        }
+        // Without the kernel the weight is f32 already, and its transpose is
+        // only a view that holds no buffer of its own.
+        mlxcel_core::row_invariant::score_f32(h, weight)
+            .unwrap_or_else(|| mlxcel_core::matmul(h, &mlxcel_core::transpose(weight)))
     }
 }
 
@@ -348,6 +358,34 @@ mod tests {
         let wide = mir.score(&head, &h);
         assert!(mir.widened.get().is_some());
         assert_close(&narrow, &slice_axis(&wide, 1, 0, UNWIDENED_ROWS));
+    }
+
+    /// A failed copy is neither kept nor used: its pass is scored without it,
+    /// the failure reaches the next evaluation, and a later pass makes a new
+    /// copy.
+    #[test]
+    fn a_failed_copy_is_not_kept() {
+        let _guard = mlx_test_guard();
+        let _ = mlxcel_core::take_deferred_eval_error();
+        let (n, k) = (1 << 21, 1 << 20);
+        let one = mlxcel_core::full_f32(&[1], 1.0, dtype::FLOAT16);
+        // 4 TiB, and 8 TiB in f32: no backend can allocate it.
+        let huge = mlxcel_core::contiguous(&mlxcel_core::broadcast_to(&one, &[n, k]), false);
+        let rows = UNWIDENED_ROWS + 1;
+        let mir = MirHead::new(599, 600);
+
+        let h = mlxcel_core::zeros(&[1, rows, k], dtype::FLOAT32);
+        let logits = mir.product(&huge, &h);
+        assert_eq!(mlxcel_core::array_shape(&logits), [1, rows, n]);
+        assert!(mir.widened.get().is_none());
+        assert!(mlxcel_core::take_deferred_eval_error().is_some());
+
+        let weight = mlxcel_core::astype(&wave(600, 64, 0.37), dtype::FLOAT16);
+        let h = mlxcel_core::reshape(&wave(rows, 64, 0.11), &[1, rows, 64]);
+        let wide = mlxcel_core::transpose(&mlxcel_core::astype(&weight, dtype::FLOAT32));
+        assert_close(&mir.product(&weight, &h), &mlxcel_core::matmul(&h, &wide));
+        assert!(mir.widened.get().is_some());
+        assert!(mlxcel_core::take_deferred_eval_error().is_none());
     }
 
     /// An adapter can be switched between any two passes. The scores are those
