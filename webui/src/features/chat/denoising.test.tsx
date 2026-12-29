@@ -127,14 +127,15 @@ describe('Show denoising', () => {
     mount([chat, previews]);
     await send();
     await snapshot('', 'Let me think');
-    const details = (): HTMLDetailsElement | null => host.querySelector('.chat-reasoning');
-    expect(details()?.open).toBe(true);
+    const details = (): HTMLElement | null => host.querySelector('.chat-reasoning');
+    const isOpen = (): string | null | undefined => details()?.querySelector(':scope > button')?.getAttribute('aria-expanded');
+    expect(isOpen()).toBe('true');
     expect(details()?.querySelector('mark')?.textContent).toBe('Let me think');
     await snapshot('Let me think');
     expect(details()).toBeNull();
     expect(shown()).toBe('Let me think');
     await snapshot('Answer', 'Thought', 'stop'); await act(async () => stream?.finish());
-    expect(details()?.open).toBe(false);
+    expect(isOpen()).toBe('false');
     expect(details()?.textContent).toContain('Thought');
   });
   it('marks a channel only in the snapshot that changed it', async () => {

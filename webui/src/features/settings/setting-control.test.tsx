@@ -37,7 +37,7 @@ describe('SettingControl maps each schema kind to its control', () => {
     const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
     expect(box?.checked).toBe(false);
     // Named by its label alone; the raw key and help describe it rather than joining the name.
-    expect(document.getElementById(box?.getAttribute('aria-labelledby') ?? '')?.textContent).toBe('flag');
+    expect(box?.labels?.[0]?.textContent).toBe('flag');
     expect(document.getElementById(box?.getAttribute('aria-describedby') ?? '')?.textContent).toBe('flag help');
     act(() => box?.click());
     expect(control.draft()).toBe('true');
@@ -78,13 +78,19 @@ describe('SettingControl maps each schema kind to its control', () => {
     expect(input?.value).toBe('abc');
   });
 
-  it('renders number inputs with step 1 for int and step any for float, showing f32 values short', () => {
-    renderControl(spec('default_top_k', 'int'), 40);
-    expect(host.querySelector('input')?.getAttribute('type')).toBe('number');
-    expect(host.querySelector('input')?.getAttribute('step')).toBe('1');
+  it('holds a number as the typed text, showing f32 values short, so a text that is no number is refused and not lost', () => {
+    const control = renderControl(spec('default_top_k', 'int'), 40);
+    const input = host.querySelector<HTMLInputElement>('input');
+    if (!input) throw new Error('Missing number field');
+    expect(input.value).toBe('40');
+    // A native number input reports an unreadable text as '', which reads as cleared.
+    for (const typed of ['4e', '-', '사']) {
+      setValue(input, typed);
+      expect([input.value, control.draft()]).toEqual([typed, typed]);
+      expect(() => parseSettingInput(spec('default_top_k', 'int'), typed)).toThrow('Enter a valid int value.');
+    }
     act(() => root.unmount()); root = createRoot(host);
     renderControl(spec('default_temperature', 'float'), 0.800000011920929);
-    expect(host.querySelector('input')?.getAttribute('step')).toBe('any');
     expect(host.querySelector('input')?.value).toBe('0.8');
   });
 
@@ -113,7 +119,7 @@ describe('SettingControl maps each schema kind to its control', () => {
 
   it('opens a null value with the unset toggle on and the inner control empty, and never shows the literal null', () => {
     renderControl(spec('default_seed', 'int_or_null'), null);
-    const [number, unset] = [host.querySelector<HTMLInputElement>('input[type="number"]'), host.querySelector<HTMLInputElement>('[data-testid="setting-default_seed-unset"]')];
+    const [number, unset] = [host.querySelector<HTMLInputElement>('[data-testid="setting-default_seed"]'), host.querySelector<HTMLInputElement>('[data-testid="setting-default_seed-unset"]')];
     expect(unset?.checked).toBe(true);
     expect(number?.value).toBe('');
     expect(number && isDisabled(number)).toBe(true);
@@ -127,10 +133,11 @@ describe('SettingControl maps each schema kind to its control', () => {
     act(() => unset()?.click());
     expect(control.draft()).toBe('null');
     expect(parseSettingInput(spec('max_denoising_steps', 'int_or_null'), control.draft() ?? '')).toBeNull();
-    expect(host.querySelector<HTMLInputElement>('input[type="number"]')?.disabled).toBe(true);
+    const number = (): HTMLInputElement | null => host.querySelector<HTMLInputElement>('[data-testid="setting-max_denoising_steps"]');
+    expect(number()?.getAttribute('aria-disabled')).toBe('true');
     act(() => unset()?.click());
     expect(control.draft()).toBeUndefined();
-    expect(host.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('12');
+    expect(number()?.value).toBe('12');
   });
 
   it('labels from the catalog with the raw key as secondary text, and falls back to the raw key alone', () => {
@@ -138,7 +145,7 @@ describe('SettingControl maps each schema kind to its control', () => {
     expect(settingLabel('ko', 'default_temperature').label).toBe('온도');
     expect(settingLabel('en', 'some_future_knob')).toEqual({ label: 'some_future_knob', key: null });
     renderControl(spec('default_temperature', 'float'), 1);
-    const label = host.querySelector<HTMLLabelElement>('.setting-label-row label');
+    const label = host.querySelector<HTMLLabelElement>('.setting-control label');
     expect(label?.textContent).toBe('Temperature');
     expect(host.querySelector('input')?.id).toBe(label?.htmlFor);
     expect(host.textContent).toContain('default_temperature');

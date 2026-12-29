@@ -194,7 +194,7 @@ function SignedOutSurface(props: ProductConnectionSurfaceProps): React.JSX.Eleme
       title={t(props.locale, 'login.title')}
       titleTestId={testId('login.title')}
       tokenLabel={t(props.locale, 'login.token.label')}
-      tokenHelp={t(props.locale, 'login.token.help')}
+      tokenHelp={t(props.locale, 'login.token.help')} showTokenLabel={t(props.locale, 'login.token.show')} hideTokenLabel={t(props.locale, 'login.token.hide')}
       submitLabel={t(props.locale, 'login.submit')}
       logoutLabel={t(props.locale, 'login.logout')}
       notice={props.sessionEnded && props.authFailure === null ? t(props.locale, 'login.session_ended') : undefined}

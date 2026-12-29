@@ -86,4 +86,4 @@ Values are display text too, never the wire spelling. A count is written with th
 
 ## Validation boundaries
 
-Component and fake-worker tests verify the request, partial-update, scope, precedence and lifecycle boundaries. They do not replace a real checkpoint reload showing changed `/props`. Native Safari/VoiceOver and native 200% zoom are deferred to the final integrated manual session. Native `Field`, number and JSON inputs, textarea and confirmation Dialog are documented shared-component exceptions where the published package has no equivalent or cannot participate in the native modal top layer; no page-specific styling or CSP relaxation is introduced.
+Component and fake-worker tests verify the request, partial-update, scope, precedence and lifecycle boundaries. They do not replace a real checkpoint reload showing changed `/props`. Native Safari/VoiceOver and native 200% zoom are deferred to the final integrated manual session. Text, number and JSON fields are the shared text field and text area; the confirmation Dialog stays native for the reasons in [ui-common.md](ui-common.md#dialog-decision). No page-specific styling or CSP relaxation is introduced.

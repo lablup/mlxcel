@@ -72,7 +72,7 @@ const noRawControls = {
     schema: [],
   },
   create(context) {
-    const primitive = { button: 'Button, IconButton or RowButton', select: 'Select', dialog: 'Dialog or ConfirmDialog', checkbox: 'Toggle' };
+    const primitive = { button: 'Button, IconButton or ListRow', select: 'Select', dialog: 'Dialog or ConfirmDialog', checkbox: 'Toggle' };
     const report = (node, tag) => context.report({ node, messageId: 'raw', data: { tag: tag === 'checkbox' ? 'input type="checkbox"' : tag, primitive: primitive[tag] } });
     return {
       JSXOpeningElement(node) {

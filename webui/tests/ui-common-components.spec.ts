@@ -139,7 +139,7 @@ test.describe('shared StatCard', () => {
       await expectAxeClean(page);
       await expect(page.getByTestId('runtime-summary').locator('.activity-metric.uic-stat-card')).toHaveCount(4);
       // The exact values are in the details disclosure.
-      await page.locator('details.activity-measurement-details > summary').click();
+      await page.locator('.activity-measurement-details > button').click();
       await expect(page.locator('.activity-measurements')).toContainText('98,765,432 tokens');
       await expect(page.locator('.activity-measurements')).toContainText('1,234,567 requests');
     });
@@ -179,7 +179,7 @@ test.describe('shared SmoothHeight', () => {
       await page.evaluate(() => { window.location.hash = '#activity'; });
       const list = page.locator('.activity-operations');
       await expect(list).toContainText(text('activity.state.running'));
-      const controls = list.locator('summary, button:not([disabled]), a[href]');
+      const controls = list.locator('button:not([disabled]), a[href]');
       const count = await controls.count();
       expect(count).toBeGreaterThan(0);
       for (let index = 0; index < count; index += 1) {

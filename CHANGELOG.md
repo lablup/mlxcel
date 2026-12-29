@@ -61,6 +61,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 
 ### Changed
 
+- WebUI controls now come from the shared `@lablup/ui-common` 0.3.2 components: the session key field can reveal what you type, the command palette is a searchable list driven by the arrow keys and Enter, answers in Chat also render tables, numbered lists and block quotes, and a history file can be dropped on the import field. Number settings no longer step with the arrow keys. A malformed answer, such as a table row of 512 cells, is cut with the "Display truncated" note instead of stalling or closing the tab (Copy still takes the full text), and a part of the page that fails to load no longer takes the conversations with it (#4622).
 - **WebUI look.** The WebUI takes the look of Backend.AI GO, with bundled fonts, conversations in the sidebar and one column in Chat. With one model running you can type and press Enter, and the sign-in screen says when a session ended. The API, routes and stored data do not change (#4607).
 - WebUI Chat no longer shows an empty Reasoning section when a model sends only line breaks as its reasoning (#4602).
 - WebUI Chat keeps the end of a conversation in view when the message field or the status line below it grows (#4602).

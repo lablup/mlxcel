@@ -64,17 +64,18 @@ function fileInput(): HTMLInputElement {
   if (!element) throw new Error('Import field missing');
   return element;
 }
+// ui-common's FileInput: the button on screen, beside the hidden input that holds the file.
+function fileButton(): HTMLButtonElement {
+  const element = fileInput().parentElement?.querySelector('button');
+  if (!element) throw new Error('Import button missing');
+  return element;
+}
 async function importFile(text: Promise<string>): Promise<void> {
   const file = new File(['pending'], 'history.json', { type: 'application/json' });
   Object.defineProperty(file, 'text', { value: () => text });
-  const input = fileInput(); input.focus();
+  const input = fileInput(); fileButton().focus();
   Object.defineProperty(input, 'files', { configurable: true, value: [file] });
   await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); await Promise.resolve(); });
-}
-// Browsers move focus to <body> once the focused control becomes disabled. jsdom 31 applies
-// the same focus fixup, asynchronously, so let it run before the dialog takes focus.
-async function focusFixup(): Promise<void> {
-  await act(async () => { await vi.waitFor(() => expect(document.activeElement).toBe(document.body)); });
 }
 function render(node: React.ReactNode): void { act(() => root?.render(node)); }
 
@@ -150,7 +151,8 @@ describe('replace with saved history confirmation', () => {
   async function open(): Promise<HTMLInputElement> {
     const loading = deferred<ChatConversation[]>(); repository.load.mockReturnValue(loading.promise);
     const trigger = checkbox(); await press(trigger);
-    expect(isDisabled(trigger)).toBe(true); await focusFixup();
+    // A disabled switch keeps its place, so focus stays on it while the dialog is prepared.
+    expect(isDisabled(trigger)).toBe(true); expect(document.activeElement).toBe(trigger);
     await act(async () => { loading.resolve(saved); await loading.promise; }); await settle();
     expect(dialog('chat-replace-saved-dialog')?.open).toBe(true);
     return trigger;
@@ -247,11 +249,12 @@ describe('replace with imported history confirmation', () => {
   beforeEach(() => { render(<Harness />); });
   it('keeps memory and returns focus to the import field on Escape', async () => {
     const reading = deferred<string>(); await importFile(reading.promise);
-    expect(isDisabled(fileInput())).toBe(true); await focusFixup();
+    // The visible button is what a person presses; it stays focused while disabled.
+    expect(isDisabled(fileButton())).toBe(true); expect(document.activeElement).toBe(fileButton());
     await act(async () => { reading.resolve(exportConversations(imported)); await reading.promise; }); await settle();
     expect(dialog('chat-replace-import-dialog')?.open).toBe(true);
     await escape('chat-replace-import-dialog');
-    expect(replace).not.toHaveBeenCalled(); expect(document.activeElement).toBe(fileInput());
+    expect(replace).not.toHaveBeenCalled(); expect(document.activeElement).toBe(fileButton());
   });
   it('replaces memory with the validated import on confirm', async () => {
     await importFile(Promise.resolve(exportConversations(imported))); await settle();

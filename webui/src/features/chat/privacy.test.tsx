@@ -84,7 +84,7 @@ describe('history async privacy boundaries', () => {
   it('marks Clear All pending and does not apply a late clear after unmount', async () => {
     const clearing = deferred<undefined>(); repository.clear.mockReturnValue(clearing.promise);
     act(() => button('Clear All').click()); expect(repository.clear).not.toHaveBeenCalled();
-    confirmDialog('chat-clear-history-dialog'); expect(isDisabled(button('Send'))).toBe(true); expect(isDisabled(input())).toBe(true);
+    confirmDialog('chat-clear-history-dialog'); expect(isDisabled(button('Send'))).toBe(true); expect(isDisabled(input().parentElement?.querySelector('button') as HTMLButtonElement)).toBe(true);
     act(() => { root?.unmount(); root = null; });
     await act(async () => { clearing.resolve(undefined); await clearing.promise; });
     expect(replace).not.toHaveBeenCalled();
