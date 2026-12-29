@@ -2838,8 +2838,8 @@ impl SwitchGLU {
     /// shared NVFP4 adapter is attempted first; all refusals preserve the
     /// existing per-projection graph and f32 weighted-sum behavior.
     ///
-    /// Used by: Qwen3-MoE's text decoder.
-    pub(crate) fn forward_weighted(
+    /// Used by: Qwen3-MoE's text decoder and the FP4 crossover benchmark.
+    pub fn forward_weighted(
         &self,
         x: &MlxArray,
         indices: &MlxArray,

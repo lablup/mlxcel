@@ -101,6 +101,45 @@ mlxcel tune --kernels -m models/<model> --parallel 64
 
 measures the table for one checkpoint's shapes, reading only its `config.json`: the head norm at its query and KV head counts, the paged ring at each attention layer type (Gemma 4's sliding and global layers are two), the Gemma norms at the hidden width, and, for an affine 4-bit checkpoint, the affine tensor-core kernel at each dense projection shape (q, k/v, o, gate/up, down, vocabulary), for decode buckets 1 to `--parallel` rows and prefill buckets of 512 and 2048 tokens, with `--context` tokens visible to each decode row (default `--input-len` + `--output-len` / 2). The table has no context axis, so a paged ring candidate must be bit-identical to the rule at that context and at a long one (eight times it, 4096 to 32768 tokens), and is timed at the tuned context alone (summed with the long one, the long context dominated and picked a split count that served 1% slower): on Gemma 4 31B the narrow ring at one row is bit-identical to the rule at 576 tokens and not at 4096. Every candidate's launches are captured as one CUDA graph and replayed, so a sample times the kernels rather than MLX's per-launch host work (about 30 us a launch against kernels of 4 to 20 us). The launches are captured with MLX's own CUDA graphs off (`MLX_USE_CUDA_GRAPHS=0`, set by the command), which chains them in launch order as in a decode step, where each attention launch waits on the layer before; with independent launches overlapping, a sample measured throughput instead and favored fewer splits, which on Gemma 4 31B measured 14 to 36% faster and served 0.5 to 1.6% slower. The rule is captured twice, and a candidate is kept only when it beats both captures by more than the measured spread (two captures of the same launches differed by up to 9%); candidates equal to the rule's own launch, which the launcher reports, are not timed against it. A candidate whose output is not bit-identical to the rule's (most different split counts or head groups change the reduction order) is left out unless `--include-numeric` is given, so by default a tuned table changes speed only. The affine layout is the exception: every layout sums the same products in fp32 in another order, so none is bit-identical to another, and a layout is admitted when each output is within one bf16 rounding step (2^-7 relative, plus 1e-4 of the largest output) of the rule's. One layout serves all row counts, so a candidate is timed over the whole decode bucket set at once, one launch of each row count per sample. The entries are written into the same profile as `--serving` uses, keeping its knobs; `--quick` samples about a quarter as long.
 
+### FP4 kernel crossover measurements
+
+On a supported CUDA device, compare W4A16 and W4A4 at the packed projection
+sizes found in a local checkpoint. Add `--dry-run` to list the cells without
+allocating synthetic operands. The explicit `--fp4-crossover` flag chooses
+this comparison. Ordinary `--kernels`, including `--include-numeric`, keeps
+its existing tactic search.
+
+```bash
+mlxcel tune --kernels --fp4-crossover -m models/gpt-oss-20b-mxfp4 \
+  --parallel 4 --input-len 512 --quick > crossover.json
+```
+
+The command reads SafeTensors headers and eligibility metadata. It replays
+BF16 inputs and synthetic packed values and scales through a dense projection
+or a complete routed SwiGLU block. A bank must have compatible gate, up and
+down projections and a known expert count per token. Missing calibration,
+unsupported kernels and excluded expert planes cannot authorize a comparison.
+The sweep includes activation quantization, the route-dependent sort, scale
+handling, scatter and weighted combine. The replay plan supplies equally
+distributed and concentrated expert IDs and their per-expert counts without
+reading counters back from a running model.
+
+Decode covers powers of two up to the requested concurrency and its exact
+endpoint. Verification uses four rows per sequence. Whole and chunked
+prefill use the requested prompt size and half that size rounded up. Mixed
+cells combine one prompt with the remaining decode rows. These are isolated
+projection timings, so they do not measure server throughput or model quality.
+
+Leave `MLXCEL_FP4_TRACE` unset. An untimed child checks actual CUDA dispatch
+and records resident and additional peak MLX allocator bytes for each arm.
+The timing process warms each arm and interleaves repetitions using the
+kernel profiler's median, spread and minimum improvement rule. In the JSON,
+`comparisons` identifies the GPU, layout, shape, phase, expert load and actual
+kernel names. The two arms are ordered W4A16 then W4A4. A missing kernel,
+fallback, unmeasured row or disagreement between loads keeps the affected
+row out of the `shortlist`. The list is input to quality evaluation only.
+The comparison writes neither a launch tactic nor a precision profile.
+
 ## Planning a precision search
 
 An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. This build plans the search and does not run it yet: without `--dry-run` it checks its inputs, reports what is missing and stops with an error. Neither form loads weights, starts a worker or writes a profile. Progress is tracked in [#4586](https://github.com/lablup/mlxcel/issues/4586).

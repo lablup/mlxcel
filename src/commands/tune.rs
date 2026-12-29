@@ -183,6 +183,15 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) kernels: bool,
 
+    /// Compare CUDA FP4 activation precision on checkpoint projection sizes.
+    /// Print JSON evidence and candidates for quality evaluation only.
+    #[arg(long, requires = "kernels", conflicts_with_all = ["serving", "rocm_qmm", "precision", "show_profile", "ops"])]
+    pub(crate) fp4_crossover: bool,
+
+    /// Internal, untimed dispatch witness for the FP4 comparison.
+    #[arg(long, hide = true, requires = "fp4_crossover")]
+    pub(crate) fp4_probe: bool,
+
     /// Tune ROCm BF16 quantized matmul routes separately from normalization.
     /// The quick pass uses one projection and the exact --parallel row count.
     #[arg(long, requires = "kernels", conflicts_with = "serving")]
