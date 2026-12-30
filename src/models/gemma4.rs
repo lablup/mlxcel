@@ -2963,7 +2963,6 @@ impl Attention {
                 self.scale,
                 self.window_size,
                 vision.block_ids,
-                vision.total_q,
             );
         }
 
@@ -4681,8 +4680,7 @@ impl Gemma4TextModel {
         // chunk. Only the plain no-caller-mask prefill branch below qualifies.
         let vision_sliding = bidirectional_block_ids
             .filter(|_| {
-                l > 1
-                    && l > DENSE_PREFILL_MASK_MAX_TOKENS
+                l > DENSE_PREFILL_MASK_MAX_TOKENS
                     && mlxcel_core::layers::vision_prefill_chunking_enabled()
                     && mask.is_none()
                     && per_row_valid_end.is_none()

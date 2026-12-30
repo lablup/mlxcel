@@ -7012,7 +7012,7 @@ fn vision_mask_query_chunk(
 /// chunk size rather than the prompt length. The per-row result is identical
 /// to running the dense windowed-causal mask with the same block overlay.
 ///
-/// `total_q` is the full prefill query length. `window > 0` applies the sliding
+/// Pass the full prefill query tensor. `window > 0` applies the sliding
 /// band and bounds the overlay behind the query.
 ///
 /// The chunk length follows [`vision_mask_query_chunk`]: it budgets the mask
@@ -7028,7 +7028,6 @@ pub fn vision_sliding_prefill_attention(
     scale: f32,
     window: i32,
     block_ids: &MlxArray,
-    total_q: i32,
 ) -> UniquePtr<MlxArray> {
     let q_len = ffi::array_shape(q)[2];
     let k_len = ffi::array_shape(k)[2];
@@ -7039,7 +7038,6 @@ pub fn vision_sliding_prefill_attention(
         scale,
         window,
         block_ids,
-        total_q,
         vision_mask_query_chunk(
             q_len,
             k_len,
@@ -7059,7 +7057,6 @@ fn vision_sliding_prefill_attention_chunked(
     scale: f32,
     window: i32,
     block_ids: &MlxArray,
-    total_q: i32,
     chunk: i32,
 ) -> UniquePtr<MlxArray> {
     debug_assert!(chunk > 0, "chunk must be positive, got {chunk}");
@@ -7075,7 +7072,7 @@ fn vision_sliding_prefill_attention_chunked(
             stop - start,
             k_len,
             start,
-            total_q,
+            q_len,
             window,
             block_ids,
         );
@@ -10647,7 +10644,6 @@ mod tests {
                 scale,
                 window,
                 ids.as_ref().unwrap(),
-                l,
                 chunk,
             );
             assert_eq!(ffi::array_shape(&got), ffi::array_shape(&want));
