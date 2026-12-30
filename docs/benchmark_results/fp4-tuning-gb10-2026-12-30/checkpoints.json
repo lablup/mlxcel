@@ -1,0 +1,26 @@
+{
+  "gpt-oss-20b-mxfp4": {
+    "weights_sha256": "2aea5808e19816f2eb4d241cd3be9898ecb9bd5ea5afe48fe330ede5b4b0b453",
+    "weight_files": 3,
+    "weight_bytes": 11178569159,
+    "metadata_sha256": "574fdb3da8368dea7827034a78059d68e157603c693047e66de91eb4a748a167"
+  },
+  "gpt-oss-120b-mxfp4-q4": {
+    "weights_sha256": "80d5573b0df54f9d1c2e69eecabc82d3045d18ef76e173ab03b3de9813fa49de",
+    "weight_files": 13,
+    "weight_bytes": 62330057589,
+    "metadata_sha256": "90807e76ba945fbed3fdd12292d2ffc1c1ae400c8f314ebe624a5b10d6bc8595"
+  },
+  "gemma-4-26b-a4b-it-nvfp4": {
+    "weights_sha256": "e26896d652e5469c1e000a60b141b89948d89081ea860ea92cafb3e24cb515f8",
+    "weight_files": 2,
+    "weight_bytes": 18788485588,
+    "metadata_sha256": "4e462dff85021520af7856bc07b9f2b17f22c21676556065b979f2f52e679fd3"
+  },
+  "qwen3-30b-a3b-nvfp4": {
+    "weights_sha256": "472987d9c0d368fb67e5436ae9af3e430b7ab5dd29ea6620704578ac3f56485d",
+    "weight_files": 4,
+    "weight_bytes": 18096329088,
+    "metadata_sha256": "14c787343d4e5a96c5834d3724aaa90719eb447eb77a177b62fcca37a034cf51"
+  }
+}
