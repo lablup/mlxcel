@@ -43,7 +43,7 @@ use std::time::Instant;
 
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::memory::{cache_clear_interval, should_clear_cache_crossing};
-use mlxcel_core::{MlxArray, UniquePtr};
+use mlxcel_core::{LoopDetectionConfig, MlxArray, UniquePtr, detect_repetition_loop};
 
 use super::{
     BLOCK_LENGTHS, DEFAULT_BLOCK_LENGTH, DEFAULT_THRESHOLD, EDIT_PASSES, MAX_BLOCK_LENGTH,
@@ -74,6 +74,10 @@ pub struct MirGenerateOptions {
     pub extra_eos_token_ids: Vec<i32>,
     /// Never predict a stop id, and run to `max_new_tokens`.
     pub ignore_eos: bool,
+    /// Stop once the final tokens end in this repetition; off by default. A
+    /// block that is still being denoised is not checked: it often holds one
+    /// token in many slots that later passes replace.
+    pub loop_detection: LoopDetectionConfig,
     /// Polled before every forward pass.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -88,6 +92,7 @@ impl Default for MirGenerateOptions {
             max_steps: None,
             extra_eos_token_ids: Vec::new(),
             ignore_eos: false,
+            loop_detection: LoopDetectionConfig::disabled(),
             cancel: None,
         }
     }
@@ -287,8 +292,8 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Emit committed tokens, stopping at a stop id, at the token budget, or
-    /// when the receiver declines more.
+    /// Emit committed tokens, stopping at a stop id, at the token budget, when
+    /// the receiver declines more, or on a repetition the caller stops on.
     fn emit(&mut self, tokens: &[i32]) -> Result<(), End> {
         for &token in tokens {
             if self.eos.contains(&token) {
@@ -301,6 +306,9 @@ impl Run<'_, '_> {
             }
             if self.remaining() == 0 {
                 return Err(End::Finished(NldFinishReason::Length));
+            }
+            if detect_repetition_loop(&self.committed, &self.options.loop_detection) {
+                return Err(End::Finished(NldFinishReason::RepetitionLoop));
             }
         }
         Ok(())

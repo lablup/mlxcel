@@ -209,7 +209,8 @@ pub use speculative_dispatch::{SpeculativeDispatch, SpeculativeDispatchError};
 pub use startup::{
     MIN_PARALLEL_CONTEXT_SIZE, ServerDistributedFlags, ServerStartupConfig,
     effective_parallel_context_slots, ensure_chat_template_is_not_a_builtin_name,
-    is_b10621_builtin_chat_template, resolve_parallel_context_size, start_server,
+    is_b10621_builtin_chat_template, resolve_loop_detection_env, resolve_parallel_context_size,
+    start_server,
 };
 pub use startup_notice::{StartupNotice, StartupNoticeLevel};
 pub use state::{AppState, BatchMetrics, Metrics, ModelMediaSupport};

@@ -2378,7 +2378,7 @@ fn detect_gemma4_family(model_path: &Path) -> bool {
 ///
 /// A malformed value warns and returns `None` so a typo does not silently
 /// change generation behavior.
-fn resolve_loop_detection_env() -> Option<mlxcel_core::LoopDetectionConfig> {
+pub fn resolve_loop_detection_env() -> Option<mlxcel_core::LoopDetectionConfig> {
     let raw = std::env::var("MLXCEL_LOOP_DETECTION").ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {

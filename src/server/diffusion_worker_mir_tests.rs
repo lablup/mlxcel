@@ -406,3 +406,66 @@ fn the_startup_log_names_the_block_length_in_use() {
     };
     assert!(log.contains(&format!("block_length={length}")), "{log}");
 }
+
+/// The request's fields win over `MLXCEL_LOOP_DETECTION`, also to turn it off,
+/// and nothing is detected without either.
+#[test]
+fn loop_detection_is_the_requests_then_the_operators_then_off() {
+    use mlxcel_core::LoopDetectionConfig;
+    let resolve = |operator: Option<LoopDetectionConfig>, fields: serde_json::Value| {
+        let mut body = json!({"model": "mir", "prompt": "w2"});
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let request: CompletionRequest = serde_json::from_value(body).unwrap();
+        let config = crate::server::ServerConfig {
+            loop_detection: operator,
+            ..Default::default()
+        };
+        let options = build_generate_options_with_live(
+            &request.params,
+            &config,
+            &config.live_settings(),
+            false,
+        );
+        engine_options(&options, &Default::default(), &Default::default())
+            .unwrap()
+            .loop_detection
+    };
+    let operator = LoopDetectionConfig::new(1, 20, 32);
+    let own = json!({"max_pattern_size": 4, "min_count": 3});
+    assert!(!resolve(None, json!({})).is_enabled());
+    assert_eq!(resolve(Some(operator), json!({})), operator);
+    assert_eq!(
+        resolve(Some(operator), own),
+        LoopDetectionConfig::new(0, 4, 3)
+    );
+    assert!(!resolve(Some(operator), json!({"max_pattern_size": 0})).is_enabled());
+}
+
+/// A repetition reports `stop`, as in the batched scheduler, and the answer
+/// keeps what was final.
+#[test]
+fn a_repetition_ends_a_request_with_stop() {
+    let _guard = mlx_test_guard();
+    let mode = NldGenerationMode::LinearSpeculative;
+    let mut previewed = server_options(json!({
+        "ignore_eos": true, "max_pattern_size": 4, "min_count": 2
+    }));
+    previewed.diffusion.diffusing = true;
+    let answers = serve(
+        mode,
+        vec![
+            server_options(json!({"ignore_eos": true})),
+            server_options(json!({"ignore_eos": true, "max_pattern_size": 4, "min_count": 2})),
+            previewed,
+        ],
+    );
+    let full = answers[0].end.as_ref().unwrap();
+    assert_eq!(full.finish_reason, "length");
+    let cut = answers[1].end.as_ref().unwrap();
+    assert_eq!(cut.finish_reason, "stop");
+    assert!(cut.text.len() < full.text.len() && full.text.starts_with(&cut.text));
+    assert_eq!(answers[1].committed, cut.text);
+    assert_eq!(answers[2].end.as_ref().unwrap().text, cut.text);
+}

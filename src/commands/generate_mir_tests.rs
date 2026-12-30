@@ -18,11 +18,11 @@
 use std::path::Path;
 
 use mlxcel::models::mir::{MASK_TOKEN_ID, VOCAB_SIZE};
-use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+use mlxcel::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
 
 use super::super::generate_nld::tests::parse;
 use super::super::generate_nld::validate_generation_mode;
-use super::{mir_options_from_args, requested_mode};
+use super::{NOTED_RUN, mir_options_from_args, repetition_note, requested_mode};
 
 /// A DeepSeek-V4 checkpoint directory with no weights, which is a MIR one
 /// when its tokenizer has `[MASK]`.
@@ -152,4 +152,25 @@ fn flags_reach_the_engine_options() {
         (options.edit_threshold, options.max_steps),
         (Some(0.95), Some(7))
     );
+}
+
+#[test]
+fn a_long_run_of_one_token_gets_a_note() {
+    let diffusion = NldGenerationMode::Diffusion;
+    let note = |mode, run| {
+        let mut generated = vec![5, 9];
+        generated.extend(vec![7; run]);
+        generated.push(5);
+        repetition_note(NldFinishReason::Length, mode, &generated)
+    };
+    assert_eq!(note(diffusion, NOTED_RUN - 1), None);
+    let shown = note(diffusion, NOTED_RUN).expect("a note");
+    assert!(shown.contains(&format!("{NOTED_RUN} times")), "{shown}");
+    // Self-speculation writes the answer of `ar`, which gets no note either.
+    assert_eq!(note(NldGenerationMode::LinearSpeculative, 200), None);
+    assert_eq!(repetition_note(NldFinishReason::Stop, diffusion, &[]), None);
+
+    // A stop the user asked for is always explained.
+    let stopped = repetition_note(NldFinishReason::RepetitionLoop, diffusion, &[1, 1]);
+    assert!(stopped.unwrap().contains("MLXCEL_LOOP_DETECTION"));
 }

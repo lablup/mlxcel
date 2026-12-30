@@ -160,6 +160,9 @@ pub enum NldFinishReason {
     Stop,
     /// The callback or the cancel flag stopped it.
     Aborted,
+    /// The final tokens repeat a pattern the caller asked to stop on. Only MIR
+    /// checks for one.
+    RepetitionLoop,
 }
 
 /// Counters for one generation.

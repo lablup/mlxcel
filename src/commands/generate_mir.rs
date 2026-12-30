@@ -24,7 +24,8 @@ use mlxcel::models::diffusion_gemma::SnapshotCallback;
 use mlxcel::models::mir::{
     DEFAULT_THRESHOLD, MirGenerateOptions, MirGenerationStats, default_block_length,
 };
-use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+use mlxcel::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
+use mlxcel::server::resolve_loop_detection_env;
 use mlxcel::tokenizer::MlxcelTokenizer;
 
 use super::denoising_output::BlockOutput;
@@ -61,8 +62,37 @@ pub(crate) fn mir_options_from_args(
         edit_threshold: diffusion.nld.diffusion_edit_threshold,
         max_steps: diffusion.max_denoising_steps,
         extra_eos_token_ids: mlxcel::read_eos_token_ids(&args.model.model),
+        loop_detection: resolve_loop_detection_env().unwrap_or_default(),
         ..MirGenerateOptions::default()
     }
+}
+
+/// The run of one token from which a block-diffusion answer gets a note.
+const NOTED_RUN: usize = 32;
+
+/// What to tell the user about repetition in a finished answer. A long run may
+/// be what the prompt asked for, so this only ever adds a note.
+fn repetition_note(
+    finish_reason: NldFinishReason,
+    mode: NldGenerationMode,
+    generated: &[i32],
+) -> Option<String> {
+    if finish_reason == NldFinishReason::RepetitionLoop {
+        return Some(
+            "Note: MLXCEL_LOOP_DETECTION ended this answer because its last tokens repeat a pattern."
+                .to_string(),
+        );
+    }
+    let longest = generated
+        .chunk_by(|a, b| a == b)
+        .map(<[i32]>::len)
+        .max()
+        .unwrap_or(0);
+    (mode == NldGenerationMode::Diffusion && longest >= NOTED_RUN).then(|| {
+        format!(
+            "Note: this answer has the same token (possibly whitespace) {longest} times in a row. If the prompt did not ask for that, block diffusion fell into a repetition loop: try --generation-mode linear_speculative or another --diffusion-block-length."
+        )
+    })
 }
 
 fn print_stats(
@@ -143,6 +173,9 @@ pub(crate) fn run_mir_generation(
     output.flush();
     output.finish();
     print_stats(&stats, mode, options.block_length, args.generation.profile);
+    if let Some(note) = repetition_note(stats.finish_reason, mode, &generated) {
+        eprintln!("{note}");
+    }
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();
     Ok(())

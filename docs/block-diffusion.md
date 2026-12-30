@@ -512,6 +512,16 @@ mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 
 `--profile` prints the block length, the passes and the tokens per pass.
 
+**Repetition.** `diffusion` can settle into repeating one token, whitespace
+included, until the token limit. A repetition the prompt asked for has the same
+tokens, so nothing stops by default. `mlxcel generate` prints a note on stderr
+after a `diffusion` answer with 32 or more identical tokens in a row. To end
+such answers early, set `MLXCEL_LOOP_DETECTION`, for example to `1,20,32`, or
+send `max_pattern_size` and `min_count` with a request; both modes read them as
+[in `ar`](environment-variables.md#generation-loop-detection-issue-432). Only
+final tokens are checked. A block that is still being denoised often shows one
+token in many slots before later passes replace it, and is left alone.
+
 ### Speed of the MIR modes
 
 In `linear_speculative` the block length changes the speed, not the answer: a
