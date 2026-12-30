@@ -183,6 +183,21 @@ beat the unchanged default beyond both the measured relative spread and
 timeout or concurrent edit leaves the destination untouched. Only a complete
 winner replaces it atomically. Use `MLXCEL_TUNING_PROFILE=off` to bypass it.
 
+For [GB10 examples and limitations](benchmark_results/fp4-tuning-gb10-2026-12-30/README.md),
+compare the measured input length, concurrency, clock limits and checkpoint
+identity with your deployment. A matching profile can apply outside its measured
+workload. Recheck it after a clock policy change or a substantial workload shift.
+To inspect the reason for a miss, start a fresh process with the same environment.
+
+```bash
+MLXCEL_TUNING_PROFILE="$PWD/profile.json" mlxcel tune --show-profile -m "$model"
+# Keep the kernel and serving settings but override activation precision.
+MLXCEL_TUNING_PROFILE="$PWD/profile.json" MLXCEL_FP4_MODE=w4a16 \
+  mlxcel generate -m "$model" -p "The city is" -n 16
+# Bypass the entire profile.
+MLXCEL_TUNING_PROFILE=off mlxcel generate -m "$model" -p "The city is" -n 16
+```
+
 ## Running a precision search
 
 An FP4 checkpoint (NVFP4 or MXFP4) can run with higher precision activations (W4A16) or with FP4 activations (W4A4). W4A4 is faster in some phases and changes the numbers in all of them. `mlxcel tune --precision` is the search for the fastest assignment that stays within a quality budget. Use `--dry-run` to inspect the plan without loading weights. Remove it to run the offline search.
