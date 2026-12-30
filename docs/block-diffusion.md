@@ -578,7 +578,8 @@ python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-previe
 It times `ar`, then self-speculation and block diffusion at every block length
 each accepts, and prints the tokens per pass, whether the token ids match those
 of `ar`, and the share of distinct 4-token windows, which falls when an answer
-repeats itself.
+repeats itself. On a laptop, add `--cooldown 60`: sustained load slows the modes
+unequally.
 
 For a fixed-length comparison against another AR model, build
 `mlxcel-bench-decode` with the same backend features and use `--bench-decode`. On a GB10 host, run the suite under

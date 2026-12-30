@@ -16,14 +16,17 @@ warmup and fixed-length measurement. Otherwise each repetition uses mlxcel
 generate and stops at EOS. Runs are greedy, and `same as ar` compares the token ids
 with the autoregressive ones: a near-tie can differ, a lossy change differs
 early and everywhere. On a shared GPU, run it under that host's GPU lock.
+On a laptop, pass --cooldown 60: sustained load slows the modes unequally.
 """
 import argparse
 import csv
 import itertools
 import os
+import platform
 import re
 import statistics
 import subprocess
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -77,6 +80,15 @@ def parse_profile(text, mode):
                int(prompt[1]), prefill_ms, decode_ms)
 
 
+def chip_name():
+    """The Mac's chip, which the binary reports only as "Apple GPU"."""
+    if platform.system() != "Darwin":
+        return None
+    done = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
+                          encoding="utf-8", check=False)
+    return done.stdout.strip() or None
+
+
 def run(args, model, prompt, mode, block):
     command = [args.binary]
     if args.bench_decode:
@@ -87,6 +99,7 @@ def run(args, model, prompt, mode, block):
     if block is not None:
         command.extend(["--diffusion-block-length", str(block)])
     env = {**os.environ, "MLXCEL_PRINT_TOKEN_IDS": "1"}
+    time.sleep(args.cooldown)
     done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
                           check=False, env=env)
     text = done.stdout + done.stderr
@@ -95,7 +108,7 @@ def run(args, model, prompt, mode, block):
         result = parse_profile(text, mode)
         if args.bench_decode and len(result.ids) != args.tokens:
             raise ValueError(f"expected {args.tokens} tokens, got {len(result.ids)}")
-        return result
+        return result._replace(device=chip_name() or result.device)
     except (ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"failed: {' '.join(command)}\n{exc}\n{text[-2000:]}") from exc
 
@@ -122,6 +135,7 @@ def main():
     parser.add_argument("--prompt")
     parser.add_argument("--bench-decode", action="store_true", help="use mlxcel-bench-decode with --ignore-eos")
     parser.add_argument("--warmup-tokens", type=int, default=20)
+    parser.add_argument("--cooldown", type=float, default=0, help="seconds to wait before each run")
     parser.add_argument("--baseline", help="second model to measure in AR mode")
     parser.add_argument("--csv", type=Path, help="write each repetition to a new CSV")
     args = parser.parse_args()
@@ -129,6 +143,8 @@ def main():
         parser.error("--reps and --tokens must be positive")
     if args.warmup_tokens < 0:
         parser.error("--warmup-tokens cannot be negative")
+    if args.cooldown < 0:
+        parser.error("--cooldown cannot be negative")
     blocks = [None] if args.blocks == "default" else list(map(int, args.blocks.split(",")))
     modes = [(args.model, "ar", None)]
     for mode in ("linear_speculative", "diffusion"):
