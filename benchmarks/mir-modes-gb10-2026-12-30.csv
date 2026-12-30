@@ -1,0 +1,13 @@
+prompt,model,device,mode,block,rep,max_tokens,warmup_tokens,prompt_tokens,prefill_ms,generated_tokens,decode_ms,tok_s,tokens_per_pass,distinct_4gram_pct,same_as_mir_ar
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),ar,,1,384,20,21,178.0,384,49185.1,7.79,1.0,93.44,yes
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),ar,,2,384,20,21,176.4,384,49327.8,7.76,1.0,93.44,yes
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),ar,,3,384,20,21,177.98,384,49325.66,7.76,1.0,93.44,yes
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),linear_speculative,16,1,384,20,21,180.58,384,20072.75,19.08,3.15,91.86,prefix 106
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),linear_speculative,16,2,384,20,21,176.23,384,20219.33,18.94,3.15,91.86,prefix 106
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),linear_speculative,16,3,384,20,21,164.36,384,20050.88,19.1,3.15,91.86,prefix 106
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),diffusion,16,1,384,20,21,188.32,384,48527.66,7.91,1.25,48.29,prefix 1
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),diffusion,16,2,384,20,21,173.65,384,48365.48,7.94,1.25,48.29,prefix 1
+Write a Python class for an LRU cache with short comments.,models/mir-11b-preview,NVIDIA GPU (CUDA),diffusion,16,3,384,20,21,175.11,384,48430.93,7.93,1.25,48.29,prefix 1
+Write a Python class for an LRU cache with short comments.,models/gemma-4-12b-it-bf16,NVIDIA GPU (CUDA),ar,,1,384,20,26,119.2,384,39389.1,9.72,1.0,89.76,n/a
+Write a Python class for an LRU cache with short comments.,models/gemma-4-12b-it-bf16,NVIDIA GPU (CUDA),ar,,2,384,20,26,119.5,384,39389.17,9.72,1.0,89.76,n/a
+Write a Python class for an LRU cache with short comments.,models/gemma-4-12b-it-bf16,NVIDIA GPU (CUDA),ar,,3,384,20,26,119.11,384,39425.27,9.71,1.0,89.76,n/a
