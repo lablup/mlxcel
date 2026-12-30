@@ -21,6 +21,11 @@
 // computed exactly as it is alone (lablup/mlxcel#3797).
 //
 // `MLXCEL_DENSE_GEMV_ROWS` caps the row count; 0 restores upstream dispatch.
+//
+// Two upstream row limits are raised, both measured on M5 Max: `gemv_wide`
+// takes up to 64 float32 rows when the output is at most 64 columns (upstream
+// 12), and the thin NAX GEMM takes up to 96 rows (upstream 64).
+//
 // All other implementation is upstream verbatim.
 
 #include <algorithm>
@@ -1065,7 +1070,7 @@ void steel_matmul_axpby(
 
   // Case 2: Few output rows or columns, small tiles with A in registers
   if (use_nax && batch_size_out == 1 && !transpose_a &&
-      (N <= 64 || (M <= 64 && transpose_b)) && out.dtype() != float32 &&
+      (N <= 64 || (M <= 96 && transpose_b)) && out.dtype() != float32 &&
       (transpose_b || int64_t(K) * ldb <= INT_MAX)) {
     int sn = M < 2048 ? 1 : 2, ks = 4 / sn;
     std::string base_name;
@@ -1571,7 +1576,10 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
   // wider would collapse occupancy.
   int tile_cap = (out.dtype() == float32) ? 4 : 5;
   int passes = ceildiv(M, tile_cap);
-  if (passes > 3) {
+  // float32 has no NAX GEMM to fall back to; narrow outputs stay ahead of the
+  // split-K kernel up to 64 rows.
+  int max_passes = (out.dtype() == float32 && N <= 64) ? 16 : 3;
+  if (passes > max_passes) {
     return std::nullopt;
   }
 
