@@ -10,3 +10,8 @@ allowBuilds:
 # Optional peers stay uninstalled unless declared: ui-common lists @astryxdesign/lab, which
 # peers on a canary of Astryx core and is not used.
 autoInstallPeers: false
+
+# linkedom 0.18.15 still uses htmlparser2 10, which requests vulnerable
+# domutils 3.x. Remove once that path resolves to a patched release (>=4.1.0).
+overrides:
+  "htmlparser2@10.1.0>domutils": "4.1.2"
