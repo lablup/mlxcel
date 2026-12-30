@@ -572,13 +572,15 @@ Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
 16. To measure a device, build mlxcel for it and run:
 
 ```bash
-python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
+python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3 --cooldown 60
 ```
 
 It times `ar`, then self-speculation and block diffusion at every block length
 each accepts, and prints the tokens per pass, whether the token ids match those
 of `ar`, and the share of distinct 4-token windows, which falls when an answer
-repeats itself.
+repeats itself. The first line names the device and the binary. `--cooldown`
+waits before each run, which a laptop GPU needs because sustained load slows the
+modes unequally. `--baseline MODEL_DIR` adds an ordinary model to the table.
 
 ### Time to the first token
 
