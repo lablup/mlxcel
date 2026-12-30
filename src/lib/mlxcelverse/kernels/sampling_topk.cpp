@@ -447,14 +447,14 @@ std::string finish_source(bool full_sort) {
 
 // Use native wave32 shuffles on HIP. HIP's masked compatibility
 // intrinsics require 64-bit masks even when the wave has 32 lanes.
-constexpr const char* TOPK_HIP_HEADER = R"(
+[[maybe_unused]] constexpr const char* TOPK_HIP_HEADER = R"(
 #ifndef INFINITY
 #define INFINITY __builtin_huge_valf()
 #endif
 #define TOPK_UP(x, off) __shfl_up(x, off, 32)
 #define TOPK_XOR(x, off) __shfl_xor(x, off, 32)
 )";
-constexpr const char* TOPK_CUDA_HEADER = R"(
+[[maybe_unused]] constexpr const char* TOPK_CUDA_HEADER = R"(
 #define TOPK_UP(x, off) __shfl_up_sync(0xffffffffu, x, off)
 #define TOPK_XOR(x, off) __shfl_xor_sync(0xffffffffu, x, off)
 )";
