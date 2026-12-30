@@ -58,7 +58,8 @@ opts out for a bisect.
 | Path | First token | Numerator |
 |------|-------------|-----------|
 | Engine direct completion (`mlxcel-bench-decode`, `bench_decode.sh`, plain `generate`), speculative engine, MTP (single and batched, counted per row), DFlash, the `mlxcel-bench-engine` server probe | produced in prefill, outside the window | N-1 |
-| Pipeline-parallel `generate`, diffusion generators (`diffusion_gemma`, `llada2_moe`) | produced inside the window | N |
+| MIR self-speculation (`mlxcel-bench-decode --generation-mode linear_speculative`) | causal argmax during prefill | N-1 |
+| MIR block diffusion (`mlxcel-bench-decode --generation-mode diffusion`), pipeline-parallel `generate`, diffusion generators (`diffusion_gemma`, `llada2_moe`) | produced inside the window | N |
 
 `decode_ms` and `generated_tokens` do not depend on this rule. Only the rate does. At N = 128 the two conventions differ by 128/127, 0.79%.
 

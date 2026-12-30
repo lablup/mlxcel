@@ -572,15 +572,37 @@ Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
 16. To measure a device, build mlxcel for it and run:
 
 ```bash
-python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3 --cooldown 60
+python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
 ```
 
 It times `ar`, then self-speculation and block diffusion at every block length
 each accepts, and prints the tokens per pass, whether the token ids match those
 of `ar`, and the share of distinct 4-token windows, which falls when an answer
-repeats itself. The first line names the device and the binary. `--cooldown`
-waits before each run, which a laptop GPU needs because sustained load slows the
-modes unequally. `--baseline MODEL_DIR` adds an ordinary model to the table.
+repeats itself. On a laptop, add `--cooldown 60`: sustained load slows the modes
+unequally.
+
+For a fixed-length comparison against another AR model, build
+`mlxcel-bench-decode` with the same backend features and use `--bench-decode`. On a GB10 host, run the suite under
+the GPU lock as shown here.
+
+```bash
+gpu-lock run --tag mir-modes -- python3 scripts/bench_mir_modes.py \
+  ./target/release/mlxcel-bench-decode models/mir-11b-preview --bench-decode \
+  --baseline models/gemma-4-12b-it-bf16 --blocks default --tokens 384 --reps 3 \
+  --prompt "Write a Python class for an LRU cache with short comments." \
+  --csv mir-modes.csv
+```
+
+Each repetition loads the model once, warms up with 20 tokens, then generates
+the full budget with EOS suppressed, greedy decoding and no preview. The table
+reports medians and the CSV records each run. The rates exclude prompt
+processing and model loading. AR and self-speculation produce the first token
+during prefill, so their decode window counts 383 tokens here. Block diffusion
+counts all 384. Only committed tokens count, and the time includes denoising,
+drafting and verification where applicable. The ratio uses MIR AR as the denominator.
+Token IDs are compared only within MIR. A prefix of 20 means the first 20
+tokens matched. Different tokenizers can produce different token counts for
+the same text.
 
 ### Time to the first token
 
