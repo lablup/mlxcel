@@ -2,11 +2,10 @@
 """Admission-during-decode latency harness for issue #908 (mixed prefill/decode steps).
 
 ``bench_serving_concurrency.py`` fires N identical requests simultaneously and
-reports per-request aggregates. That cannot express the scenario issue #908 is
-about, which needs two things it does not have: **staggered admission** (a long
-prompt arriving while other streams are already decoding) and **per-token
-arrival timestamps** (so inter-token latency can be split into a quiet window
-and an admission window). This harness adds both.
+reports per-request aggregates. This harness staggers admission and records
+the arrival of non-empty text and reasoning SSE deltas. Their gaps capture
+client-visible stalls, not exact token latency: one delta can span multiple
+tokens.
 
 Scenario, matching the issue:
 
@@ -15,25 +14,27 @@ Scenario, matching the issue:
 2. Wait ``--settle-s`` for the decode rate to stabilise.
 3. Admit one request carrying an ``--admit-prompt-tokens`` prompt (8192 by
    default) and time its first token.
-4. Report per-stream ITL p50/p95 **before** the admission and **during** it,
-   plus the admitted request's TTFT.
-
-Read the output with the scheduler in mind. Under the shipped tick policy a
-parked chunked prefill yields every tick to any active decode batch, so the
-admitted prompt does not advance until the decode streams finish. The
-``admitted_first_token_after_last_stream`` line reports exactly that, and it is
-the measurement ADR 0005 turns on.
+4. Report pooled p50/p95 and each stream's p99 and maximum gap **before**
+   and **during** admission, plus the admitted request's TTFT. As in VelServe
+   (arXiv:2611.18392), check each request's tail: pooling can hide a stall
+   confined to one stream.
 
 Preconditions the harness checks and reports, because getting any of them wrong
 silently measures nothing:
 
 * The server must run with ``--metrics``; without it no counter can attribute a
   run and the harness says so instead of printing an unattributed table.
-* ``--parallel`` on the server must exceed ``--streams``. With ``--parallel 4``
+* The effective slot count (``--parallel`` unless overridden by
+  ``--max-batch-size``) must exceed ``--streams``. With four slots
   and 4 streams the batch is full, the admitted request never leaves the queue,
   and there is no prefill during decode to measure at all.
 * The admitted prompt must exceed the server's ``--prefill-chunk-size``, else it
   prefills in one unchunked forward and the chunked path is never entered.
+
+Admission starts when the client sends the prompt. The interval includes
+queueing: neither advertised slot capacity nor run-wide counters prove the
+scheduler was executing prefill in this particular window. In particular,
+a grant-disabled baseline can legitimately stall until all streams finish.
 
 Examples:
     # Baseline (shipped tick policy). Server started with --parallel 8 --metrics.
@@ -48,7 +49,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import http.client
-import json
 import os
 import statistics
 import sys
@@ -64,6 +64,7 @@ from bench_serving_concurrency import (  # noqa: E402
     _percentile,
     build_prompt,
     resolve_model,
+    stream_request,
 )
 
 # Scheduler counters that say which tick policy served the run. `mixed_steps` is
@@ -75,6 +76,7 @@ from bench_serving_concurrency import (  # noqa: E402
 # live decode batch, so it separates a server running the shipped grant from one
 # running `--prefill-grant-interval 0`. Comparing two grant intervals without it
 # is comparing a code path against itself and calling the noise a result.
+_SLOTS = "mlxcel_slots_total"
 _TICK_METRICS = (
     "mlxcel_batch_mixed_steps_total",
     "mlxcel_batch_prefill_grants_total",
@@ -85,14 +87,14 @@ _TICK_METRICS = (
 
 @dataclass
 class StreamTrace:
-    """Per-token arrival times for one streaming request."""
+    """SSE delta arrival times for one streaming request."""
 
     label: str
     ok: bool = True
     error: str | None = None
     start_s: float = 0.0
     end_s: float = 0.0
-    # Wall-clock arrival of every non-empty content delta.
+    # Absolute perf_counter timestamps for text and reasoning deltas.
     token_times: list[float] = field(default_factory=list)
 
     @property
@@ -100,10 +102,10 @@ class StreamTrace:
         return self.token_times[0] - self.start_s if self.token_times else None
 
     def itls_ms(self, lo: float | None = None, hi: float | None = None) -> list[float]:
-        """Inter-token gaps in ms lying wholly within ``[lo, hi]``.
+        """Inter-delta gaps in ms lying wholly within ``[lo, hi]``.
 
         Bounds are absolute ``perf_counter`` values; ``None`` means unbounded.
-        Splitting one stream's tokens by time is what separates the quiet window
+        Splitting one stream's deltas by time is what separates the quiet window
         from the admission window.
 
         A gap is counted only when **both** of its endpoints fall inside the
@@ -132,75 +134,35 @@ def stream_tokens(
     label: str,
     start_barrier: float = 0.0,
 ) -> StreamTrace:
-    """Issue one streaming completion, timestamping every content delta.
+    """Issue one streaming completion, timestamping text and reasoning deltas.
 
     ``start_barrier`` is an absolute ``perf_counter`` deadline to wait for
     before sending, which is how the admitted request is delayed until the
     decode streams have settled.
     """
-    trace = StreamTrace(label=label)
     if start_barrier:
         while time.perf_counter() < start_barrier:
             time.sleep(0.005)
 
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
+    # Use the concurrency benchmark's SSE validation: a 200 response can
+    # still fail mid-stream, and partial timings would bias the window.
+    result = stream_request(
+        host, port, model, prompt, max_tokens, timeout, capture_delta_times=True
     )
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-    trace.start_s = time.perf_counter()
-    conn: http.client.HTTPConnection | None = None
-    try:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        conn.request("POST", "/v1/chat/completions", body=payload, headers=headers)
-        resp = conn.getresponse()
-        if resp.status != 200:
-            body = resp.read().decode("utf-8", "replace")[:200]
-            trace.ok = False
-            trace.error = f"HTTP {resp.status}: {body}"
-            trace.end_s = time.perf_counter()
-            return trace
-
-        # `readline()` frames in C. The obvious `read(1)` loop spends the GIL
-        # once per byte across `streams + 1` threads, and that scheduling noise
-        # lands directly in the inter-token gaps this harness exists to measure.
-        while True:
-            raw = resp.readline()
-            if not raw:
-                break
-            line = raw.strip()
-            if not line.startswith(b"data:"):
-                continue
-            data = line[len(b"data:") :].strip()
-            if data == b"[DONE]":
-                break
-            try:
-                event = json.loads(data)
-            except ValueError:
-                continue
-            for choice in event.get("choices", []) or []:
-                content = (choice.get("delta") or {}).get("content")
-                if content:
-                    trace.token_times.append(time.perf_counter())
-    except (OSError, http.client.HTTPException) as exc:
-        trace.ok = False
-        trace.error = str(exc)
-    finally:
-        if conn is not None:
-            conn.close()
-
-    trace.end_s = time.perf_counter()
-    return trace
+    if not result.ok or not result.delta_times:
+        return StreamTrace(
+            label=label, ok=False, error=result.error or "no text or reasoning deltas"
+        )
+    return StreamTrace(
+        label=label,
+        start_s=result.start_s,
+        end_s=result.end_s,
+        token_times=result.delta_times,
+    )
 
 
 def scrape_tick_metrics(host: str, port: int) -> dict[str, float]:
-    """Read the scheduler tick counters from ``/metrics``.
+    """Read slot capacity and scheduler tick counters from ``/metrics``.
 
     Returns an empty dict when the endpoint is unavailable, which the caller
     treats as "attribution impossible" rather than "counters were zero".
@@ -221,7 +183,7 @@ def scrape_tick_metrics(host: str, port: int) -> dict[str, float]:
             continue
         name, _, value = line.rpartition(" ")
         name = name.strip()
-        if name in _TICK_METRICS:
+        if name == _SLOTS or name in _TICK_METRICS:
             try:
                 out[name] = float(value)
             except ValueError:
@@ -238,6 +200,12 @@ def _fmt(values: list[float]) -> str:
         f"mean {statistics.mean(values):.1f} ms  "
         f"n={len(values)}"
     )
+
+
+def _fmt_tail(gaps: list[float]) -> str:
+    if not gaps:
+        return "n=0 n/a"
+    return f"n={len(gaps)} p99 {_percentile(gaps, 99):.1f} ms max {max(gaps):.1f} ms"
 
 
 async def _amain(args: argparse.Namespace) -> int:
@@ -277,6 +245,16 @@ async def _amain(args: argparse.Namespace) -> int:
             + ". This server predates the counters this harness attributes runs "
             "with, so a zero delta would mean 'not built' rather than 'did not "
             "engage'. Rebuild the server from this branch."
+        )
+        return 2
+
+    # A full batch makes the long request wait for a free slot. Prefill
+    # counters can still advance later, after a decode stream has ended.
+    slots = before.get(_SLOTS)
+    if slots is None or not slots.is_integer() or slots <= args.streams:
+        print(
+            f"NOT COMPARABLE: {_SLOTS}={slots} must exceed --streams={args.streams}. "
+            "Increase --parallel (or --max-batch-size if set) or use fewer streams."
         )
         return 2
 
@@ -359,7 +337,6 @@ async def _amain(args: argparse.Namespace) -> int:
     chunks = deltas["mlxcel_batch_prefill_chunks_total"]
 
     admit_sent = admitted.start_s
-    admit_first = admitted.token_times[0] if admitted.token_times else None
 
     # ---- Dispatch guards. Each one, when it fires, means the run measured
     # something other than what the invocation claimed, so no table is printed.
@@ -441,35 +418,39 @@ async def _amain(args: argparse.Namespace) -> int:
         )
         return 2
 
-    # ---- Latency windows.
-    #
-    # The window must end where the prefill stops competing with decode, and
-    # that is NOT the same instant in the two arms. In the mixed arm the
-    # admitted request's first token marks its terminal chunk, so it closes the
-    # window correctly. In the baseline arm the parked prefill does not resume
-    # until the batch drains, which is the finding itself, so that first token
-    # lands after every stream has already ended; using it would sweep the whole
-    # post-admission run into a window labelled "prefill live", during almost
-    # all of which no prefill ran. Clamping to the earliest stream end keeps
-    # both arms measuring gaps that genuinely overlap the prefill.
-    earliest_stream_end = min((t.end_s for t in streams), default=admit_sent)
-    if admit_first is None:
+    # A valid stream has at least one delta. Clamp to the earliest decode
+    # stream end when prefill outlives that stream so the whole batch is live
+    # throughout the admission window.
+    admit_first = admitted.token_times[0]
+    earliest_stream_end = min(t.end_s for t in streams)
+    if admit_first > earliest_stream_end:
         window_end = earliest_stream_end
-        window_note = "clamped to first stream end; admitted request produced no token"
-    elif admit_first > earliest_stream_end:
-        window_end = earliest_stream_end
-        window_note = "clamped to first stream end; prefill outlived the decode batch"
+        window_note = "clamped to first stream end"
     else:
         window_end = admit_first
         window_note = "closed by the admitted request's first token"
 
     quiet: list[float] = []
     during: list[float] = []
+    tails: list[str] = []
     for t in streams:
-        quiet.extend(t.itls_ms(hi=admit_sent))
-        during.extend(t.itls_ms(lo=admit_sent, hi=window_end))
+        before_gaps = t.itls_ms(hi=admit_sent)
+        during_gaps = t.itls_ms(lo=admit_sent, hi=window_end)
+        quiet.extend(before_gaps)
+        during.extend(during_gaps)
+        tails.append(
+            f"    {t.label}  quiet: {_fmt_tail(before_gaps)}  admission: {_fmt_tail(during_gaps)}"
+        )
 
-    print("## per-stream inter-token latency")
+    print("## pooled SSE delta gaps (not exact token latency)")
+    print("    Admission is measured from request submission, including queueing.")
+    # A grant may have fired only after the first stream finished. Keep
+    # starvation controls measurable without claiming concurrent prefill.
+    if any(t.token_times[-1] <= admit_first for t in streams):
+        print(
+            "    NOTE: prefill overlap with the full batch is unconfirmed. "
+            "At least one stream stopped emitting before or at the first admitted delta."
+        )
     print(f"    quiet window (before admission): {_fmt(quiet)}")
     print(f"    admission window ({window_note}): {_fmt(during)}")
     if quiet and during:
@@ -483,20 +464,21 @@ async def _amain(args: argparse.Namespace) -> int:
             print("    p95 inflation during admission: n/a (quiet p95 is zero)")
     print()
 
+    print("## per-stream SSE delta gaps")
+    for line in tails:
+        print(line)
+    print()
+
     print("## admitted request")
-    if admit_first is None:
-        print("    never produced a token within the timeout")
-    else:
-        last_stream_end = max((t.end_s for t in streams), default=admit_sent)
-        starved = admit_first > last_stream_end
-        print(f"    TTFT: {(admit_first - admit_sent) * 1000.0:.0f} ms")
-        print(f"    admitted_first_token_after_last_stream: {starved}")
-        if starved:
-            print(
-                "    NOTE: the admitted prompt produced its first token only after "
-                "every decode stream had finished. That is the chunked-prefill "
-                "starvation ADR 0005 documents, not a slow prefill."
-            )
+    last_stream_end = max(t.end_s for t in streams)
+    starved = admit_first > last_stream_end
+    print(f"    TTFT: {(admit_first - admit_sent) * 1000.0:.0f} ms")
+    print(f"    admitted_first_token_after_last_stream: {starved}")
+    if starved:
+        print(
+            "    NOTE: the admitted prompt produced its first token only after "
+            "every decode stream had finished."
+        )
     print()
     return 0
 
