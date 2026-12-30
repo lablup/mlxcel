@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Tests for the MIR benchmark CLI and fixed-length decode comparison."""
+import argparse
 import csv
 import io
 import subprocess
@@ -43,6 +44,18 @@ MIR = """[Generated 4 tokens in 0.10s = 40.00 tok/s]
 
 
 class BenchmarkTest(unittest.TestCase):
+    def setUp(self):
+        chip = patch.object(bench, "chip_name", return_value="Apple M5 Max")
+        self.chip_name = chip.start()
+        self.addCleanup(chip.stop)
+
+    def test_device_without_a_chip_name(self):
+        self.chip_name.return_value = None
+        args = argparse.Namespace(binary="mlxcel", bench_decode=False, tokens=4, cooldown=0)
+        done = subprocess.CompletedProcess([], 0, AR, "")
+        with patch("subprocess.run", return_value=done):
+            self.assertEqual(bench.run(args, "mir", "test", "ar", None).device, "GPU")
+
     def test_profile(self):
         self.assertEqual(bench.parse_profile(AR, "ar")[0], 20)
         self.assertEqual(bench.parse_profile(MIR, "diffusion")[2:4], (2, "16"))
@@ -87,7 +100,7 @@ class BenchmarkTest(unittest.TestCase):
             self.assertEqual(len(rows), 8)
             self.assertEqual([row["same_as_mir_ar"] for row in rows[::2]],
                              ["yes", "yes", "prefix 3", "n/a"])
-            self.assertEqual(rows[-1]["device"], "GPU")
+            self.assertEqual(rows[-1]["device"], "Apple M5 Max")
             self.assertEqual(rows[-1]["model"], "gemma")
             self.assertEqual(rows[-1]["mode"], "ar")
 
