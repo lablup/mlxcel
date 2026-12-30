@@ -191,6 +191,7 @@ pub(crate) fn run_mir_worker_loop(
                             .map(|stats| {
                                 if stats.finish_reason == NldFinishReason::RepetitionLoop {
                                     tracing::info!(
+                                        generated = stats.generated_tokens,
                                         "loop detection: ending generation early (repetition loop)"
                                     );
                                 }

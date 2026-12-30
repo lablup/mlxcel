@@ -836,6 +836,17 @@ fn a_repetition_of_final_tokens_ends_a_generation_on_request() {
         assert_eq!(out, all[..end], "{mode:?}");
         assert_eq!(stats.finish_reason, NldFinishReason::RepetitionLoop);
         assert_eq!(stats.generated_tokens, end);
+
+        // The token limit wins on the same token, as in the batched scheduler.
+        let limited = MirGenerateOptions {
+            max_new_tokens: end,
+            ..stopping
+        };
+        let (out, stats) = run(&model, mode, &limited);
+        assert_eq!(
+            (out.len(), stats.finish_reason),
+            (end, NldFinishReason::Length)
+        );
     }
 }
 
@@ -886,10 +897,9 @@ fn a_repetition_in_an_open_block_does_not_end_a_generation() {
         };
         let (out, _, finish_reason) = generate(length, &detecting);
         assert_eq!(out, all[..end.unwrap_or(all.len())], "prompt of {length}");
-        assert_eq!(
-            finish_reason == NldFinishReason::RepetitionLoop,
-            end.is_some()
-        );
+        // On the last token, the token limit wins.
+        let stopped = end.is_some_and(|end| end < all.len());
+        assert_eq!(finish_reason == NldFinishReason::RepetitionLoop, stopped);
     }
     assert!(checked > 0, "no preview repeats before the answer does");
 }

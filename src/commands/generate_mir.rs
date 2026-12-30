@@ -27,6 +27,7 @@ use mlxcel::models::mir::{
 use mlxcel::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
 use mlxcel::server::resolve_loop_detection_env;
 use mlxcel::tokenizer::MlxcelTokenizer;
+use mlxcel_core::LoopDetectionConfig;
 
 use super::denoising_output::BlockOutput;
 use super::generate::{print_generation_preamble, print_token_ids_if_requested};
@@ -50,6 +51,7 @@ pub(crate) fn mir_options_from_args(
     args: &GenerateArgs,
     mode: NldGenerationMode,
     quantized: bool,
+    loop_detection: LoopDetectionConfig,
 ) -> MirGenerateOptions {
     let diffusion = &args.generation.diffusion;
     MirGenerateOptions {
@@ -62,7 +64,7 @@ pub(crate) fn mir_options_from_args(
         edit_threshold: diffusion.nld.diffusion_edit_threshold,
         max_steps: diffusion.max_denoising_steps,
         extra_eos_token_ids: mlxcel::read_eos_token_ids(&args.model.model),
-        loop_detection: resolve_loop_detection_env().unwrap_or_default(),
+        loop_detection,
         ..MirGenerateOptions::default()
     }
 }
@@ -148,7 +150,12 @@ pub(crate) fn run_mir_generation(
     {
         bail!("MIR is text-only; run with a text prompt (no --image/--audio/--video)");
     }
-    let options = mir_options_from_args(args, mode, model.is_quantized());
+    let options = mir_options_from_args(
+        args,
+        mode,
+        model.is_quantized(),
+        resolve_loop_detection_env().unwrap_or_default(),
+    );
     let echoed = print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     let diffusion = &args.generation.diffusion;
