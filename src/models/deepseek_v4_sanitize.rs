@@ -25,7 +25,8 @@
 //!   `hc_{attn,ffn}_{fn,base,scale}`, `w1`/`w2`/`w3` shared-expert names,
 //!   per-expert `ffn.experts.{e}.w{1,2,3}` planes needing stacking,
 //!   `ffn.gate.bias`, singular `.scale` quantization planes with
-//!   uint8-packed weights needing a `view(uint32)` reinterpret.
+//!   uint8-packed weights needing a `view(uint32)` reinterpret. The FP8 +
+//!   NVFP4 serving export (`export.rs`) uses these names too.
 //!
 //! [`sanitize_weights`] ports the reference remapping over lazy copies (no
 //! tensor data moves), then [`validate_weight_coverage`] enforces strict
@@ -43,6 +44,9 @@ use std::hash::Hash;
 
 use super::ModelArgs;
 use crate::models::rope_utils::printable_label;
+use crate::models::switch_layers::{
+    INV_GLOBAL_SCALE_LEAF, refuse_mismatched_expert_parts, stack_expert_leaf,
+};
 
 const FAMILY: &str = "DeepSeek-V4";
 
@@ -113,6 +117,10 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
     // Pass 1: drop MTP tensors, extra layers, and rope frequency caches.
     let keep = |k: &str| -> bool {
         if k.starts_with("mtp.") || k.contains("rotary_emb.inv_freq") {
+            return false;
+        }
+        // Static activation calibration: activations are not quantized here.
+        if k.contains(".ffn.experts.") && k.ends_with(".input_scale") {
             return false;
         }
         for prefix in ["layers.", "model.layers."] {
@@ -187,6 +195,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
         };
         insert_unique(&mut out, k.to_string(), value, FAMILY)?;
     }
+    super::export::repack_experts(&mut out)?;
     let weights = out;
 
     // Pass 3: legacy top-level renames.
@@ -226,7 +235,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
     for layer_idx in 0..n_layers {
         let prefix = format!("model.layers.{layer_idx}.ffn.experts");
         for (src, dst) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-            for suffix in ["weight", "scales"] {
+            for suffix in ["weight", "scales", "global_scale"] {
                 let key0 = format!("{prefix}.0.{src}.{suffix}");
                 if !weights.contains_key(&key0) {
                     continue;
@@ -242,10 +251,15 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
                     })?;
                     planes.push(plane);
                 }
-                let stacked = mlxcel_core::utils::stack_arrays(&planes, 0);
+                let parts: Vec<(usize, &MlxArray)> =
+                    planes.iter().map(|p| &**p).enumerate().collect();
+                refuse_mismatched_expert_parts(&parts, |e| format!("{prefix}.{e}.{src}.{suffix}"))?;
+                let ptrs: Vec<*const MlxArray> =
+                    parts.iter().map(|&(_, p)| p as *const MlxArray).collect();
+                let (leaf, stacked) = stack_expert_leaf(suffix, &ptrs);
                 insert_unique(
                     &mut weights,
-                    format!("model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"),
+                    format!("model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{leaf}"),
                     stacked,
                     FAMILY,
                 )?;
@@ -393,6 +407,7 @@ pub(crate) fn validate_weight_coverage(
                 &mut required,
                 &mut allowed,
             );
+            allowed.insert(format!("{p}.ffn.switch_mlp.{name}.{INV_GLOBAL_SCALE_LEAF}"));
             linear(
                 &format!("{p}.ffn.shared_experts.{name}"),
                 &mut required,

@@ -49,7 +49,7 @@
 //! activation is a plain SwiGLU. The fused MoE decode kernel
 //! (`MLXCEL_FUSED_MOE`) is deliberately not wired: it has no clamp stage.
 
-use mlxcel_core::layers::UnifiedLinear;
+use mlxcel_core::layers::{QuantizedWeight, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -381,6 +381,64 @@ impl LimitedMlp {
     }
 }
 
+/// One projection of a [`SingleExpert`].
+enum ExpertPlane {
+    /// `[in, out]` transposed view.
+    Dense(UniquePtr<MlxArray>),
+    Quantized(UnifiedLinear),
+}
+
+impl ExpertPlane {
+    /// The only plane of `proj`, or `None` if it has more or uses MLX's own
+    /// NVFP4 tensor scale, which a dense layer cannot carry.
+    fn new(proj: &SwitchLinear) -> Option<Self> {
+        let only = |stack: &MlxArray| {
+            matches!(mlxcel_core::array_shape(stack)[..], [1, _, _])
+                .then(|| mlxcel_core::squeeze_axis(stack, 0))
+        };
+        match proj {
+            SwitchLinear::Regular { weight } => {
+                Some(Self::Dense(mlxcel_core::transpose(&*only(weight)?)))
+            }
+            SwitchLinear::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+                inv_global_scale,
+                native_global_scale: None,
+                ..
+            } => {
+                let biases = match biases {
+                    Some(biases) => Some(only(biases)?),
+                    None => None,
+                };
+                let mut plane = QuantizedWeight::new_with_mode(
+                    only(weight)?,
+                    only(scales)?,
+                    biases,
+                    *group_size,
+                    *bits,
+                    mode.clone(),
+                )
+                .ok()?;
+                plane.global_scale = inv_global_scale.as_ref().map(|s| mlxcel_core::copy(s));
+                Some(Self::Quantized(UnifiedLinear::new(plane, None)))
+            }
+            _ => None,
+        }
+    }
+
+    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Dense(weight) => mlxcel_core::matmul(x, weight),
+            Self::Quantized(linear) => linear.forward(x),
+        }
+    }
+}
+
 /// The routed branch of a checkpoint with exactly one routed expert, as plain
 /// matrix products.
 ///
@@ -389,39 +447,29 @@ impl LimitedMlp {
 /// for any score above about 4e-13. MIR scores with `sqrtsoftplus`, which falls
 /// below that at a gate logit under -57, and the norms of its gate and FFN-norm
 /// weights keep every logit within 29 of zero whatever the input. The gate, the
-/// gather and the weighted sum then only cost time, and `gather_mm` runs one
+/// gather and the weighted sum then only cost time, and a gather runs one
 /// vector product per token where a matrix product serves the whole block.
 ///
 /// Used by: MIR-11B (`n_routed_experts: 1`).
 struct SingleExpert {
-    /// `[in, out]` transposed views of the expert's gate, up and down planes.
-    projs: [UniquePtr<MlxArray>; 3],
+    /// The expert's gate, up and down projections.
+    projs: [ExpertPlane; 3],
     scale: f32,
     limit: f32,
 }
 
 impl SingleExpert {
-    /// `None` unless there is one unquantized expert with a normalised weight.
+    /// `None` unless there is one expert with a normalised weight.
     fn new(gate: &MoEGate, experts: &LimitedSwitchGlu) -> Option<Self> {
         let normalised = gate.scoring == ScoringFunc::Softmax || gate.norm_topk_prob;
-        let plane = |proj: &SwitchLinear| match proj {
-            SwitchLinear::Regular { weight }
-                if matches!(mlxcel_core::array_shape(weight)[..], [1, _, _]) =>
-            {
-                Some(mlxcel_core::transpose(&mlxcel_core::squeeze_axis(
-                    weight, 0,
-                )))
-            }
-            _ => None,
-        };
         if !normalised || mlxcel_core::array_shape(&gate.weight)[0] != 1 {
             return None;
         }
         Some(Self {
             projs: [
-                plane(&experts.gate_proj)?,
-                plane(&experts.up_proj)?,
-                plane(&experts.down_proj)?,
+                ExpertPlane::new(&experts.gate_proj)?,
+                ExpertPlane::new(&experts.up_proj)?,
+                ExpertPlane::new(&experts.down_proj)?,
             ],
             scale: gate.routed_scaling_factor,
             limit: experts.limit,
@@ -432,12 +480,8 @@ impl SingleExpert {
     /// returns it.
     fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let [gate, up, down] = &self.projs;
-        let h = limited_swiglu(
-            &mlxcel_core::matmul(x, gate),
-            &mlxcel_core::matmul(x, up),
-            self.limit,
-        );
-        let mut out = mlxcel_core::matmul(&h, down);
+        let h = limited_swiglu(&gate.forward(x), &up.forward(x), self.limit);
+        let mut out = down.forward(&h);
         if self.scale != 1.0 {
             out = mlxcel_core::multiply_scalar(&out, self.scale);
         }
