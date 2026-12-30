@@ -185,8 +185,7 @@ void nemotron_decode_step(
     // on `biases` carried by the `dequantize` shim in mlx_cxx_bridge.cpp, and a
     // strided `biases` there miscomputes silently.
     auto h = dequantize(w_idx, s_idx, b_idx, m.gs, m.bits, "affine");
-    auto id_shape = input_ids.inner.shape();
-    h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+    h = reshape(h, {input_ids.inner.shape(0), input_ids.inner.shape(1), h.shape(-1)});
 
     int mamba_idx = 0, moe_idx = 0, attn_idx = 0;
 
@@ -273,14 +272,15 @@ void nemotron_decode_step(
             // GQA repeat
             int n_rep = m.a_heads / m.a_kvh;
             if (n_rep > 1) {
-                auto ks = k.shape();
-                k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
-                k = broadcast_to(k, {ks[0], ks[1], n_rep, ks[2], ks[3]});
-                k = reshape(k, {ks[0], ks[1] * n_rep, ks[2], ks[3]});
-                auto vs = v.shape();
-                v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
-                v = broadcast_to(v, {vs[0], vs[1], n_rep, vs[2], vs[3]});
-                v = reshape(v, {vs[0], vs[1] * n_rep, vs[2], vs[3]});
+                // Keep the original shape alive through all three operations.
+                const auto repeat_heads = [n_rep](const array& x) {
+                    const auto& dims = x.shape();
+                    auto expanded = reshape(x, {dims[0], dims[1], 1, dims[2], dims[3]});
+                    expanded = broadcast_to(expanded, {dims[0], dims[1], n_rep, dims[2], dims[3]});
+                    return reshape(expanded, {dims[0], dims[1] * n_rep, dims[2], dims[3]});
+                };
+                k = repeat_heads(k);
+                v = repeat_heads(v);
             }
 
             auto attn = fast::scaled_dot_product_attention(q, k, v, m.a_scale);
