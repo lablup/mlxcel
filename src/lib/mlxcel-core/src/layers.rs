@@ -6669,6 +6669,9 @@ fn gate_query_chunk_len(
 /// budget while leaving per-row results mathematically identical: softmax and
 /// the value matmul are row-independent, and every chunk still sees the full
 /// key axis.
+///
+/// Used by: attention, causal_attention,
+/// vision_sliding_prefill_attention.
 pub(crate) fn materializing_sdpa_query_chunk(
     q: &MlxArray,
     k: &MlxArray,
@@ -6964,6 +6967,15 @@ pub(crate) fn chunked_causal_attention(
     unsafe { ffi::concatenate(&ptrs, 2) }
 }
 
+/// Keep the shared dense mask when query splitting is disabled. Rebuilding
+/// it in every layer would save no mask space. ROCm deliberately keeps the
+/// original query shape because splitting changed decided Gemma 4 logits.
+///
+/// Used by: Gemma 4 (src/models/gemma4.rs).
+pub fn vision_prefill_chunking_enabled() -> bool {
+    chunk_gate_backend() != ChunkGateBackend::Unchunked && attention_chunk_budget_bytes() > 0
+}
+
 /// Query chunk length for a `[q_len, k_len]` f32 additive prefill mask built
 /// and released one chunk at a time, so the peak mask follows the chunk size
 /// rather than the prompt length (issue #4472).
@@ -6972,23 +6984,22 @@ pub(crate) fn chunked_causal_attention(
 /// [`materializing_sdpa_query_chunk`], but measures the mask rows (`k_len * 4`
 /// bytes) instead of the score matmul: the dense mask is a cost even on a fused
 /// native-window route that never materializes scores.
-fn vision_mask_query_chunk(q_len: i32, k_len: i32) -> i32 {
-    if q_len < 2 || k_len <= 0 {
-        return q_len.max(1);
-    }
-    let budget = attention_chunk_budget_bytes();
-    if budget == 0 {
-        return q_len;
+fn vision_mask_query_chunk(
+    q_len: i32,
+    k_len: i32,
+    budget: usize,
+    backend: ChunkGateBackend,
+    score_chunk: Option<i32>,
+) -> i32 {
+    let limit = score_chunk.unwrap_or(q_len).max(1);
+    if k_len <= 0 || budget == 0 {
+        return limit;
     }
     let per_row = (k_len as usize).saturating_mul(4);
-    let rows = query_chunk_len(per_row, q_len, budget).unwrap_or(q_len);
-    match chunk_gate_backend() {
-        ChunkGateBackend::Metal => {
-            crate::utils::align_to_na_tile_floor(rows as usize).clamp(1, q_len as usize) as i32
-        }
-        ChunkGateBackend::Cuda => rows.clamp(1, q_len),
-        ChunkGateBackend::Unchunked => q_len,
-    }
+    gate_query_chunk_len(per_row, q_len, budget, backend)
+        .unwrap_or(q_len)
+        .min(limit)
+        .max(1)
 }
 
 /// Query-chunked sliding-window attention with the vision block-wise
@@ -7006,8 +7017,8 @@ fn vision_mask_query_chunk(q_len: i32, k_len: i32) -> i32 {
 ///
 /// The chunk length follows [`vision_mask_query_chunk`]: it budgets the mask
 /// rows (`k_len * 4` bytes each) against the same per-backend attention chunk
-/// budget, so the peak retained mask stays within that budget rather than the
-/// score matrix's.
+/// budget. Materializing SDPA can require a smaller chunk because scores
+/// also carry batch and head dimensions.
 ///
 /// Used by: Gemma 4 vision prefill (`Attention::attend`, issue #4472).
 pub fn vision_sliding_prefill_attention(
@@ -7029,7 +7040,13 @@ pub fn vision_sliding_prefill_attention(
         window,
         block_ids,
         total_q,
-        vision_mask_query_chunk(q_len, k_len),
+        vision_mask_query_chunk(
+            q_len,
+            k_len,
+            attention_chunk_budget_bytes(),
+            chunk_gate_backend(),
+            materializing_sdpa_query_chunk(q, k, v, 0.0, true, false),
+        ),
     )
 }
 
@@ -10591,6 +10608,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vision_mask_chunk_respects_both_mask_and_score_limits() {
+        let rows =
+            |backend, score| vision_mask_query_chunk(32768, 32768, 256 << 20, backend, score);
+        assert_eq!(rows(ChunkGateBackend::Cuda, None), 2048);
+        assert_eq!(rows(ChunkGateBackend::Metal, Some(512)), 512);
+        assert_eq!(rows(ChunkGateBackend::Cuda, Some(4096)), 2048);
+        assert_eq!(rows(ChunkGateBackend::Unchunked, None), 32768);
     }
 
     /// The chunked vision sliding path must reproduce the dense-mask attention

@@ -4683,6 +4683,7 @@ impl Gemma4TextModel {
             .filter(|_| {
                 l > 1
                     && l > DENSE_PREFILL_MASK_MAX_TOKENS
+                    && mlxcel_core::layers::vision_prefill_chunking_enabled()
                     && mask.is_none()
                     && per_row_valid_end.is_none()
                     && !has_padding
