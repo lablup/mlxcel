@@ -344,6 +344,7 @@ bool token_rows(const mlx::core::array& a, int batch, int tokens, int width) {
         a.strides(0) % 8 == 0 && (tokens == 1 || a.strides(1) >= width);
 }
 
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 // What the key/value launch of one decode step was built with, so a pool
 // write that consumes its outputs can run the same arithmetic itself
 // (kv_norm_rope_scatter). Keyed by the launch's primitive, held weakly: an
@@ -395,7 +396,6 @@ std::optional<KvLaunch> find_kv_launch(const mlx::core::Primitive* prim) {
     return std::nullopt;
 }
 
-#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 // The key/value launch with its outputs written as FP8 E4M3 bytes straight
 // into rows of the pool's K and V slabs: block (pair j, head group) reads
 // source row pairs[j][0] and writes slab token row pairs[j][1]. The body is
@@ -585,7 +585,6 @@ extern "C" __global__ void mlxcel_kv_norm_rope_scatter(
  private:
     KvLaunch l_;
 };
-#endif
 
 bool kv_norm_rope_scatter_enabled() {
     static const bool on = [] {
@@ -594,6 +593,7 @@ bool kv_norm_rope_scatter_enabled() {
     }();
     return on;
 }
+#endif // MLXCEL_BRIDGE_CUDA_BACKEND
 
 } // namespace
 
@@ -834,6 +834,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
         std::nullopt,
         false,
         mlx::core::StreamOrDevice{});
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
     if (tokens == 1 && mlx::core::cu::is_available()) {
         record_kv_launch(KvLaunch{
             kv_out[0].primitive_ptr(),
@@ -850,6 +851,7 @@ std::vector<mlx::core::array> head_norm_rope_batched(
             float_bits(scale),
             v_norm});
     }
+#endif
     auto q_ret = q_rows == tokens
         ? q_out[0]
         : mlx::core::slice(q_out[0], {0, 0, 0, 0}, {batch, n_heads, tokens, head_dim});

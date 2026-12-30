@@ -368,6 +368,13 @@ fn main() {
             // MLX v0.31.0 triggers a Clang deprecated-copy warning from bf16.h when
             // included by the generated cxx bridge, so suppress it for all profiles.
             .flag_if_supported("-Wno-deprecated-copy");
+        // GCC on AArch64 emits a historical GCC 10.1 calling-convention
+        // note for std::pair in MLX headers in every translation unit.
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+            && bridge.get_compiler().is_like_gnu()
+        {
+            bridge.flag_if_supported("-Wno-psabi");
+        }
     }
 
     // Used by: QMV exactness retry and decode command-buffer budget controls.
