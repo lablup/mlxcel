@@ -18,11 +18,12 @@
 use std::path::Path;
 
 use mlxcel::models::mir::{MASK_TOKEN_ID, VOCAB_SIZE};
-use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
+use mlxcel::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
+use mlxcel_core::LoopDetectionConfig;
 
 use super::super::generate_nld::tests::parse;
 use super::super::generate_nld::validate_generation_mode;
-use super::{mir_options_from_args, requested_mode};
+use super::{NOTED_RUN, mir_options_from_args, repetition_note, requested_mode};
 
 /// A DeepSeek-V4 checkpoint directory with no weights, which is a MIR one
 /// when its tokenizer has `[MASK]`.
@@ -107,6 +108,7 @@ fn flags_and_sampling_are_refused_outside_their_mode() {
 
 #[test]
 fn flags_reach_the_engine_options() {
+    let off = LoopDetectionConfig::disabled();
     let mir = checkpoint("[MASK]");
     let args = parse(mir.path(), &["--generation-mode", "ar"]);
     assert_eq!(requested_mode(&args).unwrap(), None);
@@ -115,15 +117,19 @@ fn flags_reach_the_engine_options() {
         requested_mode(&args).unwrap(),
         Some(NldGenerationMode::Diffusion)
     );
-    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true, off);
     assert_eq!((options.block_length, options.threshold), (16, 0.9));
     assert_eq!((options.edit_threshold, options.max_steps), (None, None));
+    assert_eq!(options.loop_detection, off);
+    let operator = LoopDetectionConfig::new(1, 20, 32);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true, operator);
+    assert_eq!(options.loop_detection, operator);
 
     // Self-speculation has a shorter default on Metal. A given length wins.
     let speculative = NldGenerationMode::LinearSpeculative;
     let metal = mlxcel_core::metal_is_available();
     for (quantized, short) in [(false, 8), (true, 6)] {
-        let options = mir_options_from_args(&args, speculative, quantized);
+        let options = mir_options_from_args(&args, speculative, quantized, off);
         assert_eq!(options.block_length, if metal { short } else { 16 });
     }
 
@@ -142,9 +148,9 @@ fn flags_reach_the_engine_options() {
             "7",
         ],
     );
-    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true);
+    let options = mir_options_from_args(&args, NldGenerationMode::Diffusion, true, off);
     assert_eq!(
-        mir_options_from_args(&args, speculative, true).block_length,
+        mir_options_from_args(&args, speculative, true, off).block_length,
         32
     );
     assert_eq!((options.block_length, options.threshold), (32, 0.8));
@@ -152,4 +158,25 @@ fn flags_reach_the_engine_options() {
         (options.edit_threshold, options.max_steps),
         (Some(0.95), Some(7))
     );
+}
+
+#[test]
+fn a_long_run_of_one_token_gets_a_note() {
+    let diffusion = NldGenerationMode::Diffusion;
+    let note = |mode, run| {
+        let mut generated = vec![5, 9];
+        generated.extend(vec![7; run]);
+        generated.push(5);
+        repetition_note(NldFinishReason::Length, mode, &generated)
+    };
+    assert_eq!(note(diffusion, NOTED_RUN - 1), None);
+    let shown = note(diffusion, NOTED_RUN).expect("a note");
+    assert!(shown.contains(&format!("{NOTED_RUN} times")), "{shown}");
+    // Self-speculation writes the answer of `ar`, which gets no note either.
+    assert_eq!(note(NldGenerationMode::LinearSpeculative, 200), None);
+    assert_eq!(repetition_note(NldFinishReason::Stop, diffusion, &[]), None);
+
+    // A stop the user asked for is always explained.
+    let stopped = repetition_note(NldFinishReason::RepetitionLoop, diffusion, &[1, 1]);
+    assert!(stopped.unwrap().contains("MLXCEL_LOOP_DETECTION"));
 }

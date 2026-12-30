@@ -144,7 +144,8 @@ impl LoopDetectionConfig {
 /// tool-call spans are caught, not just the final answer.
 ///
 /// Used by: the engine's finish step (`decode_finish`), `BatchScheduler`
-/// decode sites (`server/batch/scheduler.rs`).
+/// decode sites (`server/batch/scheduler.rs`), MIR's decode loops
+/// (`models/mir/generate.rs`).
 pub fn detect_repetition_loop(generated: &[i32], cfg: &LoopDetectionConfig) -> bool {
     if !cfg.is_enabled() {
         return false;

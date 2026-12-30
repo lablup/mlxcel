@@ -28,7 +28,7 @@ use super::{DiffusionServeDefaults, StreamRequest, serve_streaming_request};
 use crate::models::DeepSeekV4Model;
 use crate::models::mir::{DEFAULT_THRESHOLD, MirGenerateOptions, default_block_length};
 use crate::models::nemotron_labs_diffusion::{
-    MODE_REFUSAL_ADVICE, NldGenerationMode, refuse_sampled_mir_mode,
+    MODE_REFUSAL_ADVICE, NldFinishReason, NldGenerationMode, refuse_sampled_mir_mode,
 };
 use crate::server::ServerGenerateOptions;
 use crate::server::model_provider::{GenerateEvent, ModelRequest, context_exceeded_message};
@@ -54,6 +54,8 @@ fn serve_block_length(
 ///   default.
 /// - Block length and editing come from the serve flags.
 /// - Stop ids: the request's and the model's `generation_config.json` set.
+/// - Loop detection: the request's fields, then `MLXCEL_LOOP_DETECTION`, else
+///   off.
 pub(super) fn mir_options_from_server(
     options: &ServerGenerateOptions,
     mode: NldGenerationMode,
@@ -86,6 +88,7 @@ pub(super) fn mir_options_from_server(
             .or(defaults.max_denoising_steps),
         extra_eos_token_ids: stop_ids.copied().collect(),
         ignore_eos: options.ignore_eos,
+        loop_detection: options.sampling.loop_detection,
         cancel: None,
     })
 }
@@ -185,7 +188,15 @@ pub(crate) fn run_mir_worker_loop(
                     |on_token, snapshots| {
                         model
                             .generate_mir(&prompt_tokens, mode, &engine, on_token, snapshots)
-                            .map(|stats| nld_finish_reason_str(stats.finish_reason))
+                            .map(|stats| {
+                                if stats.finish_reason == NldFinishReason::RepetitionLoop {
+                                    tracing::info!(
+                                        generated = stats.generated_tokens,
+                                        "loop detection: ending generation early (repetition loop)"
+                                    );
+                                }
+                                nld_finish_reason_str(stats.finish_reason)
+                            })
                     },
                 );
             }

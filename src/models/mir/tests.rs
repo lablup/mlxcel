@@ -36,8 +36,10 @@ use crate::models::deepseek_v4::canvas::CanvasSequence;
 use crate::models::deepseek_v4::deepseek_v4_tests::{
     TINY_MASK, tiny_deepseek_v4_model, tiny_mir_base, tiny_mir_model,
 };
+use crate::models::diffusion_gemma::generate::SnapshotCallback;
 use crate::models::embedding_test_support::mlx_test_guard;
 use crate::models::nemotron_labs_diffusion::{NldFinishReason, NldGenerationMode};
+use mlxcel_core::{LoopDetectionConfig, detect_repetition_loop};
 
 /// All three attention kinds, in a window shorter than the test prompts.
 const RATIOS: &[i64] = &[0, 128, 4];
@@ -796,4 +798,108 @@ fn scheduler_logits_exclude_mask_ids_for_mir_only() {
             .iter()
             .all(|v| v.is_finite())
     );
+}
+
+/// A repetition ends a generation on the token that completes it, wherever in
+/// a block that is, and only when the caller asks for it.
+#[test]
+fn a_repetition_of_final_tokens_ends_a_generation_on_request() {
+    let _guard = mlx_test_guard();
+    let model = tiny_mir_model(RATIOS);
+    for (mode, block_length, repeated) in [
+        (NldGenerationMode::Diffusion, 32, (1, 3)),
+        // Twelve tokens, so the repetition spans blocks.
+        (NldGenerationMode::LinearSpeculative, 8, (4, 3)),
+    ] {
+        let plain = MirGenerateOptions {
+            block_length,
+            ..options(140)
+        };
+        let (all, stats) = run(&model, mode, &plain);
+        assert_eq!(
+            (all.len(), stats.finish_reason),
+            (140, NldFinishReason::Length)
+        );
+
+        let (size, count) = repeated;
+        let end = (size * count..=all.len())
+            .find(|&end| {
+                let tail = &all[end - size * count..end];
+                tail.iter().zip(&tail[size..]).all(|(a, b)| a == b)
+            })
+            .expect("the answer repeats itself");
+        let stopping = MirGenerateOptions {
+            loop_detection: LoopDetectionConfig::new(size, size, count),
+            ..plain
+        };
+        let (out, stats) = run(&model, mode, &stopping);
+        assert_eq!(out, all[..end], "{mode:?}");
+        assert_eq!(stats.finish_reason, NldFinishReason::RepetitionLoop);
+        assert_eq!(stats.generated_tokens, end);
+
+        // The token limit wins on the same token, as in the batched scheduler.
+        let limited = MirGenerateOptions {
+            max_new_tokens: end,
+            ..stopping
+        };
+        let (out, stats) = run(&model, mode, &limited);
+        assert_eq!(
+            (out.len(), stats.finish_reason),
+            (end, NldFinishReason::Length)
+        );
+    }
+}
+
+/// Early passes predict one pattern for many slots. That is not an answer yet.
+#[test]
+fn a_repetition_in_an_open_block_does_not_end_a_generation() {
+    let _guard = mlx_test_guard();
+    let model = tiny_mir_model(RATIOS);
+    let generate = |length, options: &MirGenerateOptions| {
+        let (mut out, mut previews) = (Vec::new(), Vec::new());
+        let mut on_token = |id| {
+            out.push(id);
+            true
+        };
+        let mut on_preview = |snapshot: &[i32]| {
+            previews.push(snapshot.to_vec());
+            true
+        };
+        let snapshots: Option<(NonZeroUsize, SnapshotCallback<'_>)> =
+            Some((NonZeroUsize::MIN, &mut on_preview));
+        let mode = NldGenerationMode::Diffusion;
+        let stats = model
+            .generate_mir(&prompt(length), mode, options, &mut on_token, snapshots)
+            .unwrap();
+        (out, previews, stats.finish_reason)
+    };
+    // Two equal tokens are the repetition. A preview reaches to the end of its
+    // block, so one that ends in a repetition would stop the generation where
+    // the block starts. That has to be before the answer itself stops.
+    let loop_detection = LoopDetectionConfig::new(1, 1, 2);
+    let repeats = |tokens: &[i32]| detect_repetition_loop(tokens, &loop_detection);
+    let plain = options(48);
+    let mut checked = 0;
+    for length in 8..40 {
+        let (all, previews, _) = generate(length, &plain);
+        let end = (1..=all.len()).find(|&end| repeats(&all[..end]));
+        let start = |preview: &[i32]| (preview.len() - 1) / plain.block_length * plain.block_length;
+        if !previews
+            .iter()
+            .any(|p| repeats(p) && end.is_none_or(|end| start(p) < end))
+        {
+            continue;
+        }
+        checked += 1;
+        let detecting = MirGenerateOptions {
+            loop_detection,
+            ..plain.clone()
+        };
+        let (out, _, finish_reason) = generate(length, &detecting);
+        assert_eq!(out, all[..end.unwrap_or(all.len())], "prompt of {length}");
+        // On the last token, the token limit wins.
+        let stopped = end.is_some_and(|end| end < all.len());
+        assert_eq!(finish_reason == NldFinishReason::RepetitionLoop, stopped);
+    }
+    assert!(checked > 0, "no preview repeats before the answer does");
 }

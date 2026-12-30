@@ -497,8 +497,9 @@ floating-point rounding of each other. `--diffusion-threshold`,
 
 Both modes are greedy. An unset temperature decodes greedily whatever the
 server default is; an explicit non-zero one is an error, on the command line,
-at startup (`--temp`) and per request. The other sampling fields and the
-reasoning budget have no effect.
+at startup (`--temp`) and per request. The other sampling fields have no
+effect, apart from the loop detection described below, nor does the reasoning
+budget.
 
 ```bash
 mlxcel generate -m models/mir-11b-preview -p "Write a binary search in Python." \
@@ -511,6 +512,18 @@ mlxcel serve -m models/mir-11b-preview --generation-mode diffusion
 ```
 
 `--profile` prints the block length, the passes and the tokens per pass.
+
+**Repetition.** `diffusion` can settle into repeating one token, whitespace
+included, until the token limit. A repetition the prompt asked for has the same
+tokens, so nothing stops by default. `mlxcel generate` prints a note on stderr
+after a `diffusion` answer with 32 or more identical tokens in a row. To end
+such answers early in either mode, set `MLXCEL_LOOP_DETECTION`, for example to
+`1,20,32`. A request to `/v1/chat/completions`, `/v1/completions` or
+`/v1/responses` can override it with `max_pattern_size`, `min_pattern_size` and
+`min_count`; see [Generation loop
+detection](environment-variables.md#generation-loop-detection-issue-432). Only
+final tokens are checked. A block that is still being denoised often shows one
+token in many slots before later passes replace it, and is left alone.
 
 ### Speed of the MIR modes
 
@@ -588,7 +601,8 @@ The startup log names the block length in use.
   `linear_speculative` each round previews its draft and then its verified
   text.
 - `max_denoising_steps` and `diffusion_threshold` override the serve flags for
-  one request. `max_tokens`, `stop` and `ignore_eos` apply.
+  one request. `max_tokens`, `stop`, `ignore_eos` and the loop detection fields
+  apply.
 - `--ctx-size` and `--max-kv-size` bound a request as in `ar`: a prompt that
   does not fit is refused, and an answer that reaches the bound ends with
   `finish_reason: "length"`.

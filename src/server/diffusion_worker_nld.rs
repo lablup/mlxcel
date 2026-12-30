@@ -64,7 +64,9 @@ pub(crate) fn reject_nld_media(
 pub(crate) fn nld_finish_reason_str(reason: NldFinishReason) -> &'static str {
     match reason {
         NldFinishReason::Length => "length",
-        NldFinishReason::Stop | NldFinishReason::Aborted => "stop",
+        NldFinishReason::Stop | NldFinishReason::Aborted | NldFinishReason::RepetitionLoop => {
+            "stop"
+        }
     }
 }
 
