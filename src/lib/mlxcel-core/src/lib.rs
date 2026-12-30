@@ -5603,6 +5603,10 @@ pub mod native_env;
 mod native_env_tests;
 
 #[cfg(test)]
+#[path = "dense_row_limit_tests.rs"]
+mod dense_row_limit_tests;
+
+#[cfg(test)]
 #[path = "affine_qmv_tc_tests.rs"]
 mod affine_qmv_tc_tests;
 
