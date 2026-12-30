@@ -1,0 +1,55 @@
+prompt,model,device,mode,block,rep,max_tokens,warmup_tokens,prompt_tokens,prefill_ms,generated_tokens,decode_ms,tok_s,tokens_per_pass,distinct_4gram_pct,same_as_mir_ar
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,ar,,1,384,20,31,61.98,384,18067.41,21.2,1.0,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,ar,,2,384,20,31,65.51,384,17895.47,21.4,1.0,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,ar,,3,384,20,31,64.81,384,17945.05,21.34,1.0,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,8,1,384,20,31,64.31,384,7651.69,50.05,2.56,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,8,2,384,20,31,64.57,384,7661.51,49.99,2.56,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,8,3,384,20,31,63.75,384,7687.84,49.82,2.56,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,16,1,384,20,31,65.18,384,7633.98,50.17,3.05,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,16,2,384,20,31,66.71,384,7585.13,50.49,3.05,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,linear_speculative,16,3,384,20,31,66.69,384,7604.39,50.37,3.05,87.66,yes
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,8,1,384,20,31,63.97,384,20151.63,19.06,1.01,88.19,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,8,2,384,20,31,64.02,384,19691.9,19.5,1.01,88.19,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,8,3,384,20,31,65.98,384,19688.88,19.5,1.01,88.19,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,16,1,384,20,31,65.01,384,20411.82,18.81,1.12,88.98,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,16,2,384,20,31,63.51,384,20525.54,18.71,1.12,88.98,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/mir-11b-preview,Apple M5 Max,diffusion,16,3,384,20,31,63.24,384,20424.2,18.8,1.12,88.98,prefix 1
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,1,384,20,37,55.85,384,18450.55,20.76,1.0,83.73,n/a
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,2,384,20,37,58.33,384,18400.88,20.81,1.0,83.73,n/a
+"Write a Python class for an LRU cache with get and put methods, without using functools. Include short comments.",models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,3,384,20,37,55.98,384,18390.92,20.83,1.0,83.73,n/a
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,ar,,1,384,20,18,61.38,384,17909.29,21.39,1.0,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,ar,,2,384,20,18,62.32,384,17836.05,21.47,1.0,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,ar,,3,384,20,18,61.25,384,17915.12,21.38,1.0,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,1,384,20,18,62.77,384,13588.55,28.19,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,2,384,20,18,62.04,384,13704.17,27.95,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,3,384,20,18,62.3,384,13710.59,27.93,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,1,384,20,18,63.23,384,15980.44,23.97,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,2,384,20,18,61.73,384,15972.49,23.98,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,3,384,20,18,63.67,384,15946.11,24.02,1.45,97.38,yes
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,8,1,384,20,18,61.41,384,21321.68,18.01,0.94,81.63,prefix 4
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,8,2,384,20,18,61.39,384,21271.89,18.05,0.94,81.63,prefix 4
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,8,3,384,20,18,64.79,384,21218.33,18.1,0.94,81.63,prefix 4
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,16,1,384,20,18,64.55,384,11864.87,32.36,1.9,34.38,prefix 4
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,16,2,384,20,18,61.47,384,11858.13,32.38,1.9,34.38,prefix 4
+Give practical advice for preparing a first job interview.,models/mir-11b-preview,Apple M5 Max,diffusion,16,3,384,20,18,61.87,384,11890.52,32.29,1.9,34.38,prefix 4
+Give practical advice for preparing a first job interview.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,1,384,20,23,59.73,384,18394.16,20.82,1.0,94.75,n/a
+Give practical advice for preparing a first job interview.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,2,384,20,23,57.62,384,17862.99,21.44,1.0,94.75,n/a
+Give practical advice for preparing a first job interview.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,3,384,20,23,57.27,384,17938.52,21.35,1.0,94.75,n/a
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,ar,,1,384,20,26,61.09,384,17570.57,21.8,1.0,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,ar,,2,384,20,26,61.15,384,17425.07,21.98,1.0,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,ar,,3,384,20,26,61.58,384,17547.04,21.83,1.0,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,1,384,20,26,62.39,384,11726.06,32.66,1.64,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,2,384,20,26,63.01,384,11705.09,32.72,1.64,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,8,3,384,20,26,62.87,384,11708.69,32.71,1.64,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,1,384,20,26,63.05,384,13208.82,29.0,1.73,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,2,384,20,26,63.68,384,13666.26,28.03,1.73,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,linear_speculative,16,3,384,20,26,63.2,384,13145.6,29.14,1.73,77.43,yes
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,8,1,384,20,26,62.27,384,10957.84,35.04,1.74,32.28,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,8,2,384,20,26,62.89,384,11043.45,34.77,1.74,32.28,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,8,3,384,20,26,61.95,384,10882.14,35.29,1.74,32.28,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,16,1,384,20,26,62.13,384,12178.8,31.53,1.82,33.07,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,16,2,384,20,26,61.84,384,12107.36,31.72,1.82,33.07,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/mir-11b-preview,Apple M5 Max,diffusion,16,3,384,20,26,62.0,384,12126.49,31.67,1.82,33.07,prefix 17
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,1,384,20,28,55.13,384,17850.22,21.46,1.0,97.38,n/a
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,2,384,20,28,55.24,384,17834.37,21.48,1.0,97.38,n/a
+첫 직장 면접을 준비하는 방법을 구체적으로 알려 주세요.,models/gemma-4-12b-it-qat-bf16,Apple M5 Max,ar,,3,384,20,28,55.58,384,17849.28,21.46,1.0,97.38,n/a

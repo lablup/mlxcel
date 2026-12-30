@@ -568,8 +568,11 @@ On Apple GPUs the first pass over more than 16 tokens (a block of 32, or more
 than 16 `ar` requests in one batch) makes an f32 copy of the vocabulary matrix
 and keeps it, which adds 2.3 GB with this checkpoint.
 
-Other Apple GPUs, CUDA and ROCm have not been measured, and the latter two keep
-16. To measure a device, build mlxcel for it and run:
+On an [M5 Max](benchmark_results/mir-modes-m5max-2026-12-30.md) with bf16,
+`linear_speculative` is also fastest overall at 8. CUDA has one
+[GB10 comparison](benchmark_results/mir-modes-gb10-2026-12-30.md) at 16. Other
+Apple GPUs and ROCm have not been measured. CUDA and ROCm keep 16. To measure a
+device, build mlxcel for it and run:
 
 ```bash
 python3 scripts/bench_mir_modes.py ./target/release/mlxcel models/mir-11b-preview --reps 3
