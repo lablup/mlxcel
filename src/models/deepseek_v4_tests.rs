@@ -692,6 +692,50 @@ fn single_routed_expert_matches_the_gated_path() {
     assert!(moe.routed_both_ways(&x, &ids).0.is_none());
 }
 
+/// The shortcut also serves a quantized expert, tensor scale included.
+#[test]
+fn single_nvfp4_expert_matches_the_gated_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("json");
+    for (key, value) in [
+        ("hidden_size", 32),
+        ("moe_intermediate_size", 64),
+        ("n_routed_experts", 1),
+        ("num_experts_per_tok", 1),
+    ] {
+        cfg[key] = value.into();
+    }
+    cfg["quantization"] = serde_json::json!({"group_size": 16, "bits": 4, "mode": "nvfp4"});
+    let args: ModelArgs = serde_json::from_value(cfg).expect("config");
+    let args = args.normalized().expect("valid");
+    let mut weights =
+        super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let prefix = "model.layers.1.ffn";
+    for (proj, scale) in [("gate_proj", 0.5), ("up_proj", 2.0), ("down_proj", 0.25)] {
+        let path = format!("{prefix}.switch_mlp.{proj}");
+        let dense = &weights[&format!("{path}.weight")];
+        let packed = mlxcel_core::quantize_weights_with_mode(dense, 16, 4, "nvfp4");
+        for (leaf, plane) in [
+            ("weight", mlxcel_core::quantized_weights_w(&packed)),
+            ("scales", mlxcel_core::quantized_weights_scales(&packed)),
+            (
+                "inv_global_scale",
+                mlxcel_core::from_slice_f32(&[scale], &[1]),
+            ),
+        ] {
+            weights.insert(format!("{path}.{leaf}"), plane);
+        }
+    }
+    let moe = DeepseekV4MoE::from_weights(&weights, &args, prefix, 1).expect("moe");
+    let ids = mlxcel_core::from_slice_i32(&[3, 1, 4, 1, 5, 9], &[1, 6]);
+    let x = mlxcel_core::from_slice_f32(&noise(6 * 32, 77), &[1, 6, 32]);
+    let (shortcut, general) = moe.routed_both_ways(&x, &ids);
+    let general = array_to_vec_f32(&general);
+    assert!(general.iter().any(|v| v.abs() > 1e-3));
+    let shortcut = array_to_vec_f32(&shortcut.expect("one expert takes the shortcut"));
+    assert_close(&shortcut, &general, 1e-5, "nvfp4 expert");
+}
+
 /// Every query lands in one band, and a band starts at the oldest key any of
 /// its queries sees: position `p` sees the keys in `(p - window, p]`. That
 /// holds for the smallest and the largest window a config may declare; an i32
@@ -2138,6 +2182,141 @@ fn a_checkpoint_with_one_quantized_module_is_quantized() {
             weights.insert(format!("{name}.{suffix}"), plane);
         }
         assert!(quantized(&weights), "{name}");
+    }
+}
+
+/// The `nvfp4/` export of MIR-11B-preview: the declaration it ships.
+fn fp8_nvfp4_declaration() -> serde_json::Value {
+    let experts = ["w1", "w2", "w3"].map(|w| {
+        (
+            format!("layers.0.ffn.experts.0.{w}"),
+            serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}),
+        )
+    });
+    serde_json::json!({
+        "quant_method": "fp8", "activation_scheme": "dynamic", "fmt": "e4m3",
+        "scale_fmt": "ue8m0", "weight_block_size": [128, 128], "moe_quant_algo": "NVFP4",
+        "quantized_layers": serde_json::Map::from_iter(experts),
+    })
+}
+
+fn args_with_declaration(declaration: serde_json::Value) -> Result<ModelArgs, String> {
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["n_routed_experts"] = 1.into();
+    cfg["num_experts_per_tok"] = 1.into();
+    cfg["quantization_config"] = declaration;
+    serde_json::from_value(cfg).map_err(|e| e.to_string())
+}
+
+#[test]
+fn the_fp8_nvfp4_declaration_becomes_an_mlx_block() {
+    let args = args_with_declaration(fp8_nvfp4_declaration()).expect("parses");
+    let args = args.normalized().expect("valid");
+    assert_eq!((args.group_size(), args.bits()), (32, 8));
+    for proj in ["gate_proj", "down_proj", "up_proj"] {
+        let path = format!("model.layers.0.ffn.switch_mlp.{proj}");
+        assert_eq!(args.expert_quantization(&path), (16, 4, "nvfp4".into()));
+    }
+
+    for (key, value) in [
+        ("fmt", serde_json::json!("e5m2")),
+        ("scale_fmt", serde_json::json!("f32")),
+        ("weight_block_size", serde_json::json!([64, 64])),
+        ("moe_quant_algo", serde_json::json!(null)),
+        ("quantized_layers", serde_json::json!(null)),
+        (
+            "quantized_layers",
+            serde_json::json!({"layers.0.ffn.experts.0.w1": {"quant_algo": "FP8", "group_size": 16}}),
+        ),
+        (
+            "quantized_layers",
+            serde_json::json!({"layers.0.attn.wq_a": {"quant_algo": "NVFP4", "group_size": 16}}),
+        ),
+    ] {
+        let mut declaration = fp8_nvfp4_declaration();
+        declaration[key] = value;
+        let err = args_with_declaration(declaration).expect_err(key);
+        assert!(err.contains("DeepSeek-V4 fp8 quantization_config"), "{err}");
+    }
+}
+
+/// The planes built from the export's bytes hold the weights those bytes
+/// define: E4M3 times the E8M0 scale of the 128x128 block, and E2M1 times the
+/// block scale times the tensor scale.
+#[test]
+fn fp8_blocks_and_nvfp4_experts_keep_their_values() {
+    use mlxcel_core::dtype::{FLOAT32, UINT8};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = args_with_declaration(fp8_nvfp4_declaration()).expect("parses");
+    let bytes = |values: Vec<i32>, shape: &[i32]| {
+        mlxcel_core::astype(&mlxcel_core::from_slice_i32(&values, shape), UINT8)
+    };
+    let e4m3 = |b: i32| crate::models::sanitize::f8_e4m3_to_f32(b as u8);
+    let e2m1 = |n: i32| {
+        let v = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 == 0 { v } else { -v }
+    };
+
+    // 256x256: four blocks with different scales. 0x7F and 0xFF are NaN.
+    let fp8: Vec<i32> = (0..256 * 256).map(|i| (i * 7 + i / 256) % 127).collect();
+    let blocks = [120, 125, 127, 130];
+    // 32x64 NVFP4: two codes per byte, one block scale per 16 inputs.
+    let codes: Vec<i32> = (0..32 * 32).map(|i| (i * 11 + i / 32) % 256).collect();
+    let scales: Vec<i32> = (0..32 * 4).map(|i| 40 + i % 60).collect();
+    let tensor_scale = 0.037f32;
+
+    let mut weights = WeightMap::new();
+    let (p, x) = ("layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1");
+    weights.insert(format!("{p}.weight"), bytes(fp8.clone(), &[256, 256]));
+    weights.insert(format!("{p}.scale"), bytes(blocks.to_vec(), &[2, 2]));
+    weights.insert(format!("{x}.weight"), bytes(codes.clone(), &[32, 32]));
+    weights.insert(format!("{x}.weight_scale"), bytes(scales.clone(), &[32, 4]));
+    for (leaf, value) in [("weight_scale_2", tensor_scale), ("input_scale", 0.5)] {
+        weights.insert(
+            format!("{x}.{leaf}"),
+            mlxcel_core::from_slice_f32(&[value], &[]),
+        );
+    }
+    let out = sanitize::sanitize_weights(&weights, &args).expect("sanitize");
+    assert!(!out.keys().any(|k| k.contains("input_scale")));
+
+    let identity = |n: i32, lead: &[i32]| {
+        let shape: Vec<i32> = lead.iter().copied().chain([n, n]).collect();
+        let eye: Vec<f32> = (0..n * n).map(|i| f32::from(i / n == i % n)).collect();
+        mlxcel_core::from_slice_f32(&eye, &shape)
+    };
+    // `I @ W^T`: entry `[col, row]` is the weight at `[row, col]`.
+    let layer =
+        mlxcel_core::layers::UnifiedLinear::from_weights(&out, "model.layers.0.attn.wq_a", 32, 8)
+            .expect("fp8 layer");
+    let got = array_to_vec_f32(&mlxcel_core::astype(
+        &layer.forward(&identity(256, &[])),
+        FLOAT32,
+    ));
+    for row in 0..256usize {
+        for col in 0..256usize {
+            let scale = 2f32.powi(blocks[row / 128 * 2 + col / 128] - 127);
+            assert_eq!(got[col * 256 + row], e4m3(fp8[row * 256 + col]) * scale);
+        }
+    }
+
+    let prefix = "model.layers.0.ffn.switch_mlp.gate_proj";
+    let expert = crate::models::switch_layers::SwitchLinear::from_weights_with_mode(
+        &out, prefix, 16, 4, "nvfp4",
+    )
+    .expect("nvfp4 expert");
+    let first = mlxcel_core::astype(
+        &mlxcel_core::from_slice_i32(&[0], &[1]),
+        mlxcel_core::dtype::UINT32,
+    );
+    let got = array_to_vec_f32(&expert.forward(&identity(64, &[1]), &first, false));
+    for row in 0..32usize {
+        for col in 0..64usize {
+            let byte = codes[row * 32 + col / 2];
+            let code = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
+            let want = e2m1(code) * e4m3(scales[row * 4 + col / 16]) * tensor_scale;
+            assert_close(&[got[col * 32 + row]], &[want], 1e-6, "nvfp4 weight");
+        }
     }
 }
 

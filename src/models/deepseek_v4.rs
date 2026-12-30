@@ -75,6 +75,9 @@ mod attention;
 #[path = "deepseek_v4_sanitize.rs"]
 pub(crate) mod sanitize;
 
+#[path = "deepseek_v4_export.rs"]
+mod export;
+
 #[path = "deepseek_v4_layer_state.rs"]
 mod layer_state;
 
@@ -290,7 +293,7 @@ pub struct ModelArgs {
     /// reject the pair as a duplicate field.
     #[serde(default)]
     pub quantization: Option<QuantizationV4>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "export::quantization_config")]
     pub quantization_config: Option<QuantizationV4>,
 }
 

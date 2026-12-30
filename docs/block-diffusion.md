@@ -666,5 +666,8 @@ Editing does not repair this on the bf16 weights: at a slot that is already
 filled the model sometimes predicts the following word, with high confidence,
 and the edit then doubles it.
 
-The `nvfp4/` export in the MIR repository does not load yet. The upstream
-speed and quality numbers for the canvas modes use that export.
+The `nvfp4/` export in the MIR repository loads directly: pass its directory
+as the model. Its FP8 layers run as `mxfp8` and its routed expert as `nvfp4`.
+Only the weights are quantized; the activation quantization the export declares
+is not applied, so the upstream speed and quality numbers, which use it, do not
+carry over. Block diffusion repeats itself on this export too.
