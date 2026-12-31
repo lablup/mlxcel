@@ -3604,6 +3604,17 @@ fn is_talkie_config(config: &Value) -> bool {
     config.get("model_type").and_then(Value::as_str) == Some("talkie")
 }
 
+/// Whether `config` describes a Mellum target (`mellum`) or its split MTP head
+/// (`mellum_mtp`), which has to run in the target's dtype.
+///
+/// Used by: [`bf16_to_f16_at_load`].
+fn is_mellum_config(config: &Value) -> bool {
+    matches!(
+        config.get("model_type").and_then(Value::as_str),
+        Some("mellum" | "mellum_mtp")
+    )
+}
+
 /// Whether `config` describes a Ricursive (Ripple) checkpoint
 /// (`model_type: ricursive`).
 ///
@@ -3699,6 +3710,11 @@ pub fn bf16_to_f16_at_load(is_quantized: bool, config: Option<&Value>) -> bool {
     // 1.46e5 and its MLP output 3.36e5 before the 0.024 `mlp_gain`, measured
     // with mlx-lm on bf16. An f16 load overflows those to inf.
     if config.is_some_and(is_talkie_config) {
+        return false;
+    }
+    // Mellum 2 stays in its checkpoint dtype: in f16 its logits are NaN and it
+    // generates nothing.
+    if config.is_some_and(is_mellum_config) {
         return false;
     }
     // Ricursive (Ripple, issue #3224) stays in its checkpoint dtype. mlx-vlm
@@ -4247,6 +4263,24 @@ mod tests {
         ));
         assert!(!bf16_to_f16_at_load(false, Some(&talkie)));
         assert!(!bf16_to_f16_at_load(true, Some(&talkie)));
+    }
+
+    /// Mellum 2 produces NaN logits in f16, so the target and its MTP head
+    /// both keep the checkpoint dtype.
+    #[test]
+    fn mellum_configs_keep_checkpoint_dtype() {
+        let target = serde_json::json!({
+            "model_type": "mellum",
+            "architectures": ["MellumForCausalLM"]
+        });
+        let head = serde_json::json!({"model_type": "mellum_mtp"});
+        for config in [&target, &head] {
+            assert!(is_mellum_config(config));
+            assert!(!bf16_to_f16_at_load(false, Some(config)));
+        }
+        assert!(!is_mellum_config(
+            &serde_json::json!({"model_type": "llama"})
+        ));
     }
 
     /// Ricursive keeps its checkpoint dtype (issue #3224) on every arm that

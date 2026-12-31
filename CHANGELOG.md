@@ -84,6 +84,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 - `linear_speculative` for MIR drafts blocks of 8 tokens by default on Apple GPUs instead of 16, and of 6 when the checkpoint is quantized. This changes the speed only. `--diffusion-block-length 16` restores the old length; block diffusion, CUDA and ROCm keep 16, and block diffusion does not accept 6 (#4616, #4633).
 - MIR-11B and DeepSeek-V4 read long prompts faster, and with less memory: a prompt chunk longer than 192 tokens is scored in runs of 128, each against only the local keys its sliding window can see, instead of scoring every token against every local key of the chunk and masking most of them. On an M3 Ultra a 3,643-token prompt went from 6.3 to 4.6 s for MIR-11B, and a 3,640-token one from 14.4 to 12.2 s for DeepSeek-V4-Flash 4-bit (#4628).
 - On Apple GPUs, MIR scores its logits from the half-precision head instead of an f32 copy. On an M3 Ultra self-speculation at block 8 is about 10% faster and `ar` about 4%, with 1.16 GB less memory. The first pass over more than 16 tokens (a block of 32, or more than 16 `ar` requests in one batch) still makes the copy and keeps it, which adds 2.3 GB (#4629).
+- Unquantized Mellum 2 checkpoints generate text again on Apple GPUs. They now run in bf16, because converting them to f16 made every logit NaN.
 
 ## [v0.10.0-rc.1] - 2026-12-25
 
