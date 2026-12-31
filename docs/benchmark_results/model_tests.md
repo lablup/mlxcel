@@ -30,6 +30,7 @@ The 2026-11-03 and 2026-11-04 CSVs carry a `backend` column beside the hardware:
 | CSV | Hardware | Date | Type |
 |-----|----------|------|------|
 | [mir-modes-m5max-2026-12-30.csv](../../benchmarks/mir-modes-m5max-2026-12-30.csv) | MacBook Pro M5 Max 128GB | 2026-12-30, three prompts, 384 generated tokens, three repetitions | [MIR BF16 modes and Gemma 4 12B IT QAT BF16](mir-modes-m5max-2026-12-30.md) |
+| [mir-modes-quantized-m5max-2026-12-31.csv](../../benchmarks/mir-modes-quantized-m5max-2026-12-31.csv) | MacBook Pro M5 Max 128GB | 2026-12-30 and 2026-12-31, three prompts, 384 generated tokens, two repetitions | [MIR NVFP4 modes and Gemma 4 12B IT QAT NVFP4 and MXFP8](mir-modes-m5max-2026-12-30.md#quantized-checkpoints) |
 | [mir-modes-gb10-2026-12-30.csv](../../benchmarks/mir-modes-gb10-2026-12-30.csv) | NVIDIA GB10 | 2026-12-30, one LRU prompt, 384 generated tokens, three repetitions | [MIR BF16 modes and Gemma 4 12B IT BF16](mir-modes-gb10-2026-12-30.md) |
 | `cuda_gb10_2026-11-03.csv` | NVIDIA GB10 | 2026-11-03 (mlxcel 0.8.1 at `630aaeba`, MLX pin `7ca40033`, CUDA 13.0.88, `BENCH_MEM_OVERHEAD_FACTOR=2.0 --cooldown 15 --big-cooldown 45`; 312 directories, 169 measured on pp512/tg128 with `--ignore-eos`, 68 checkpoint aliases collapsed, 9 memory-gated) | Text (VLM checkpoints on their text decoder) |
 | `cuda_gb10_vlm_2026-11-04.csv` | NVIDIA GB10 | 2026-11-04 (same binary, commit and build; `--vlm`, fixed image prompt with `--max-tokens 128 --ignore-eos`; 129 candidates, 85 measured, 26 aliases collapsed, 4 memory-gated) | VLM |

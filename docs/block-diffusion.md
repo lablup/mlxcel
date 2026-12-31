@@ -569,7 +569,9 @@ than 16 `ar` requests in one batch) makes an f32 copy of the vocabulary matrix
 and keeps it, which adds 2.3 GB with this checkpoint.
 
 On an [M5 Max](benchmark_results/mir-modes-m5max-2026-12-30.md) with bf16,
-`linear_speculative` is also fastest overall at 8. CUDA has one
+`linear_speculative` is also fastest overall at 8. Its
+[NVFP4 export](benchmark_results/mir-modes-m5max-2026-12-30.md#quantized-checkpoints)
+is fastest at 6 on code and Korean. CUDA has one
 [GB10 comparison](benchmark_results/mir-modes-gb10-2026-12-30.md) at 16. Other
 Apple GPUs and ROCm have not been measured. CUDA and ROCm keep 16. To measure a
 device, build mlxcel for it and run:
