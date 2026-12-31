@@ -746,6 +746,15 @@ MLXCEL_QMV_WIDE=0 \
 python3 scripts/compare_logit_traces.py b.tsv a.tsv
 ```
 
+Two traces that differ do not say which arm is more accurate. For an unquantized bf16 or f16 checkpoint, `scripts/make_f32_reference.py` writes an f32 copy to use as the reference for both arms. Keep the copy outside `models/`, so that sweeps do not pick it up. It takes up to twice the space of the original, and running the script again recreates it.
+
+```bash
+python3 scripts/make_f32_reference.py MODEL /tmp/model-f32
+./target/release/examples/logit_trace  /tmp/model-f32 CORPUS.txt 32 32 8 300 > f32.tsv
+./target/release/examples/logit_trace  MODEL CORPUS.txt 32 32 8 300 > a.tsv
+python3 scripts/compare_logit_traces.py f32.tsv a.tsv
+```
+
 Gemma 4 verify changes need the actual MTP path. Set `MLXCEL_TRACE_GEMMA4=chain|block|verify`: `chain` runs each traced token as an M=1 decode; `block` reproduces the ordinary block arithmetic; `verify` enables the MTP verification corrections. Both block arms prefill through the real target adapter, including its rotating-cache buffer. `MLXCEL_TRACE_START_TOKEN` starts the measured continuation after a fixed corpus context. `MLXCEL_TRACE_CONTIGUOUS=1` prefills once and advances the same forced token stream across chunks, exercising buffered full-accept progression as context grows (rejection/rollback is covered by generation tests); with a Gemma 4 mode it requires a nonzero start/prefill.
 
 Without a Gemma 4 mode, `MLXCEL_TRACE_CONTIGUOUS=1` with `PREFILL` and the start token at 0 feeds one stream through one cache, `CHUNK_TOKENS` tokens per forward, and writes every row under its stream position. Traces of one corpus at different widths are then comparable row by row, which shows whether a model's cache depends on how its tokens are batched (DeepSeek-V4's compressor did, #4601). The comparison needs equal position counts, so drop the reference rows the narrower trace does not have.
