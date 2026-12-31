@@ -1083,6 +1083,8 @@ pub struct Config {
     /// ([`Self::set_ragged_device`]); off for every parsed config, so every
     /// other target's graph stays byte-identical.
     pub detach_shared_projections: bool,
+    /// Both Metal engines use constant expert IDs for wide router reductions (#4475).
+    pub metal_router: bool,
     /// Whether the graph declares the checkpoint's packed 4-bit projection
     /// tensors instead of f16-resident weights (issues #516 / #2889). Set by
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
@@ -1270,9 +1272,9 @@ impl Config {
     ///   family.
     /// - An MoE router compares the expert indices inside its top-k reductions.
     ///   That fails above [`METAL_FUSED_ROUTER_EXPERTS`] experts, except at odd
-    ///   multiples of 32 such as GLM-4.5's 160. With the default flags such a
-    ///   router still fails at a small top-k (Nemotron-3-Nano), but not at the
-    ///   top-8 of Gemma 4 26B-A4B.
+    ///   multiples of 32 such as GLM-4.5's 160. Keep the default flags even
+    ///   with constant expert IDs, which fix the remaining failures under
+    ///   the default flags at 64 or more experts (#4475).
     ///
     /// The rule also covers some graphs that compile either way: single-row
     /// graphs with a one-reader mask, depending on the number of heads; expert
@@ -1367,6 +1369,7 @@ impl Config {
             phi4_lora: None,
             projection_layout: ProjectionLayout::OutIn,
             detach_shared_projections: false,
+            metal_router: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),
@@ -2648,6 +2651,7 @@ impl Config {
             phi4_lora,
             projection_layout: ProjectionLayout::OutIn,
             detach_shared_projections: false,
+            metal_router: false,
             packed_args: false,
             packed_experts: false,
             packed_expert_specs: PackedExpertSpecs::new(),

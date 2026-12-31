@@ -250,6 +250,7 @@ fn metal_decode(cfg: &RuntimeConfig, rows: usize) -> String {
         panic!("a dense config");
     };
     let mut config = config.as_ref().clone();
+    config.metal_router = true;
     if rows == 1 {
         config.projection_layout = ProjectionLayout::InOut;
         return crate::emitter::emit_decode_with(&config, true, precision);
@@ -259,7 +260,7 @@ fn metal_decode(cfg: &RuntimeConfig, rows: usize) -> String {
 }
 
 /// issue #4452: the decodes the Metal rule covers compile with the production
-/// flags. For one case of each feature the test also checks that aggressive
+/// flags. For the mask and embedding cases the test also checks that aggressive
 /// fusion still fails; when that changes after an IREE upgrade, measure whether
 /// the rule is still needed.
 #[cfg(target_os = "macos")]
@@ -306,7 +307,7 @@ fn metal_decodes_compile_with_the_production_flags() {
         if let Err(head) = compile(tag, &mlir, &decode_compile_flags(cfg, *rows, &flags)) {
             failures.push(format!("{tag}:\n{head}"));
         }
-        if ["lfm2-b1", "dense-5120-b4", "router-128-b1"].contains(&tag.as_str()) {
+        if ["lfm2-b1", "dense-5120-b4"].contains(&tag.as_str()) {
             let mut fused = flags.clone();
             fused.push(AGGRESSIVE_FUSION_FLAG.to_string());
             assert!(
@@ -331,6 +332,7 @@ fn ragged_runtime_config_is_shaped_for_its_device() {
                 panic!("a dense config");
             };
             assert_eq!(config.detach_shared_projections, detached, "{device}");
+            assert_eq!(config.metal_router, device == "metal", "{device}");
             assert_eq!(config.context_capacity, 64);
         }
     }

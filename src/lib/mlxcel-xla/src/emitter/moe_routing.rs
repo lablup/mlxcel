@@ -44,11 +44,22 @@ pub(crate) struct Route {
 /// its (renormalized, scaled) routing probability. See the `moe.rs` module docs
 /// for the routing steps.
 fn softmax_route(b: &mut Builder, moe: &MoeConfig, k: &Consts, logits: &Val, n: usize) -> Route {
-    let e = moe.n_experts;
     let probs = attn_softmax(b, k, logits, 1); // [N, E], softmax over all experts
+    route_probabilities(b, moe, k, probs, n)
+}
+
+/// Pick from post-softmax scores, preserving their order and combine weights.
+fn route_probabilities(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    k: &Consts,
+    probs: Val,
+    n: usize,
+) -> Route {
+    let e = moe.n_experts;
 
     // entry[n,e] = e, for the one-hot compare against the argmax index each pick.
-    let iota_e = b.iota(e); // [E] i32
+    let iota_e = router_indices(b, k, e); // [E] i32
     let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]); // [N, E]
     let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
     let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
@@ -60,7 +71,12 @@ fn softmax_route(b: &mut Builder, moe: &MoeConfig, k: &Consts, logits: &Val, n: 
     let mut picks: Vec<Val> = Vec::with_capacity(moe.top_k);
     let mut vals: Vec<Val> = Vec::with_capacity(moe.top_k);
     for _ in 0..moe.top_k {
-        let idx = b.argmax_batched(&pool); // [N] i32
+        let idx = if k.router_indices.is_some() {
+            // The tuple reduction would reintroduce an iota operand on Metal.
+            routing_argmax_batched(b, k, &pool, n, e)
+        } else {
+            b.argmax_batched(&pool)
+        };
         let idx_ne = b.broadcast(&idx, &[0], vec![n, e]); // [N, E]
         let oneh = b.compare("EQ", &iota_ne, &idx_ne, "SIGNED"); // [N, E] i1
         let picked = b.select(&oneh, &pool, &zeros); // [N, E] = pool at the pick, else 0
@@ -195,6 +211,17 @@ pub(crate) fn selection_matrix(
     out
 }
 
+/// IREE 3.14 can fuse an iota into a Metal reduction and try to allocate
+/// `index` workgroup storage, which SPIR-V rejects (#4475). Read a constant
+/// i32 vector instead. Grouped routers also select within each smaller group.
+fn router_indices(b: &mut Builder, k: &Consts, e: usize) -> Val {
+    match &k.router_indices {
+        Some(indices) if indices.ty.shape[0] == e => indices.clone(),
+        Some(indices) if e >= 64 => b.slice(indices, &[(0, e)]),
+        _ => b.iota(e),
+    }
+}
+
 /// Row-wise routing argmax over `[N, E]` using only single-result reductions.
 ///
 /// The pinned IREE compiler cannot bufferize the tuple-reduction argmax when
@@ -212,7 +239,7 @@ pub(crate) fn selection_matrix(
 /// with 32 or more experts (Nemotron-3-Nano has 128). A non-negative `maximum`
 /// with init 0 is exact under either identity (issue #3585).
 fn routing_argmax_batched(b: &mut Builder, k: &Consts, scores: &Val, n: usize, e: usize) -> Val {
-    let iota_e = b.iota(e);
+    let iota_e = router_indices(b, k, e);
     let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]);
     let width = b.const_i32(i32::try_from(e).expect("expert count fits i32"));
     let width_ne = b.broadcast(&width, &[], vec![n, e]);
@@ -249,7 +276,7 @@ fn topk_onehots(
     e: usize,
     count: usize,
 ) -> (Vec<Val>, Vec<Val>) {
-    let iota_e = b.iota(e);
+    let iota_e = router_indices(b, k, e);
     let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]);
     let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
     let mut pool = selection.clone();
@@ -512,3 +539,7 @@ fn topk_softmax_route(
         zeros: None,
     }
 }
+
+#[cfg(test)]
+#[path = "moe_metal_compile_tests.rs"]
+mod moe_metal_compile_tests;
