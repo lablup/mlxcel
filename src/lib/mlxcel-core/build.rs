@@ -396,13 +396,12 @@ fn main() {
     // The CUDA backend's weight-upload counters (#1564) are declared in the
     // `load_staging.h` header the CUDA overlay installs, so the bridge reads
     // them only when CMake built that backend.
-    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
+    #[cfg(feature = "cuda")]
+    {
         bridge.define("MLXCEL_BRIDGE_CUDA_BACKEND", None);
         // `kv_inplace_scatter.cpp` (#3665) launches through MLX's CUDA JIT
         // module, whose header needs the toolkit's `cuda.h` and fmt.
-        bridge.include(cuda_toolkit_include_dir_for(
-            "the CUDA build (kv_inplace_scatter, #3665)",
-        ));
+        bridge.include(cuda_toolkit_include_dir(windows_cuda.as_ref()));
         let fetched_fmt = mlx_dst.join("build/_deps/fmt-src/include");
         if fetched_fmt.is_dir() {
             bridge.include(fetched_fmt);
@@ -470,21 +469,11 @@ fn main() {
         }
     }
 
-    // The cuda-oxide adapter is an MLX primitive, so unlike the launchers
-    // above it includes MLX's CUDA backend headers, which need the CUDA
-    // toolkit headers and the fmt headers MLX builds against. Added only for
-    // an opted-in build, so every other build compiles exactly what it did.
+    // The Linux-only cuda-oxide adapter shares the CUDA and fmt headers above.
     if cuda_oxide_fused_norm {
         bridge
             .define("MLXCEL_CUDA_OXIDE_FUSED_NORM", None)
-            .file("../mlxcelverse/kernels/fused_norm_oxide.cpp")
-            .include(cuda_toolkit_include_dir());
-        // MLX fetches fmt unless it was configured with USE_SYSTEM_FMT, in
-        // which case the system include path already has it.
-        let fetched_fmt = mlx_dst.join("build/_deps/fmt-src/include");
-        if fetched_fmt.is_dir() {
-            bridge.include(fetched_fmt);
-        }
+            .file("../mlxcelverse/kernels/fused_norm_oxide.cpp");
     }
 
     bridge.compile("mlx_cxx_bridge");
@@ -720,21 +709,19 @@ fn stage_cuda_oxide_fused_norm(manifest_dir: &std::path::Path, out_dir: &std::pa
     true
 }
 
-/// The CUDA toolkit's header directory on Linux, for the one bridge source
-/// that includes MLX's CUDA backend headers. Same lookup order as the `nvcc`
-/// choice in `build_mlx`: `CUDA_HOME`, then `/usr/local/cuda`.
-fn cuda_toolkit_include_dir() -> PathBuf {
-    cuda_toolkit_include_dir_for("MLXCEL_BUILD_CUDA_OXIDE_FUSED_NORM")
-}
-
-/// The CUDA toolkit include directory, panicking with `who` named when it has
-/// no `cuda.h`.
-fn cuda_toolkit_include_dir_for(who: &str) -> PathBuf {
-    let root = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
-    let include = PathBuf::from(root).join("include");
+/// Use the same toolkit as CMake's nvcc, including CUDA_PATH on Windows.
+#[cfg(feature = "cuda")]
+fn cuda_toolkit_include_dir(windows_cuda: Option<&windows_cuda::CudaLayout>) -> PathBuf {
+    let (include, setting) = match windows_cuda {
+        Some(win) => (win.include_dir.clone(), "CUDA_PATH or CUDA_HOME"),
+        None => {
+            let root = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+            (PathBuf::from(root).join("include"), "CUDA_HOME")
+        }
+    };
     if !include.join("cuda.h").is_file() {
         panic!(
-            "mlxcel-core: {who} needs the CUDA toolkit headers, but {} has no cuda.h; set CUDA_HOME",
+            "mlxcel-core: the CUDA bridge needs the toolkit headers, but {} has no cuda.h; set {setting}",
             include.display()
         );
     }

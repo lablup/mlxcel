@@ -110,3 +110,17 @@ fi
   -o "$test_dir/cuda-runtime-dir-test"
 "$test_dir/cuda-runtime-dir-test"
 printf '[cuda-runtime-dir] runtime directory order, override errors, marker, preload check, include order, PTX cache path rules and PTX cache trust rules passed (host only; no CUDA)\n'
+
+# Standalone libmlx has no tactic table. Link the bridge as a static archive
+# on the second pass to exercise extraction of its startup initializer (#4066).
+kernels="$repo_root/src/lib/mlxcelverse/kernels"
+qmv_test="$repo_root/scripts/mlxcelverse/cuda_qmv_tactic_test.cpp"
+cxx=("${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -I"$overlay")
+"${cxx[@]}" "$qmv_test" -o "$test_dir/standalone"
+"$test_dir/standalone"
+cxx+=(-DMLXCEL_BRIDGE_CUDA_BACKEND -I"$kernels")
+"${cxx[@]}" -c "$kernels/kernel_tactics.cpp" -o "$test_dir/tactics.o"
+ar rcs "$test_dir/libtactics.a" "$test_dir/tactics.o"
+"${cxx[@]}" "$qmv_test" "$test_dir/libtactics.a" -o "$test_dir/bridge"
+"$test_dir/bridge"
+printf '[cuda-qmv] standalone fallback and linked tactic lookup passed (host only)\n'

@@ -46,6 +46,7 @@ fn layout_uses_the_per_arch_redistributable_directories() {
     let root = Path::new("C:/cuda");
     let l = layout(root, None, "arm64");
     assert_eq!(l.nvcc, root.join("bin").join("nvcc.exe"));
+    assert_eq!(l.include_dir, root.join("include"));
     assert_eq!(l.lib_dir, root.join("lib").join("arm64"));
     assert_eq!(l.dll_dir, root.join("bin").join("arm64"));
     // cuDNN merged into the toolkit shares its directories.
@@ -59,6 +60,7 @@ fn a_separate_cudnn_root_moves_only_the_cudnn_directories() {
     let root = Path::new("C:/cuda");
     let cudnn = Path::new("D:/cudnn");
     let l = layout(root, Some(cudnn), "x64");
+    assert_eq!(l.include_dir, root.join("include"));
     assert_eq!(l.lib_dir, root.join("lib").join("x64"));
     assert_eq!(l.dll_dir, root.join("bin").join("x64"));
     assert_eq!(l.cudnn_include_dir, cudnn.join("include"));
