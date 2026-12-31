@@ -1861,38 +1861,46 @@ void hipblaslt_gemm_fp8_raw(
       &max_ws,
       sizeof(max_ws));
 
-  // Best algorithm per (shape, device), tuned once. hipBLASLt's heuristic
+  // Best algorithm per (shape, device, transpose flags), tuned once. hipBLASLt's heuristic
   // top-pick is poor for fp8; timing all candidates on the first call and
   // caching the winner is worth the one-time cost (shapes repeat every layer).
   struct Key {
-    int M, N, K, dev;
+    int M, N, K, dev, op_a, op_b;
     bool operator==(const Key& o) const {
-      return M == o.M && N == o.N && K == o.K && dev == o.dev;
+      return M == o.M && N == o.N && K == o.K && dev == o.dev &&
+          op_a == o.op_a && op_b == o.op_b;
     }
   };
   struct KeyHash {
     size_t operator()(const Key& k) const {
       size_t h = 1469598103934665603ULL;
-      for (int v : {k.M, k.N, k.K, k.dev}) {
+      for (int v : {k.M, k.N, k.K, k.dev, k.op_a, k.op_b}) {
         h = (h ^ static_cast<size_t>(v)) * 1099511628211ULL;
       }
       return h;
     }
   };
   static std::mutex mtx;
-  static std::unordered_map<Key, hipblasLtMatmulHeuristicResult_t, KeyHash>
-      algo_cache;
+  static BoundedLRUMap<Key, hipblasLtMatmulHeuristicResult_t, KeyHash>
+      algo_cache(kMaxAlgoEntries);
 
-  Key key{M, N, K, device_id};
+  Key key{M, N, K, device_id, op_a, op_b};
   hipblasLtMatmulHeuristicResult_t chosen;
   bool hit = false;
   {
     std::lock_guard<std::mutex> lock(mtx);
-    auto it = algo_cache.find(key);
-    if (it != algo_cache.end()) {
-      chosen = it->second;
+    if (const auto* cached = algo_cache.find(key)) {
+      chosen = *cached;
       hit = true;
     }
+  }
+
+  static const bool trace = std::getenv("MLXCEL_ROCM_QMM_TRACE") != nullptr;
+  if (trace) {
+    std::fprintf(
+        stderr,
+        "[mlx-rocm] FP8 GEMM M=%d N=%d K=%d op_a=%d op_b=%d cache=%s\n",
+        M, N, K, op_a, op_b, hit ? "hit" : "miss");
   }
 
   float alpha = 1.0f, beta = 0.0f;
@@ -1995,7 +2003,7 @@ void hipblaslt_gemm_fp8_raw(
       chosen = res[best_idx];
     }
     std::lock_guard<std::mutex> lock(mtx);
-    algo_cache[key] = chosen;
+    algo_cache.put(key, chosen);
   }
 
   size_t need = chosen.workspaceSize;
