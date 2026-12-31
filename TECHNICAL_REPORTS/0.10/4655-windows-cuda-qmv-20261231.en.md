@@ -15,3 +15,7 @@ The serving tuner also limits its SIGTERM call and grace period to Unix. Windows
 On Linux, `make verify-cuda-runtime-dir` passed with GCC and Clang. The new tests link the callback without a bridge and with the actual tactic implementation in a static archive. A separate host probe compiled the layout selection functions from `qmv.cu`. At N = 256 and K = 2560, the default layout was 162, a table entry selected 82, forcing 42 took precedence, and invalid entry 555 fell back to 162.
 
 These host checks cover the lookup and selection code. The [Windows build-only run](https://github.com/lablup/mlxcel/actions/runs/52928921971) checks the complete binaries. This ROCm host could not run the Linux sm_100 layout test or CUDA determinism suite.
+
+## Windows toolkit path
+
+The first arm64 build completed the MLX CMake step, then stopped when the Rust bridge searched for `cuda.h` under `/usr/local/cuda`. The workflow sets only `CUDA_PATH`. The bridge now takes its toolkit include directory from the same Windows layout that selects nvcc, independently of `CUDNN_PATH`. The seven Windows CUDA layout tests passed. The [second build-only run](https://github.com/lablup/mlxcel/actions/runs/52935698156) includes the header path fix.
