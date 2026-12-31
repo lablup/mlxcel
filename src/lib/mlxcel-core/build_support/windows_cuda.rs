@@ -56,6 +56,8 @@ pub fn resolve_cuda_root(cuda_home: Option<&str>, cuda_path: Option<&str>) -> Op
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaLayout {
     pub nvcc: PathBuf,
+    /// Toolkit headers (cuda.h), independent of a separate cuDNN install.
+    pub include_dir: PathBuf,
     /// Import libraries (`cudart.lib`, `cublas.lib`, ...).
     pub lib_dir: PathBuf,
     /// Runtime DLLs (`cudart64_13.dll`, ...), which MLX's delay-load hook
@@ -73,6 +75,7 @@ pub fn layout(cuda_root: &Path, cudnn_root: Option<&Path>, arch_subdir: &str) ->
     let cudnn_root = cudnn_root.unwrap_or(cuda_root);
     CudaLayout {
         nvcc: cuda_root.join("bin").join("nvcc.exe"),
+        include_dir: cuda_root.join("include"),
         lib_dir: cuda_root.join("lib").join(arch_subdir),
         dll_dir: cuda_root.join("bin").join(arch_subdir),
         cudnn_include_dir: cudnn_root.join("include"),
