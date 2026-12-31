@@ -145,8 +145,8 @@ fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
 
 fn standard_mode(cache: &MuseCache) -> Option<KVCacheMode> {
     match cache {
-        MuseCache::Standard(kv) => Some(kv.mode),
-        MuseCache::Rotating(_) => None,
+        MuseCache::Standard(kv, _) => Some(kv.mode),
+        MuseCache::Rotating(_, _) => None,
     }
 }
 

@@ -1,5 +1,7 @@
 # Muse Glimmer and Inkling 2 DFlash verify on the decode step's kernels, GB10 CUDA (2026-12-25)
 
+> **Follow-up for #4471.** These measurements predate the change to Glimmer's CUDA verify layout. The new path preserves the capacity left by prefill, grows it in decode steps and splits a block at each allocation boundary. The default gate now includes the past-window draw. Repeat `real_checkpoint_probe_passes_at_the_drafter_widths` on the 4-bit target with the deterministic switch unset, then repeat the interleaved server runs below. Record both classic arms because stream-K can vary across calls with the same layout. No new GB10 timings or parity counts are claimed here.
+
 Issue #4419. On GB10 the block-versus-chain exactness probe declined every DFlash-family drafter for Muse Glimmer 1.0 and Inkling 2 Mini, so those servers decoded classically. This page names the ops that made a verify block differ from its single-token decode steps, records the change that removes the difference, and measures drafting against classic decode with a null arm.
 
 ## Host

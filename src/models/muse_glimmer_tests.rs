@@ -248,8 +248,8 @@ fn text_model_builds_from_published_vlm_roots_and_uses_mixed_caches() {
     .unwrap();
 
     let caches = model.make_muse_caches();
-    assert!(matches!(caches[0], MuseCache::Rotating(_)));
-    assert!(matches!(caches[1], MuseCache::Standard(_)));
+    assert!(matches!(caches[0], MuseCache::Rotating(_, _)));
+    assert!(matches!(caches[1], MuseCache::Standard(_, _)));
 }
 
 #[test]

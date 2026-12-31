@@ -65,6 +65,8 @@ pub(crate) fn attend_verify_rows(
 /// Preserve every structural mask constraint while matching the decode
 /// matmul geometry. Future draft keys are physically excluded: masked zeros
 /// alone still change a reduction's width and can change its last bit.
+///
+/// Used by: `attend_verify_rows`, Gemma 4 and Muse Glimmer CUDA decode layouts.
 pub(crate) fn attend_query_rows(
     queries: &MlxArray,
     keys: &MlxArray,
@@ -108,6 +110,8 @@ pub(crate) fn attend_query_rows(
 /// Buffered keys are chronological; classic decode reduces over the physical
 /// ring. Recreate that exact order separately for each query, after physically
 /// dropping keys outside its window (including later draft positions).
+///
+/// Used by: `attend_verify_rows`, Gemma 4 and Muse Glimmer CUDA decode layouts.
 pub(crate) fn attend_ring_rows(
     queries: &MlxArray,
     keys: &MlxArray,
