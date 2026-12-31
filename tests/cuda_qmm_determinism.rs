@@ -37,8 +37,8 @@
 //! * The model test (`temp0_quantized_forward_is_bitwise_deterministic`) is
 //!   `#[ignore]`, so a plain run reports it as `ignored` rather than as a pass
 //!   it did not earn. `make verify-test-cuda-qmm-determinism` includes it with
-//!   `--include-ignored` (alongside the kernel tests) and sets `MLXCEL_REQUIRE_MODELS=1`, under which a
-//!   checkpoint that resolves nowhere is a failure, not a skip.
+//!   `--include-ignored` alongside the kernel tests. Once selected, the model
+//!   test requires a checkpoint even without `MLXCEL_REQUIRE_MODELS=1`.
 //!
 //! Checkpoint: the first of `llama-3.2-1b-instruct-4bit` (the name most of
 //! `tests/` uses) and `llama-3.2-1b-4bit` (the name on the GB10 host) that
@@ -52,10 +52,11 @@
 //! The model test calls `reset_runtime_state` before every iteration. Models
 //! that keep their K/V in model-owned state (Gemma 3, Gemma 4) ignore the
 //! fresh `make_caches` slice, so without the reset each iteration prefilled on
-//! top of the previous ones and every step differed. That is what the sm_70
-//! failure on gemma-4-12B reported in #1558 was: GB10 reproduced it exactly
-//! (10 distinct logits per step over 10 iterations, iteration 0 unique) on
-//! gemma-4-12B, gemma-4-e2b and gemma-3-4b, and the reset removed it.
+//! top of the previous ones and every step differed. PR #2537 reproduced the
+//! symptom from #1558 on GB10 with gemma-4-12B, gemma-4-e2b and gemma-3-4b
+//! (10 distinct logits per step over 10 iterations). The reset removed it.
+//! PR #4105 found stable qmm_naive outputs and Llama logits on a V100 in
+//! two runs. The original Gemma case was not rerun there.
 //!
 //! Every quantized projection of Llama-3.2-1B has N divisible by 128, so on
 //! sm_80 and later the model test exercises `qmm_sm80` at prefill, not
@@ -124,29 +125,22 @@ fn hash_array(arr: &MlxArray) -> u64 {
     h.finish()
 }
 
-/// Resolve the model test's checkpoint, or `None` to skip.
-fn resolve_model_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("MLXCEL_TEST_QMM_MODEL_DIR").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        assert!(
-            dir.exists(),
-            "MLXCEL_TEST_QMM_MODEL_DIR={} does not exist. An explicit override never \
-             skips (issue #1558); unset it to use the default checkpoint lookup.",
-            dir.display()
-        );
-        return Some(dir);
-    }
-    // Panics under MLXCEL_REQUIRE_MODELS when no name resolves.
-    let dir = common::repo_model_dir_any(DEFAULT_MODEL_NAMES);
-    if dir.exists() {
-        Some(dir)
-    } else {
-        eprintln!(
-            "skipping cuda_qmm_determinism: none of {DEFAULT_MODEL_NAMES:?} is present; set \
-             MLXCEL_REQUIRE_MODELS=1 to make this a failure"
-        );
-        None
-    }
+/// An explicitly selected ignored test must exercise a checkpoint (#1558).
+fn resolve_model_dir(override_dir: Option<PathBuf>, defaults: &[&str]) -> PathBuf {
+    let dir = override_dir.unwrap_or_else(|| common::repo_model_dir_any(defaults));
+    assert!(
+        dir.is_dir(),
+        "cuda_qmm_determinism requires a checkpoint directory at {}. Set \
+         MLXCEL_TEST_QMM_MODEL_DIR to a local 4-bit checkpoint.",
+        dir.display()
+    );
+    dir
+}
+
+#[test]
+#[should_panic(expected = "checkpoint")]
+fn missing_default_checkpoint_fails_even_when_selected_directly() {
+    resolve_model_dir(None, &["__missing_qmm_checkpoint_1558__"]);
 }
 
 /// Repeats an identical prefill + fixed-token decode sequence with fresh KV
@@ -157,9 +151,10 @@ fn resolve_model_dir() -> Option<PathBuf> {
 #[ignore = "needs a 4-bit Llama-3.2-1B checkpoint; run `make verify-test-cuda-qmm-determinism`"]
 fn temp0_quantized_forward_is_bitwise_deterministic() {
     let _gpu = gpu_guard();
-    let Some(model_dir) = resolve_model_dir() else {
-        return;
-    };
+    let override_dir = std::env::var_os("MLXCEL_TEST_QMM_MODEL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let model_dir = resolve_model_dir(override_dir, DEFAULT_MODEL_NAMES);
     eprintln!("cuda_qmm_determinism: model {}", model_dir.display());
 
     const ITERS: usize = 10;
@@ -182,9 +177,7 @@ fn temp0_quantized_forward_is_bitwise_deterministic() {
         // A fresh cache slice is not a fresh sequence for every model. Gemma 3
         // and Gemma 4 keep their K/V in model-owned state and hand back an
         // empty slice from `make_caches`, so without this reset each iteration
-        // prefills on top of the previous ones and every step differs. That,
-        // not a kernel race, is what made this test fail on gemma-4-12B (on
-        // sm_70 in the #1558 report, and on sm_121 before this reset).
+        // prefills on top of the previous ones and every step differs.
         model.reset_runtime_state();
         let mut caches: Vec<KVCache> = model.make_caches();
         let mut step_hashes = Vec::with_capacity(1 + DECODE_STEPS);
