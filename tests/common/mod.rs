@@ -244,6 +244,28 @@ pub fn repo_binary_path(name: &str) -> PathBuf {
     resolve_repo_binary(name).0
 }
 
+/// Logged by the server once its listener is bound, followed by the bound
+/// `http://host:port` address (`server::startup::log_endpoints`).
+#[allow(dead_code)]
+pub const LISTEN_LOG: &str = "Starting mlxcel server on ";
+
+/// The base URL the server announced for its bound listener, once it has.
+#[allow(dead_code)]
+pub fn announced_base(log: &str) -> Option<String> {
+    let line = log.lines().find_map(|line| {
+        line.split_once(LISTEN_LOG)
+            .map(|(_, address)| address.trim().to_string())
+    })?;
+    // Strip any ANSI colour codes a log formatter appended.
+    let address: String = line
+        .split('\u{1b}')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    address.starts_with("http://").then_some(address)
+}
+
 #[allow(dead_code)]
 pub fn extract_generated_body(stdout: &str) -> Option<&str> {
     let start = stdout.rfind("Generating...\n")?;

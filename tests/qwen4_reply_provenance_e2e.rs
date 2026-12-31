@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{repo_model_dir, resolve_repo_binary};
+use common::{announced_base, repo_model_dir, resolve_repo_binary};
 use normalize::{Effort, Reply, Route, normalize, request_body, text_after_call};
 
 const DEFAULT_MAX_TOKENS: u32 = 2048;
@@ -180,10 +180,6 @@ fn model_path(value: &str) -> PathBuf {
     repo_model_dir(value)
 }
 
-/// Logged by the server once its listener is bound, followed by the bound
-/// `http://host:port` address (`server::startup::log_endpoints`).
-const LISTEN_LOG: &str = "Starting mlxcel server on ";
-
 /// The server binds `--port 0`, so the kernel picks a free port at bind time
 /// and the server announces it; a port reserved here and released before the
 /// spawn could be taken by another process in between.
@@ -245,22 +241,6 @@ fn kill_with_parent(_command: &mut Command) {}
 
 fn server_log(server: &Server) -> String {
     std::fs::read_to_string(&server.log).unwrap_or_default()
-}
-
-/// The base URL the server announced for its bound listener, once it has.
-fn announced_base(log: &str) -> Option<String> {
-    let line = log.lines().find_map(|line| {
-        line.split_once(LISTEN_LOG)
-            .map(|(_, address)| address.trim().to_string())
-    })?;
-    // Strip any ANSI colour codes a log formatter appended.
-    let address: String = line
-        .split('\u{1b}')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    address.starts_with("http://").then_some(address)
 }
 
 /// Wait for the server to announce its address and answer `/v1/models`, and
