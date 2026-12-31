@@ -42,6 +42,7 @@ import argparse
 import asyncio
 import http.client
 import json
+import math
 import socket
 import statistics
 import threading
@@ -106,6 +107,7 @@ class RequestResult:
     start_s: float = 0.0
     end_s: float = 0.0
     error: str | None = None
+    delta_times: list[float] | None = None
 
 
 @dataclass
@@ -131,7 +133,8 @@ def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     ordered = sorted(values)
-    rank = max(0, min(len(ordered) - 1, int(round(pct / 100.0 * (len(ordered) - 1)))))
+    # Multiply first: an inexact pct / 100 can push ceil() up one rank.
+    rank = max(0, min(len(ordered) - 1, math.ceil(pct * len(ordered) / 100) - 1))
     return ordered[rank]
 
 
@@ -203,6 +206,8 @@ def stream_request(
     temperature: float = 0.0,
     seed: int | None = None,
     sockets: _LevelSockets | None = None,
+    *,
+    capture_delta_times: bool = False,
 ) -> RequestResult:
     """Issue one streaming chat completion and time it (blocking).
 
@@ -210,7 +215,9 @@ def stream_request(
     chunk when the server emits one, otherwise from the number of non-empty
     content deltas as a proxy. The chat server sends a finish reason followed
     by an optional usage frame and [DONE]. Only complete replies contribute
-    to the benchmark.
+    to the benchmark. The admission benchmark opts into absolute arrival
+    times for nonempty text and reasoning deltas. The default path still
+    reads the clock only for the first delta.
 
     ``system_prompt``, when non-empty, is byte-identical across every request of
     the level. That is what makes the prompt cache hand the same refcounted KV
@@ -235,6 +242,7 @@ def stream_request(
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     start = time.perf_counter()
     ttft: float | None = None
+    delta_times: list[float] | None = [] if capture_delta_times else None
     delta_tokens = 0
     usage_tokens: int | None = None
     finished = False
@@ -315,8 +323,12 @@ def stream_request(
                 ):
                     return RequestResult(ok=False, error="invalid text in chat stream")
                 if content or reasoning:
-                    if ttft is None:
-                        ttft = time.perf_counter() - start
+                    if ttft is None or delta_times is not None:
+                        now = time.perf_counter()
+                        if ttft is None:
+                            ttft = now - start
+                        if delta_times is not None:
+                            delta_times.append(now)
                     delta_tokens += 1
         else:
             return RequestResult(ok=False, error="chat stream ended before [DONE]")
@@ -342,6 +354,7 @@ def stream_request(
         total_s=total_s,
         start_s=start,
         end_s=end,
+        delta_times=delta_times,
     )
 
 

@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-// The page slot of the shell header. The shell owns the 52 px bar; a route's PageHeader
-// (common-layout.tsx) sends its title and actions there through this context, so a route still
-// renders exactly one PageHeader and never knows where the bar is. This module imports no
+// A route's actions, and the page slot of the shell header. A workspace route's PageHeader
+// (common-layout.tsx) sends its title and actions to that slot through this context; every other
+// route's bar stays at the head of its content column. This module imports no
 // package: it is part of the first bundle.
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { IconButton } from './common-adapters';
@@ -25,7 +25,7 @@ export const PageHeaderSlotContext = React.createContext<PageHeaderSlot | undefi
 const inModal = (element: Element): boolean => element.closest('dialog, [role="dialog"]') !== null;
 
 /**
- * A route's actions in the header. They stay in one element whether they fit or not, so a
+ * A route's actions beside its title. They stay in one element whether they fit or not, so a
  * control inside (a Select's value, a busy button) keeps its state when the bar narrows. When
  * the bar's content is wider than the bar, that element becomes the panel of one overflow menu
  * behind a horizontal ellipsis; it returns to the bar once the bar is as wide as the content was.

@@ -23,7 +23,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'toolbar.command'
   | 'toolbar.help'
   | 'toolbar.logout'
-  | 'connection.ready'
   | 'models.title'
   | 'models.empty.title'
   | 'models.empty.body'
@@ -54,8 +53,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'settings.high_contrast'
   | 'settings.locale'
   | 'settings.clear_history.confirm.body'
-  | 'state.unauthorized.title'
-  | 'state.unauthorized.body'
   | 'state.offline.body'
   | 'command.title'
   | 'select.no_options'
@@ -68,6 +65,7 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'help.shortcut.command'
   | 'help.shortcut.new_chat'
   | 'help.shortcut.send'
+  | 'help.shortcut.line'
   | 'help.shortcut.escape'
   | 'help.shortcut.navigate'
   | 'help.shortcut.help'
@@ -140,20 +138,12 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'gallery.lifecycle.samples'
   | 'gallery.sample.caption'
   | 'gallery.sample.label'
-  | 'connection.prompt.body'
-  | 'connection.prompt.detail'
-  | 'connection.footer.connected'
   | 'connection.footer.details'
-  | 'connection.footer.instance'
-  | 'connection.footer.sequence'
   | 'connection.mode.model_free'
   | 'connection.mode.single_model'
   | 'connection.mode.router_pool'
   | 'connection.mode.unknown'
   | 'connection.snapshot.pending'
-  | 'connection.authenticated.title'
-  | 'connection.authenticated.body'
-  | 'connection.authenticated.detail'
   | 'connection.error.title'
   | 'connection.error.stale'
   | 'connection.error.forbidden'
@@ -172,6 +162,8 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'connection.status.error'
   | 'auth.login'
   | 'login.token.label'
+  | 'login.token.show'
+  | 'login.token.hide'
   | 'login.token.help'
   | 'login.submit'
   | 'login.logout'
@@ -209,21 +201,12 @@ export const entries: Entry[] = [
   { key: 'toolbar.loaded.count', en: '{count} running', ko: '{count}개 실행 중', test_id: 'toolbar-loaded-count' },
   { key: 'toolbar.loaded.more', en: '+{count}', ko: '+{count}', test_id: 'toolbar-loaded-more' },
   { key: 'toolbar.loaded.more_label', en: '+{count}, show all running models', ko: '+{count}, 실행 중인 모델 모두 보기', test_id: 'toolbar-loaded-more-label' },
-  { key: 'connection.ready', en: 'Shell loaded; local API not connected', ko: '셸 로드됨; 로컬 API 미연결', test_id: 'connection-ready' },
-  { key: 'connection.prompt.body', en: 'The shell is loaded, but catalog, chat and activity data wait for the authenticated local server connection.', ko: '셸은 로드되었지만 카탈로그, 대화, 활동 데이터는 인증된 로컬 서버 연결을 기다립니다.', test_id: 'connection-prompt-body' },
-  { key: 'connection.prompt.detail', en: 'Start mlxcel-server with --webui, enter the terminal session key when prompted, then refresh this view.', ko: 'mlxcel-server를 --webui로 시작하고, 요청되면 터미널 세션 키를 입력한 뒤 이 화면을 새로고침하세요.', test_id: 'connection-prompt-detail' },
-  { key: 'connection.footer.connected', en: '{mode} · {status} · v{version}', ko: '{mode} · {status} · v{version}', test_id: 'connection-footer-connected' },
   { key: 'connection.footer.details', en: 'Connection details', ko: '연결 세부 정보', test_id: 'connection-footer-details' },
-  { key: 'connection.footer.instance', en: 'Server instance: {id}', ko: '서버 인스턴스: {id}', test_id: 'connection-footer-instance' },
-  { key: 'connection.footer.sequence', en: 'Event sequence: {sequence}', ko: '이벤트 순번: {sequence}', test_id: 'connection-footer-sequence' },
   { key: 'connection.mode.model_free', en: 'Multi-model, no models', ko: '다중 모델, 등록된 모델 없음', test_id: 'connection-mode-model-free' },
   { key: 'connection.mode.single_model', en: 'Single model', ko: '단일 모델', test_id: 'connection-mode-single-model' },
   { key: 'connection.mode.router_pool', en: 'Multi-model', ko: '다중 모델', test_id: 'connection-mode-router-pool' },
   { key: 'connection.mode.unknown', en: 'Server', ko: '서버', test_id: 'connection-mode-unknown' },
   { key: 'connection.snapshot.pending', en: 'pending', ko: '대기 중', test_id: 'connection-snapshot-pending' },
-  { key: 'connection.authenticated.title', en: 'Authenticated local API session', ko: '인증된 로컬 API 세션', test_id: 'connection-authenticated-title' },
-  { key: 'connection.authenticated.body', en: 'This route is connected to the shared provider. Browsing does not load models or start inference; load, unload and chat actions remain explicit.', ko: '이 경로는 공유 provider에 연결되어 있습니다. 탐색만으로 모델을 로드하거나 추론을 시작하지 않으며, 로드·언로드·대화 동작은 명시적으로 실행됩니다.', test_id: 'connection-authenticated-body' },
-  { key: 'connection.authenticated.detail', en: 'Backend {mode}; build {version}; state {status}; catalog {count}; operations {operations}; snapshot {sequence}.', ko: '백엔드 {mode}; 빌드 {version}; 상태 {status}; 카탈로그 {count}; 작업 {operations}; 스냅샷 {sequence}.', test_id: 'connection-authenticated-detail' },
   { key: 'connection.error.title', en: 'Provider connection needs attention', ko: 'Provider 연결 확인 필요', test_id: 'connection-error-title' },
   { key: 'connection.error.stale', en: 'The server snapshot changed; retry to take a fresh catalog and operation snapshot before continuing.', ko: '서버 스냅샷이 바뀌었습니다. 계속하기 전에 다시 시도해 새 카탈로그와 작업 스냅샷을 가져오세요.', test_id: 'connection-error-stale' },
   { key: 'connection.error.forbidden', en: 'The authenticated session is not allowed to access this UI endpoint.', ko: '인증된 세션이 이 UI 엔드포인트에 접근할 수 없습니다.', test_id: 'connection-error-forbidden' },
@@ -273,10 +256,8 @@ export const entries: Entry[] = [
   { key: 'settings.reduce_transparency', en: 'Reduce transparency', ko: '투명도 줄이기', test_id: 'settings-reduce-transparency' },
   { key: 'settings.high_contrast', en: 'High contrast', ko: '고대비', test_id: 'settings-high-contrast' },
   { key: 'settings.locale', en: 'Language', ko: '언어', test_id: 'settings-locale' },
-  { key: 'settings.browser_only', en: 'Browser appearance only', ko: '브라우저 표시 설정 전용', test_id: 'settings-browser-only' },
+  { key: 'settings.browser_only', en: 'These choices are saved in this browser only.', ko: '이 선택은 이 브라우저에만 저장됩니다.', test_id: 'settings-browser-only' },
   { key: 'settings.clear_history.confirm.body', en: 'Clear only the explicit local browser history store; API keys are never persisted there.', ko: '명시적으로 켠 로컬 브라우저 기록 저장소만 지웁니다. API 키는 그곳에 저장하지 않습니다.', test_id: 'dialog-clear-history-body' },
-  { key: 'state.unauthorized.title', en: 'Authentication required', ko: '인증이 필요합니다', test_id: 'state-unauthorized-title' },
-  { key: 'state.unauthorized.body', en: 'Enter the session key printed by the local server terminal.', ko: '로컬 서버 터미널에 한 번 표시된 세션 키를 입력하세요.', test_id: 'state-unauthorized-body' },
   { key: 'state.offline.body', en: 'The shell is available, but model data waits for the local API.', ko: '셸은 사용할 수 있지만 모델 데이터는 로컬 API를 기다립니다.', test_id: 'state-offline-body' },
   { key: 'state.schema_mismatch.title', en: 'UI schema mismatch', ko: 'UI 스키마 불일치', test_id: 'state-schema-mismatch-title' },
   { key: 'state.schema_mismatch.body', en: 'The shell loaded, but the server reports a different UI API schema version; refresh after updating the bundle or server.', ko: '셸은 로드되었지만 서버가 다른 UI API 스키마 버전을 보고했습니다. 번들이나 서버를 업데이트한 뒤 새로고침하세요.', test_id: 'state-schema-mismatch-body' },
@@ -291,6 +272,7 @@ export const entries: Entry[] = [
   { key: 'help.shortcut.command', en: 'Open the command palette', ko: '명령 팔레트 열기', test_id: 'help-shortcut-command' },
   { key: 'help.shortcut.new_chat', en: 'Start a new conversation', ko: '새 대화 시작', test_id: 'help-shortcut-new-chat' },
   { key: 'help.shortcut.send', en: 'Send the message from the composer', ko: '입력 중인 메시지 보내기', test_id: 'help-shortcut-send' },
+  { key: 'help.shortcut.line', en: 'Insert a line break in the message', ko: '메시지에서 줄 바꾸기', test_id: 'help-shortcut-line' },
   { key: 'help.shortcut.escape', en: 'Close the open dialog or navigation', ko: '열린 다이얼로그나 내비게이션 닫기', test_id: 'help-shortcut-escape' },
   { key: 'help.shortcut.navigate', en: 'Move primary navigation while the sidebar has focus', ko: '사이드바에 포커스가 있을 때 주 내비게이션 이동', test_id: 'help-shortcut-navigate' },
   { key: 'help.shortcut.help', en: 'Show keyboard shortcuts', ko: '키보드 단축키 보기', test_id: 'help-shortcut-help' },
@@ -353,7 +335,9 @@ export const entries: Entry[] = [
   { key: 'gallery.sample.caption', en: 'Sample model table', ko: '샘플 모델 표', test_id: 'gallery-sample-caption' },
   { key: 'gallery.sample.label', en: 'Sample fixture', ko: '샘플 픽스처', test_id: 'gallery-sample-label' },
   { key: 'login.token.label', en: 'Session key', ko: '세션 키', test_id: 'login-token-label' },
-  { key: 'login.token.help', en: 'Use the key printed once by the local server. It stays in memory only.', ko: '로컬 서버가 한 번 출력한 키를 사용하세요. 키는 메모리에만 유지됩니다.', test_id: 'login-token-help' },
+  { key: 'login.token.help', en: 'The server printed this key once in its terminal. It stays in this page\'s memory only.', ko: '서버 터미널에 한 번 표시됩니다. 이 페이지 메모리에만 남습니다.', test_id: 'login-token-help' },
+  { key: 'login.token.show', en: 'Show key', ko: '키 표시', test_id: 'login-token-show' },
+  { key: 'login.token.hide', en: 'Hide key', ko: '키 숨기기', test_id: 'login-token-hide' },
   { key: 'login.submit', en: 'Connect', ko: '연결', test_id: 'login-submit' },
   { key: 'login.logout', en: 'Clear key', ko: '키 지우기', test_id: 'login-logout' },
   { key: 'login.error.wrong_key', en: 'The session key was rejected. Copy the latest key printed by the local server terminal.', ko: '세션 키가 거부되었습니다. 로컬 서버 터미널에 표시된 최신 키를 복사하세요.', test_id: 'login-error-wrong-key' },

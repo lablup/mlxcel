@@ -216,3 +216,55 @@ fn rocm_qmm_exact_qwen_kv_and_nvfp4_mlp_only() {
         }]
     );
 }
+
+/// Both writers of this command replace their own table and nothing else.
+#[test]
+fn the_kernel_tuners_keep_the_sections_they_do_not_own() {
+    use mlxcel_core::autotune::catalog::TuningProfile;
+    use mlxcel_core::autotune::kernel_tactics::KernelTactic;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.json");
+    let device = DeviceSignature {
+        name: "AMD".into(),
+        arch: Some("gfx1151".into()),
+    };
+    let model = ModelSignature {
+        model_type: "gemma4".into(),
+        quantization: "nvfp4".into(),
+        hidden_size: 8,
+        num_hidden_layers: 2,
+    };
+    let mut old = serde_json::to_value(TuningProfile::empty_for(&device, &model)).unwrap();
+    old["env"] = json!({"MLXCEL_PREFILL_CHUNK": "1024"});
+    old["workload"] = json!({"parallel": 4});
+    old["precision"] = json!({"schema": 1, "entries": [{"unreadable": true}]});
+    old["later"] = json!({"x": 1});
+    old["rocm_slots"] = json!({"uma": true, "ctx_size": 1, "kv_unified": true, "pairs": 5,
+        "greedy_matches": true, "slab_plan": true, "prefill_rows": true, "kv_scatter": true});
+    std::fs::write(&path, old.to_string()).unwrap();
+    let load =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+    let tactic = KernelTactic {
+        op: "gemma_norm_lane".into(),
+        geometry: 8,
+        rows: 8,
+        value: 1,
+    };
+    write_tactics(&path, &device, &model, vec![tactic], None).unwrap();
+    let mut expected = old.clone();
+    expected["kernel_tactics"] =
+        json!([{"op": "gemma_norm_lane", "geometry": 8, "rows": 8, "value": 1}]);
+    assert_eq!(load(), expected);
+
+    let table = json!({"abi": 1, "version": "1", "arch": "gfx1151", "hip_runtime": 1,
+        "rocblas": true, "hipblaslt": true, "wmma": true, "quant": "nvfp4", "dtype": "bf16",
+        "bias": false, "transpose": true, "stride": "row_contiguous", "cells": []});
+    let qmm: QmmProfile = serde_json::from_value(table.clone()).unwrap();
+    write_rocm_qmm(&path, &device, &model, qmm).unwrap();
+    expected["rocm_qmm"] = table;
+    assert_eq!(load(), expected);
+
+    std::fs::write(&path, "[]").unwrap();
+    assert!(write_tactics(&path, &device, &model, vec![], None).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+}

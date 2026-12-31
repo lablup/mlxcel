@@ -26,8 +26,8 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail};
 use mlxcel::models::NemotronLabsDiffusionModel;
 use mlxcel::models::nemotron_labs_diffusion::{
-    NldGenerateOptions, NldGenerationMode, NldGenerationStats, NldModeRequest, NldSampler,
-    validate_mode_request,
+    GenerationModeFamily, NldGenerateOptions, NldGenerationMode, NldGenerationStats,
+    NldModeRequest, NldSampler, refuse_sampled_mir_mode, validate_mode_request,
 };
 use mlxcel::server::model_provider::model_worker::StreamingDecodeState;
 use mlxcel::tokenizer::MlxcelTokenizer;
@@ -35,28 +35,35 @@ use mlxcel::tokenizer::MlxcelTokenizer;
 use super::generate::{print_generation_preamble, print_token_ids_if_requested};
 use crate::{GenerateArgs, NldDiffusionCliOptions};
 
-/// Refuse a non-`ar` decode mode, or a block-diffusion sampler flag, before
-/// loading anything when the checkpoint is not Nemotron-Labs-Diffusion, when
-/// the run asks for a parallel or speculative path the model-owned loops do
-/// not take, or when a sampler flag meets a mode that does not read it
-/// ([`validate_mode_request`]).
+/// Refuse a non-`ar` decode mode, or one of its flags, before loading
+/// anything when the checkpoint does not have it, when the run asks for a
+/// parallel or speculative path the model-owned loops do not take, when a
+/// flag meets a mode that does not read it ([`validate_mode_request`]), or
+/// when a greedy-only mode is asked to sample.
 pub(crate) fn validate_generation_mode(args: &GenerateArgs) -> Result<()> {
     // Runs for every checkpoint: one whose `default_generation_mode` is not
     // `ar` takes a model-owned loop without the flag.
     let diffusion = &args.generation.diffusion;
-    validate_mode_request(
+    let resolved = validate_mode_request(
         Path::new(&args.model.model),
         &NldModeRequest {
             generation_mode: diffusion.generation_mode.as_deref(),
             sampler_flag: diffusion.nld.first_set(),
+            block_length: diffusion.nld.diffusion_block_length,
+            edit_threshold: diffusion.nld.diffusion_edit_threshold.is_some(),
             parallel: args.tensor_parallel.tp_size > 1
                 || args.pipeline_parallel.pp_size > 1
                 || args.pipeline_parallel.pp_layers.is_some(),
             draft_model: args.model.draft_model.is_some(),
         },
     )
-    .map(|_| ())
-    .map_err(|e| anyhow!("{e}"))
+    .map_err(|e| anyhow!("{e}"))?;
+    if let Some((GenerationModeFamily::Mir, mode)) = resolved
+        && mode != NldGenerationMode::Ar
+    {
+        refuse_sampled_mir_mode(mode, Some(args.sampling.temp)).map_err(|e| anyhow!("{e}"))?;
+    }
+    Ok(())
 }
 
 /// The mode this run decodes in: `--generation-mode`, else the checkpoint's
@@ -205,4 +212,4 @@ pub(crate) fn run_nld_generation(
 
 #[cfg(test)]
 #[path = "generate_nld_tests.rs"]
-mod tests;
+pub(crate) mod tests;

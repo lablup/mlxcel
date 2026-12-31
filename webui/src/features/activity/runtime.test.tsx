@@ -40,6 +40,8 @@ function observe(measurements: Record<string, MeasuredValue>, extra: Partial<Web
 }
 // The four counter cards; the tokens-per-second card leads the row and is checked on its own.
 const tiles = (element: Element): Element[] => [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric:not(.activity-metric--rate)')];
+/** A card's figure and unit, without the gap CSS draws between them. */
+const figure = (card: Element | null): string => (card?.querySelector('.uic-stat-card__value-row')?.textContent ?? '').replace(/\s/g, '');
 const observationOf = (runtime: RuntimeSnapshot, history: WebUiSnapshot['runtimeHistory'] = []): RuntimeObservation => ({ modelId: runtime.model_id, selected: true, running: true, runtime, history, tokensPerSecond: null, busy: false, blockers: [] });
 
 describe('runtime summary tiles', () => {
@@ -48,8 +50,7 @@ describe('runtime summary tiles', () => {
     const element = mount(locale);
     const [active, completed, tokens, queued] = tiles(element);
     expect(tiles(element).map((tile) => tile.querySelector('.uic-stat-card__label')?.textContent)).toEqual(['active_requests', 'completed_requests_total', 'completion_tokens_total', 'queued_requests'].map((name) => t(locale, `activity.metric.${name}` as 'activity.metric.active_requests')));
-    expect(active.textContent).toContain(t(locale, 'activity.unit.requests', { value: '0' }));
-    expect(active.textContent).toContain(t(locale, 'activity.observed_at', { time: '' }).trim());
+    expect(figure(active)).toBe(t(locale, 'activity.unit.requests', { value: '0' }).replace(/\s/g, ''));
     // Absent from the snapshot and null both read unknown, never 0.
     for (const tile of [completed, tokens, queued]) expect(tile.querySelector('.uic-stat-card__value')?.textContent).toBe(t(locale, 'format.unknown'));
     expect(tokens.textContent).toContain(t(locale, 'activity.reason.metrics_disabled'));
@@ -60,9 +61,11 @@ describe('runtime summary tiles', () => {
     for (const raw of ['metrics disabled', 'a reason the page has never seen', 'Authoritative route completions']) expect(element.querySelector('[data-testid="runtime-summary"]')?.textContent).not.toContain(raw);
     expect(element.querySelector('[data-testid="runtime-summary"]')?.textContent).not.toContain('GPU');
   });
-  it('reads a measured tile without an observation time as such, not "Observed at" an unknown time', () => {
+  it('reads a measurement without an observation time as such, not "Observed at" an unknown time', async () => {
     observe({ active_requests: { ...measured(2, 'requests'), measured_at: null } });
-    const [active] = tiles(mount('en'));
+    const element = mount('en');
+    await activate(element.querySelector('.activity-measurement-details > button'));
+    const active = [...element.querySelectorAll('.activity-measurements li')][0];
     expect(active.textContent).toContain(t('en', 'activity.unknown_time'));
     expect(active.textContent).not.toContain(t('en', 'activity.observed_at', { time: '' }).trim());
   });
@@ -77,20 +80,24 @@ describe('runtime summary tiles', () => {
     const svg = element.querySelector('[data-testid="runtime-summary"] .activity-sparkline');
     expect(svg?.getAttribute('role')).toBe('img');
     expect(svg?.getAttribute('aria-label')).toBe(t('en', 'activity.chart.label'));
-    expect(svg?.children).toHaveLength(1);
-    // One zero-length subpath per non-null sample; gaps stay blank.
-    expect(svg?.querySelector('path')?.getAttribute('d')?.match(/M/g)).toHaveLength(samples.length - Math.ceil(150 / 7));
+    // The samples and the base line they stand on.
+    expect(svg?.children).toHaveLength(2);
+    // One bar per non-null sample, from the base line up; gaps stay blank.
+    const bars = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M[\d.]+ ([\d.]+)V([\d.]+)/g)];
+    expect(bars).toHaveLength(samples.length - Math.ceil(150 / 7));
+    for (const [, base, top] of bars) expect(Number(top)).toBeLessThan(Number(base));
+    expect(svg?.querySelector('.activity-sparkline__base')).not.toBeNull();
     expect(svg?.querySelector('circle')).toBeNull();
   });
   it('keeps a trailing run of missing samples blank at the right edge of the sparkline', () => {
     const runtime = observe({ active_requests: measured(1, 'requests') });
     const unloaded = { ...runtime, measurements: { active_requests: missing('requests', 'model provider is not loaded; no live counters are available') } };
-    // The last 60 s of the 300 s window have no measurement: those dots must stay blank, not slide the older ones right.
+    // The last 60 s of the 300 s window have no measurement: that stretch must stay blank, not slide the older ones right.
     const samples = Array.from({ length: 150 }, (_, index) => ({ receivedAt: Date.parse(at) + index * 2000, runtime: index >= 120 ? unloaded : runtime }));
     snapshot = { ...snapshot, runtimeHistory: samples, lastUpdatedAt: samples.at(-1)?.receivedAt ?? null };
     const svg = mount().querySelector('[data-testid="runtime-summary"] .activity-sparkline');
     const width = Number(svg?.getAttribute('viewBox')?.split(' ')[2]);
-    const xs = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M([\d.]+) ([\d.]+)h0/g)].map((match) => Number(match[1]));
+    const xs = [...(svg?.querySelector('path')?.getAttribute('d') ?? '').matchAll(/M([\d.]+) ([\d.]+)V/g)].map((match) => Number(match[1]));
     expect(xs).toHaveLength(120);
     const lastX = xs.at(-1) ?? width;
     expect(lastX).toBeLessThan(width * 0.85);
@@ -136,6 +143,31 @@ describe('runtime summary tiles', () => {
   });
 });
 
+describe('an endpoint that is off', () => {
+  it.each(['en', 'ko'] as const)('replaces the five cards and the slot table with one %s notice', (locale) => {
+    const reason = 'metrics disabled; restart with --metrics';
+    const runtime = observe(Object.fromEntries(['active_requests', 'completed_requests_total', 'completion_tokens_total', 'queued_requests'].map((name) => [name, missing('requests', reason)])));
+    const off = { ...runtime, slots: { ...runtime.slots, available: false, reason: 'slots disabled; restart with --slots', items: [] } };
+    snapshot = { ...snapshot, runtimes: new Map([[off.model_id, off]]), runtimeHistory: [{ receivedAt: Date.parse(at), runtime: off }] };
+    const element = mount(locale);
+    expect(element.querySelector('[data-testid="runtime-summary"]')).toBeNull();
+    expect(element.querySelector('.activity-slots')).toBeNull();
+    const notice = element.querySelector('[data-testid="activity-blocked"]')?.textContent ?? '';
+    for (const key of ['activity.reason.metrics_disabled', 'activity.slots_reason.disabled'] as const) {
+      expect(notice).toContain(t(locale, key));
+      expect(element.textContent?.split(t(locale, key))).toHaveLength(2);
+    }
+  });
+  it('still says why there are no slots when the notice names something else', () => {
+    const runtime = observe(Object.fromEntries(['active_requests', 'completed_requests_total', 'completion_tokens_total', 'queued_requests'].map((name) => [name, missing('requests', 'metrics disabled; restart with --metrics')])));
+    const broken = { ...runtime, slots: { ...runtime.slots, available: false, reason: 'slot registry is unavailable', items: [] } };
+    snapshot = { ...snapshot, runtimes: new Map([[broken.model_id, broken]]), runtimeHistory: [{ receivedAt: Date.parse(at), runtime: broken }] };
+    const element = mount('en');
+    expect(element.querySelector('[data-testid="activity-blocked"]')?.textContent).toBe(t('en', 'activity.reason.metrics_disabled'));
+    expect(element.querySelector('.activity-slots')?.textContent).toContain(t('en', 'activity.slots_reason.registry'));
+  });
+});
+
 describe('tokens per second, shared with the status bar', () => {
   const entry = (state: 'ready' | 'unloaded') => ({ ...catalogFixture.items[0], identity: { ...catalogFixture.items[0].identity, id: validateRuntime(runtimeFixture).model_id, display_name: 'Observed Model' }, lifecycle: { ...catalogFixture.items[0].lifecycle, state } }) as CatalogEntry;
   const sample = (receivedAt: number, tokens: number, us: number, processing = false): WebUiSnapshot['runtimeHistory'][number] => {
@@ -152,7 +184,8 @@ describe('tokens per second, shared with the status bar', () => {
     const rate = element.querySelector('[data-testid="activity-rate"]');
     const bar = shellThroughput(locale, snapshot);
     expect(bar.state).toBe('live');
-    expect(rate?.querySelector('.uic-stat-card__value')?.textContent).toBe(bar.state === 'live' ? bar.text : '');
+    expect(figure(rate)).toBe(bar.state === 'live' ? bar.text.replace(/\s/g, '') : '');
+    expect(rate?.getAttribute('aria-label')).toContain(bar.state === 'live' ? bar.text : '?');
     expect(rate?.textContent).toContain(t(locale, 'activity.rate_busy'));
     // The picker's empty option names the model observed automatically; the selection stays empty.
     expect(modelOptions(snapshot.catalog, locale, 'Observed Model')[0].label).toBe(t(locale, 'activity.auto', { name: 'Observed Model' }));
@@ -169,22 +202,24 @@ describe('tokens per second, shared with the status bar', () => {
     const base = sample(1, 0, 0);
     const off = { ...base, runtime: { ...base.runtime, measurements: { ...base.runtime.measurements, decode_tokens_total: missing('tokens', 'metrics disabled; restart with --metrics') } } };
     snapshot = live(true, [off]);
-    const rate = mount().querySelector('[data-testid="activity-rate"]');
-    expect(rate?.querySelector('.uic-stat-card__value')?.textContent).toBe(t('en', 'format.unknown'));
-    expect(rate?.textContent).toContain(t('en', 'activity.reason.metrics_disabled'));
+    const element = mount();
+    expect(element.querySelector('[data-testid="activity-rate"]')).toBeNull();
+    expect(element.querySelector('[data-testid="activity-blocked"]')?.textContent).toContain(t('en', 'activity.reason.metrics_disabled'));
+    // Said once on the page.
+    expect(element.textContent?.split(t('en', 'activity.reason.metrics_disabled'))).toHaveLength(2);
     expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.reason.metrics_disabled') });
   });
   it('shows no rate when the status bar shows none, even with a measurable rate in the samples', () => {
-    const rateValue = (): string | null | undefined => mount().querySelector('[data-testid="activity-rate"] .uic-stat-card__value')?.textContent;
+    const page = (): { rate: Element | null; notice: string | null | undefined } => { const element = mount(); return { rate: element.querySelector('[data-testid="activity-rate"]'), notice: element.querySelector('[data-testid="activity-blocked"]')?.textContent }; };
     // Slots off, metrics on: the counters still bracket a request, but the bar reads unavailable.
     const slotsOff = [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)].map((item) => ({ ...item, runtime: { ...item.runtime, slots: { ...item.runtime.slots, available: false, reason: 'slots disabled; restart with --slots', items: [] } } }));
     snapshot = live(true, slotsOff);
     expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.slots_reason.disabled') });
-    expect(rateValue()).toBe(t('en', 'format.unknown'));
+    { const { rate, notice } = page(); expect(rate).toBeNull(); expect(notice).toContain(t('en', 'activity.slots_reason.disabled')); }
     // The selected model stopped after a rate was measured: its samples remain, the bar reads unavailable.
     snapshot = { ...live(true, [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)]), catalog: [entry('unloaded'), { ...entry('ready'), identity: { ...entry('ready').identity, id: 'mdl_running', display_name: 'Other Model' } }] };
     expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'status.throughput.unobserved') });
-    expect(rateValue()).toBe(t('en', 'format.unknown'));
+    { const { rate, notice } = page(); expect(rate).toBeNull(); expect(notice).toContain(t('en', 'activity.reason.not_loaded')); }
   });
 });
 
@@ -192,17 +227,18 @@ describe('All measurements and sources', () => {
   it.each(['en', 'ko'] as const)('puts the %s unavailable count in the summary and renders the list only while open', async (locale) => {
     observe({ active_requests: measured(0, 'requests'), gpu_utilization: missing('percent', 'not measured by mlxcel'), ttft: missing('ms', 'request-send to first output token timing is not available in runtime counters') });
     const element = mount(locale);
-    const details = element.querySelector<HTMLDetailsElement>('details.activity-measurement-details');
-    const summary = details?.querySelector('summary');
+    const details = element.querySelector('.activity-measurement-details');
+    const summary = details?.querySelector(':scope > button > span:not([aria-hidden])');
     const badge = summary?.querySelector('.ds-badge');
     expect(badge?.textContent).toBe(t(locale, 'activity.unavailable_badge', { count: '2' }));
     expect(summary?.textContent).toBe(`${t(locale, 'activity.metric_details')} ${t(locale, 'activity.unavailable_badge', { count: '2' })}`);
     expect(element.textContent).not.toContain('Unavailable measurements');
-    // Closed: nothing but the summary is built.
-    expect(details?.open).toBe(false);
-    expect(details?.children).toHaveLength(1);
+    // Closed: nothing but the trigger is built; the region it controls stays empty.
+    const toggle = details?.querySelector(':scope > button');
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(details?.querySelector('.astryx-collapsible-content > div')?.childNodes).toHaveLength(0);
     await activate(badge);
-    expect(details?.open).toBe(true);
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
     const text = details?.textContent ?? '';
     expect(text).toContain(t(locale, 'activity.memory'));
     expect(text).toContain(t(locale, 'activity.timing'));
@@ -217,7 +253,7 @@ describe('All measurements and sources', () => {
   it('omits the badge when every measurement has a value', () => {
     observe({ active_requests: measured(0, 'requests') });
     const element = mount();
-    expect(element.querySelector('details.activity-measurement-details .ds-badge')).toBeNull();
+    expect(element.querySelector('.activity-measurement-details .ds-badge')).toBeNull();
   });
   it('falls back to the unknown scope label for a scope the schema has not caught up to', async () => {
     // Schema validation keeps `scope` to the known union today; this simulates a future
@@ -225,8 +261,8 @@ describe('All measurements and sources', () => {
     const future = { ...measured(1, 'requests'), scope: 'gpu' } as unknown as MeasuredValue;
     observe({ active_requests: future });
     const element = mount();
-    await activate(element.querySelector('details.activity-measurement-details summary'));
-    const text = element.querySelector('details.activity-measurement-details')?.textContent ?? '';
+    await activate(element.querySelector('.activity-measurement-details > button'));
+    const text = element.querySelector('.activity-measurement-details')?.textContent ?? '';
     expect(text).toContain(t('en', 'activity.scope', { scope: t('en', 'activity.scope.unknown') }));
     expect(text).not.toContain('undefined');
   });
@@ -274,9 +310,9 @@ describe('slot table', () => {
     slots({ available: false, reason: 'a brand new server reason', items: [] });
     element = mount(locale);
     expect(element.textContent).toContain(t(locale, 'activity.slots_reason.other'));
-    const details = [...element.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent === t(locale, 'activity.slots_reason.raw'));
+    const details = [...element.querySelectorAll('.ds-disclosure')].find((item) => item.querySelector(':scope > button')?.textContent === t(locale, 'activity.slots_reason.raw'));
     expect(details?.textContent).not.toContain('a brand new server reason');
-    await activate(details?.querySelector('summary'));
+    await activate(details?.querySelector(':scope > button'));
     expect(details?.textContent).toContain('a brand new server reason');
   });
   it('bounds the scroll region only past eight slots', () => {

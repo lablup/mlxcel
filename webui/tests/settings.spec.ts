@@ -73,24 +73,24 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('button', { name: fixtureString('en', 'settings.live.apply'), exact: true })).toBeVisible();
     await expectAxeClean(page); await expectSafeLayout(page);
     await page.getByTestId('settings-level-back').click();
-    await expect(page.getByTestId('settings-drill-model-live-diffusion')).toBeFocused();
+    await expect(page.getByTestId('settings-drill-model-live-diffusion').getByRole('button')).toBeFocused();
     await expect(page.getByTestId('setting-default_seed-unset')).toBeChecked();
     await expect(page.getByTestId('setting-default_seed')).toHaveValue('');
     await expect(page.getByTestId('setting-default_seed')).toBeDisabled();
     expect(await page.getByRole('main').evaluate((element) => /\bnull\b/.test((element as HTMLElement).innerText) || [...element.querySelectorAll('input, textarea')].some((field) => /\bnull\b/.test((field as HTMLInputElement).value)))).toBe(false);
     await expectAxeClean(page); await expectSafeLayout(page);
     await tab(page, 'Server').click();
-    await expect(page.getByTestId('settings-context-n-ctx')).toHaveText('2048');
+    await expect(page.getByTestId('settings-context-n-ctx')).toHaveText('2,048');
     // Startup values carry catalog labels; the raw field name is not a visible label (#2334).
     await expect(page.getByTestId('settings-startup-values')).toContainText(fixtureString('en', 'settings.startup.n_parallel'));
     await expect(page.getByTestId('settings-startup-values')).not.toContainText('n_parallel');
     await expectAxeClean(page); await expectSafeLayout(page);
     await tab(page, 'Requests').click();
     await expect(page.getByTestId('settings-requests-server')).toHaveText(fixtureString('en', 'settings.requests.server_from', { model: entry.identity.display_name }));
-    await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.8 (server default)');
+    await expect(page.locator('.ds-field').filter({ has: page.getByTestId('settings-request-temperature') })).toContainText('Next request: 0.8 (server default)');
     // Choosing is saving: there is no Save button for browser-local values.
     await page.getByLabel('Temperature', { exact: true }).fill('0.5');
-    await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.5 (session default)');
+    await expect(page.locator('.ds-field').filter({ has: page.getByTestId('settings-request-temperature') })).toContainText('Next request: 0.5 (session default)');
     await expect(page.getByRole('button', { name: /save/i })).toHaveCount(0);
     const observation = calls.filter((call) => call.path === '/props' || call.path === '/settings' || call.path === '/ui-api/v1/runtime');
     expect(observation.length).toBeGreaterThanOrEqual(2); expect(observation.every((call) => call.autoload === 'false' && call.method === 'GET')).toBe(true);
@@ -136,7 +136,7 @@ for (const [variant, locale] of [[productVariants[1], 'en'], [productVariants[3]
     await page.getByTestId('settings-model-selector').getByRole('combobox').click();
     await page.getByRole('option', { name: `${entry.identity.display_name} · ${fixtureString(locale, 'models.status.ready')}`, exact: true }).click();
     const values = page.getByTestId('settings-startup-values');
-    const cell = (field: string, sub?: string) => sub === undefined ? values.locator(`> [data-setting="${field}"] > dd`) : values.locator(`> [data-setting="${field}"] .settings-subvalues > [data-setting="${sub}"] > dd`);
+    const cell = (field: string, sub?: string) => sub === undefined ? values.locator(`> dl > [data-setting="${field}"] > dd`) : values.locator(`> dl > [data-setting="${field}"] .settings-subvalues > dl > [data-setting="${sub}"] > dd`);
     await expect(cell('serving_mode')).toHaveText(fixtureString(locale, 'settings.startup.serving_mode.values.hybrid'));
     await expect(cell('tensor_parallel', 'moe_mode')).toHaveText(fixtureString(locale, 'settings.startup.tensor_parallel.moe_mode.values.expert_parallel'));
     await expect(cell('cors_policy', 'origin_policy')).toHaveText(fixtureString(locale, 'settings.startup.cors_policy.origin_policy.values.allow_list'));

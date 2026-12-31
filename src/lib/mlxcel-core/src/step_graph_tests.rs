@@ -703,3 +703,60 @@ fn rocm_bridge_stays_eager_even_with_replay_requested() {
         assert!(!pipeline_from(Some("1"), selected));
     }
 }
+
+/// A step under a precision selection (issue #4593). Two steps that differ
+/// only in what one projection asks for have the same shapes and addresses,
+/// so the comparison of the nodes is what keeps a graph of one mode or phase
+/// from answering a step of another.
+#[test]
+fn a_replay_never_crosses_a_precision_mode_or_phase() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    const K: usize = 128;
+    let codes: Vec<i32> = (0..K * K / 8).map(|i| 0x1234_5670 ^ (i as i32)).collect();
+    let w = ffi::astype(
+        &ffi::from_slice_i32(&codes, &[K as i32, K as i32 / 8]),
+        crate::dtype::UINT32,
+    );
+    let s = ffi::astype(
+        &ffi::from_slice_i32(&vec![127; K * K / 32], &[K as i32, K as i32 / 32]),
+        crate::dtype::UINT8,
+    );
+    ffi::eval(&w);
+    ffi::eval(&s);
+    let build = |w4a4: bool, phase: &str| {
+        let values: Vec<f32> = (0..ROWS * K).map(|i| (i % 7) as f32 - 3.0).collect();
+        let x = step_inputs::stage_f32(&values, &[ROWS as i32, K as i32]);
+        let x = ffi::astype(&x, crate::dtype::FLOAT16);
+        ffi::precision_qmm(&x, &w, &s, true, w4a4, phase).expect("a precision node")
+    };
+    let matches = |graph: &StepGraph, w4a4: bool, phase: &str| {
+        let _scope = buffers.begin_step().expect("begin step");
+        let mut walk = StepWalk::of(&build(w4a4, phase)).expect("walk");
+        // As if every hash collided: only the nodes are left to tell.
+        walk.set_signature(graph.info().signature);
+        step_inputs::mark_active_consumed();
+        graph.matches(&walk)
+    };
+    for captured in [false, true] {
+        let graph = {
+            let _scope = buffers.begin_step().expect("begin step");
+            let out = build(captured, "decode");
+            let walk = StepWalk::of(&out).expect("walk");
+            step_inputs::flush_active().expect("flush");
+            StepGraph::capture(&out, walk).expect("capture")
+        };
+        assert_eq!(matches(&graph, captured, "decode"), Ok(()));
+        for (w4a4, phase) in [
+            (!captured, "decode"),
+            (captured, "prefill"),
+            (!captured, "prefill"),
+        ] {
+            assert!(
+                matches(&graph, w4a4, phase).is_err(),
+                "a decode graph with w4a4={captured} answered w4a4={w4a4} in {phase}"
+            );
+        }
+    }
+}

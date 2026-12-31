@@ -137,7 +137,9 @@ fn compile(arch: &str, hash: u64, max_b: Option<usize>) -> Result<Vec<u8>, Strin
     let source_tmp = source_tmp.with_extension("hip");
     crate::cache_dir::write_private_atomic(&source_tmp, QMV_KERNEL.as_bytes())?;
     let hipcc = std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
-    let out = Command::new(&hipcc)
+    let mut command = Command::new(&hipcc);
+    crate::tool_process::unblock_stop_signals(&mut command);
+    let out = command
         .args(genco_args(arch, max_b))
         .arg(&source_tmp)
         .arg("-o")

@@ -28,11 +28,15 @@ use mlxcel_core::autotune::catalog::{DeviceSignature, ModelSignature};
 use mlxcel_core::autotune::ops::kernel_tactic_ops::{
     AffineShape, AttnGeometry, KernelTuneRow, KernelTuneSpec, rocm_qmm_ops, tune_kernels,
 };
+use mlxcel_core::autotune::profile_file::{check_profile_target, update_profile};
 use mlxcel_core::autotune::rocm_qmm::{QmmProfile, Shape};
 use serde_json::Value;
 
+#[path = "tune_fp4_crossover.rs"]
+mod crossover;
 use super::tune::TuneArgs;
-use super::tune_serving::{empty_profile, existing_profile, profile_output};
+
+use super::tune_serving::profile_output;
 
 /// What the kernels of `config` launch: attention layer types, the fused
 /// norm width (Gemma families) and whether values are normalized (Gemma 4).
@@ -253,26 +257,34 @@ fn tune_rocm_qmm(args: &TuneArgs, model: &Path, config: &Value) -> Result<()> {
         return Ok(());
     }
     let output = profile_output(args, &device, &signature)?;
+    check_profile_target(&output, &device, &signature)?;
     let mut cfg = args.profile_config();
     if args.quick {
         cfg.sample_budget_us = cfg.sample_budget_us.min(60_000.);
         cfg.warmup_budget_us = cfg.warmup_budget_us.min(20_000.);
     }
     rocm_qmm_ops::tune(&mut qmm, &shapes, !args.rocm_qmm_exact, cfg);
-    let mut profile = existing_profile(&output, &device, &signature)
-        .unwrap_or_else(|| empty_profile(&device, &signature));
-    profile.device.arch = device.arch;
-    profile.model.quantization = Some(signature.quantization);
+    let cells = qmm.cells.len();
+    write_rocm_qmm(&output, &device, &signature, qmm)?;
     println!(
-        "{} confirmed ROCm QMM tactics written to {}",
-        qmm.cells.len(),
+        "{cells} confirmed ROCm QMM tactics written to {}",
         output.display()
     );
-    profile.rocm_qmm = Some(qmm);
-    if let Some(dir) = output.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(output, serde_json::to_string_pretty(&profile)? + "\n")?;
+    Ok(())
+}
+
+fn write_rocm_qmm(
+    output: &Path,
+    device: &DeviceSignature,
+    model: &ModelSignature,
+    qmm: QmmProfile,
+) -> Result<()> {
+    update_profile(output, device, model, |profile| {
+        profile.device.arch.clone_from(&device.arch);
+        profile.model.quantization = Some(model.quantization.clone());
+        profile.rocm_qmm = Some(qmm);
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -296,6 +308,9 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     let config_text = std::fs::read_to_string(model.join("config.json"))
         .with_context(|| format!("reading {}/config.json", model.display()))?;
     let config: Value = serde_json::from_str(&mlxcel::models::sanitize_config_json(&config_text))?;
+    if args.fp4_crossover {
+        return crossover::run(args, &model, &config);
+    }
     if args.rocm_qmm {
         return tune_rocm_qmm(args, &model, &config);
     }
@@ -360,6 +375,7 @@ pub(crate) fn run_kernel_tune(args: &TuneArgs) -> Result<()> {
     if args.dry_run {
         return Ok(());
     }
+    check_profile_target(&output, &device, &model_sig)?;
     let mut measured = std::collections::HashSet::new();
     let tactics = tune_kernels(&spec, |row| {
         measured.insert(row.op);
@@ -384,23 +400,20 @@ fn write_tactics(
     tactics: Vec<mlxcel_core::autotune::kernel_tactics::KernelTactic>,
     measured: Option<&std::collections::HashSet<&str>>,
 ) -> Result<()> {
-    let mut profile = existing_profile(output, device, model_sig)
-        .unwrap_or_else(|| empty_profile(device, model_sig));
     let n = tactics.len();
-    if let Some(ops) = measured {
-        profile
-            .kernel_tactics
-            .retain(|t| !ops.contains(t.op.as_str()));
-        profile.kernel_tactics.extend(tactics);
-    } else {
-        profile.kernel_tactics = tactics;
-    }
-    if let Some(dir) = output.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(output, serde_json::to_string_pretty(&profile)? + "\n")?;
+    update_profile(output, device, model_sig, |profile| {
+        if let Some(ops) = measured {
+            profile
+                .kernel_tactics
+                .retain(|t| !ops.contains(t.op.as_str()));
+            profile.kernel_tactics.extend(tactics);
+        } else {
+            profile.kernel_tactics = tactics;
+        }
+        Ok(())
+    })?;
     println!(
-        "{n} kernel tactics beat the launchers' rules; written to {} (its serving knobs, if any, are kept)",
+        "{n} kernel tactics beat the launchers' rules; written to {} (its other sections, if any, are kept)",
         output.display()
     );
     Ok(())
@@ -409,3 +422,11 @@ fn write_tactics(
 #[cfg(test)]
 #[path = "tune_kernels_tests.rs"]
 mod tune_kernels_tests;
+
+/// Speed evidence supplies candidates to the offline quality search only.
+/// No launch tactic or profile is persisted by this call.
+pub(crate) fn precision_shortlist(
+    args: &TuneArgs,
+) -> Result<Vec<mlxcel_core::autotune::precision::PrecisionCandidate>> {
+    crossover::shortlist(args)
+}

@@ -20,6 +20,10 @@
 use super::*;
 use mlxcel_core::dtype;
 
+/// When the planes that do match are stacked (issue #4211).
+#[path = "switch_layers_stack_at_load_tests.rs"]
+mod stack_at_load;
+
 const ROOT: &str = "model.layers.0.mlp";
 
 fn plane(rows: i32, cols: i32, value: f32) -> UniquePtr<MlxArray> {

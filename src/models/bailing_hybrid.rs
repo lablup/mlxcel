@@ -84,7 +84,7 @@ use crate::models::bailing_moe_linear::{
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::mla_rope::MlaRope;
 use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use crate::models::switch_layers::{GroupMaskFill, SwitchGLU};
+use crate::models::switch_layers::{GroupMaskFill, SwitchGLU, build_with_stacked_experts};
 
 /// Chunk length for the chunked GLA prefill.
 ///
@@ -696,8 +696,9 @@ mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 ///   the layer index exactly, so the shared expert at `mlp.shared_experts` and
 ///   the router keys of a real layer survive.
 ///
-/// The per-expert `mlp.experts.{e}.{proj}` tensors are not stacked here: the
-/// shared `SwitchGLU` loader stacks them when it sees that layout.
+/// The per-expert `mlp.experts.{e}.{proj}` tensors are not stacked here:
+/// `build_with_stacked_experts` does it on CUDA once the layout has been
+/// validated, and the shared `SwitchGLU` loader does it everywhere else.
 pub fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
     let n_layers = args.num_hidden_layers;
     if args.tie_word_embeddings {
@@ -1855,8 +1856,16 @@ impl BailingHybridModel {
         args.validate()?;
 
         let weights = crate::models::load_text_weights(model_dir, None)?;
-        let weights = sanitize_weights(weights, &args)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = sanitize_weights(weights, &args)?;
+        // Validated in the layout the checkpoint ships first, so a missing or
+        // misshapen expert is still reported under its own key.
+        if crate::models::switch_layers::will_stack_experts(&weights, args.num_hidden_layers) {
+            validate_weights(&weights, &args)?;
+        }
+        let model =
+            build_with_stacked_experts(&mut weights, args.num_hidden_layers, None, |map| {
+                Self::from_weights(map, &args)
+            })?;
         Ok((model, args))
     }
 

@@ -1,0 +1,1027 @@
+{
+  "schema_version": 4,
+  "area": "runtime-and-context",
+  "entries": [
+    {
+      "kind": "option",
+      "id": "--batch-size",
+      "section": "common params",
+      "spellings": [
+        "-b",
+        "--batch-size"
+      ],
+      "long_spellings": [
+        "--batch-size"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_BATCH",
+      "default": "2048",
+      "description": "logical maximum batch size (default: 2048) (env: LLAMA_ARG_BATCH)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1472,
+      "test": "src/server/cli_input_tests.rs",
+      "notes": "Aliased onto --prefill-chunk-size, the logical prefill batch, which has an observable effect on chunked prefill; the resolution is pinned by resolve_prefill_chunk_size tests and the resolved value is reported as `n_batch` in /props (src/server/routes/props_tests.rs). It is not b10621's n_batch: the unset default differs (512, mlxcel's --prefill-chunk-size default, against 2048) and mlxcel schedules chunked prefill rather than filling a llama_batch, so a given value does not produce the same per-forward token count. Changing mlxcel's own default to 2048 is a throughput decision deliberately not made inside a compatibility issue (#1472).",
+      "divergence": [
+        "default is 512 (mlxcel's --prefill-chunk-size default); b10621 defaults to 2048",
+        "maps onto mlxcel's chunked-prefill chunk size rather than llama.cpp's logical llama_batch, so equal values do not produce equal per-forward token counts"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--batch-size"
+        ],
+        "env": "LLAMA_ARG_BATCH",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cache-idle-slots",
+      "section": "example-specific params",
+      "spellings": [
+        "--cache-idle-slots",
+        "--no-cache-idle-slots"
+      ],
+      "long_spellings": [
+        "--cache-idle-slots",
+        "--no-cache-idle-slots"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CACHE_IDLE_SLOTS",
+      "default": "enabled, requires cache-ram",
+      "description": "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram) (env: LLAMA_ARG_CACHE_IDLE_SLOTS)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1473,
+      "test": "src/cli/slot_args_tests.rs",
+      "notes": "Declared on both binaries since #1473 so the refusal is a diagnostic rather than clap's unknown-argument error: no per-slot retained prompt exists to save when a slot goes idle: reuse is a process-wide radix trie over token prefixes that every request consults regardless of which sequence last held the tokens, and it already survives a slot going idle, which is the effect the flag buys upstream. The inert value (--no-cache-idle-slots, or a falsy LLAMA_ARG_CACHE_IDLE_SLOTS) is accepted; a request for the behavior is refused at startup with a diagnostic naming what is missing.",
+      "divergence": [
+        "a request for the behavior is refused at startup with a diagnostic; only the inert value is accepted"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cache-idle-slots",
+          "--no-cache-idle-slots"
+        ],
+        "env": "LLAMA_ARG_CACHE_IDLE_SLOTS",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cache-prompt",
+      "section": "example-specific params",
+      "spellings": [
+        "--cache-prompt",
+        "--no-cache-prompt"
+      ],
+      "long_spellings": [
+        "--cache-prompt",
+        "--no-cache-prompt"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CACHE_PROMPT",
+      "default": "enabled",
+      "description": "whether to enable prompt caching (default: enabled) (env: LLAMA_ARG_CACHE_PROMPT)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1473,
+      "test": "tests/prompt_cache_compat_e2e.rs",
+      "notes": "Spelling, env binding and upstream's enabled default, and since #1473 the same prompt-prefix cache on every text route: /v1/completions and native /completion build a raw-prompt cache request context (build_raw_prompt_cache_context) through the same seam the chat-shaped routes use, keyed on the model id and a raw-prompt template signature so a raw prompt never adopts a chat-rendered prefix. mlxcel also ships its own --no-prompt-cache, and between two explicit operator disables the disable wins; that interaction is invisible to a b10621 client, which has no such flag, so it is recorded here rather than as a divergence.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cache-prompt",
+          "--no-cache-prompt"
+        ],
+        "env": "LLAMA_ARG_CACHE_PROMPT",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cache-ram",
+      "section": "example-specific params",
+      "spellings": [
+        "-cram",
+        "--cache-ram"
+      ],
+      "long_spellings": [
+        "--cache-ram"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_CACHE_RAM",
+      "default": "8192, 0 for decision models, -1 - no limit, 0 - disable",
+      "description": "set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391) (env: LLAMA_ARG_CACHE_RAM)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1473,
+      "test": "src/cli/cache_args_tests.rs::cache_ram_is_read_in_mebibytes",
+      "notes": "Aliased onto --prompt-cache-capacity-bytes: the value is read in MiB with upstream's -1 (no limit) and 0 (disable) sentinels and converted to the same byte budget, and --prompt-cache-capacity-bytes wins when both are given. A requested value is therefore honored exactly; what differs is the unset default, which stays at mlxcel's own 2048 MiB because changing a memory default is a deployment decision deliberately not made inside a compatibility issue (#1473). Since #1473 the budget bounds the cache on every text route, not just the chat-shaped ones, and -cram rewrites through the argv pre-pass. v1.2.0 defaults to 0 for decision models, which mlxcel serves on a separate worker without a prompt cache.",
+      "divergence": [
+        "the unset default is 2048 MiB (mlxcel's --prompt-cache-capacity-bytes default); b10621 defaults to 8192"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cache-ram",
+          "--prompt-cache-capacity-bytes"
+        ],
+        "env": "LLAMA_ARG_CACHE_RAM",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cache-reuse",
+      "section": "example-specific params",
+      "spellings": [
+        "--cache-reuse"
+      ],
+      "long_spellings": [
+        "--cache-reuse"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_CACHE_REUSE",
+      "default": "0",
+      "description": "min chunk size to attempt reusing from the cache via KV shifting, requires prompt caching to be enabled (default: 0) [(card)](https://ggml.ai/f0.png) (env: LLAMA_ARG_CACHE_REUSE)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1473,
+      "test": "src/cli/cache_args_tests.rs::a_positive_cache_reuse_is_refused_with_what_is_missing",
+      "notes": "Upstream's default of 0 is accepted; a positive minimum chunk size is refused at startup with a diagnostic naming the missing operation. The classification is permanent, decided in #1473 against the cache invariant rather than deferred: a key written at monotonic position p is rotated at p at write time and never re-rotated, and every operation preserves that (trim_front_keep_sink advances live_start instead of decrementing offset; gather_positions and gather_within_tail compact surviving slots without re-rotating them). KV-shift chunk reuse renumbers the tail of a cached span, so it needs a rotation primitive threaded with each layer's RoPE descriptor, a dequantize-rotate-requantize pass for Int8, sidecar rebuilds the Turbo modes already decline for a head trim, and a second implementation against the paged block table. The strict-prefix radix cache covers the common shared-prefix case that motivates the flag upstream.",
+      "divergence": [
+        "a positive minimum chunk size is refused at startup instead of enabling KV-shift reuse; only the upstream default of 0 is accepted",
+        "no KV operation re-bases the rotary positions of a cached span, so chunk reuse cannot be expressed at all"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cache-reuse"
+        ],
+        "env": "LLAMA_ARG_CACHE_REUSE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--checkpoint-min-step",
+      "section": "example-specific params",
+      "spellings": [
+        "-cms",
+        "--checkpoint-min-step"
+      ],
+      "long_spellings": [
+        "--checkpoint-min-step"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT",
+      "default": "8192, 0 = no minimum",
+      "description": "minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum) (env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 3255,
+      "test": "src/cli/slot_args_tests.rs",
+      "notes": "Implemented since #3255. M > 0 sets the periodic prefill checkpoint interval (MLXCEL_PROMPT_CACHE_CHECKPOINT_INTERVAL) to M, at absolute multiples of M, and keeps no two state checkpoints of one conversation closer than M tokens (the newer replaces the older). 0 means no periodic checkpoints and no spacing rule. 1 to 255 are refused at startup with a message naming the 256-token floor the environment variable applies; negative values are refused. Unset keeps the environment variable's setting instead of upstream's 8192. -cms rewrites through the argv pre-pass.",
+      "divergence": [
+        "periodic checkpoints sit at absolute multiples of M rather than M after the previous checkpoint",
+        "values from 1 to 255 are refused",
+        "unset keeps mlxcel's default rather than 8192"
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "Spacing relative to the last checkpoint makes the split points depend on the request history, which breaks the prefix-determinism the periodic checkpoints rely on to give a cache hit the same prefill partition as a cold run of the same prompt.",
+        "revisit_if": "the prefill no longer needs a hit to reproduce the cold partition"
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--checkpoint-min-step"
+        ],
+        "env": "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cont-batching",
+      "section": "example-specific params",
+      "spellings": [
+        "-cb",
+        "--cont-batching",
+        "-nocb",
+        "--no-cont-batching"
+      ],
+      "long_spellings": [
+        "--cont-batching",
+        "--no-cont-batching"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CONT_BATCHING",
+      "default": "enabled",
+      "description": "whether to enable continuous batching (a.k.a dynamic batching) (default: enabled) (env: LLAMA_ARG_CONT_BATCHING)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1473,
+      "test": "src/cli/cache_args_tests.rs::no_cont_batching_pins_the_decode_width",
+      "notes": "Spelling, env binding and upstream's enabled default, with -cb and -nocb rewritten by the argv pre-pass since #1473. --no-cont-batching resolves to --max-batch-size 1, and the scheduler now ands its mixed-step gate with max_batch_size > 1, so disabling stops prefill/decode interleaving outright rather than only pinning the decode width. That is upstream's own gate: b10621 adds pending prompts to the batch only when `params_base.cont_batching || batch.size() == 0` (server-context.cpp), which leaves its slots, prompt cache and speculative decoding in place exactly as mlxcel does.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cont-batching",
+          "--no-cont-batching"
+        ],
+        "env": "LLAMA_ARG_CONT_BATCHING",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--context-shift",
+      "section": "example-specific params",
+      "spellings": [
+        "--context-shift",
+        "--no-context-shift"
+      ],
+      "long_spellings": [
+        "--context-shift",
+        "--no-context-shift"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CONTEXT_SHIFT",
+      "default": "disabled",
+      "description": "whether to use context shift on infinite text generation (default: disabled) (env: LLAMA_ARG_CONTEXT_SHIFT)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "src/server/batch/scheduler_tests.rs",
+      "notes": "Both spellings and LLAMA_ARG_CONTEXT_SHIFT accepted, with upstream's disabled default. Disabled, an over-long prompt is refused at admission with upstream's exceed-context wording and a generation that reaches the per-slot bound stops with truncated: true and stop_type: \"limit\" (b10621's process_token guard); enabled, the scheduler front-discards past the sequence's resolved n_keep prefix, raising the discard to the prefill-chunk overshoot when needed. Before #1472 the shift was unconditional (a fixed 4-token attention sink) whenever --ctx-size or --max-kv-size bounded the window; docs/llama-server-compat.md carries the migration note. Mode caveats, both mlxcel-only surfaces: the trim is a recorded no-op on Turbo-quantized layers (KVCache::trim_front_keep_sink support matrix, warned at startup), and VLM sequences are exempt from the machinery exactly as upstream disables ctx_shift under multimodal.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--context-shift",
+          "--no-context-shift"
+        ],
+        "env": "LLAMA_ARG_CONTEXT_SHIFT",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--control-vector",
+      "section": "common params",
+      "spellings": [
+        "--control-vector"
+      ],
+      "long_spellings": [
+        "--control-vector"
+      ],
+      "value_hint": "FNAME",
+      "env": null,
+      "default": null,
+      "description": "add a control vector note: use comma-separated values to add multiple control vectors",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1449,
+      "test": "src/cli/ggml_compat_args_tests.rs::control_vectors_are_rejected_before_the_model_load",
+      "notes": "Activation steering has no mlxcel application path: MLX model forwards do not add per-layer steering directions, and accepting a vector without applying it would silently change what the deployment believes it is serving. The flag parses (hidden) and any configured vector fails startup before the model load with a diagnostic naming logit-level steering (--lang-bias / per-request logit_bias) as the nearest mlxcel feature. Because no vector configuration can ever serve, partial application and cross-configuration prompt/KV cache reuse are impossible by construction.",
+      "divergence": [
+        "b10621 loads the vector and applies it to the model's activations; mlxcel rejects the flag at startup before any weight is read."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--control-vector"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--control-vector-layer-range",
+      "section": "common params",
+      "spellings": [
+        "--control-vector-layer-range"
+      ],
+      "long_spellings": [
+        "--control-vector-layer-range"
+      ],
+      "value_hint": "START END",
+      "env": null,
+      "default": null,
+      "description": "layer range to apply the control vector(s) to, start and end inclusive",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1449,
+      "test": "src/cli/ggml_compat_args_tests.rs::control_vector_layer_range_alone_is_inert",
+      "notes": "Inert: without vectors the range configures nothing, exactly as upstream, and mlxcel rejects every vector flag, so no configuration where the range matters can be reached. Accepted (hidden) with b10621's two-value START END form.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--control-vector-layer-range"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--control-vector-scaled",
+      "section": "common params",
+      "spellings": [
+        "--control-vector-scaled"
+      ],
+      "long_spellings": [
+        "--control-vector-scaled"
+      ],
+      "value_hint": "FNAME:SCALE,...",
+      "env": null,
+      "default": null,
+      "description": "add a control vector with user defined scaling SCALE note: use comma-separated values (format: FNAME:SCALE,...)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1449,
+      "test": "src/cli/ggml_compat_args_tests.rs::control_vectors_are_rejected_before_the_model_load",
+      "notes": "Activation steering has no mlxcel application path: MLX model forwards do not add per-layer steering directions, and accepting a vector without applying it would silently change what the deployment believes it is serving. The flag parses (hidden) and any configured vector fails startup before the model load with a diagnostic naming logit-level steering (--lang-bias / per-request logit_bias) as the nearest mlxcel feature. Because no vector configuration can ever serve, partial application and cross-configuration prompt/KV cache reuse are impossible by construction.",
+      "divergence": [
+        "b10621 loads the vector and applies it to the model's activations; mlxcel rejects the flag at startup before any weight is read."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--control-vector-scaled"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ctx-checkpoints",
+      "section": "example-specific params",
+      "spellings": [
+        "-ctxcp",
+        "--ctx-checkpoints",
+        "--swa-checkpoints"
+      ],
+      "long_spellings": [
+        "--ctx-checkpoints",
+        "--swa-checkpoints"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_CTX_CHECKPOINTS",
+      "default": "32",
+      "description": "max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293) (env: LLAMA_ARG_CTX_CHECKPOINTS)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 3255,
+      "test": "src/cli/slot_args_tests.rs",
+      "notes": "Implemented since #3255 over the prompt cache rather than a per-slot ring. N > 0 keeps the previous turn's restore snapshot (MLXCEL_PROMPT_CACHE_KEEP_PREVIOUS_TURN) and turns on turn-boundary state checkpoints where the model family stores them (the recurrent state for the Qwen 3.5 / Qwen3-Next / Qwen4-Exp hybrids, the sliding-window rings for Gemma 3, Gemma 4 and AFMoE), keeping at most N state checkpoints per conversation; a checkpoint is rebuilt over a longer snapshot of the same conversation. 0 turns both off, including the hybrids' default checkpoints, and logs that at info. Negative values are refused. Unset keeps mlxcel's defaults instead of upstream's 32. The flag and LLAMA_ARG_CTX_CHECKPOINTS override MLXCEL_PROMPT_CACHE_KEEP_PREVIOUS_TURN; MLXCEL_DISABLE_BOUNDARY_SNAPSHOT=1 disables all of it with a warning. --swa-checkpoints is accepted as the same spelling and -ctxcp rewrites through the argv pre-pass.",
+      "divergence": [
+        "the checkpoints are per conversation in the process-wide prompt cache, not per slot",
+        "unset keeps mlxcel's defaults rather than 32 checkpoints"
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "mlxcel has no per-slot state to checkpoint: reuse goes through a process-wide prefix cache that every request consults, so the count bounds that cache's checkpoints per conversation. Defaulting to 32 would hold up to 32 ring or recurrent-state copies per conversation for every deployment that never passes the flag.",
+        "revisit_if": "the prompt cache gains per-slot state, or a measured default count is adopted for every family"
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ctx-checkpoints",
+          "--swa-checkpoints"
+        ],
+        "env": "LLAMA_ARG_CTX_CHECKPOINTS",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ctx-size",
+      "section": "common params",
+      "spellings": [
+        "-c",
+        "--ctx-size"
+      ],
+      "long_spellings": [
+        "--ctx-size"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_CTX_SIZE",
+      "default": "0, 0 = loaded from model",
+      "description": "size of the prompt context (default: 0, 0 = loaded from model) (env: LLAMA_ARG_CTX_SIZE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1815,
+      "test": "src/server/startup_tests.rs::unified_context_size_gives_each_slot_the_total_budget",
+      "notes": "Same semantics: 0 = derive from the model. In split mode the total is divided across active slots (ctx_size / slots), and in unified mode every slot receives the whole configured window while the scheduler enforces one shared live-token budget across all slots. The resolved positive per-slot/full-window value is reported as `n_ctx` in /slots, /props, and /v1/models, and the startup geometry log includes `kv_unified`.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ctx-size"
+        ],
+        "env": "LLAMA_ARG_CTX_SIZE",
+        "env_binding": "clap",
+        "defaults": [
+          "0"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--keep",
+      "section": "common params",
+      "spellings": [
+        "--keep"
+      ],
+      "long_spellings": [
+        "--keep"
+      ],
+      "value_hint": "N",
+      "env": null,
+      "default": "0, -1 = all",
+      "description": "number of tokens to keep from the initial prompt (default: 0, -1 = all)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "src/server/batch/scheduler_tests.rs",
+      "notes": "Accepted as the server-wide default for the retained prefix on a context shift, including the -1 = retain-the-whole-initial-prompt form, overridable per request as n_keep. The resolution mirrors b10621's slot arithmetic: -1 resolves to the prompt length, one token is added when the tokenizer prepended BOS, and the value is clamped to bound - 4 at trim time (upstream's n_ctx - 4). Replaces the fixed MAX_KV_SIZE_SINK_KEEP = 4 attention sink; pass --context-shift --keep 4 to reproduce the pre-#1472 rolling window.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--keep"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--kv-unified",
+      "section": "example-specific params",
+      "spellings": [
+        "-kvu",
+        "--kv-unified",
+        "-no-kvu",
+        "--no-kv-unified"
+      ],
+      "long_spellings": [
+        "--kv-unified",
+        "--no-kv-unified"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_KV_UNIFIED",
+      "default": "enabled if number of slots is auto",
+      "description": "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto) (env: LLAMA_ARG_KV_UNIFIED)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1815,
+      "test": "src/server/batch/scheduler/shared_budget.rs::shared_budget_growth_rejects_when_active_rows_would_cross_limit",
+      "notes": "Supported as b10621's visible context-budget contract over mlxcel's per-sequence KV allocation. When enabled, every slot receives the whole `--ctx-size` window and the scheduler enforces the same value as a shared logical live-token budget across active and parked sequences; prompt-cache entries are evicted before deterministic shared-budget exhaustion. The flag can be passed as `--kv-unified` / `-kvu` or through `LLAMA_ARG_KV_UNIFIED`; `--no-kv-unified` / `-no-kvu` forces split windows.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--kv-unified",
+          "--no-kv-unified"
+        ],
+        "env": "LLAMA_ARG_KV_UNIFIED",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--kv-unified-per-slot",
+      "section": "example-specific params",
+      "spellings": [
+        "--kv-unified-per-slot"
+      ],
+      "long_spellings": [
+        "--kv-unified-per-slot"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_KV_UNIFIED_PER_SLOT",
+      "default": "unset, behavior unchanged",
+      "description": "context limit per parallel slot (default: unset, behavior unchanged). when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N (env: LLAMA_ARG_KV_UNIFIED_PER_SLOT)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Limits the context of each slot and sizes the shared KV pool from it.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--parallel",
+      "section": "example-specific params",
+      "spellings": [
+        "-np",
+        "--parallel"
+      ],
+      "long_spellings": [
+        "--parallel"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_N_PARALLEL",
+      "default": "-1, -1 = auto",
+      "description": "number of server slots (default: -1, -1 = auto) (env: LLAMA_ARG_N_PARALLEL)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1815,
+      "test": "src/server/cli_input_tests.rs::kv_unified_defaults_on_only_for_auto_parallel_without_explicit_batch_size",
+      "notes": "Spelling, env, -np and b10621's whole value domain: the default is -1 (auto) and auto resolves to 4 slots, which is upstream's own auto resolution (server-context.cpp: \"n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\"). mlxcel now matches both halves of that visible contract: auto enables unified context budgeting by default, explicit positive --parallel keeps split windows unless --kv-unified is also explicit, explicit --max-batch-size keeps split windows, and --no-kv-unified forces split windows.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--parallel",
+          "--n-parallel"
+        ],
+        "env": "LLAMA_ARG_N_PARALLEL",
+        "env_binding": "clap",
+        "defaults": [
+          "-1"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--predict",
+      "section": "common params",
+      "spellings": [
+        "-n",
+        "--predict",
+        "--n-predict"
+      ],
+      "long_spellings": [
+        "--predict",
+        "--n-predict"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_N_PREDICT",
+      "default": "-1, -1 = infinity",
+      "description": "number of tokens to predict (default: -1, -1 = infinity) (env: LLAMA_ARG_N_PREDICT)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1450,
+      "test": "tests/llama_compat_manifest.rs",
+      "notes": "Both spellings (--predict, --n-predict) accepted; default -1 = until EOS/context, matching llama-server per request.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--predict",
+          "--n-predict"
+        ],
+        "env": "LLAMA_ARG_N_PREDICT",
+        "env_binding": "clap",
+        "defaults": [
+          "-1"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--rope-freq-base",
+      "section": "common params",
+      "spellings": [
+        "--rope-freq-base"
+      ],
+      "long_spellings": [
+        "--rope-freq-base"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_ROPE_FREQ_BASE",
+      "default": "loaded from model",
+      "description": "RoPE base frequency, used by NTK-aware scaling (default: loaded from model) (env: LLAMA_ARG_ROPE_FREQ_BASE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1450,
+      "test": "tests/llama_compat_rope_freq_base.rs",
+      "notes": "Replaces the checkpoint's rope_theta before the model is constructed, and feeds the llama3 band arithmetic as well as the plain rotation, so the frequency table and the stored base cannot drift apart. On Gemma 3 it reaches the global-attention layers only; the sliding layers keep rope_local_base_freq, which is llama.cpp's separate rope_freq_base_train_swa.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--rope-freq-base"
+        ],
+        "env": "LLAMA_ARG_ROPE_FREQ_BASE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--rope-freq-scale",
+      "section": "common params",
+      "spellings": [
+        "--rope-freq-scale"
+      ],
+      "long_spellings": [
+        "--rope-freq-scale"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_ROPE_FREQ_SCALE",
+      "default": null,
+      "description": "RoPE frequency scaling factor, expands context by a factor of 1/N (env: LLAMA_ARG_ROPE_FREQ_SCALE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1450,
+      "test": "tests/llama_compat_rope_scaling_override.rs",
+      "notes": "b10621's `rope_freq_scale = N`. Applied as a linear scheme when the checkpoint names no scheme or names \"default\"/\"linear\", matching the flag's own \"defaults to linear unless specified by the model\". On a checkpoint that declares a banded scheme (llama3) a bare scale is refused: b10621 multiplies its rope_freq_scale into that rotation and mlxcel's llama3 table has no such multiplier, so composing them would change the rotation in a way neither side describes.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--rope-freq-scale"
+        ],
+        "env": "LLAMA_ARG_ROPE_FREQ_SCALE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--rope-scale",
+      "section": "common params",
+      "spellings": [
+        "--rope-scale"
+      ],
+      "long_spellings": [
+        "--rope-scale"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_ROPE_SCALE",
+      "default": null,
+      "description": "RoPE context scaling factor, expands context by a factor of N (env: LLAMA_ARG_ROPE_SCALE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1450,
+      "test": "tests/llama_compat_rope_scaling_override.rs",
+      "notes": "b10621's `rope_freq_scale = 1/N`, normalized at the CLI edge so `--rope-scale 8` and `--rope-freq-scale 0.125` are one stored value. Passing both with values that are not reciprocals is refused rather than resolved by precedence, because clap gives mlxcel two independent options where b10621 has one field that the later flag simply overwrites.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--rope-scale"
+        ],
+        "env": "LLAMA_ARG_ROPE_SCALE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--rope-scaling",
+      "section": "common params",
+      "spellings": [
+        "--rope-scaling"
+      ],
+      "long_spellings": [
+        "--rope-scaling"
+      ],
+      "value_hint": "{none,linear,yarn}",
+      "env": "LLAMA_ARG_ROPE_SCALING_TYPE",
+      "default": null,
+      "description": "RoPE frequency scaling method, defaults to linear unless specified by the model (env: LLAMA_ARG_ROPE_SCALING_TYPE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1450,
+      "test": "tests/llama_compat_rope_scaling_override.rs",
+      "notes": "Same value domain {none,linear,yarn} and the same LLAMA_ARG_ROPE_SCALING_TYPE binding. All three are applied to the checkpoint's rope_scaling block before the model is constructed, so before any KV cache exists; `yarn` (since #1472) builds the YaRN frequency table on the shared RoPE path, with the factor from --rope-scale / --rope-freq-scale and the --yarn-* knobs. An override that reaches no RoPE code path refuses to serve rather than starting (models::rope_overrides::verify_applied), and a family whose own RoPE path cannot represent the requested scheme (Gemma 3's linear-only global rope, InternLM's dynamic-NTK resolver) refuses with a load error naming the scheme.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--rope-scaling"
+        ],
+        "env": "LLAMA_ARG_ROPE_SCALING_TYPE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--slot-prompt-similarity",
+      "section": "example-specific params",
+      "spellings": [
+        "-sps",
+        "--slot-prompt-similarity"
+      ],
+      "long_spellings": [
+        "--slot-prompt-similarity"
+      ],
+      "value_hint": "SIMILARITY",
+      "env": null,
+      "default": "0.10, 0.0 = disabled",
+      "description": "how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1473,
+      "test": "src/cli/slot_args_tests.rs",
+      "notes": "Declared on both binaries since #1473 so the refusal is a diagnostic rather than clap's unknown-argument error: mlxcel's slots hold no prompt to compare a request against: they are a per-request registry over a scheduler whose reuse is a process-wide prefix trie, consulted identically whichever slot serves the request. Upstream's own default is 0.10, so an explicitly passed default is refused rather than silently honored as a slot-selection policy that does not exist; 0 is accepted as the explicit disable.",
+      "divergence": [
+        "a request for the behavior is refused at startup with a diagnostic; only the inert value is accepted"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--slot-prompt-similarity"
+        ],
+        "env": null,
+        "env_binding": null
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--swa-full",
+      "section": "common params",
+      "spellings": [
+        "--swa-full"
+      ],
+      "long_spellings": [
+        "--swa-full"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_SWA_FULL",
+      "default": "false",
+      "description": "use full-size SWA cache (default: false) [(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055) (env: LLAMA_ARG_SWA_FULL)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 3257,
+      "test": "src/cli/context_args_tests.rs",
+      "notes": "Default false. When enabled (--swa-full or LLAMA_ARG_SWA_FULL=1), scheduler-owned sliding-window layers keep every KV block pinned until prompt-cache donation instead of retiring blocks past the window; logical_start still advances so attention numerics stay windowed, while divergence at any block boundary reuses as on a full-attention family under normal LRU. Startup logs both windowed and full-size sliding KV estimates and feeds the full-size figure into memory preflight admission. Models without scheduler-owned sliding layers log one warning and ignore the flag.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--swa-full"
+        ],
+        "env": "LLAMA_ARG_SWA_FULL",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ubatch-size",
+      "section": "common params",
+      "spellings": [
+        "-ub",
+        "--ubatch-size"
+      ],
+      "long_spellings": [
+        "--ubatch-size"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_UBATCH",
+      "default": "512",
+      "description": "physical maximum batch size (default: 512) (env: LLAMA_ARG_UBATCH)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1472,
+      "test": "src/server/cli_input_tests.rs",
+      "notes": "Accepted (and -ub through the argv pre-pass), logged as not applicable at startup, and reported in /props as `n_ubatch` at the same value as `n_batch`. MLX on unified memory has no separate physical micro-batch to size, so there is no quantity for this to set; the value itself is read only to decide whether to emit the notice, whose trigger is pinned by resolve_prefill_chunk_size_ubatch_sets_provided_flag.",
+      "divergence": [
+        "the value is not used: mlxcel has no physical micro-batch distinct from the logical prefill chunk on unified memory",
+        "default is unset rather than b10621's 512"
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ubatch-size"
+        ],
+        "env": "LLAMA_ARG_UBATCH",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--yarn-attn-factor",
+      "section": "common params",
+      "spellings": [
+        "--yarn-attn-factor"
+      ],
+      "long_spellings": [
+        "--yarn-attn-factor"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_YARN_ATTN_FACTOR",
+      "default": "-1.00",
+      "description": "YaRN: scale sqrt(t) or attention magnitude (default: -1.00) (env: LLAMA_ARG_YARN_ATTN_FACTOR)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "tests/llama_compat_yarn_override.rs",
+      "notes": "Spelling and env accepted, and since #1472 a non-sentinel value tunes the rotation: the shared RoPE path builds a YaRN frequency table (RopeScalingKind::Yarn) and the knobs overlay it wherever a YaRN rotation is in force, whether --rope-scaling yarn forced it or the checkpoint's own rope_scaling block declares it. With a non-YaRN rotation in force the knobs are inert, exactly as in b10621, whose llama_context reads them only under LLAMA_ROPE_SCALING_TYPE_YARN. The families that implement YaRN outside the shared seam (DeepSeek V2/V3.2/V4, gpt-oss, Mellum, TeleChat3) build it from their own config; an override installed against one of them refuses to serve (models::rope_overrides::verify_applied) rather than being ignored. Participates only when the resolved extrapolation mix is 0: with a non-zero mix b10621's llama-context.cpp recomputes the attention factor over the flag, and mlxcel mirrors that resolution order.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--yarn-attn-factor"
+        ],
+        "env": "LLAMA_ARG_YARN_ATTN_FACTOR",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--yarn-beta-fast",
+      "section": "common params",
+      "spellings": [
+        "--yarn-beta-fast"
+      ],
+      "long_spellings": [
+        "--yarn-beta-fast"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_YARN_BETA_FAST",
+      "default": "-1.00",
+      "description": "YaRN: low correction dim or beta (default: -1.00) (env: LLAMA_ARG_YARN_BETA_FAST)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "tests/llama_compat_yarn_override.rs",
+      "notes": "Spelling and env accepted, and since #1472 a non-sentinel value tunes the rotation: the shared RoPE path builds a YaRN frequency table (RopeScalingKind::Yarn) and the knobs overlay it wherever a YaRN rotation is in force, whether --rope-scaling yarn forced it or the checkpoint's own rope_scaling block declares it. With a non-YaRN rotation in force the knobs are inert, exactly as in b10621, whose llama_context reads them only under LLAMA_ROPE_SCALING_TYPE_YARN. The families that implement YaRN outside the shared seam (DeepSeek V2/V3.2/V4, gpt-oss, Mellum, TeleChat3) build it from their own config; an override installed against one of them refuses to serve (models::rope_overrides::verify_applied) rather than being ignored. The sentinel (-1.0) resolves to the checkpoint's beta_fast, then upstream's default 32.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--yarn-beta-fast"
+        ],
+        "env": "LLAMA_ARG_YARN_BETA_FAST",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--yarn-beta-slow",
+      "section": "common params",
+      "spellings": [
+        "--yarn-beta-slow"
+      ],
+      "long_spellings": [
+        "--yarn-beta-slow"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_YARN_BETA_SLOW",
+      "default": "-1.00",
+      "description": "YaRN: high correction dim or alpha (default: -1.00) (env: LLAMA_ARG_YARN_BETA_SLOW)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "tests/llama_compat_yarn_override.rs",
+      "notes": "Spelling and env accepted, and since #1472 a non-sentinel value tunes the rotation: the shared RoPE path builds a YaRN frequency table (RopeScalingKind::Yarn) and the knobs overlay it wherever a YaRN rotation is in force, whether --rope-scaling yarn forced it or the checkpoint's own rope_scaling block declares it. With a non-YaRN rotation in force the knobs are inert, exactly as in b10621, whose llama_context reads them only under LLAMA_ROPE_SCALING_TYPE_YARN. The families that implement YaRN outside the shared seam (DeepSeek V2/V3.2/V4, gpt-oss, Mellum, TeleChat3) build it from their own config; an override installed against one of them refuses to serve (models::rope_overrides::verify_applied) rather than being ignored. The sentinel (-1.0) resolves to the checkpoint's beta_slow, then upstream's default 1.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--yarn-beta-slow"
+        ],
+        "env": "LLAMA_ARG_YARN_BETA_SLOW",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--yarn-ext-factor",
+      "section": "common params",
+      "spellings": [
+        "--yarn-ext-factor"
+      ],
+      "long_spellings": [
+        "--yarn-ext-factor"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_YARN_EXT_FACTOR",
+      "default": "-1.00, 0.0 = full interpolation",
+      "description": "YaRN: extrapolation mix factor (default: -1.00, 0.0 = full interpolation) (env: LLAMA_ARG_YARN_EXT_FACTOR)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "tests/llama_compat_yarn_override.rs",
+      "notes": "Spelling and env accepted, and since #1472 a non-sentinel value tunes the rotation: the shared RoPE path builds a YaRN frequency table (RopeScalingKind::Yarn) and the knobs overlay it wherever a YaRN rotation is in force, whether --rope-scaling yarn forced it or the checkpoint's own rope_scaling block declares it. With a non-YaRN rotation in force the knobs are inert, exactly as in b10621, whose llama_context reads them only under LLAMA_ROPE_SCALING_TYPE_YARN. The families that implement YaRN outside the shared seam (DeepSeek V2/V3.2/V4, gpt-oss, Mellum, TeleChat3) build it from their own config; an override installed against one of them refuses to serve (models::rope_overrides::verify_applied) rather than being ignored. The sentinel (-1.0) resolves to 1.0 for a YaRN rotation, upstream's own substitution; 0.0 is full interpolation.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--yarn-ext-factor"
+        ],
+        "env": "LLAMA_ARG_YARN_EXT_FACTOR",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--yarn-orig-ctx",
+      "section": "common params",
+      "spellings": [
+        "--yarn-orig-ctx"
+      ],
+      "long_spellings": [
+        "--yarn-orig-ctx"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_YARN_ORIG_CTX",
+      "default": "0 = model training context size",
+      "description": "YaRN: original context size of model (default: 0 = model training context size) (env: LLAMA_ARG_YARN_ORIG_CTX)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1472,
+      "test": "tests/llama_compat_yarn_override.rs",
+      "notes": "Spelling and env accepted, and since #1472 a non-sentinel value tunes the rotation: the shared RoPE path builds a YaRN frequency table (RopeScalingKind::Yarn) and the knobs overlay it wherever a YaRN rotation is in force, whether --rope-scaling yarn forced it or the checkpoint's own rope_scaling block declares it. With a non-YaRN rotation in force the knobs are inert, exactly as in b10621, whose llama_context reads them only under LLAMA_ROPE_SCALING_TYPE_YARN. The families that implement YaRN outside the shared seam (DeepSeek V2/V3.2/V4, gpt-oss, Mellum, TeleChat3) build it from their own config; an override installed against one of them refuses to serve (models::rope_overrides::verify_applied) rather than being ignored. The sentinel (0) resolves to the checkpoint's original_max_position_embeddings, then max_position_embeddings, then upstream YarnRoPE's 4096, mirroring b10621's n_ctx_orig_yarn chain.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--yarn-orig-ctx"
+        ],
+        "env": "LLAMA_ARG_YARN_ORIG_CTX",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:cache_prompt",
+      "field": "cache_prompt",
+      "aliases": [],
+      "parent": null,
+      "field_type": "bool",
+      "description": "Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1473,
+      "test": "src/server/routes/native_route_tests.rs",
+      "notes": "Honored on every route the prompt cache now covers, including native /completion since #1473, where the field is declared on NativeCompletionRequest and false withholds the cache request context, which skips both the prefix lookup and the donate-back. true asserts upstream's default and, as upstream, does not re-enable the cache for one request against a server-wide disable.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "cache_prompt"
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:n_cache_reuse",
+      "field": "n_cache_reuse",
+      "aliases": [],
+      "parent": null,
+      "field_type": "num",
+      "description": "Min chunk size to attempt reusing from the cache via KV shifting. See --cache-reuse arg",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1473,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "Follows --cache-reuse, which is not_applicable permanently (#1473): a per-request minimum chunk size has nothing to tune when no KV operation re-bases a cached span's rotary positions. The field stays undeclared on NativeCompletionRequest, and the named conformance test asserts that absence in both directions, so declaring it later forces this entry to flip in the same change.",
+      "divergence": [
+        "the field is not accepted: KV-shift chunk reuse does not exist, so a per-request threshold has nothing to tune"
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:n_discard",
+      "field": "n_discard",
+      "aliases": [],
+      "parent": null,
+      "field_type": "num",
+      "description": "Number of tokens after n_keep that may be discarded when shifting context (0 = half context)",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1472,
+      "test": "src/server/batch/scheduler_tests.rs",
+      "notes": "Declared on NativeCompletionRequest and honored: how many tokens past the retained prefix each context shift discards, with 0 (the default) resolving to half of the non-retained window exactly as upstream's n_left / 2. When a prefill chunk overshoots the bound the discard is raised to the excess so the cap is restored in one shift (context_shift_trim_depth). Negative values are refused with a 400 naming the field.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "n_discard"
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:n_keep",
+      "field": "n_keep",
+      "aliases": [],
+      "parent": null,
+      "field_type": "num",
+      "description": "Specify the number of tokens from the initial prompt to retain when context size is exceeded. Use -1 to retain all tokens from the prompt",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1472,
+      "test": "src/server/batch/scheduler_tests.rs",
+      "notes": "Declared on NativeCompletionRequest and honored: the per-request retained prefix for context shifts, winning over the server-wide --keep, with -1 = retain the whole initial prompt. Out-of-domain values (below -1) are refused with a 400 naming the field (validate_retention). The resolved value is echoed in the response's generation_settings.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "n_keep"
+      }
+    }
+  ]
+}

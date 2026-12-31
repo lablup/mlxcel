@@ -31,7 +31,7 @@ function mount(locale: 'en' | 'ko' = 'en'): HTMLDivElement {
 /** Text a reader sees without opening anything: every closed disclosure contributes its summary only. */
 function collapsedText(element: Element): string {
   const copy = element.cloneNode(true) as Element;
-  for (const details of copy.querySelectorAll('details:not([open])')) for (const child of [...details.children]) if (child.tagName !== 'SUMMARY') child.remove();
+  for (const toggle of copy.querySelectorAll('.ds-disclosure > button[aria-expanded="false"]')) toggle.nextElementSibling?.remove();
   return copy.textContent ?? '';
 }
 // One sample of the selected model, as the reducer records it: without one, a live page waits.
@@ -60,13 +60,13 @@ describe('Activity page', () => {
     expect(actions.selectModel).not.toHaveBeenCalled();
     expect(element.textContent).not.toContain('Show recent history');
   });
-  it('puts the last snapshot time in the header description instead of a separate line', () => {
+  it('says the snapshot time once, beside the model picker, and opens with no description', () => {
     snapshot = { ...initialSnapshot(), connection: 'ready', lastSuccessfulAt: Date.parse('2026-09-15T01:02:03Z') };
     const element = mount();
-    const description = element.querySelector('.ds-page-description')?.textContent ?? '';
-    expect(description.startsWith(t('en', 'activity.intro'))).toBe(true);
-    expect(description).toContain('Last snapshot');
-    expect(element.querySelector('.activity-updated')).toBeNull();
+    expect(element.querySelector('.ds-page-description')).toBeNull();
+    const updated = element.querySelectorAll('.activity-updated');
+    expect(updated).toHaveLength(1);
+    expect(updated[0].textContent).toMatch(/^Last snapshot \d/);
   });
   it('offers loaded models first, then catalog order, labelled by the verbatim display name', () => {
     const named = (id: string, state: CatalogEntry['lifecycle']['state']): CatalogEntry => ({ ...entry, identity: { ...entry.identity, id, display_name: `${id}-name` }, lifecycle: { ...entry.lifecycle, state } });
@@ -89,9 +89,9 @@ describe('Activity page', () => {
     expect(visible).toContain(t(locale, 'activity.error.stale_revision'));
     expect(visible).not.toContain('stale_revision');
     expect(element.textContent).not.toContain('SECRET');
-    const details = element.querySelector<HTMLDetailsElement>('.activity-operation__details');
-    await act(async () => { details?.querySelector('summary')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(details?.open).toBe(true);
+    const details = element.querySelector('.activity-operation__details');
+    await act(async () => { details?.querySelector<HTMLButtonElement>(':scope > button')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(details?.querySelector(':scope > button')?.getAttribute('aria-expanded')).toBe('true');
     expect(details?.textContent).toContain(t(locale, 'activity.details.error_code', { code: 'stale_revision' }));
     expect(element.textContent).not.toContain('SECRET');
   });
@@ -102,8 +102,8 @@ describe('Activity page', () => {
     const visible = collapsedText(element);
     expect(visible).toContain(t('en', 'activity.error.other'));
     expect(visible).not.toContain('brand_new_code');
-    const details = element.querySelector<HTMLDetailsElement>('.activity-operation__details');
-    await act(async () => { details?.querySelector('summary')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const details = element.querySelector('.activity-operation__details');
+    await act(async () => { details?.querySelector<HTMLButtonElement>(':scope > button')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(details?.textContent).toContain(t('en', 'activity.details.error_code', { code: 'brand_new_code' }));
     expect(element.textContent).not.toContain('SECRET');
   });
@@ -125,9 +125,9 @@ describe('Activity page', () => {
     expect(visible).toContain(entry.identity.display_name);
     expect(visible).toContain(t('en', 'activity.target.unknown_model'));
     expect(visible).not.toContain('model_load');
-    const details = element.querySelector<HTMLDetailsElement>('.activity-operation__details');
-    await act(async () => { details?.querySelector('summary')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(details?.open).toBe(true);
+    const details = element.querySelector('.activity-operation__details');
+    await act(async () => { details?.querySelector<HTMLButtonElement>(':scope > button')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(details?.querySelector(':scope > button')?.getAttribute('aria-expanded')).toBe('true');
     expect(details?.textContent).toContain(known.operation_id);
     expect(details?.textContent).toContain(entry.identity.id);
   });

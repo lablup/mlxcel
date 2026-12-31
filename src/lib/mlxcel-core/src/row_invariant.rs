@@ -81,6 +81,22 @@ pub fn matvec(x: &MlxArray, w: &MlxArray, output_dtype: i32) -> Option<UniquePtr
     ffi::row_invariant_matvec(x, w, output_dtype).ok()
 }
 
+/// Rows of f32 input up to which [`matvec`] takes about the time of one row.
+const NARROW_ROWS: i32 = 8;
+
+/// `x [.., K] @ w [N, K]^T` scored in f32 from a weight kept in its own dtype,
+/// through [`matvec`] in runs of [`NARROW_ROWS`] rows. `matmul` would need an
+/// f32 copy of the weight, twice the bytes of a half-precision one. `None`
+/// where [`matvec`] cannot run.
+///
+/// Used by: `models::deepseek_v4` (the MIR head).
+pub fn score_f32(x: &MlxArray, w: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+    if !available() {
+        return None;
+    }
+    try_in_row_chunks(x, NARROW_ROWS, |rows| matvec(rows, w, dtype::FLOAT32))
+}
+
 /// How the products built inside a [`Scope`] are formed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mode {
@@ -396,18 +412,30 @@ fn in_row_chunks(
     chunk: i32,
     f: impl Fn(&MlxArray) -> UniquePtr<MlxArray>,
 ) -> UniquePtr<MlxArray> {
+    try_in_row_chunks(x, chunk, |rows| Some(f(rows))).expect("every group has a result")
+}
+
+/// [`in_row_chunks`] with an `f` that may refuse its rows, which refuses the
+/// whole product.
+///
+/// Used by: [`in_row_chunks`], [`score_f32`].
+fn try_in_row_chunks(
+    x: &MlxArray,
+    chunk: i32,
+    f: impl Fn(&MlxArray) -> Option<UniquePtr<MlxArray>>,
+) -> Option<UniquePtr<MlxArray>> {
     let shape = crate::array_shape(x);
     let (&width, leading) = shape.split_last().expect("rank >= 1");
     let rows: i32 = leading.iter().product();
     let chunk = chunk.max(1);
     let flat = crate::reshape(x, &[rows, width]);
-    let mut parts: Vec<UniquePtr<MlxArray>> = (0..rows.max(1))
+    let mut parts = (0..rows.max(1))
         .step_by(chunk as usize)
         .map(|start| {
             let end = (start + chunk).min(rows);
             f(&crate::utils::slice_axis(&flat, 0, start, end))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     let y = if parts.len() == 1 {
         parts.pop().expect("one part")
     } else {
@@ -416,7 +444,7 @@ fn in_row_chunks(
     };
     let mut out_shape = leading.to_vec();
     out_shape.push(*crate::array_shape(&y).last().expect("rank >= 1"));
-    crate::reshape(&y, &out_shape)
+    Some(crate::reshape(&y, &out_shape))
 }
 
 /// `layer.forward` over the rows of a CUDA verify block `x [.., K]`, every

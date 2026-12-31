@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde::de::IntoDeserializer;
 
 use crate::models::bailing_moe::TokenIdField;
-use crate::models::deepseek_v4::{QuantizationV4, RopeScalingV4};
+use crate::models::deepseek_v4::{QuantOverride, QuantizationV4, RopeScalingV4};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScoringFunc {
@@ -267,15 +267,14 @@ impl ModelArgs {
             .unwrap_or_else(|| "affine".to_string())
     }
 
-    pub(crate) fn quantization_override(&self, path: &str) -> Option<QuantOverrideV41> {
-        let value = self.quantization_block()?.overrides.get(path)?;
-        serde_json::from_value(value.clone()).ok()
+    pub(crate) fn quantization_override(&self, path: &str) -> Option<QuantOverride> {
+        self.quantization_block()?.override_for(path)
     }
 
     pub(crate) fn expert_quantization(&self, path: &str) -> (i32, i32, String) {
         if let Some(override_) = self.quantization_override(path) {
-            let mode = override_.mode.unwrap_or_else(|| "affine".to_string());
-            return (override_.group_size, override_.bits, mode);
+            let (group_size, bits, mode) = override_.params();
+            return (group_size, bits, mode.to_string());
         }
         (self.group_size(), self.bits(), self.quantization_mode())
     }
@@ -485,6 +484,9 @@ impl ModelArgs {
                 &quant.mode.clone().unwrap_or_else(|| "affine".into()),
             )
             .map_err(|e| format!("DeepSeek-V4.1 quantization: {e}"))?;
+            quant
+                .check_override_names()
+                .map_err(|e| format!("DeepSeek-V4.1 quantization: {e}"))?;
         }
         for (name, value) in [
             ("vision_num_layers", self.vision_num_layers),
@@ -543,12 +545,4 @@ impl ModelArgs {
             max_wh_ratio: self.vision_max_wh_ratio,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct QuantOverrideV41 {
-    group_size: i32,
-    bits: i32,
-    #[serde(default)]
-    mode: Option<String>,
 }

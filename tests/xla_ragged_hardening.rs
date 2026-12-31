@@ -674,6 +674,44 @@ fn a_failed_second_chunk_invalidates_only_its_slot() {
     assert_eq!(got, want, "the retry leaves nothing of the failed prefill");
 }
 
+/// Issue #4469: on CUDA the chunks of one prefill share their scratch, and the
+/// pool gives it back when the prefill ends, also when a chunk fails. A bucket
+/// runs on the device its base opened, and a server's base is too small for
+/// chunks. The scores of a chunk take 64 MiB here, more than the 32 MiB block
+/// the driver can keep after a trim.
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn chunks_reuse_the_pool_and_a_finished_prefill_empties_it() {
+    let fixture = create_tiny_model();
+    let device = device();
+    let alone = with_chunk(1024, || {
+        IreeRaggedLlama::load(fixture.path(), &device, 4, 8192)
+    });
+    let base = with_chunk(1024, || {
+        IreeRaggedLlama::load_for_buckets(fixture.path(), &device, 4, &[CAPACITY, 8192])
+    });
+    let bucket = with_chunk(1024, || base.load_bucket(fixture.path(), &device, 8192));
+    let prompt = chunk_prompt(2500, 3);
+    for (name, mut engine) in [("one engine", alone), ("a bucket", bucket)] {
+        for failing_chunk in [0, 3] {
+            engine.test_set_prefill_chunk_failure(failing_chunk);
+            let result = engine.prefill_slot_logits(0, &prompt);
+            assert_eq!(result.is_err(), failing_chunk != 0);
+            let probe = engine.test_pool_probe();
+            if device != "cuda" {
+                assert!(probe.is_none(), "{device} has no CUDA pool");
+                continue;
+            }
+            let probe = probe.expect("a prefill of three chunks");
+            assert!(probe.kept_between_chunks >= 64 << 20, "{name}: {probe:?}");
+            assert!(
+                probe.reserved_now * 2 <= probe.kept_between_chunks,
+                "{name}: {probe:?}"
+            );
+        }
+    }
+}
+
 /// Issue #4417: the single-sequence engine takes the same driver. A failed
 /// chunk leaves no cache to decode from.
 #[test]

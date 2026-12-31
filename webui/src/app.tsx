@@ -1,6 +1,5 @@
 import React, { Suspense, use, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelId, WebUiSnapshot } from './api/types';
-import { CommandPalette } from './command-palette';
 import { AppShell, globalShortcuts, type RouteId, type ShellLoadedModel } from './design-system/shell';
 import { useNotices } from './design-system/notices';
 import { useModelStartNotices } from './model-notices';
@@ -12,10 +11,10 @@ import { Button, IconButton } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { Dialog } from './design-system/local-components';
 import { requestDetail } from './features/models/detail-request';
-import { classifyAuthFailure, connectedDetail, connectionFooterDetails, connectionFooterLabel, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
+import { classifyAuthFailure, connectionItems, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
 import { useWebUi, useWebUiActions } from './state';
 import { t, testId } from './i18n/catalog';
-import { replaceConversations, requestNewConversation } from './features/chat/session';
+import { replaceConversations, requestChat, useChatLocked, useCurrentConversation, useHasConversations, type ChatRequest } from './features/chat/session';
 import { resetLibraryView } from './features/models/library-view';
 import { DEFAULT_SETTINGS_SECTION, settingsSectionFrom, settingsSectionHash, type SettingsSection } from './features/settings/sections';
 
@@ -61,9 +60,23 @@ const Chat = chat.Route;
 const ActivityPage = activity.Route;
 const SettingsScreen = settings.Route;
 const DesignGallery = gallery.Route;
-// The toast stack (ui-common NotificationStack) is fetched the first time a notice exists, so
-// the first bundle does not carry it.
-const ToastStack = React.lazy(() => import('./design-system/common-toasts').then((module) => ({ default: module.ToastStack })));
+// The palette and the toast stack do not fit the first bundle either. They stand outside
+// RouteLoadBoundary, so each has a stand-in for a chunk that fails to arrive: an error thrown there
+// would unmount the whole root, and with it the conversations, which are in memory only.
+const palette = splitRoute<React.ComponentProps<typeof import('./command-palette').CommandPalette>>(() => import('./command-palette').then((module) => module.CommandPalette, () => PaletteLoadFailed));
+const CommandPalette = palette.Route;
+// The sidebar's conversations: a chunk of its own, fetched after start-up and rendered only once a conversation exists.
+const loadConversationNav = () => import('./features/chat/conversation-nav').then((module) => module.ConversationNav);
+// The toast stack is ui-common's NotificationStack.
+const toasts = splitRoute<object>(() => import('./design-system/common-toasts').then((module) => module.ToastStack, () => () => null));
+const ToastStack = toasts.Route;
+
+function LoadFailed({ locale }: { locale: AppearancePreferences['locale'] }): React.JSX.Element {
+  return <ErrorBanner title={t(locale, 'route.load_failed.title')} body={t(locale, 'route.load_failed.body')} testId={testId('route.load_failed.title')} action={<Button onClick={() => window.location.reload()}>{t(locale, 'common.reload')}</Button>} />;
+}
+function PaletteLoadFailed(props: { open: boolean; locale: AppearancePreferences['locale']; onClose: () => void }): React.JSX.Element {
+  return <Dialog open={props.open} title={t(props.locale, 'command.title')} onClose={props.onClose} testId="command-dialog" closeLabel={t(props.locale, 'common.close')}><LoadFailed locale={props.locale} /></Dialog>;
+}
 
 // A route chunk that fails to arrive (server unreachable, or replaced under an open tab) would
 // otherwise unmount the whole root; this keeps the shell up in its place. Browsers keep a failed
@@ -75,15 +88,13 @@ class RouteLoadBoundary extends React.Component<{ locale: AppearancePreferences[
     return props.resetKey === state.resetKey ? null : { failed: false, resetKey: props.resetKey };
   }
   render(): React.ReactNode {
-    if (!this.state.failed) return this.props.children;
-    const locale = this.props.locale;
-    return <ErrorBanner title={t(locale, 'route.load_failed.title')} body={t(locale, 'route.load_failed.body')} testId={testId('route.load_failed.title')} action={<Button onClick={() => window.location.reload()}>{t(locale, 'common.reload')}</Button>} />;
+    return this.state.failed ? <LoadFailed locale={this.props.locale} /> : this.props.children;
   }
 }
 
-/** Loads every split route; a test awaits it once so later renders do not suspend. */
+/** Loads every split chunk of this module; a test awaits it once so later renders do not suspend. */
 export function preloadRoutes(): Promise<unknown> {
-  return Promise.all([models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload()]);
+  return Promise.all([palette.preload(), toasts.preload(), models.preload(), chat.preload(), activity.preload(), settings.preload(), gallery.preload(), loadConversationNav()]);
 }
 
 type Overlay = 'command' | 'help' | null;
@@ -110,8 +121,14 @@ export function App(): React.JSX.Element {
   const route = hashLocation.route;
   const [appearance, setAppearance] = useState<AppearancePreferences>(loadAppearance);
   const [overlay, setOverlay] = useState<Overlay>(null);
+  // Mounted from the first opening on, so closing keeps the dialog that restores focus.
+  const [paletteUsed, setPaletteUsed] = useState(false);
+  if (overlay === 'command' && !paletteUsed) setPaletteUsed(true);
   const [authFailure, setAuthFailure] = useState<AuthFailure | null>(null);
   const authAttemptRef = useRef(0);
+  // Whether the open session has ended without the person clearing the key, which sign-in then says.
+  const signedInRef = useRef(false);
+  const [sessionEnded, setSessionEnded] = useState(false);
 
   useEffect(() => {
     return () => { authAttemptRef.current += 1; };
@@ -156,9 +173,14 @@ export function App(): React.JSX.Element {
     return () => document.removeEventListener('visibilitychange', applyVisibility);
   }, []);
   useEffect(() => {
-    if (snapshot.auth.status === 'authenticated') setAuthFailure(null);
-  }, [snapshot.auth.status]);
-  useEffect(() => { if (snapshot.auth.status === 'signed-out') replaceConversations([]); }, [snapshot.auth.status]);
+    if (snapshot.auth.status === 'authenticated') { signedInRef.current = true; setAuthFailure(null); setSessionEnded(false); }
+    if (snapshot.auth.status === 'signed-out') {
+      replaceConversations([]);
+      resetLibraryView();
+      if (signedInRef.current) { signedInRef.current = false; setSessionEnded(true); }
+    }
+    // Every sign-out is a new `auth`, also when the session began and ended between two renders.
+  }, [snapshot.auth]);
 
   const navigate = (next: RouteId): void => {
     setHashLocation({ route: next, section: DEFAULT_SETTINGS_SECTION });
@@ -173,7 +195,7 @@ export function App(): React.JSX.Element {
     const attempt = authAttemptRef.current + 1;
     authAttemptRef.current = attempt;
     setAuthFailure(null);
-    void actions.login(token).catch((error: unknown) => {
+    void actions.login(token).then(() => { if (authAttemptRef.current === attempt) signedInRef.current = true; }).catch((error: unknown) => {
       if (authAttemptRef.current !== attempt) return;
       if (error instanceof DOMException && error.name === 'AbortError') return;
       setAuthFailure(classifyAuthFailure(error));
@@ -181,8 +203,9 @@ export function App(): React.JSX.Element {
   };
   const logout = (): void => {
     authAttemptRef.current += 1;
+    signedInRef.current = false;
+    setSessionEnded(false);
     setAuthFailure(null);
-    resetLibraryView();
     actions.logout();
   };
   const retry = (): void => {
@@ -205,13 +228,20 @@ export function App(): React.JSX.Element {
     navigate('models');
     setOverlay(null);
   };
-  // Cmd/Ctrl+N and the palette. Signed out, Chat shows the connection surface and nothing
-  // would consume a request, so none is left behind.
-  const newChat = (): void => {
-    if (chatAvailable(snapshot)) requestNewConversation();
+  // The sidebar, Cmd/Ctrl+N and the palette ask Chat, which keeps the guards. Signed out, Chat
+  // shows the connection surface and nothing would consume a request, so none is left behind.
+  const askChat = (request: ChatRequest): void => {
+    if (chatAvailable(snapshot)) requestChat(request);
     navigate('chat');
     setOverlay(null);
   };
+  const newChat = (): void => askChat({ kind: 'new' });
+  const hasConversations = useHasConversations();
+  // Held as state, not as React.lazy: a lazy component would leave the drawer without its list for a moment after it opens.
+  const [ConversationNav, setConversationNav] = useState<Awaited<ReturnType<typeof loadConversationNav>> | null>(null);
+  useEffect(() => { if (hasConversations) void loadConversationNav().then((component) => setConversationNav(() => component), () => undefined); }, [hasConversations]);
+  const currentConversation = useCurrentConversation();
+  const conversationLocked = useChatLocked();
   const loaded = loadedModels(snapshot);
   // Unknown until an authenticated session holds a catalog snapshot (signed out, the window
   // before the first page, and the reset after a server restart): the status bar must not claim
@@ -222,13 +252,13 @@ export function App(): React.JSX.Element {
   useModelStartNotices(appearance.locale, snapshot, () => navigate('models'));
   const notices = useNotices();
   const reachability = shellReachability(appearance.locale, snapshot, { retry, signIn: () => navigate('models'), reload: () => window.location.reload() });
-  const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, login, logout, retry, recoverSchema });
+  const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, sessionEnded, login, logout, retry, recoverSchema });
   return (
     <ProductTheme family={appearance.themeFamily} scheme={scheme} locale={appearance.locale}>
-      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={{ label: connectionFooterLabel(appearance.locale, snapshot), state: snapshot.connection, details: connectionFooterDetails(appearance.locale, snapshot), summary: snapshot.bootstrap === null ? null : connectedDetail(appearance.locale, snapshot) }} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
+      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={connectionItems(appearance.locale, snapshot)} conversationOpen={currentConversation !== null} conversationLocked={conversationLocked} conversations={hasConversations && ConversationNav !== null ? (close) => <ConversationNav locale={appearance.locale} active={route === 'chat'} onRequest={(request) => { close(); askChat(request); }} /> : undefined} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
         <RouteLoadBoundary locale={appearance.locale} resetKey={route}><Suspense fallback={null}>{body}</Suspense></RouteLoadBoundary>
       </AppShell>
-      <CommandPalette open={overlay === 'command'} locale={appearance.locale} catalog={snapshot.catalog} loaded={loaded} onClose={() => setOverlay(null)} onNavigate={(next) => { navigate(next); setOverlay(null); }} onNewChat={newChat} onOpenModel={openModel} />
+      {paletteUsed ? <Suspense fallback={null}><CommandPalette open={overlay === 'command'} locale={appearance.locale} catalog={snapshot.catalog} loaded={loaded} onClose={() => setOverlay(null)} onNavigate={(next) => { navigate(next); setOverlay(null); }} onNewChat={newChat} onOpenModel={openModel} /></Suspense> : null}
       <Dialog open={overlay === 'help'} title={t(appearance.locale, 'help.title')} onClose={() => setOverlay(null)} testId="help-dialog" closeLabel={t(appearance.locale, 'common.close')}>
         <p data-testid={testId('help.body')}>{t(appearance.locale, 'help.body')}</p>
         <ul className="shortcut-list" data-testid="help-shortcuts">
@@ -248,6 +278,7 @@ export function App(): React.JSX.Element {
 interface ProviderRouteContext {
   readonly snapshot: WebUiSnapshot;
   readonly authFailure: AuthFailure | null;
+  readonly sessionEnded: boolean;
   readonly login: (token: string) => void;
   readonly logout: () => void;
   readonly retry: () => void;
@@ -265,17 +296,17 @@ function renderRoute(at: HashLocation, appearance: AppearancePreferences, setApp
 
 function ModelsScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && props.context.snapshot.connection !== 'schema-mismatch') return <ModelsLibrary locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'models.title')} titleTestId={testId('models.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'models.title')} titleTestId={testId('models.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 function ChatScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && props.context.snapshot.connection !== 'schema-mismatch') return <Chat locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'chat.title')} titleTestId={testId('chat.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'chat.title')} titleTestId={testId('chat.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 function ActivityScreen(props: { locale: AppearancePreferences['locale']; context: ProviderRouteContext }): React.JSX.Element {
   if (props.context.snapshot.auth.status === 'authenticated' && !['schema-mismatch', 'forbidden', 'unauthorized'].includes(props.context.snapshot.connection)) return <ActivityPage locale={props.locale} />;
-  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'activity.title')} titleTestId={testId('activity.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
+  return <ProductConnectionSurface locale={props.locale} title={t(props.locale, 'activity.title')} titleTestId={testId('activity.title')} snapshot={props.context.snapshot} authFailure={props.context.authFailure} sessionEnded={props.context.sessionEnded} onLogin={props.context.login} onLogout={props.context.logout} onRetry={props.context.retry} onRecoverSchema={props.context.recoverSchema} />;
 }
 
 export { DEFAULT_APPEARANCE };

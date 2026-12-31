@@ -144,10 +144,7 @@ pub(super) fn single_model_lifecycle_from_state(state: &AppState) -> LifecycleSn
 pub(super) fn single_model_provider_capabilities_from_state(
     state: &AppState,
 ) -> RouterCatalogProviderCapabilities {
-    RouterCatalogProviderCapabilities {
-        image_input: state.media_support.image,
-        audio_input: state.media_support.audio,
-    }
+    RouterCatalogProviderCapabilities::from(state)
 }
 
 #[allow(dead_code)]

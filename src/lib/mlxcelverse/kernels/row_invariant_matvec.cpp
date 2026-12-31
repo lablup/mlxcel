@@ -225,10 +225,15 @@ mlx::core::array row_invariant_matvec(
     }
     auto& kernel =
         mlxcel::select_kernel_port("row_invariant_matvec", "row-invariant matmul", rows_matvec_ports());
-    // One column per SIMD group measured fastest on M3 Ultra decode; the
-    // template keeps NO so a wider tiling can be tried without touching the
+    // Columns per SIMD group. The group loads its input rows once for all of
+    // them, and sharing that load pays for several f32 rows: on an M3 Ultra a
+    // 151936 x 4096 f16 weight takes 8 of them in 1.9 ms with four columns and
+    // 4.1 ms with one (#4629). For half-precision rows one column is as fast
+    // on that weight, and four are up to 1.8 times slower on a verify block's
+    // projections. One column is also fastest for one row, and above 8 rows
+    // the accumulators no longer fit the registers. NO does not touch the
     // summation order.
-    constexpr int NO = 1;
+    const int NO = x.dtype() == float32 && M >= 4 && M <= 8 ? 4 : 1;
     const int groups = (N + NO - 1) / NO;
     auto outputs = kernel(
         {x, w},

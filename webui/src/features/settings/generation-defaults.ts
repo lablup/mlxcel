@@ -1,4 +1,5 @@
 import { formatF32 } from '../../api/settings';
+import { formatNumber } from '../../design-system/format';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 /** Browser-session request defaults. Missing fields inherit server defaults. */
 export interface GenerationDefaults {
@@ -50,9 +51,9 @@ export function resolveEffectiveParameter(name: GenerationField, override: numbe
   return { value: Number(formatF32(serverDefault)), source: 'server' };
 }
 const SOURCE_LABEL: Readonly<Record<Exclude<ParameterSource, 'unknown'>, StringKey>> = { override: 'settings.requests.source.override', session: 'settings.requests.source.session', server: 'settings.requests.source.server' };
-/** One wording for Settings and the Chat hint, so the same state reads the same in both. */
-export function describeEffectiveParameter(locale: Locale, resolved: EffectiveParameter): string {
+/** One wording for Settings and the Chat hint, so the same state reads the same in both. A seed names a sequence, so its digits stay as typed. */
+export function describeEffectiveParameter(locale: Locale, resolved: EffectiveParameter, name?: GenerationField): string {
   if (resolved.source === 'unknown') return t(locale, 'settings.requests.unknown');
-  const value = resolved.value === null ? t(locale, 'settings.value.unset') : String(resolved.value);
+  const value = resolved.value === null ? t(locale, 'settings.value.unset') : name === 'seed' ? String(resolved.value) : formatNumber(resolved.value, locale);
   return t(locale, 'settings.requests.value_source', { value, source: t(locale, SOURCE_LABEL[resolved.source]) });
 }

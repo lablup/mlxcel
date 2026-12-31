@@ -324,7 +324,7 @@ fn drain_events(rx: &mpsc::Receiver<GenerateEvent>) -> Vec<(String, String)> {
         out.push(match ev {
             GenerateEvent::Token(t, _) => ("token".to_string(), t),
             GenerateEvent::TokenWithLogprobs(t, _, _) => ("token_lp".to_string(), t),
-            GenerateEvent::Admitted => continue,
+            GenerateEvent::Admitted | GenerateEvent::Preview(_) => continue,
             GenerateEvent::RequestMemoryRejected(error) => {
                 panic!("unexpected memory rejection: {error}")
             }

@@ -163,6 +163,7 @@ webui = ["dep:rust-embed", "dep:mime_guess"]
 voicechat-mic = ["dep:cpal"]
 
 [dependencies]
+tempfile = "3"
 # MLX - mlxcel-core (direct C++ bindings via cxx)
 mlxcel-core = { path = "src/lib/mlxcel-core", default-features = false }
 
@@ -227,6 +228,12 @@ clap = { version = "4.6.1", features = ["derive", "env"] }
 # offline CLI REPL uses it; the server is unaffected. Default features pull
 # in the terminal backend so arrow-key history works out of the box.
 rustyline = "19"
+# The in-place denoising view of `mlxcel generate --diffusing` (#4606): window
+# size, display width and grapheme clusters. All three are already in the graph
+# through indicatif, tokenizers and rustyline.
+console = { version = "0.16", default-features = false, features = ["std"] }
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 
 # Image processing (for VLM)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -428,7 +435,6 @@ should_implement_trait = "allow"
 
 [dev-dependencies]
 ctor = "1.0.13"
-tempfile = "3"
 # `#[tokio::test(start_paused = true)]` for the socket-timeout unit tests
 # (#1432); `full` does not include the test clock.
 tokio = { version = "1.52", features = ["full", "test-util"] }
@@ -476,6 +482,10 @@ required-features = ["xla-iree", "test-utils"]
 [[test]]
 name = "xla_greedy_timing"
 required-features = ["xla-iree", "test-utils"]
+
+[[test]]
+name = "xla_hyper_probe"
+required-features = ["xla-iree"]
 
 [[test]]
 name = "molmo2_xla_vision_parity"
@@ -559,6 +569,11 @@ required-features = ["xla-iree"]
 # emitter's SSM probe and runs it through the IREE shim on local-task or hip.
 [[example]]
 name = "xla_ssm_probe"
+required-features = ["xla-iree"]
+
+# Qwen4 grouped norm and gated residual vs the MLX fixtures (#4277).
+[[example]]
+name = "xla_hyper_probe"
 required-features = ["xla-iree"]
 
 # Whole-model Mamba2 prefill vs the HF fp32 oracle (#3338): loads a checkpoint

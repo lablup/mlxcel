@@ -10,8 +10,8 @@ The rule is the one of ``src/lib/mlxcel-xla/src/divergence.rs``. A divergence is
 a near-tie only when both sides have the same two best tokens, those are the two
 that were picked, and both top-1 minus top-2 margins are below
 ``--near-tie-margin`` (default 0.05), with a final logit cap undone. It is "not
-judged" when a side recorded no logits, and otherwise it needs analysis: the
-oracle is a reference, so a mismatch does not say which side is wrong.
+judged" when a side recorded no usable logits, and otherwise it needs analysis:
+the oracle is a reference, so a mismatch does not say which side is wrong.
 
 The stream's logits come from an ``xla_traj_dump`` JSON given as ``--ids-json``.
 Plain ids and text carry none, so they can show an exact stream but not a
@@ -147,11 +147,16 @@ def _candidates(side: dict | None, index: int) -> list[tuple[int, float]] | None
     or ``None`` when there are no usable ones."""
     try:
         ids, logits = side["ref_top5_ids"][index], side["ref_top5_logits"][index]
+        if len(ids) != len(logits) or len(ids) < 2:
+            return None
         pairs = [(int(i), float(v)) for i, v in zip(ids, logits)]
-    except (TypeError, KeyError, IndexError, ValueError):
+    except (TypeError, KeyError, IndexError, ValueError, OverflowError):
         return None
-    usable = len(pairs) >= 2 and all(math.isfinite(v) for _, v in pairs)
-    return pairs if usable else None
+    if not all(math.isfinite(v) for _, v in pairs):
+        return None
+    if any(a[1] < b[1] for a, b in zip(pairs, pairs[1:])):
+        return None
+    return pairs
 
 
 def judge(

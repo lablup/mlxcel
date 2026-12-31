@@ -23,10 +23,10 @@ use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 
 use super::{
     AdmissionWaiter, ChatWorkerGoneError, DECODE_HANG_TIMEOUT, GenerateEvent, GenerationResult,
-    ModelProvider, ModelRequest, PrefillStats, QueueReservationMode, RequestRuntimeDefaults,
-    SingleStreamQueueReservation, StopKind, TokenMeta, await_request_admission,
-    drain_generation_events, drain_generation_events_with_logprobs,
-    drain_generation_events_with_logprobs_observing_prefill,
+    ModelProvider, ModelRequest, PrefillStats, PreviewSlot, QueueReservationMode,
+    RequestRuntimeDefaults, SingleStreamQueueReservation, StopKind, TokenMeta,
+    await_request_admission, drain_generation_events, drain_generation_events_with_logprobs,
+    drain_generation_events_with_logprobs_observing_prefill, drain_generation_events_with_prefill,
     legacy_request_memory_admission_enabled, observe_worker_exit,
     request_memory_provider_wait_enabled, request_memory_worker_path_supported,
     send_shutdown_signal, tokenize_prompt_for_generation,
@@ -646,6 +646,27 @@ fn live_runtime_defaults_preserve_the_startup_zero_timeout_fallback() {
 
 // ── Long-prefill regression tests ───────────────────────────────
 
+/// A slow client is handed the newest preview where the first one was queued,
+/// and always before the end of the run.
+#[test]
+fn previews_reach_the_handler_as_snapshot_tokens() {
+    let (tx, rx) = mpsc::channel();
+    let slot = PreviewSlot::default();
+    for text in ["one", "one two"] {
+        assert!(slot.offer(text.to_string(), &tx));
+    }
+    tx.send(GenerateEvent::Error("end".to_string())).unwrap();
+    let mut seen = Vec::new();
+    let end = drain_generation_events_with_prefill(
+        rx,
+        Duration::from_secs(5),
+        |text, meta, _| seen.push((text, meta.diffusion_snapshot)),
+        |_| {},
+    );
+    assert_eq!(seen, [("one two".to_string(), true)]);
+    assert_eq!(end.unwrap_err().to_string(), "end");
+}
+
 /// Verifies that `drain_generation_events_impl` (the private core loop used by
 /// every drain function) does not apply any timeout during the prefill phase
 /// (before the first token arrives). A prompt with 32k tokens may take tens of
@@ -721,7 +742,7 @@ fn drain_generation_events_impl_survives_long_prefill_before_first_token() {
             Ok(Some(r))
         }
         GenerateEvent::Error(e) => Err(anyhow::anyhow!(e)),
-        GenerateEvent::Admitted => Ok(None),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
         GenerateEvent::RequestMemoryRejected(e) => Err(anyhow::Error::new(e)),
     })
     .expect("drain_generation_events_impl must not error during long prefill");
@@ -796,7 +817,7 @@ fn drain_generation_events_impl_detects_phase2_decode_hang() {
         GenerateEvent::Prefill(_) => Ok(None),
         GenerateEvent::Done(r) => Ok(Some(r)),
         GenerateEvent::Error(e) => Err(anyhow::anyhow!(e)),
-        GenerateEvent::Admitted => Ok(None),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => Ok(None),
         GenerateEvent::RequestMemoryRejected(e) => Err(anyhow::Error::new(e)),
     });
 

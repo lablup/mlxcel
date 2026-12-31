@@ -532,13 +532,29 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         ),
         // b10621 disabled-feature stubs (#1435): server tools, MCP, and the
         // UI's CORS proxy are never implemented here (the enabling flags
-        // fail startup in `cli::ui_compat_args`), so these four routes
+        // fail startup in `cli::ui_compat_args`), so these routes
         // always answer upstream's 403 `feature_disabled` envelope, exactly
         // as a llama-server with the features off does.
         reg(
             "/tools",
             Method::POST,
             get(routes::feature_disabled).post(routes::feature_disabled),
+        ),
+        // The background-task routes v1.2.0 added next to `/tools`.
+        reg(
+            "/tools/tasks",
+            Method::POST,
+            post(routes::feature_disabled).delete(routes::feature_disabled),
+        ),
+        reg(
+            "/tools/tasks/events",
+            Method::GET,
+            get(routes::feature_disabled),
+        ),
+        reg(
+            "/tools/tasks/output",
+            Method::GET,
+            get(routes::feature_disabled),
         ),
         reg(
             "/cors-proxy",

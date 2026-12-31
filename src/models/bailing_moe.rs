@@ -104,7 +104,8 @@ use std::path::Path;
 
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::switch_layers::{
-    GroupMaskFill, SwitchGLU, fused_moe_enabled, group_mask_scores_with_fill, moe_weighted_sum,
+    GroupMaskFill, SwitchGLU, build_with_stacked_experts, fused_moe_enabled,
+    group_mask_scores_with_fill, moe_weighted_sum,
 };
 
 // Configuration.
@@ -2054,8 +2055,16 @@ impl BailingMoeModel {
         // `from_weights` validates again for the owned-weights route.
         args.validate()?;
 
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // Validated in the layout the checkpoint ships first, so a missing or
+        // misshapen expert is still reported under its own key.
+        if crate::models::switch_layers::will_stack_experts(&weights, args.num_hidden_layers) {
+            validate_weights(&weights, &args)?;
+        }
+        let model =
+            build_with_stacked_experts(&mut weights, args.num_hidden_layers, None, |map| {
+                Self::from_weights(map, &args)
+            })?;
 
         Ok((model, args))
     }

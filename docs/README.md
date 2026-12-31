@@ -15,7 +15,7 @@ MkDocs pages are added later.
 Current GitHub-facing docs:
 
 1. `installation.md` - platform prerequisites and build flags for macOS, Linux with CUDA, Linux with AMD ROCm, Windows with AMD ROCm, and Windows with NVIDIA CUDA (experimental).
-2. `environment-variables.md` - `MLXCEL_*` runtime, build, downloader, cache, and diagnostic knobs.
+2. `environment-variables.md` - `MLXCEL_*` runtime, build, downloader, cache, and diagnostic knobs. See [FP4 execution](fp4-execution.md) for the activation policy and consumer inventory.
 3. `benchmarks.md` - benchmark methodology and the requirements for future raw result tables.
 4. `supported-models.md` - maintained architecture/checkpoint support matrix.
 5. `architecture.md` - runtime architecture and major components, including mlxcelverse (the per-backend MLX overlays and mlxcel kernels under `src/lib/mlxcelverse/`).
@@ -26,7 +26,7 @@ Current GitHub-facing docs:
 10. `server-features.md` - operator guide to server routes, model-store and router semantics, LoRA, settings, streaming, observability, transport, and security boundaries.
 11. `audio-api.md` - implemented `/v1/audio` endpoints: audio-capable chat and Whisper STT setup, container and streaming behavior, request/response reference, WAV output, and validation order.
 12. `adding-models.md` - contribution guide for new model architectures.
-13. `block-diffusion.md` - DiffusionGemma block-diffusion generation: canvas denoising vs autoregressive, CLI flags, throughput, and phase 1 limitations.
+13. `block-diffusion.md` - Block diffusion and self-speculative decoding with DiffusionGemma, Nemotron-Labs-Diffusion and MIR: how they decode, CLI and server flags, streaming and previews, throughput.
 14. `python-client.md` (Korean: `python-client.ko.md`) - the `mlxcel` Python client over the OpenAI-compatible server, covering engine-binary resolution and on-demand provisioning (`python -m mlxcel install`, `MLXCEL_NO_DOWNLOAD`, the version-keyed cache), managed and connect modes, streaming, chat, structured output, the `openai_client` escape hatch, async usage, and troubleshooting.
 15. `audio-preprocessing.md` - shared WAV/MP3/FLAC model-input normalization, loaded family policy, resource limits, cancellation, metrics, and current XLA capability boundary.
 16. `speculative-acceptance.md` - speculative-decoding acceptance rules, which rule each code path runs, the distribution-preservation guarantee, offline `--draft-model` routing, and per-request acceptance reporting.
@@ -37,7 +37,7 @@ Current GitHub-facing docs:
 21. `code-guidelines.md` - the file-size and module-split thresholds, including when to extract a `<name>_helpers.rs` and when inline tests move to a sibling `_tests.rs`, the `// Used by:` annotation convention for shared functions, the JIT kernel rule that every varying input dtype must appear in `template_args` because CUDA keys the compiled-module cache on it, and the `HashMap` iteration-order rule covering what counts as an order-sensitive consumer, why a stable sort on a non-total key does not pin the result, the fresh-map-per-iteration testing requirement, and why no static check enforces it.
 22. `embeddings.md` - the `/v1/embeddings` and `/v1/rerank` endpoints plus `mlxcel embed` and `mlxcel rerank`: embedding and reranker detection, pooling and scoring, multimodal and late-interaction inputs, request/response schemas, server flags, error codes, and family-registration guidance.
 23. `token-classification.md` - `mlxcel tag` and `mlxcel extract`: BIO / BIOES token classification with windowed scoring, span decoding and redaction, the span-extraction request and output shapes, detection, load-time errors, and how to add a family.
-24. `llama-server-compat.md` - the verified llama-server b10621 compatibility boundary: how to read the machine-readable manifest under `compat/llama-server/b10621/`, the compatibility-policy states, the area sharding used by epic #1431, the CI gates, and the deterministic regeneration procedure.
+24. `llama-server-compat.md` - the verified llama-server v1.2.0 compatibility boundary: how to read the machine-readable manifest under `compat/llama-server/b13368/`, the compatibility-policy states, the area sharding used by epic #1431, the CI gates, and the deterministic regeneration procedure.
 25. `webui/README.md` - the bundled browser WebUI (`--webui`): the English and Korean user guide (quickstarts, keys, remote access, models, settings and privacy, troubleshooting), the contributor workflow, and the API, state-machine, UX, and design-system contracts behind it. `webui-integration-matrix.md` is its release evidence record.
 26. `model-triage.md` - dispositions for reported model-coverage gaps, each with the evidence it rests on, and what a port of the remaining candidates would add.
 27. `vision-model-scope.md` - the scope record for detection, segmentation, 3D body, grounding, and image or video generation families: which are supported, which moved to the image-generation and dense-prediction epics with their port issues, which remain out of scope, and the criteria for re-scoping one.
@@ -57,7 +57,7 @@ Current GitHub-facing docs:
 41. [Anthropic Messages API](anthropic-messages.md) - `/v1/messages`, `/v1/messages/count_tokens`, `/api/hello`, content blocks, extended thinking, billing-stamp pinning and history compaction.
 42. [Prompt cache: design and operator guide](prompt-cache.md) - prefix KV cache architecture, cache keys, Automatic Prefix Caching (APC), session snapshots, reproducibility, metrics and troubleshooting.
 43. [Vision-language models](vision-language-models.md) - VLM pipeline, OCR/encoder-decoder families (Florence-2, Falcon-OCR, GOT-OCR 2.0, Nemotron-Parse), CLI/API image/video/audio inputs and the vision feature cache.
-44. [Tuning profiles](tuning-profiles.md) - process-wide serving knobs and per-row-bucket kernel tactics (`mlxcel tune --serving`, `mlxcel tune --kernels`, ROCm QMM profiles).
+44. [Tuning profiles](tuning-profiles.md) - process-wide serving knobs and per-row-bucket kernel tactics (`mlxcel tune --serving`, `mlxcel tune --kernels`, ROCm QMM profiles) and the FP4 precision search plan (`mlxcel tune --precision --dry-run`).
 45. [Sharing prompt prefixes with Mooncake Store](mooncake-store.md) - optional ADR 0011 external prefix adapter for sharing immutable KV chunks across local server processes.
 46. [Nemotron-H request memory admission](request-memory-admission.md) - Metal text-only Nemotron-H memory admission checks and single-row clamp behavior.
 47. [Model catalog](model-catalog.md) (`model-catalog.tsv`) - inventory of checkpoints in the benchmark store and their verification evidence.

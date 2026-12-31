@@ -73,10 +73,16 @@ pub(crate) mod moe;
 mod attention;
 
 #[path = "deepseek_v4_sanitize.rs"]
-mod sanitize;
+pub(crate) mod sanitize;
+
+#[path = "deepseek_v4_export.rs"]
+mod export;
 
 #[path = "deepseek_v4_layer_state.rs"]
 mod layer_state;
+
+#[path = "deepseek_v4_canvas.rs"]
+pub(crate) mod canvas;
 
 #[cfg(test)]
 #[path = "deepseek_v4_tests.rs"]
@@ -97,9 +103,10 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::bailing_moe::TokenIdField;
+use crate::models::rope_utils::printable_label;
 
 use attention::V4Attention;
-pub(crate) use attention::sparse_pooled_attention;
+pub(crate) use attention::{sparse_pooled_attention, window_bands};
 use compress::PoolingCache;
 use hyper::{HyperConnection, HyperHead, hc_expand};
 use layer_state::LentV4Caches;
@@ -143,6 +150,52 @@ pub struct QuantOverride {
     pub bits: i32,
     #[serde(default)]
     pub mode: Option<String>,
+}
+
+impl QuantOverride {
+    /// `(group_size, bits, mode)`; an entry without a mode is affine.
+    pub(crate) fn params(&self) -> (i32, i32, &str) {
+        let mode = self.mode.as_deref().unwrap_or("affine");
+        (self.group_size, self.bits, mode)
+    }
+}
+
+impl QuantizationV4 {
+    /// The parameters declared for the module `path`, whose entry mlx-vlm
+    /// writes under [`sanitize::MLX_VLM_PREFIX`]. A `true` or `false` entry
+    /// declares none.
+    ///
+    /// Used by: DeepSeek-V4, DeepSeek-V4.1
+    pub(crate) fn override_for(&self, path: &str) -> Option<QuantOverride> {
+        [path, &format!("{}{path}", sanitize::MLX_VLM_PREFIX)]
+            .into_iter()
+            .filter_map(|name| self.overrides.get(name))
+            .find(|value| value.is_object())
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    /// Refuse a block that declares two different sets of parameters for one
+    /// module, one of them under [`sanitize::MLX_VLM_PREFIX`].
+    ///
+    /// Used by: DeepSeek-V4, DeepSeek-V4.1
+    pub(crate) fn check_override_names(&self) -> Result<(), String> {
+        let declared = |name: &str| -> Option<QuantOverride> {
+            serde_json::from_value(self.overrides.get(name)?.clone()).ok()
+        };
+        for name in self.overrides.keys() {
+            if let Some(path) = name.strip_prefix(sanitize::MLX_VLM_PREFIX)
+                && let (Some(plain), Some(prefixed)) = (declared(path), declared(name))
+                && plain.params() != prefixed.params()
+            {
+                return Err(format!(
+                    "`{}` has different parameters with and without `{}`",
+                    printable_label(path).escape_debug(),
+                    sanitize::MLX_VLM_PREFIX
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +293,7 @@ pub struct ModelArgs {
     /// reject the pair as a duplicate field.
     #[serde(default)]
     pub quantization: Option<QuantizationV4>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "export::quantization_config")]
     pub quantization_config: Option<QuantizationV4>,
 }
 
@@ -359,8 +412,7 @@ impl ModelArgs {
     /// The explicit per-module-path quantization override for `path`, if the
     /// config declares one (object-valued entries only).
     pub fn quantization_override(&self, path: &str) -> Option<QuantOverride> {
-        let value = self.quantization_block()?.overrides.get(path)?;
-        serde_json::from_value(value.clone()).ok()
+        self.quantization_block()?.override_for(path)
     }
 
     /// `(group_size, bits, mode)` for one routed-expert projection: the
@@ -368,8 +420,8 @@ impl ModelArgs {
     /// mode inferred from the plane's bias presence at the call site.
     pub(crate) fn expert_quantization(&self, path: &str) -> (i32, i32, String) {
         if let Some(o) = self.quantization_override(path) {
-            let mode = o.mode.unwrap_or_else(|| "affine".to_string());
-            return (o.group_size, o.bits, mode);
+            let (group_size, bits, mode) = o.params();
+            return (group_size, bits, mode.to_string());
         }
         let mode = self
             .quantization_block()
@@ -543,7 +595,7 @@ impl ModelArgs {
                 self.hidden_size, self.hc_mult
             ));
         }
-        if self.hc_sinkhorn_iters > 10_000 {
+        if self.hc_sinkhorn_iters > hyper::MAX_SINKHORN_ITERS {
             return Err(format!(
                 "DeepSeek-V4 config: hc_sinkhorn_iters ({}) is not a plausible iteration count",
                 self.hc_sinkhorn_iters
@@ -632,6 +684,8 @@ impl ModelArgs {
                         .map_err(|e| format!("DeepSeek-V4 quantization override `{path}`: {e}"))?;
                 }
             }
+            q.check_override_names()
+                .map_err(|e| format!("DeepSeek-V4 quantization: {e}"))?;
         }
         Ok(())
     }
@@ -665,26 +719,51 @@ pub(crate) struct V4LayerCache {
 }
 
 impl V4LayerCache {
-    /// Force this layer's pooling caches to materialise, so the graph that
-    /// produced them stops pinning the hidden states that fed it.
+    /// Every tensor this layer's state holds.
     ///
-    /// See [`PoolingCache::eval_state`] for the whole story: the indexer
-    /// cache is the one that accumulates, because the `AttnKind::Sparse` arm
-    /// of `V4Attention::forward` drops the top-k selection (the indexer
-    /// pooled buffer's only consumer) on both of its non-sparse branches,
-    /// while the attention cache is already in the logits graph on every
-    /// branch and so is forced by the caller's eval anyway.
-    ///
-    /// `local` is deliberately absent. The rotating window is concatenated
-    /// into the SDPA input on every layer of every step, so it is in the
-    /// logits graph already and a barrier on it would buy nothing.
-    pub(crate) fn eval_state(&self) {
-        if let Some(pool) = self.pool.as_ref() {
-            pool.eval_state();
-        }
-        if let Some(idx_pool) = self.idx_pool.as_ref() {
-            idx_pool.eval_state();
-        }
+    /// The window's keys are in the logits graph anyway, but its values are
+    /// not: the one shared KV head is stored as both, and attention reads the
+    /// keys only. Left out of the barrier, the values would grow by one
+    /// unevaluated write per decode step, each pinning that step's row, for as
+    /// long as the sequence lives (#4601).
+    fn state_arrays(&self) -> impl Iterator<Item = &MlxArray> {
+        let window = [self.local.keys.as_deref(), self.local.values.as_deref()];
+        let pools = [self.pool.as_ref(), self.idx_pool.as_ref()];
+        window.into_iter().flatten().chain(
+            pools
+                .into_iter()
+                .flatten()
+                .flat_map(PoolingCache::state_arrays),
+        )
+    }
+}
+
+/// Cache-state barrier: the DeepSeek-V4 equivalent of the
+/// `[c.state for c in cache]` eval upstream mlx-lm runs after every step, and
+/// of `KVCache::eval_state` on the ordinary KV path. It materialises the
+/// states so the graph that produced them stops pinning the hidden states that
+/// fed it (see [`V4LayerCache::state_arrays`] and
+/// [`PoolingCache::state_arrays`]).
+///
+/// Callers run it AFTER the layer loop and BEFORE `hc_head`. The states depend
+/// only on the layer stack, so forcing them there leaves the `hc_head` /
+/// `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]` logits
+/// tensor and its peak allocation are NOT forced by this.
+///
+/// All layers go into ONE evaluation: one per tensor submits to the GPU and
+/// waits for it about a hundred times per decoded token, which halved the
+/// decode speed. A single-token step (`step`) does not wait at all, so the CPU
+/// prepares the next one meanwhile. Longer inputs wait: the chunks of a long
+/// prefill would otherwise hold their intermediates at the same time.
+fn eval_cache_state<'a>(caches: impl IntoIterator<Item = &'a V4LayerCache>, step: bool) {
+    let arrays: Vec<&MlxArray> = caches
+        .into_iter()
+        .flat_map(V4LayerCache::state_arrays)
+        .collect();
+    if step {
+        mlxcel_core::async_eval_all_or_defer(&arrays);
+    } else {
+        mlxcel_core::eval_all_or_defer(&arrays);
     }
 }
 
@@ -708,7 +787,7 @@ impl DeepseekV4Block {
         let prefix = format!("model.layers.{layer_idx}");
         let hidden = args.hidden_size as i32;
         let hc_mult = args.hc_mult as i32;
-        let iters = args.hc_sinkhorn_iters as i32;
+        let iters = args.hc_sinkhorn_iters;
         Ok(Self {
             attn: V4Attention::from_weights(weights, args, &format!("{prefix}.attn"), layer_idx)?,
             ffn: DeepseekV4MoE::from_weights(weights, args, &format!("{prefix}.ffn"), layer_idx)?,
@@ -750,8 +829,19 @@ impl DeepseekV4Block {
         cache: &mut V4LayerCache,
         input_ids: &MlxArray,
     ) -> UniquePtr<MlxArray> {
+        self.forward_attn_with(h, input_ids, |x| self.attn.forward(x, mask, cache))
+    }
+
+    /// [`Self::forward`] with the attention sublayer supplied by the caller,
+    /// which gets the normalised input.
+    fn forward_attn_with(
+        &self,
+        h: &MlxArray,
+        input_ids: &MlxArray,
+        attend: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let (x, post, comb) = self.attn_hc.forward(h);
-        let x = self.attn.forward(&self.attn_norm.forward(&x), mask, cache);
+        let x = attend(&self.attn_norm.forward(&x));
         let h = hc_expand(&x, h, &post, &comb);
 
         let (x, post, comb) = self.ffn_hc.forward(&h);
@@ -772,6 +862,9 @@ pub struct DeepSeekV4Model {
     sliding_window: i32,
     compress_ratios: Vec<i32>,
     eos_token_ids: Vec<i32>,
+    quantized: bool,
+    /// Set for a MIR checkpoint ([`Self::enable_mir`]).
+    mir: Option<canvas::MirHead>,
     /// Id-less fallback slot for bare `forward` callers (CLI, benchmarks).
     /// Scheduler sequences keep their state in the pool (issue #3329, ADR 0010).
     fallback: RefCell<Vec<LayerState>>,
@@ -787,7 +880,10 @@ impl DeepSeekV4Model {
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
         let weights = crate::models::load_text_weights(model_dir, None)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let mut model = Self::from_weights(&weights, &args)?;
+        if crate::models::mir::is_mir_checkpoint(model_dir) {
+            model.enable_mir()?;
+        }
         Ok((model, args))
     }
 
@@ -849,20 +945,22 @@ impl DeepSeekV4Model {
             sliding_window,
             compress_ratios,
             eos_token_ids: args.eos_token_ids(),
+            quantized: weights.keys().any(|name| name.ends_with(".scales")),
+            mir: None,
             fallback,
         })
     }
 
+    /// Whether any weight of the checkpoint is quantized.
+    ///
+    /// Used by: the default block length of MIR self-speculation.
+    pub fn is_quantized(&self) -> bool {
+        self.quantized
+    }
+
     #[cfg(test)]
     pub(crate) fn make_internal_caches(&self) -> Vec<V4LayerCache> {
-        self.compress_ratios
-            .iter()
-            .map(|&ratio| V4LayerCache {
-                local: RotatingKVCache::new(self.sliding_window),
-                pool: (ratio > 0).then(|| PoolingCache::new(ratio)),
-                idx_pool: (ratio == OVERLAP_COMPRESS_RATIO).then(|| PoolingCache::new(ratio)),
-            })
-            .collect()
+        self.new_canvas_sequence().caches
     }
 
     #[cfg(test)]
@@ -887,11 +985,7 @@ impl DeepSeekV4Model {
         let shape = mlxcel_core::array_shape(input_ids);
         let (b, l) = (shape[0], shape[1]);
 
-        let h = self.embed_tokens.forward(input_ids);
-        let d = *mlxcel_core::array_shape(&h).last().expect("embed output");
-        let h = mlxcel_core::expand_dims(&h, 2);
-        let h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, d]);
-        let mut h = mlxcel_core::contiguous(&h, false);
+        let mut h = self.embed_widened(input_ids);
 
         // Every layer's local cache advances in lockstep, so the first
         // layer's rotating cache sizes the shared sliding prefill mask, the
@@ -929,29 +1023,41 @@ impl DeepSeekV4Model {
             h = layer.forward(&h, mask.as_deref(), cache, input_ids);
         }
 
-        // Cache-state barrier: the DeepSeek-V4 equivalent of the
-        // `[c.state for c in cache]` eval upstream mlx-lm runs after every
-        // step, and the reason `KVCache::eval_state` exists on the ordinary
-        // KV path. It sits AFTER the layer loop and BEFORE `hc_head` on
-        // purpose. The pooled buffers depend only on the layer stack, so
-        // forcing them here forces the stack while leaving the `hc_head` /
-        // `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]`
-        // logits tensor and its peak allocation are NOT forced by this, which
-        // is the same trade `KVCache::eval_state` documents. Without the
-        // barrier a sparse layer's indexer cache accumulates one unevaluated
-        // `slice_update` node per decode step, pinning that step's hidden
-        // state, for as long as the sparse selection path is not being taken
-        // (see `PoolingCache::eval_state`).
-        for cache in caches.iter() {
-            cache.eval_state();
-        }
+        eval_cache_state(caches.iter(), l == 1);
+        self.project_logits(&h, row)
+    }
 
-        let h = self.hc_head.forward(&h);
+    /// Embed `input_ids` and widen to the `[B, L, hc, D]` state the blocks
+    /// carry.
+    fn embed_widened(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let h = self.embed_tokens.forward(input_ids);
+        let shape = mlxcel_core::array_shape(&h);
+        let h = mlxcel_core::expand_dims(&h, 2);
+        let h = mlxcel_core::broadcast_to(&h, &[shape[0], shape[1], self.hc_mult, shape[2]]);
+        mlxcel_core::contiguous(&h, false)
+    }
+
+    /// Logits of the block stack's output, for every position or only `row`.
+    /// A MIR checkpoint scores in f32 and never predicts a mask id
+    /// ([`canvas::MirHead`]).
+    fn project_logits(&self, h: &MlxArray, row: Option<usize>) -> UniquePtr<MlxArray> {
+        let h = self.hc_head.forward(h);
         let h = mlxcel_core::generate::select_row(h, row);
+        let h = match &self.mir {
+            Some(_) => mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32),
+            None => h,
+        };
         let h = self.norm.forward(&h);
-        match &self.lm_head {
-            Some(head) => head.forward(&h),
+        let logits = match &self.lm_head {
+            Some(head) => match &self.mir {
+                Some(mir) => mir.score(head, &h),
+                None => head.forward(&h),
+            },
             None => self.embed_tokens.as_linear(&h),
+        };
+        match &self.mir {
+            Some(mir) => mir.suppress(&logits),
+            None => logits,
         }
     }
 
@@ -960,50 +1066,18 @@ impl DeepSeekV4Model {
         input_ids: &MlxArray,
         caches: &mut [Vec<V4LayerCache>],
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        let (b, l) = (shape[0], shape[1]);
-
-        let h = self.embed_tokens.forward(input_ids);
-        let d = *mlxcel_core::array_shape(&h).last().expect("embed output");
-        let h = mlxcel_core::expand_dims(&h, 2);
-        let h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, d]);
-        let mut h = mlxcel_core::contiguous(&h, false);
+        let mut h = self.embed_widened(input_ids);
 
         for (i, layer) in self.layers.iter().enumerate() {
             let mut rows: Vec<_> = caches.iter_mut().map(|state| &mut state[i]).collect();
-            let (x, post, comb) = layer.attn_hc.forward(&h);
-            let x = layer
-                .attn
-                .forward_batched_decode(&layer.attn_norm.forward(&x), &mut rows);
-            h = hc_expand(&x, &h, &post, &comb);
-            let (x, post, comb) = layer.ffn_hc.forward(&h);
-            let x = layer.ffn.forward(&layer.ffn_norm.forward(&x), input_ids);
-            h = hc_expand(&x, &h, &post, &comb);
+            h = layer.forward_attn_with(&h, input_ids, |x| {
+                layer.attn.forward_batched_decode(x, &mut rows)
+            });
         }
 
-        // Cache-state barrier: the DeepSeek-V4 equivalent of the
-        // `[c.state for c in cache]` eval upstream mlx-lm runs after every
-        // step, and the reason `KVCache::eval_state` exists on the ordinary
-        // KV path. It sits AFTER the layer loop and BEFORE `hc_head` on
-        // purpose. The pooled buffers depend only on the layer stack, so
-        // forcing them here forces the stack while leaving the `hc_head` /
-        // `norm` / `lm_head` chain unevaluated: the full `[B, L, vocab]`
-        // logits tensor and its peak allocation are NOT forced by this, which
-        // is the same trade `KVCache::eval_state` documents. Without the
-        // barrier a sparse layer's indexer cache accumulates one unevaluated
-        // `slice_update` node per decode step, pinning that step's hidden
-        // state, for as long as the sparse selection path is not being taken
-        // (see `PoolingCache::eval_state`).
-        for cache in caches.iter().flatten() {
-            cache.eval_state();
-        }
-
-        let h = self.hc_head.forward(&h);
-        let h = self.norm.forward(&h);
-        match &self.lm_head {
-            Some(head) => head.forward(&h),
-            None => self.embed_tokens.as_linear(&h),
-        }
+        let step = mlxcel_core::array_shape(input_ids)[1] == 1;
+        eval_cache_state(caches.iter().flatten(), step);
+        self.project_logits(&h, None)
     }
 
     fn forward_fallback(&self, request: LayerStateForward<'_>) -> UniquePtr<MlxArray> {

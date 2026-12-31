@@ -45,7 +45,7 @@
 //! wonder which of the two was used.
 //!
 //! The compatibility boundary these rules implement is recorded in
-//! `compat/llama-server/b10621/model-source.json`.
+//! `compat/llama-server/b13368/model-source.json`.
 
 use crate::server::config::EmbeddingServingMode;
 use std::collections::BTreeSet;

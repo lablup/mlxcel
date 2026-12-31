@@ -413,9 +413,8 @@ impl Raon1MiniModel {
                 config.raon_mhc_streams
             ),
         }
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-        let weights = Self::sanitize_weights(weights, &config)?;
-        let mut model = Self::from_weights(&weights, &config)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        let mut model = Self::from_checkpoint_weights(&mut weights, &config)?;
         let from_dir = crate::loading::read_eos_token_ids(model_dir);
         if !from_dir.is_empty() {
             model.eos_token_ids = from_dir;
@@ -429,10 +428,21 @@ impl Raon1MiniModel {
         mut weights: WeightMap,
         config: &Raon1MiniConfig,
     ) -> Result<WeightMap, String> {
+        super::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+            Self::prepare_checkpoint(weights, config, materialized)
+        })?;
+        Ok(weights)
+    }
+
+    fn prepare_checkpoint(
+        weights: &mut WeightMap,
+        config: &Raon1MiniConfig,
+        materialized: &mut bool,
+    ) -> Result<(), String> {
         if config.family() == RaonFamily::Nano {
-            super::raon1_nano_sanitize::sanitize_nano(&mut weights, config);
+            super::raon1_nano_sanitize::sanitize_nano(weights, config);
         }
-        super::raon1_mini_sanitize::sanitize_weights(weights, config)
+        super::raon1_mini_sanitize::prepare_checkpoint(weights, config, materialized)
     }
 
     /// [`Self::sanitize_weights`] then [`Self::from_weights`] over an
@@ -442,9 +452,10 @@ impl Raon1MiniModel {
         weights: &mut WeightMap,
         config: &Raon1MiniConfig,
     ) -> Result<Self, String> {
-        let sanitized = Self::sanitize_weights(std::mem::take(weights), config)?;
-        *weights = sanitized;
-        Self::from_weights(weights, config)
+        super::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            Self::prepare_checkpoint(weights, config, materialized)?;
+            Self::from_weights(weights, config)
+        })
     }
 
     pub fn from_weights(weights: &WeightMap, config: &Raon1MiniConfig) -> Result<Self, String> {

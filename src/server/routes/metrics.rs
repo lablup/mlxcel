@@ -216,6 +216,9 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_output_thread_detach_timeouts_total Routed requests whose output thread detach reply timed out\n\
          # TYPE mlxcel_batch_output_thread_detach_timeouts_total counter\n\
          mlxcel_batch_output_thread_detach_timeouts_total {output_thread_detach_timeouts}\n\
+         # HELP mlxcel_mlx_peak_bytes Peak bytes allocated by MLX since the last allocator peak reset\n\
+         # TYPE mlxcel_mlx_peak_bytes gauge\n\
+         mlxcel_mlx_peak_bytes {mlx_peak}\n\
          # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
          # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
          mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
@@ -360,6 +363,7 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         decode_lookahead_admission_joins = obs.decode_lookahead_admission_joins,
         decode_lookahead_admission_teardowns = obs.decode_lookahead_admission_teardowns,
         output_thread_detach_timeouts = obs.output_thread_detach_timeouts,
+        mlx_peak = mlxcel_core::memory::peak_memory(),
         unified_buffer_requests = mlxcel_core::memory::unified_alloc_count(),
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,

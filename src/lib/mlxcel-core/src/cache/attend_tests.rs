@@ -679,6 +679,36 @@ fn rotating_attend_masked_step_matches_masked_sdpa() {
     assert_eq!(got.offset, 5);
 }
 
+/// `peek_window` returns the newest rows oldest first, wrapped or not, and
+/// leaves the ring alone.
+#[test]
+fn rotating_peek_window_reads_the_newest_rows_without_writing() {
+    let mut rng = Rng::new(0x0021_7204);
+    let mut cache = RotatingKVCache::new(4);
+    assert!(cache.peek_window(4).is_none(), "an empty ring");
+
+    let mut written: Vec<Vec<f32>> = Vec::new();
+    for _ in 0..7 {
+        let (q, k, v) = step(&mut rng, 1, 1);
+        written.push(to_vec_f32(&k));
+        cache.attend(&q, k, v, SCALE, None);
+        let before = rotating_state(&cache);
+        for keep in 1..=5 {
+            let (keys, values) = cache.peek_window(keep).expect("rows to read");
+            let kept = written.len().min(4).min(keep as usize);
+            assert_eq!(ffi::array_shape(&keys)[2], kept as i32);
+            assert_eq!(ffi::array_shape(&values)[2], kept as i32);
+            for (row, want) in written[written.len() - kept..].iter().enumerate() {
+                let row = row as i32;
+                let got = crate::utils::slice_axis(&keys, 2, row, row + 1);
+                assert_eq!(&to_vec_f32(&got), want);
+            }
+        }
+        assert!(cache.peek_window(0).is_none());
+        assert_eq!(rotating_state(&cache), before);
+    }
+}
+
 /// `RotatingKVCache::attend` writes through `update_and_fetch`, so a
 /// single-token write it makes inside the lookahead scope is logged with the
 /// rows it overwrote and a teardown can unwind it exactly (#2182).

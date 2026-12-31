@@ -498,9 +498,20 @@ fn write_gemma4_nvfp4_repack_fixture(dir: &Path) -> usize {
 #[test]
 fn sanitize_tied_embeddings_copies_standard_embed_tokens_when_missing() {
     let mut weights = sample_weight_map("model.embed_tokens.weight");
+    weights.insert(
+        format!(
+            "model.embed_tokens{}",
+            mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+        ),
+        mlxcel_core::from_slice_f32(&[1.0], &[1]),
+    );
     sanitize_tied_embeddings(&mut weights, &json!({}));
 
     assert!(weights.contains_key("lm_head.weight"));
+    assert!(weights.contains_key(&format!(
+        "lm_head{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
 }
 
 #[test]
@@ -693,6 +704,10 @@ fn load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint() {
         weights.contains_key(expected_global_scale_key),
         "Direct NVFP4 transcode should emit a global_scale sidecar"
     );
+    assert!(weights.contains_key(&format!(
+        "language_model.model.layers.0.mlp.gate_proj{}",
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+    )));
     assert_eq!(
         mlxcel_core::array_dtype(scales),
         dtype::UINT8,
@@ -779,11 +794,10 @@ fn load_and_sanitize_weights_converts_nvfp4_to_affine_by_default_where_not_nativ
 /// Review follow-up for issue #697: `weight_scale_2` must be a single-element
 /// per-tensor scalar (ModelOpt's convention). `item_f32` reinterprets a
 /// tensor's raw buffer without checking cardinality, so a malformed
-/// multi-element tensor must be caught and the triplet skipped, the same
-/// way the other malformed-shape guards in `repack_nvfp4_weights_to_quantized`
-/// fall back instead of reading garbage or throwing across the FFI boundary.
+/// multi-element tensor must fail the weight load on every backend instead of
+/// reading garbage or being mistaken for unavailable activation calibration.
 #[test]
-fn load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2() {
+fn load_and_sanitize_weights_rejects_nvfp4_triplet_with_non_scalar_weight_scale_2() {
     let _env_guard = env_lock();
     let _nvfp4_env = EnvRestore::clear(NVFP4_REPACK_ENV_KEYS);
     let dir = temp_model_dir("gemma4_nvfp4_bad_scale2");
@@ -857,46 +871,16 @@ fn load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2(
         ],
     );
 
-    let loaded = super::sanitize::load_and_sanitize_weights(&dir);
-    if !backend_runs_native_nvfp4(
-        "load_and_sanitize_weights_skips_nvfp4_triplet_with_non_scalar_weight_scale_2 (skip half)",
-    ) {
-        // Issue #1806: where NVFP4 cannot run, a layer that cannot be converted
-        // fails the load, naming the layer and the reason, instead of being
-        // left behind as packed NVFP4 that would abort at the first matmul.
-        let err = loaded
-            .err()
-            .expect("an unconvertible NVFP4 layer must fail the load on this backend");
-        assert!(
-            err.contains("language_model.model.layers.0.mlp.gate_proj"),
-            "the error must name the layer: {err}"
-        );
-        assert!(
-            err.contains("weight_scale_2"),
-            "the error must give the reason: {err}"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-        return;
-    }
-    let weights = loaded.unwrap();
-
-    // The malformed weight_scale_2 must be dropped, and the triplet must not
-    // be repacked into a quantized layout: it falls back exactly like the
-    // other malformed-shape guards in `repack_nvfp4_weights_to_quantized`.
-    let expected_scale2_key = "language_model.model.layers.0.mlp.gate_proj.weight_scale_2";
-    let expected_scales_key = "language_model.model.layers.0.mlp.gate_proj.scales";
-    let expected_global_scale_key = "language_model.model.layers.0.mlp.gate_proj.global_scale";
+    let err = super::sanitize::load_and_sanitize_weights(&dir)
+        .err()
+        .expect("malformed required weight metadata must fail the load");
     assert!(
-        !weights.contains_key(expected_scale2_key),
-        "orphaned weight_scale_2 must be removed even when malformed"
+        err.contains("language_model.model.layers.0.mlp.gate_proj"),
+        "the error must name the layer: {err}"
     );
     assert!(
-        !weights.contains_key(expected_scales_key),
-        "a non-scalar weight_scale_2 must prevent the quantized repack"
-    );
-    assert!(
-        !weights.contains_key(expected_global_scale_key),
-        "a non-scalar weight_scale_2 must not produce a global_scale sidecar"
+        err.contains("weight_scale_2"),
+        "the error must give the reason: {err}"
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2129,6 +2113,10 @@ fn a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4() {
             );
         }
         assert!(weights.contains_key(&format!("{base}.global_scale")));
+        assert!(weights.contains_key(&format!(
+            "{base}{}",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+        )));
 
         // The Llama family's declared default, 64.
         let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 64, 4)
@@ -2138,6 +2126,10 @@ fn a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4() {
             (plane.mode.as_str(), plane.group_size, plane.bits),
             ("nvfp4", 16, 4),
             "{quant_algo}"
+        );
+        assert_eq!(
+            plane.dense_fp4,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
         );
         let y = linear.forward(&x);
         mlxcel_core::eval(&y);
@@ -2263,18 +2255,29 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
     let input: Vec<f32> = (0..64).map(|i| ((i % 13) as f32 - 6.0) * 0.03).collect();
     let x = mlxcel_core::from_slice_f32(&input, &[1, 1, 64]);
 
-    let forward = |dir: &Path| {
+    let forward = |dir: &Path, expected: mlxcel_core::layers::DenseFp4Disposition| {
         let weights = load_text_weights(dir, None).unwrap();
         for gone in [
             "weight_packed",
             "weight_global_scale",
             "input_global_scale",
+            "input_scale",
             "weight_scale",
             "weight_scale_2",
         ] {
             assert!(!weights.contains_key(&format!("{base}.{gone}")), "{gone}");
         }
         assert!(weights.contains_key(&format!("{base}.global_scale")));
+        let expected_marker = match expected {
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly => {
+                mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+            }
+            mlxcel_core::layers::DenseFp4Disposition::Dynamic => {
+                mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
+            }
+            other => panic!("unexpected twin disposition {other:?}"),
+        };
+        assert!(weights.contains_key(&format!("{base}{expected_marker}")));
         let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 16, 4)
             .expect("the repacked plane loads");
         let plane = linear.as_quantized_weight().expect("a packed plane");
@@ -2282,6 +2285,7 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
             (plane.mode.as_str(), plane.group_size, plane.bits),
             ("nvfp4", 16, 4)
         );
+        assert_eq!(plane.dense_fp4, expected);
         let y = linear.forward(&x);
         mlxcel_core::eval(&y);
         mlxcel_core::array_to_raw_bytes(&y)
@@ -2292,19 +2296,231 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
     let compressed = temp_model_dir("ct_nvfp4_twin_compressed");
     write_compressed_tensors_linear_fixture(&compressed, "nvfp4-pack-quantized", 4, 2.0);
     assert_eq!(
-        forward(&compressed),
-        forward(&modelopt),
+        forward(
+            &compressed,
+            mlxcel_core::layers::DenseFp4Disposition::Dynamic
+        ),
+        forward(
+            &modelopt,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
+        ),
         "the two producers write one weight format"
     );
 
     // Another tensor scale is another output: the reciprocal is applied.
     let rescaled = temp_model_dir("ct_nvfp4_twin_rescaled");
     write_compressed_tensors_linear_fixture(&rescaled, "nvfp4-pack-quantized", 4, 4.0);
-    assert_ne!(forward(&rescaled), forward(&modelopt));
+    assert_ne!(
+        forward(&rescaled, mlxcel_core::layers::DenseFp4Disposition::Dynamic),
+        forward(
+            &modelopt,
+            mlxcel_core::layers::DenseFp4Disposition::WeightOnly
+        )
+    );
 
     for dir in [modelopt, compressed, rescaled] {
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn compressed_tensors_static_activation_scale_is_inverted_by_the_text_loader() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !backend_runs_native_nvfp4(
+        "compressed_tensors_static_activation_scale_is_inverted_by_the_text_loader",
+    ) {
+        return;
+    }
+    let _env_guard = env_lock();
+    let _nvfp4_env = EnvRestore::clear(NVFP4_REPACK_ENV_KEYS);
+    let dir = temp_model_dir("ct_nvfp4_static_activation");
+    write_compressed_tensors_linear_fixture(&dir, "nvfp4-pack-quantized", 4, 2.0);
+    let config_path = dir.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["quantization_config"]["config_groups"]["group_0"]["input_activations"]["dynamic"] =
+        json!(false);
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let base = "model.layers.0.mlp.gate_proj";
+    let weights = load_text_weights(&dir, None).unwrap();
+    assert!(!weights.contains_key(&format!("{base}.input_global_scale")));
+    let input_scale = weights
+        .get(&format!("{base}.input_scale"))
+        .expect("static calibration survives the production text loader");
+    assert_eq!(mlxcel_core::array_shape(input_scale), [1]);
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(input_scale),
+        [1.0 / 37.5]
+    );
+    assert!(weights.contains_key(&format!(
+        "{base}{}",
+        mlxcel_core::layers::DENSE_FP4_STATIC_MARKER
+    )));
+    let linear = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, base, 16, 4)
+        .expect("static NVFP4 plane loads");
+    assert_eq!(
+        linear.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Static
+    );
+    drop(weights);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn production_loader_marks_mxfp4_dynamic_and_excluded_dense_projections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = temp_model_dir("mxfp4_dense_execution_metadata");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "qwen2",
+            "tie_word_embeddings": false,
+            "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {"group_0": {
+                    "format": "mxfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 4, "type": "float", "group_size": 32},
+                    "input_activations": {
+                        "num_bits": 4, "type": "float", "group_size": 32,
+                        "dynamic": "local"
+                    }
+                }},
+                "ignore": ["lm_head"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plane = |seed: u32| OwnedTensor {
+        dtype: SafeTensorDtype::U32,
+        shape: vec![8, 8],
+        data: (0..64_u32)
+            .flat_map(|i| i.wrapping_mul(37).wrapping_add(seed).to_le_bytes())
+            .collect(),
+    };
+    let scales = OwnedTensor {
+        dtype: SafeTensorDtype::U8,
+        shape: vec![8, 2],
+        data: vec![127; 16],
+    };
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        &[
+            ("model.layers.0.mlp.gate_proj.weight", plane(3)),
+            ("model.layers.0.mlp.gate_proj.scales", scales.clone()),
+            ("lm_head.weight", plane(7)),
+            ("lm_head.scales", scales),
+        ],
+    );
+
+    let weights = load_text_weights(&dir, None).unwrap();
+    let gate = "model.layers.0.mlp.gate_proj";
+    assert!(weights.contains_key(&format!(
+        "{gate}{}",
+        mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER
+    )));
+    assert!(weights.contains_key(&format!(
+        "lm_head{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
+    let gate = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, gate, 32, 4).unwrap();
+    let head =
+        mlxcel_core::layers::UnifiedLinear::from_weights(&weights, "lm_head", 32, 4).unwrap();
+    assert_eq!(
+        gate.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Dynamic
+    );
+    assert_eq!(
+        head.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Excluded
+    );
+
+    drop((gate, head, weights));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// OLMoE's MLX checkpoint declares NVFP4 weight layout without activation
+/// metadata. Its dense attention remains eligible for an explicit dynamic
+/// request, but `.mlp.gate` produces routing scores and must stay W4A16. The
+/// stacked `.switch_mlp` bank belongs to routed execution and must not receive
+/// any dense marker at all.
+#[test]
+fn production_loader_excludes_olmoe_router_and_leaves_expert_bank_routed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = temp_model_dir("olmoe_nvfp4_dense_execution_metadata");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "olmoe",
+            "tie_word_embeddings": false,
+            "quantization_config": {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let plane = |shape: Vec<usize>, seed: u32| OwnedTensor {
+        dtype: SafeTensorDtype::U32,
+        data: (0..shape.iter().product::<usize>() as u32)
+            .flat_map(|i| i.wrapping_mul(37).wrapping_add(seed).to_le_bytes())
+            .collect(),
+        shape,
+    };
+    let scales = |shape: Vec<usize>| OwnedTensor {
+        dtype: SafeTensorDtype::U8,
+        data: vec![127; shape.iter().product()],
+        shape,
+    };
+    let dense = "model.layers.0.self_attn.q_proj";
+    let router = "model.layers.0.mlp.gate";
+    let expert = "model.layers.0.mlp.switch_mlp.gate_proj";
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        &[
+            (&format!("{dense}.weight"), plane(vec![8, 8], 3)),
+            (&format!("{dense}.scales"), scales(vec![8, 4])),
+            (&format!("{router}.weight"), plane(vec![4, 8], 5)),
+            (&format!("{router}.scales"), scales(vec![4, 4])),
+            (&format!("{expert}.weight"), plane(vec![2, 8, 8], 7)),
+            (&format!("{expert}.scales"), scales(vec![2, 8, 4])),
+        ],
+    );
+
+    let weights = load_text_weights(&dir, None).unwrap();
+    assert!(weights.contains_key(&format!(
+        "{dense}{}",
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+    )));
+    assert!(weights.contains_key(&format!(
+        "{router}{}",
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER
+    )));
+    for marker in [
+        mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER,
+        mlxcel_core::layers::DENSE_FP4_DYNAMIC_MARKER,
+        mlxcel_core::layers::DENSE_FP4_STATIC_MARKER,
+        mlxcel_core::layers::DENSE_FP4_EXCLUDED_MARKER,
+        mlxcel_core::layers::DENSE_FP4_INCOMPATIBLE_MARKER,
+    ] {
+        assert!(
+            !weights.contains_key(&format!("{expert}{marker}")),
+            "routed expert bank received dense marker {marker}"
+        );
+    }
+    let router = mlxcel_core::layers::UnifiedLinear::from_weights(&weights, router, 16, 4)
+        .expect("OLMoE router loads");
+    assert_eq!(
+        router.quantized_weight().unwrap().dense_fp4,
+        mlxcel_core::layers::DenseFp4Disposition::Excluded
+    );
+
+    drop((router, weights));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Only a declared `nvfp4-pack-quantized` checkpoint with 4-bit group-16
@@ -2314,11 +2530,7 @@ fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
 fn other_compressed_tensors_declarations_are_not_read_as_nvfp4() {
     let _env_guard = env_lock();
     let base = "model.layers.0.mlp.gate_proj";
-    for (format, bits) in [
-        ("pack-quantized", 4),
-        ("mixed-precision", 4),
-        ("nvfp4-pack-quantized", 8),
-    ] {
+    for (format, bits) in [("pack-quantized", 4), ("mixed-precision", 4)] {
         let dir = temp_model_dir(&format!("ct_other_{format}_{bits}"));
         write_compressed_tensors_linear_fixture(&dir, format, bits, 2.0);
         let weights = load_text_weights(&dir, None).unwrap();
@@ -2335,6 +2547,19 @@ fn other_compressed_tensors_declarations_are_not_read_as_nvfp4() {
         drop(weights);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    let dir = temp_model_dir("ct_malformed_nvfp4_8");
+    write_compressed_tensors_linear_fixture(&dir, "nvfp4-pack-quantized", 8, 2.0);
+    let error = match load_text_weights(&dir, None) {
+        Ok(weights) => {
+            drop(weights);
+            panic!("malformed compressed-tensors NVFP4 metadata loaded")
+        }
+        Err(error) => error,
+    };
+    assert!(error.contains("declares FP4"), "{error}");
+    assert!(error.contains("bits Some(8)"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Laguna reads compressed-tensors NVFP4 planes in its own sanitizer, which
@@ -2645,15 +2870,13 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = env_lock();
     // 16 rows of 256 elements: 16 blocks a row, so the 256 scale bytes cover
-    // every E4M3 code. 0xFF (negative NaN) is the one code the host round
-    // trip rewrites, to the canonical NaN 0x7F; it is checked on its own.
+    // every finite E4M3 code. The two NaN encodings are replaced because
+    // malformed weight scales are now refused before either transcode.
     let (out, packed) = (16i32, 128usize);
     let weight: Vec<u8> = (0..out as usize * packed)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3])
         .collect();
-    let scales: Vec<u8> = (0..=255u8)
-        .map(|b| if b == 0xFF { 0x7E } else { b })
-        .collect();
+    let scales: Vec<u8> = (0..=255u8).map(|b| b & 0x7e).collect();
     let bytes = |weights: &WeightMap, key: &str| {
         let array = weights.get(key).unwrap_or_else(|| panic!("missing {key}"));
         mlxcel_core::eval(array);
@@ -2693,14 +2916,22 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
         );
     }
 
-    // The negative NaN code stays as stored on the device route; the host
-    // round trip canonicalizes it. Both decode to NaN.
-    let nan_scales = vec![0xFFu8; 16];
-    let nan_weight = vec![0x21u8; 16 * 8];
-    let device = repacked_nvfp4_triplet(&nan_weight, &nan_scales, 16, true);
-    let host = repacked_nvfp4_triplet(&nan_weight, &nan_scales, 16, false);
-    assert_eq!(bytes(&device, "layer.scales").2, vec![0xFF; 16]);
-    assert_eq!(bytes(&host, "layer.scales").2, vec![0x7F; 16]);
+    let mut invalid = WeightMap::new();
+    invalid.insert(
+        "layer.weight".into(),
+        mlxcel_core::from_bytes(&[0x21u8; 16 * 8], &[16, 8], dtype::UINT8),
+    );
+    invalid.insert(
+        "layer.weight_scale".into(),
+        mlxcel_core::from_bytes(&[0xffu8; 16], &[16, 1], dtype::UINT8),
+    );
+    invalid.insert(
+        "layer.weight_scale_2".into(),
+        mlxcel_core::from_slice_f32(&[0.37], &[]),
+    );
+    let error = super::sanitize::sanitize_modelopt_nvfp4_weights(&mut invalid, None)
+        .expect_err("an E4M3 NaN block scale must fail the weight load");
+    assert!(error.contains("layer.weight_scale"), "{error}");
 }
 
 /// The device route is taken for a canonical `uint8` scale triplet and
@@ -2770,23 +3001,46 @@ fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
     assert_eq!(dense_attention_quant_mode_from(None), None);
 }
 
-/// W4A4 is the default for NVFP4 on compute capability 10.x (B200, B300),
-/// the only architecture its CUTLASS kernels are built for, and the switch
-/// turns it off.
+/// W4A4 follows the validated target capability, and the switch turns it off.
+/// Architecture-specific 100a versus family 100f/103a compatibility is tested
+/// by mlxcel-core's capability registry.
 #[test]
-fn w4a4_mlp_is_on_by_default_on_sm100_only() {
-    use super::sanitize::w4a4_mlp_switch;
-    assert!(w4a4_mlp_switch(None, Some((10, 0))));
-    assert!(w4a4_mlp_switch(None, Some((10, 3))));
-    assert!(w4a4_mlp_switch(Some("1"), Some((10, 0))));
+fn w4a4_mlp_follows_exact_capability_and_switch() {
+    use super::sanitize::{w4a4_mlp_switch, w4a4_mlp_switch_with_global};
+    use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
+    assert!(w4a4_mlp_switch(None, true));
+    assert!(!w4a4_mlp_switch(None, false));
+    assert!(w4a4_mlp_switch(Some("1"), true));
     for off in ["0", "false", "OFF", " no "] {
-        assert!(!w4a4_mlp_switch(Some(off), Some((10, 0))), "{off}");
+        assert!(!w4a4_mlp_switch(Some(off), true), "{off}");
     }
     // GB10 (12.1), Hopper, and every non-CUDA backend keep W4A16.
-    assert!(!w4a4_mlp_switch(None, Some((12, 1))));
-    assert!(!w4a4_mlp_switch(None, Some((9, 0))));
-    assert!(!w4a4_mlp_switch(Some("1"), Some((12, 1))));
-    assert!(!w4a4_mlp_switch(None, None));
+    assert!(!w4a4_mlp_switch(None, false));
+    assert!(!w4a4_mlp_switch(Some("1"), false));
+
+    let setting = |mode, source| Fp4ModeSetting { mode, source };
+    assert!(
+        w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            false,
+            true,
+        ),
+        "global W4A4 bypasses the legacy off switch on a compatible backend"
+    );
+    for global in [
+        setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
+        setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
+    ] {
+        assert!(!w4a4_mlp_switch_with_global(global, true, true));
+    }
+    assert!(
+        !w4a4_mlp_switch_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            true,
+            false,
+        ),
+        "a global request cannot bypass an incompatible kernel target"
+    );
 }
 
 /// Issue #3239: both bf16-to-f16 funnels (`load_text_weights` and the VLM

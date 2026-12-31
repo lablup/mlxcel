@@ -25,7 +25,7 @@
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::switch_layers::validate_expert_quantization_params;
+use crate::models::switch_layers::{Mxfp4ExpertPlane, validate_expert_quantization_params};
 
 /// Inputs of [`yarn_rope_freqs`].
 ///
@@ -137,6 +137,10 @@ pub(crate) fn yarn_rope_freqs(params: &YarnRopeParams) -> (Vec<f32>, f32) {
 /// Used by: GptOss, OpenAIPrivacyFilter
 pub(crate) enum ExpertLinear {
     Quantized {
+        mx_site: Option<(
+            mlxcel_core::fp4_runtime::Site,
+            mlxcel_core::layers::DenseFp4Disposition,
+        )>,
         weight: UniquePtr<MlxArray>,
         scales: UniquePtr<MlxArray>,
         quant_biases: Option<UniquePtr<MlxArray>>,
@@ -152,6 +156,41 @@ pub(crate) enum ExpertLinear {
 }
 
 impl ExpertLinear {
+    pub(crate) fn mxfp4_expert_plane(&self) -> Option<Mxfp4ExpertPlane<'_>> {
+        match self {
+            Self::Quantized {
+                mx_site: Some((site, disposition)),
+                weight,
+                scales,
+                quant_biases,
+                group_size,
+                bits,
+                mode,
+                ..
+            } => Mxfp4ExpertPlane::from_parts(
+                weight,
+                scales,
+                quant_biases.is_some(),
+                *group_size,
+                *bits,
+                mode,
+            )
+            .map(|p| p.at(*site, *disposition)),
+            _ => None,
+        }
+    }
+
+    /// Whether this projection can take the explicit grouped MXFP4 W4A4 path.
+    /// `auto` deliberately resolves a weight-only GPT-OSS plane to W4A16; a
+    /// valid unsupported width also stays on `gather_qmm` before any native
+    /// grouped kernel is constructed.
+    ///
+    /// Used by: GptOssSwitchGLU route sorting and [`Self::forward`].
+    pub(crate) fn uses_grouped_mxfp4_w4a4(&self) -> bool {
+        self.mxfp4_expert_plane()
+            .is_some_and(|plane| plane.uses_grouped_w4a4())
+    }
+
     /// `x` is `[tokens, 1, 1, in]` (or its sorted `[tokens * k, 1, in]`
     /// form) and `indices` the routed expert ids; the output dtype follows
     /// MLX promotion of `x` with the weight (or scales), so an f32 `x` gives
@@ -172,6 +211,16 @@ impl ExpertLinear {
                 mode,
                 ..
             } => {
+                if sorted
+                    && let Some(plane) = self.mxfp4_expert_plane()
+                    && plane.uses_grouped_w4a4()
+                    && let Some(grouped) = plane.forward(x, indices)
+                {
+                    match grouped {
+                        Ok(grouped) => return self.add_linear_bias(grouped, indices),
+                        Err(err) => super::switch_layers::warn_grouped_mxfp4_fallback(&err),
+                    }
+                }
                 let biases_ptr = quant_biases
                     .as_ref()
                     .map(|b| b.as_ref().unwrap() as *const _)
@@ -200,7 +249,12 @@ impl ExpertLinear {
                 }
             }
         };
-        // Add per-expert linear bias if present
+        self.add_linear_bias(out, indices)
+    }
+
+    /// Add the GPT-OSS per-expert `.bias` after either W4A16 `gather_qmm` or
+    /// native grouped W4A4. Quantization zero points remain separate.
+    fn add_linear_bias(&self, out: UniquePtr<MlxArray>, indices: &MlxArray) -> UniquePtr<MlxArray> {
         let linear_bias = match self {
             Self::Quantized { linear_bias, .. } | Self::Regular { linear_bias, .. } => {
                 linear_bias.as_ref()
@@ -297,6 +351,14 @@ impl ExpertLinear {
             )?;
 
             Ok(Self::Quantized {
+                mx_site: if mode == "mxfp4" {
+                    Some((
+                        mlxcel_core::fp4_runtime::Site::new(prefix),
+                        mlxcel_core::layers::dense_fp4_marker(weights, prefix)?,
+                    ))
+                } else {
+                    None
+                },
                 weight,
                 scales,
                 quant_biases,

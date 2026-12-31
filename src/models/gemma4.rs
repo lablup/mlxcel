@@ -35,7 +35,9 @@ pub(crate) use verify_rows::stack_prefilled_rows;
 
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
-use crate::distributed::pipeline::partial_loading::filter_weight_map;
+use crate::distributed::pipeline::partial_loading::{
+    drop_experts_outside_stage, filter_weight_map,
+};
 #[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::model_owned::KvCacheLayerModes;
@@ -628,6 +630,22 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
         .ok_or_else(|| format!("Weight not found: {}", name))
 }
 
+/// Query-chunked sliding-window vision mask context (issue #4472).
+///
+/// When a vision prefill is longer than [`DENSE_PREFILL_MASK_MAX_TOKENS`], the
+/// dense `[l, l]` f32 sliding mask with the block-wise bidirectional overlay
+/// would be retained for the whole forward (4 GiB at 32k tokens). Instead the
+/// forward leaves the sliding mask `None` and hands this context to each
+/// sliding layer, whose `attend` builds one `[chunk, k]` mask per query chunk
+/// through [`mlxcel_core::utils::sliding_window_vision_mask_chunk`].
+#[derive(Clone, Copy)]
+pub(crate) struct VisionSlidingMask<'a> {
+    /// Per-position vision block ids (`-1` outside a vision span).
+    block_ids: &'a MlxArray,
+    /// Full prefill query length the `block_ids` cover.
+    total_q: i32,
+}
+
 /// Overlay a blockwise bidirectional span onto an additive attention mask.
 ///
 /// `base` is an additive f32 mask (`0.0` = attend, `-inf` = masked) of shape
@@ -1015,6 +1033,8 @@ pub struct MLP {
 /// activation scales and the GEMM epilogue factors
 /// `alpha = input_scale * weight_scale_2` (gate and up share one).
 pub(crate) struct W4a4Mlp {
+    site: mlxcel_core::fp4_runtime::Site,
+    trial_only: bool,
     gate_up_w: UniquePtr<MlxArray>,
     gate_up_s: UniquePtr<MlxArray>,
     input_gate_up: UniquePtr<MlxArray>,
@@ -1032,6 +1052,15 @@ impl W4a4Mlp {
     ) -> Option<Self> {
         if !crate::models::sanitize::nvfp4_w4a4_mlp_enabled() {
             return None;
+        }
+        for prefix in prefixes {
+            if matches!(
+                mlxcel_core::layers::dense_fp4_marker(weights, prefix).ok()?,
+                mlxcel_core::layers::DenseFp4Disposition::Excluded
+                    | mlxcel_core::layers::DenseFp4Disposition::Incompatible
+            ) {
+                return None;
+            }
         }
         let [gate, up, down] = prefixes;
         let scalar = |key: String| -> Option<f32> {
@@ -1085,6 +1114,8 @@ impl W4a4Mlp {
         let f =
             |v: f32| mlxcel_core::utils::device_resident(&mlxcel_core::from_slice_f32(&[v], &[1]));
         Some(Self {
+            site: mlxcel_core::fp4_runtime::Site::new(gate),
+            trial_only: !crate::models::sanitize::process_mlp_enabled(),
             gate_up_w,
             gate_up_s,
             input_gate_up: f(in_gate),
@@ -1237,6 +1268,9 @@ impl MLP {
             // long through dequantize + bf16 GEMM (Report Step 48). A shape
             // or backend the kernels refuse falls through to W4A16.
             if let Some(w) = &self.w4a4
+                && (!w.trial_only || mlxcel_core::fp4_runtime::active())
+                && w.site
+                    .fused_nv_allowed(mlxcel_core::fp4_policy::Fp4Operation::GatedMlp, x)
                 && gate_qw.mode == "nvfp4"
                 && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
                     x,
@@ -1253,51 +1287,61 @@ impl MLP {
                 return out;
             }
 
-            if dense_mlp_scaled_fused_path_eligible(
-                any_sidecar,
-                !fused_global_scale_disabled(),
-                single_token,
-                gate_qw.group_size,
-                gate_qw.bits,
-                &gate_qw.mode,
-            ) {
-                return unsafe {
-                    mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale(
-                        x,
-                        &gate_qw.weight,
-                        &gate_qw.scales,
-                        &up_qw.weight,
-                        &up_qw.scales,
-                        &down_qw.weight,
-                        &down_qw.scales,
-                        gate_qw.global_scale_ptr(),
-                        up_qw.global_scale_ptr(),
-                        down_qw.global_scale_ptr(),
-                        gate_qw.group_size,
-                        gate_qw.bits,
-                        &gate_qw.mode,
-                    )
-                };
-            }
+            // The dedicated static primitive above has its own activation
+            // contract. Every generic fused helper below calls 2-D QMM and
+            // cannot express the singleton-batch W4A16 guard, so require the
+            // guarded fused accessor for all three projections before using
+            // one. Otherwise fall through to the composable projection path.
+            if self.gate_proj.as_quantized_weight().is_some()
+                && self.up_proj.as_quantized_weight().is_some()
+                && self.down_proj.as_quantized_weight().is_some()
+            {
+                if dense_mlp_scaled_fused_path_eligible(
+                    any_sidecar,
+                    !fused_global_scale_disabled(),
+                    single_token,
+                    gate_qw.group_size,
+                    gate_qw.bits,
+                    &gate_qw.mode,
+                ) {
+                    return unsafe {
+                        mlxcel_core::compiled_gelu_approx_mlp_forward_global_scale(
+                            x,
+                            &gate_qw.weight,
+                            &gate_qw.scales,
+                            &up_qw.weight,
+                            &up_qw.scales,
+                            &down_qw.weight,
+                            &down_qw.scales,
+                            gate_qw.global_scale_ptr(),
+                            up_qw.global_scale_ptr(),
+                            down_qw.global_scale_ptr(),
+                            gate_qw.group_size,
+                            gate_qw.bits,
+                            &gate_qw.mode,
+                        )
+                    };
+                }
 
-            if !any_sidecar {
-                return unsafe {
-                    mlxcel_core::compiled_gelu_approx_mlp_forward(
-                        x,
-                        &gate_qw.weight,
-                        &gate_qw.scales,
-                        gate_qw.biases_ptr(),
-                        &up_qw.weight,
-                        &up_qw.scales,
-                        up_qw.biases_ptr(),
-                        &down_qw.weight,
-                        &down_qw.scales,
-                        down_qw.biases_ptr(),
-                        gate_qw.group_size,
-                        gate_qw.bits,
-                        &gate_qw.mode,
-                    )
-                };
+                if !any_sidecar {
+                    return unsafe {
+                        mlxcel_core::compiled_gelu_approx_mlp_forward(
+                            x,
+                            &gate_qw.weight,
+                            &gate_qw.scales,
+                            gate_qw.biases_ptr(),
+                            &up_qw.weight,
+                            &up_qw.scales,
+                            up_qw.biases_ptr(),
+                            &down_qw.weight,
+                            &down_qw.scales,
+                            down_qw.biases_ptr(),
+                            gate_qw.group_size,
+                            gate_qw.bits,
+                            &gate_qw.mode,
+                        )
+                    };
+                }
             }
             // any_sidecar && (kill switch set OR multi-token prefill): fall
             // through to op-at-a-time, where each `UnifiedLinear::forward`
@@ -1420,68 +1464,15 @@ impl Router {
 
 pub struct Experts {
     switch_geglu: SwitchGeGLU,
-    /// The fused NVFP4 MoE primitive's per-layer activation scales, present
-    /// only when it runs in this process
-    /// ([`crate::models::switch_layers::fused_moe_nvfp4_backend`]) and the
-    /// layer qualifies ([`FusedNvfp4Experts::from_weights`]). The weight
-    /// planes are not copied: `forward` borrows them from `switch_geglu`.
-    fused: Option<FusedNvfp4Experts>,
+    /// Shared NVFP4 routed adapter. The weight planes remain owned by
+    /// `switch_geglu`; the adapter retains only the calibrated layer scales.
+    fused: Option<crate::models::switch_layers::RoutedNvfp4Adapter>,
 }
 
-/// The two static activation scales the fused NVFP4 MoE primitive takes for
-/// one layer, each a `[1]` f32: `in13` for the gate and up GEMM, `in2` for
-/// the down GEMM.
-struct FusedNvfp4Experts {
-    in13: UniquePtr<MlxArray>,
-    in2: UniquePtr<MlxArray>,
-}
-
-/// `MoeActivation::kMoeGeGluTanh` of the primitive: Gemma 4's experts use the
-/// tanh-approximated GELU.
-const FUSED_MOE_ACTIVATION_GEGLU_TANH: i32 = 0;
-
-/// The layer's activation scales from the per-projection maxima the loader
-/// stored (`stack_expert_input_scale_max`): `in13` is the larger of gate and
-/// up, `in2` is down's. `None`, so the layer keeps the existing path, unless
-/// both are finite and positive: the quantize kernels divide by them, and a
-/// checkpoint can carry 0, a negative value, NaN or Inf.
-fn fused_activation_scales(gate: f32, up: f32, down: f32) -> Option<(f32, f32)> {
-    let usable = |v: f32| v.is_finite() && v > 0.0;
-    if !usable(gate) || !usable(up) || !usable(down) {
-        return None;
-    }
-    Some((gate.max(up), down))
-}
-
-impl FusedNvfp4Experts {
-    /// Build the layer's scales when the primitive runs and every condition
-    /// holds: all three stacks are NVFP4 with group size 16 and a per-expert
-    /// multiplier ([`SwitchLinear::nvfp4_expert_plane`]), and the loader
-    /// stored a usable `input_scale` for each ([`fused_activation_scales`]).
-    fn from_weights(weights: &WeightMap, prefix: &str, switch_geglu: &SwitchGeGLU) -> Option<Self> {
-        if crate::models::switch_layers::fused_moe_nvfp4_backend()
-            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
-        {
-            return None;
-        }
-        switch_geglu.gate_proj.nvfp4_expert_plane()?;
-        switch_geglu.up_proj.nvfp4_expert_plane()?;
-        switch_geglu.down_proj.nvfp4_expert_plane()?;
-        let scale = |proj: &str| -> Option<f32> {
-            let a = weights.get(&format!("{prefix}.{proj}.input_scale"))?;
-            let a = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
-            mlxcel_core::eval(&a);
-            let v = mlxcel_core::utils::array_to_vec_f32(&a);
-            (v.len() == 1).then(|| v[0])
-        };
-        let (in13, in2) =
-            fused_activation_scales(scale("gate_proj")?, scale("up_proj")?, scale("down_proj")?)?;
-        Some(Self {
-            in13: mlxcel_core::from_slice_f32(&[in13], &[1]),
-            in2: mlxcel_core::from_slice_f32(&[in2], &[1]),
-        })
-    }
-}
+/// Gemma 4's calibrated down-projection scale needs extra range for the
+/// BOS-side prompt rows measured in lablup/mlxcel#4390. This is deliberately
+/// model-local: other routed NVFP4 expert families keep their own calibration.
+const FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM: f32 = 32.0;
 
 /// Warn once per process that the fused NVFP4 MoE primitive refused a call
 /// and the experts fell back to the existing path.
@@ -1598,36 +1589,24 @@ impl Experts {
         k: i32,
     ) -> Option<UniquePtr<MlxArray>> {
         let fused = self.fused.as_ref()?;
-        if crate::models::switch_layers::fused_moe_nvfp4_backend()
-            != crate::models::switch_layers::FusedMoeNvfp4Backend::CudaSm12x
-        {
-            return None;
-        }
+        // Binding already checked the mode and build. The CUDA primitive
+        // checks the current device before launch and returns an error to
+        // the fallback below. Avoid a second device query on every layer.
         let x_dtype = mlxcel_core::array_dtype(x_flat);
         if x_dtype != mlxcel_core::dtype::BFLOAT16 && x_dtype != mlxcel_core::dtype::FLOAT16 {
             return None;
         }
-        let gate = self.switch_geglu.gate_proj.nvfp4_expert_plane()?;
-        let up = self.switch_geglu.up_proj.nvfp4_expert_plane()?;
-        let down = self.switch_geglu.down_proj.nvfp4_expert_plane()?;
         let weights_flat = mlxcel_core::reshape(top_k_weights, &[rows, k]);
-        match mlxcel_core::fused_moe_nvfp4(
+        match fused.forward(
+            [
+                &self.switch_geglu.gate_proj,
+                &self.switch_geglu.up_proj,
+                &self.switch_geglu.down_proj,
+            ],
             x_flat,
             indices_flat,
             &weights_flat,
-            gate.weight,
-            gate.scales,
-            up.weight,
-            up.scales,
-            down.weight,
-            down.scales,
-            gate.global_scale,
-            up.global_scale,
-            down.global_scale,
-            &fused.in13,
-            &fused.in2,
-            FUSED_MOE_ACTIVATION_GEGLU_TANH,
-        ) {
+        )? {
             Ok(out) => Some(out),
             Err(err) => {
                 warn_fused_moe_nvfp4_fallback(&err);
@@ -1644,7 +1623,19 @@ impl Experts {
         let switch_prefix = format!("{}.{}", prefix, gemma4_moe::SWITCH_GLU);
         let switch_geglu =
             SwitchGeGLU::from_weights(weights, &switch_prefix, config.group_size(), config.bits())?;
-        let fused = FusedNvfp4Experts::from_weights(weights, &switch_prefix, &switch_geglu);
+        let scale_prefixes = ["gate_proj", "up_proj", "down_proj"]
+            .map(|projection| format!("{switch_prefix}.{projection}"));
+        let fused = crate::models::switch_layers::RoutedNvfp4Adapter::from_weights(
+            weights,
+            [&scale_prefixes[0], &scale_prefixes[1], &scale_prefixes[2]],
+            [
+                &switch_geglu.gate_proj,
+                &switch_geglu.up_proj,
+                &switch_geglu.down_proj,
+            ],
+            crate::models::switch_layers::RoutedNvfp4Activation::GeGluTanh,
+            FUSED_MOE_NVFP4_DOWN_SCALE_HEADROOM,
+        );
         Ok(Self {
             switch_geglu,
             fused,
@@ -2682,6 +2673,7 @@ impl Attention {
             divergent_rows,
             tree_positions,
             false,
+            None,
         )
     }
 
@@ -2695,6 +2687,7 @@ impl Attention {
         divergent_rows: Option<&DivergentVerifyRows<'_>>,
         tree_positions: Option<&[i32]>,
         mtp_verify: bool,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
@@ -2835,7 +2828,15 @@ impl Attention {
         if self.is_kv_shared_layer
             && let Some((keys, values)) = shared_kv
         {
-            let attn_out = self.attend(&queries, keys, values, mask, mtp_verify, ring_cursor);
+            let attn_out = self.attend(
+                &queries,
+                keys,
+                values,
+                mask,
+                mtp_verify,
+                ring_cursor,
+                vision,
+            );
             return (self.project_output(&attn_out, b, l), None);
         }
 
@@ -2862,7 +2863,15 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
         let (keys, values) = cache.update_and_fetch(new_keys, new_values);
-        let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
+        let attn_out = self.attend(
+            &queries,
+            &keys,
+            &values,
+            mask,
+            mtp_verify,
+            ring_cursor,
+            vision,
+        );
         let stored = if self.store_full_length_kv {
             Some((keys, values))
         } else {
@@ -2880,6 +2889,7 @@ impl Attention {
         mask: Option<&MlxArray>,
         mtp_verify: bool,
         ring_cursor: Option<i32>,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> UniquePtr<MlxArray> {
         let query_len = mlxcel_core::array_shape(queries)[2];
         let local_mask = trim_mask_to_keys(mask, keys, query_len);
@@ -2905,6 +2915,27 @@ impl Attention {
             )
         {
             return rows;
+        }
+
+        // A vision prefill past the dense-mask limit leaves the sliding mask
+        // `None` and builds one `[chunk, k]` mask per query chunk instead of
+        // retaining a dense `[l, l]` f32 mask for the whole forward (#4472).
+        // A key axis shorter than the full query length cannot be aligned
+        // column-for-column with the block ids; leave it to the maskless
+        // causal path, exactly where `trim_mask_to_keys` discards the dense
+        // mask in that case.
+        if local_mask.is_none()
+            && let Some(vision) = vision
+            && mlxcel_core::array_shape(keys)[2] >= vision.total_q
+        {
+            return mlxcel_core::layers::vision_sliding_prefill_attention(
+                queries,
+                keys,
+                values,
+                self.scale,
+                self.window_size,
+                vision.block_ids,
+            );
         }
 
         // When mask was discarded (undersized) or originally None,
@@ -3656,6 +3687,7 @@ impl DecoderLayer {
             false,
             None,
             None,
+            None,
         );
         (h, stored_kv)
     }
@@ -3676,6 +3708,7 @@ impl DecoderLayer {
         capture_probe: bool,
         normed_input: Option<UniquePtr<MlxArray>>,
         next_norm: Option<&RMSNorm>,
+        vision: Option<VisionSlidingMask<'_>>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
@@ -3702,6 +3735,7 @@ impl DecoderLayer {
             divergent_rows,
             tree_positions,
             mtp_verify,
+            vision,
         );
         timer.tick("self_attn", &h_attn);
         if capture_probe {
@@ -3857,7 +3891,7 @@ impl DecoderLayer {
             // multi-token inputs bypass the fused path regardless of the kill
             // switch (issue #698 follow-up).
             let combined = if let (Some(gate_qw), Some(proj_qw)) =
-                (gate_proj.quantized_weight(), proj.quantized_weight())
+                (gate_proj.as_quantized_weight(), proj.as_quantized_weight())
                 && per_layer_input_gate_fused_path_eligible(
                     gate_qw,
                     proj_qw,
@@ -4612,6 +4646,25 @@ impl Gemma4TextModel {
             None
         };
 
+        // A vision prefill past the dense-mask limit (issue #4472): keep the
+        // dense `[l, l]` sliding mask out of memory entirely and hand each
+        // sliding layer the block ids to build one `[chunk, k]` mask per query
+        // chunk. Only the plain no-caller-mask prefill branch below qualifies.
+        let vision_sliding = bidirectional_block_ids
+            .filter(|_| {
+                l > DENSE_PREFILL_MASK_MAX_TOKENS
+                    && mlxcel_core::layers::vision_prefill_chunking_enabled()
+                    && mask.is_none()
+                    && per_row_valid_end.is_none()
+                    && !has_padding
+                    && divergent_rows.is_none()
+                    && self.first_sliding_attention().is_some()
+            })
+            .map(|block_ids| VisionSlidingMask {
+                block_ids,
+                total_q: l,
+            });
+
         let (global_mask, sliding_mask) = if let Some(ctx) = divergent_rows.as_ref() {
             let sliding_offset = first_cache_offset(caches, "sliding_attention");
             let window = self.config.sliding_window as i32;
@@ -4732,13 +4785,15 @@ impl Gemma4TextModel {
             // layers (they stay causal, see the overlay below) and needs an
             // explicit sliding base for the image-block overlay.
             let sliding_mask = match bidirectional_block_ids {
-                Some(_) if self.first_sliding_attention().is_some() => sliding_mask.or_else(|| {
-                    Some(create_sliding_window_prefill_mask(
-                        l,
-                        first_cache_live_len(caches, "sliding_attention"),
-                        window,
-                    ))
-                }),
+                Some(_) if self.first_sliding_attention().is_some() && vision_sliding.is_none() => {
+                    sliding_mask.or_else(|| {
+                        Some(create_sliding_window_prefill_mask(
+                            l,
+                            first_cache_live_len(caches, "sliding_attention"),
+                            window,
+                        ))
+                    })
+                }
                 _ => sliding_mask,
             };
             (global_mask, sliding_mask)
@@ -4845,7 +4900,7 @@ impl Gemma4TextModel {
         // and cross-block pairs keep the base value. Decode (`l == 1`) leaves
         // the masks `None` and is unaffected.
         let (mut global_mask, mut sliding_mask) = match bidirectional_block_ids {
-            Some(block_ids) if l > 1 => (
+            Some(block_ids) if l > 1 && vision_sliding.is_none() => (
                 global_mask,
                 sliding_mask.as_ref().map(|m| {
                     overlay_block_bidirectional_windowed(
@@ -4874,6 +4929,7 @@ impl Gemma4TextModel {
         // decline the trim.
         let trim_row: Option<i32> = keep_row
             .filter(|_| !kv_shared_tail_trim_disabled())
+            .filter(|_| vision_sliding.is_none())
             .filter(|&p| {
                 self.config.num_kv_shared_layers > 0
                     && self.config.first_kv_shared_layer_idx() > 0
@@ -4995,6 +5051,12 @@ impl Gemma4TextModel {
                 "full_attention" => global_mask.as_ref().map(|m| m.as_ref().unwrap()),
                 _ => sliding_mask.as_ref().map(|m| m.as_ref().unwrap()),
             };
+            // Only the sliding family takes the chunked vision overlay; a
+            // full-attention layer keeps its plain causal mask.
+            let layer_vision = match layer.layer_type.as_str() {
+                "full_attention" => None,
+                _ => vision_sliding,
+            };
 
             let layer_input = per_layer_inputs.as_ref().map(|inputs| {
                 slice_layer_input(
@@ -5063,6 +5125,7 @@ impl Gemma4TextModel {
                     sinks.as_ref().is_some_and(|s| s.capture_probe),
                     normed_input,
                     next_norm,
+                    layer_vision,
                 )
             };
             h = next_h;
@@ -5855,41 +5918,55 @@ impl Gemma4Model {
         // degenerate output (issue #467).
         validate_quantization_scheme(&config_value)?;
 
-        let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
-        if is_quantized {
-            super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
-        }
-        // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
-        // model constructor does not attempt to allocate them.  This applies
-        // on all loader paths including the quantized text-only path above,
-        // which bypasses load_text_weights and therefore does not
-        // benefit from the strip already embedded in that function.
-        crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
-        crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
-        if widen_to_f32 {
-            use mlxcel_core::dtype;
-            for weight in weights.values_mut() {
-                if matches!(
-                    mlxcel_core::array_dtype(weight),
-                    dtype::BFLOAT16 | dtype::FLOAT16
-                ) {
-                    *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
-                    mlxcel_core::eval(weight);
+        super::switch_layers::with_owned_stack_cache(
+            |materialized| {
+                let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
+                let (mut weights, weight_backing) = if is_quantized {
+                    super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
+                } else {
+                    (
+                        super::sanitize::load_text_weights_tracked(
+                            model_dir,
+                            None,
+                            materialized,
+                            None,
+                        )?,
+                        super::sanitize::Gemma4WeightBacking::default(),
+                    )
+                };
+                if is_quantized {
+                    super::sanitize::sanitize_gemma4_nvfp4_weights(
+                        &mut weights,
+                        Some(&config_value),
+                        materialized,
+                    )?;
                 }
-            }
-        }
-        let mut model = Self::from_weights(&weights, &args)?;
-        model._weight_backing = weight_backing;
+                // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
+                // model constructor does not attempt to allocate them.  This applies
+                // on all loader paths including the quantized text-only path above,
+                // which bypasses load_text_weights and therefore does not
+                // benefit from the strip already embedded in that function.
+                crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
+                crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+                if widen_to_f32 {
+                    use mlxcel_core::dtype;
+                    for weight in weights.values_mut() {
+                        if matches!(
+                            mlxcel_core::array_dtype(weight),
+                            dtype::BFLOAT16 | dtype::FLOAT16
+                        ) {
+                            *weight = mlxcel_core::astype(weight, dtype::FLOAT32);
+                            mlxcel_core::eval(weight);
+                        }
+                    }
+                }
+                let mut model = Self::from_weights(&weights, &args)?;
+                model._weight_backing = weight_backing;
 
-        Ok((model, args))
+                Ok((model, args))
+            },
+            std::convert::identity,
+        )
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
@@ -6201,30 +6278,45 @@ impl Gemma4StageModel {
         // degenerate output (issue #467).
         validate_quantization_scheme(&config_value)?;
 
-        let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
-        let (mut weights, weight_backing) = if is_quantized {
-            super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
-        } else {
-            (
-                crate::models::load_text_weights(model_dir, None)?,
-                super::sanitize::Gemma4WeightBacking::default(),
-            )
-        };
-        if is_quantized {
-            super::sanitize::sanitize_gemma4_nvfp4_weights(&mut weights, Some(&config_value))?;
-        }
-        // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
-        // model constructor does not attempt to allocate them.  Required on
-        // the quantized path because load_gemma4_text_weights_with_backing
-        // does not run the strip internally.
-        crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
-        crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
-        let mut effective_filter = filter.clone();
-        if filter.has_lm_head {
-            effective_filter.has_embedding = true;
-        }
-        filter_weight_map(&mut weights, &effective_filter);
-        Self::from_filtered_weights(&weights, &args, filter, stage_index, weight_backing)
+        super::switch_layers::with_owned_stack_cache(
+            |materialized| {
+                let is_quantized = super::sanitize::config_has_quantization_metadata(&config_value);
+                let (mut weights, weight_backing) = if is_quantized {
+                    super::sanitize::load_gemma4_text_weights_with_backing(model_dir)?
+                } else {
+                    (
+                        super::sanitize::load_text_weights_tracked(
+                            model_dir,
+                            None,
+                            materialized,
+                            Some(filter),
+                        )?,
+                        super::sanitize::Gemma4WeightBacking::default(),
+                    )
+                };
+                if is_quantized {
+                    drop_experts_outside_stage(&mut weights, filter);
+                    super::sanitize::sanitize_gemma4_nvfp4_weights(
+                        &mut weights,
+                        Some(&config_value),
+                        materialized,
+                    )?;
+                }
+                // Strip k_proj/v_proj/k_norm entries for KV-shared layers so the
+                // model constructor does not attempt to allocate them.  Required on
+                // the quantized path because load_gemma4_text_weights_with_backing
+                // does not run the strip internally.
+                crate::models::strip_gemma4_kv_shared_weights(&mut weights, &config_value);
+                crate::models::sanitize_tied_embeddings(&mut weights, &config_value);
+                let mut effective_filter = filter.clone();
+                if filter.has_lm_head {
+                    effective_filter.has_embedding = true;
+                }
+                filter_weight_map(&mut weights, &effective_filter);
+                Self::from_filtered_weights(&weights, &args, filter, stage_index, weight_backing)
+            },
+            std::convert::identity,
+        )
     }
 
     pub(crate) fn from_filtered_weights(
@@ -9236,6 +9328,8 @@ mod quant_scheme_tests {
             mode: "nvfp4".to_string(),
             global_scale,
             runtime_loras: Vec::new(),
+            fp4_site: mlxcel_core::fp4_runtime::Site::UNKNOWN,
+            dense_fp4: mlxcel_core::layers::DenseFp4Disposition::Legacy,
         }
     }
 

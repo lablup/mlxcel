@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The CUDA target of the prefill compiles (issue #4365).
+//! CUDA targets for prefill and encoder compiles (issues #4365 and #4441).
 
-use super::super::{Config, RuntimeConfig, compile_one_to, member_compile_flags};
+use super::super::{Config, RuntimeConfig, compile_one_to, member_compile_flags, target_flags};
 use super::*;
 use crate::iree_compile_check::cuda_compiler_or_skip;
 
@@ -52,6 +52,30 @@ fn the_cuda_prefill_is_compiled_for_the_gpu_that_runs_it() {
     assert_eq!(targets("cuda", true, GB10), [sm("sm_80"), sm("sm_80")]);
     assert_eq!(targets("cuda", false, None), [None, None]);
     assert_eq!(targets("local-task", false, GB10), [None, None]);
+}
+
+#[test]
+fn encoders_skip_cuda_probes_for_f32_explicit_targets_and_other_devices() {
+    let no_probe = || -> Option<(u32, u32)> { panic!("unexpected CUDA capability query") };
+    let flags = target_flags("cuda").unwrap();
+    assert_eq!(
+        encoder_flags("cuda", flags.clone(), Precision::F32, no_probe),
+        flags
+    );
+    let mut pinned = flags;
+    pinned.push("--iree-cuda-target=sm_80".to_string());
+    assert_eq!(
+        encoder_flags("cuda", pinned.clone(), Precision::F16, no_probe),
+        pinned
+    );
+    for device in ["local-task", "local-sync", "hip", "metal"] {
+        let flags = crate::emitter::target_flags_with_rocm_target(device, Some("gfx1151")).unwrap();
+        assert_eq!(
+            encoder_flags(device, flags.clone(), Precision::F16, no_probe),
+            flags,
+            "{device}"
+        );
+    }
 }
 
 #[test]

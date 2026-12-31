@@ -1,0 +1,636 @@
+{
+  "schema_version": 4,
+  "area": "chat-templates",
+  "entries": [
+    {
+      "kind": "option",
+      "id": "--chat-input-special",
+      "section": "example-specific params",
+      "spellings": [
+        "--chat-input-special",
+        "--no-chat-input-special"
+      ],
+      "long_spellings": [
+        "--chat-input-special",
+        "--no-chat-input-special"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CHAT_INPUT_SPECIAL",
+      "default": "enabled",
+      "description": "experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled) note: this is not a security feature, do not rely on it to prevent prompt injection (env: LLAMA_ARG_CHAT_INPUT_SPECIAL)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Default on. `--no-chat-input-special` stops special tokens in user messages from being parsed as such.",
+      "divergence": [
+        "Not accepted."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--chat-template",
+      "section": "example-specific params",
+      "spellings": [
+        "--chat-template"
+      ],
+      "long_spellings": [
+        "--chat-template"
+      ],
+      "value_hint": "JINJA_TEMPLATE",
+      "env": "LLAMA_ARG_CHAT_TEMPLATE",
+      "default": "template taken from model's metadata",
+      "description": "set custom jinja chat template (default: template taken from model's metadata) if suffix/prefix are specified, template will be disabled only commonly used templates are accepted (unless --jinja is set before this flag): list of built-in templates: bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr (env: LLAMA_ARG_CHAT_TEMPLATE)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "tests/llama_chat_template_cli.rs::a_builtin_chat_template_name_is_refused_rather_than_taken_literally",
+      "notes": "b10621 accepts either Jinja template text or one of 55 built-in identifiers (`chatml`, `llama3`, `deepseek3`, ...) that its help lists. mlxcel has no built-in template library: an MLX checkpoint carries its own template in `tokenizer_config.json`, which is what mlxcel renders by default, so this flag takes template text only. A bare built-in name would otherwise become the template itself and every prompt would render to the literal string, so since #1447 the name set is recognised and refused before the model resolves, with a diagnostic naming the value, where mlxcel gets its template, and `--chat-template-file` as the way to supply one.",
+      "divergence": [
+        "A built-in template name is refused rather than resolved; mlxcel has no built-in template library and renders the checkpoint's own template instead.",
+        "When `--chat-template-file` is also given, the inline template wins here and the collision is logged; b10621 writes both into one field, so whichever came last on the command line wins there."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--chat-template"
+        ],
+        "env": "LLAMA_ARG_CHAT_TEMPLATE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--chat-template-file",
+      "section": "example-specific params",
+      "spellings": [
+        "--chat-template-file"
+      ],
+      "long_spellings": [
+        "--chat-template-file"
+      ],
+      "value_hint": "JINJA_TEMPLATE_FILE",
+      "env": "LLAMA_ARG_CHAT_TEMPLATE_FILE",
+      "default": "template taken from model's metadata",
+      "description": "set custom jinja chat template file (default: template taken from model's metadata) if suffix/prefix are specified, template will be disabled only commonly used templates are accepted (unless --jinja is set before this flag): list of built-in templates: bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr (env: LLAMA_ARG_CHAT_TEMPLATE_FILE)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "tests/llama_compat_manifest.rs::manifest_option_claims_hold_on_both_server_binaries",
+      "notes": "Reads the file and uses its contents as the chat template, as b10621 does. On its own the two agree exactly; the recorded divergence is only about the combination with `--chat-template`, which upstream resolves by command-line order and mlxcel by giving the inline template precedence. b10621's built-in-name vocabulary does not apply here: this flag always names a file.",
+      "divergence": [
+        "When `--chat-template` is also given, the inline template wins here and the collision is logged; b10621 writes both into one field, so whichever came last on the command line wins there."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--chat-template-file"
+        ],
+        "env": "LLAMA_ARG_CHAT_TEMPLATE_FILE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--chat-template-kwargs",
+      "section": "example-specific params",
+      "spellings": [
+        "--chat-template-kwargs"
+      ],
+      "long_spellings": [
+        "--chat-template-kwargs"
+      ],
+      "value_hint": "STRING",
+      "env": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS",
+      "default": null,
+      "description": "sets additional params for the json template parser, must be a valid json object string, e.g. '{\"key1\":\"value1\",\"key2\":\"value2\"}' (env: LLAMA_ARG_CHAT_TEMPLATE_KWARGS)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "src/server/chat_template_kwargs_tests.rs",
+      "notes": "Parsed as a JSON object and merged into the server-wide template kwargs, under a per-request `chat_template_kwargs` override, as b10621 merges its `default_template_kwargs` under the request's. Since #1447 the `--reasoning`, `--reasoning-effort` and `--reasoning-preserve` flags write into the same map, which is also how upstream implements them; the recorded divergence is which side wins when both name the same key.",
+      "divergence": [
+        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--chat-template-kwargs"
+        ],
+        "env": "LLAMA_ARG_CHAT_TEMPLATE_KWARGS",
+        "env_binding": "runtime",
+        "env_test": "src/server/chat_template_kwargs_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--escape",
+      "section": "common params",
+      "spellings": [
+        "-e",
+        "--escape",
+        "--no-escape"
+      ],
+      "long_spellings": [
+        "--escape",
+        "--no-escape"
+      ],
+      "value_hint": null,
+      "env": null,
+      "default": "true",
+      "description": "whether to process escapes sequences (\\n, \\r, \\t, \\', \\\", \\\\) (default: true)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/cli/chat_compat_args_tests.rs::both_escape_positions_are_inert_because_the_server_has_no_prompt_flag",
+      "notes": "b10621's `--escape` processes `\\n`, `\\t` and friends in the prompt-carrying options (`--prompt`, `--in-prefix`, ...), none of which the server exposes: a server prompt arrives as JSON, where escapes are the encoding's business. Both positions are therefore inert and both are accepted. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`. llama.cpp writes this option with a single dash and several letters, which clap reads as a cluster of one-letter shorts; the argv pre-pass in `src/cli/llama_short_flags.rs` rewrites the exact upstream token to the long spelling before clap sees it. The flag-surface dump the manifest gate reads is long-spelling-only, so `accepted_spellings` records the long form; `tests/llama_chat_template_cli.rs::every_b10621_chat_short_spelling_reaches_its_own_option` covers the short one.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--escape",
+          "--no-escape"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--jinja",
+      "section": "example-specific params",
+      "spellings": [
+        "--jinja",
+        "--no-jinja"
+      ],
+      "long_spellings": [
+        "--jinja",
+        "--no-jinja"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_JINJA",
+      "default": "enabled",
+      "description": "whether to use jinja template engine for chat (default: enabled) (env: LLAMA_ARG_JINJA)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "tests/llama_chat_template_cli.rs::unsupported_values_are_rejected_with_the_option_and_the_accepted_set",
+      "notes": "b10621 can fall back to a legacy non-Jinja formatter; mlxcel renders every chat prompt through its Jinja engine and has no such fallback. `--jinja` is therefore inert (it is what mlxcel already does, and it is b10621's default too) and `--no-jinja` is rejected with a diagnostic saying so. Its environment variable is bound at runtime rather than through clap so the `--x` / `--no-x` vocabulary matches b10621's `parse_bool_value` and its `LLAMA_ARG_NO_*` alias exactly. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`.",
+      "divergence": [
+        "`--no-jinja` is rejected; mlxcel has no non-Jinja formatter to fall back to."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--jinja",
+          "--no-jinja"
+        ],
+        "env": "LLAMA_ARG_JINJA",
+        "env_binding": "runtime",
+        "env_test": "src/cli/chat_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--prefill-assistant",
+      "section": "example-specific params",
+      "spellings": [
+        "--prefill-assistant",
+        "--no-prefill-assistant"
+      ],
+      "long_spellings": [
+        "--prefill-assistant",
+        "--no-prefill-assistant"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_PREFILL_ASSISTANT",
+      "default": "prefill enabled",
+      "description": "whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled) when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled (env: LLAMA_ARG_PREFILL_ASSISTANT)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 1470,
+      "test": "src/server/chat_request_tests.rs::a_trailing_assistant_message_is_continued_when_prefill_is_on",
+      "notes": "Implemented in #1470 with b10621's own guard: prefill is ON by default, applies when the last message is an assistant message, and two or more trailing assistant messages are refused with upstream's wording (`Cannot have 2 or more assistant messages at the end of the list.`). mlxcel reaches the continued prompt through the template rather than through per-family C++: it renders messages[:-1] with add_generation_prompt = true, which is the family's own assistant-turn opener, and appends the continuation text with no closing tag, so every loaded family continues correctly rather than only the ones upstream has a handler for. The prompt-cache key carries the rendering as a dimension (`template_sig`), because the continued form is a strict prefix of the answered one and an exact-prefix boundary snapshot recorded under one must not be adopted by the other; the boundary render itself is skipped under a prefill for the same reason. b10621's `echo` field selects whether the prefill leads the response, and mlxcel honours it on the chat routes where upstream's own consumer lives. Accepted as a hidden compatibility argument.",
+      "divergence": [
+        "A trailing assistant message carrying only reasoning and no content is refused unless the chat template primed an open thinking block; b10621 rebuilds the family's own thinking opener in C++ and continues from the reasoning text in every case (#1470)."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "The open thinking marker is the template's, not mlxcel's: reconstructing it for a family whose generation prompt did not emit one would mean hard-coding a per-family marker table in the request path, which is exactly the per-family C++ this implementation avoids by driving the continuation through the template. Refusing loudly is better than appending reasoning text that the model would read as content.",
+        "revisit_if": "mlxcel grows a template-derived thinking-marker lookup (the tokenizer's inferred markers reach the request path), at which point the reasoning continuation is expressible for every family."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--prefill-assistant",
+          "--no-prefill-assistant"
+        ],
+        "env": "LLAMA_ARG_PREFILL_ASSISTANT",
+        "env_binding": "runtime",
+        "env_test": "src/cli/chat_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning",
+      "section": "example-specific params",
+      "spellings": [
+        "-rea",
+        "--reasoning"
+      ],
+      "long_spellings": [
+        "--reasoning"
+      ],
+      "value_hint": "[on|off|auto]",
+      "env": "LLAMA_ARG_REASONING",
+      "default": null,
+      "description": "Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template)) (env: LLAMA_ARG_REASONING)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "src/cli/chat_compat_args_tests.rs::reasoning_on_and_off_write_the_enable_thinking_kwarg",
+      "notes": "b10621 maps `on` to the `enable_thinking=true` template kwarg, `off` to `false`, and `auto` to nothing, leaving the template's own default; the truthy and falsey vocabulary is `common_arg_utils::is_truthy` / `is_falsey`, and any other value throws. mlxcel reproduces all of that. b10621 implements this by writing into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills, and mlxcel writes the same key into the same place: the server-wide `ChatTemplateKwargs` that `chat_template_kwargs::merge_server_and_request` merges under a per-request override. Whether the loaded template acts on the key is the template's business on both sides. Before #1447 the flag did not parse at all, so a llama-server command line asking to turn thinking off failed outright. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`. llama.cpp writes this option with a single dash and several letters, which clap reads as a cluster of one-letter shorts; the argv pre-pass in `src/cli/llama_short_flags.rs` rewrites the exact upstream token to the long spelling before clap sees it. The flag-surface dump the manifest gate reads is long-spelling-only, so `accepted_spellings` records the long form; `tests/llama_chat_template_cli.rs::every_b10621_chat_short_spelling_reaches_its_own_option` covers the short one.",
+      "divergence": [
+        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning"
+        ],
+        "env": "LLAMA_ARG_REASONING",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning-budget",
+      "section": "example-specific params",
+      "spellings": [
+        "--reasoning-budget"
+      ],
+      "long_spellings": [
+        "--reasoning-budget"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_THINK_BUDGET",
+      "default": "-1",
+      "description": "token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1) (env: LLAMA_ARG_THINK_BUDGET)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1447,
+      "test": "tests/llama_compat_manifest.rs",
+      "notes": "Same -1/0/N semantics; canonical LLAMA_ARG_THINK_BUDGET honored at runtime (clap binds the flag, the env bridge is code, covered by tests/thinking_budget.rs).",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning-budget"
+        ],
+        "env": "LLAMA_ARG_THINK_BUDGET",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs",
+        "defaults": [
+          "-1"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning-budget-message",
+      "section": "example-specific params",
+      "spellings": [
+        "--reasoning-budget-message"
+      ],
+      "long_spellings": [
+        "--reasoning-budget-message"
+      ],
+      "value_hint": "MESSAGE",
+      "env": "LLAMA_ARG_THINK_BUDGET_MESSAGE",
+      "default": "none",
+      "description": "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none) (env: LLAMA_ARG_THINK_BUDGET_MESSAGE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1470,
+      "test": "src/server/thinking_budget.rs::tests::an_exhausted_budget_emits_the_message_then_the_close_tag",
+      "notes": "Accepted and honored. b10621 composes the forced run as `reasoning_budget_forced = message_tokens + end_tag_tokens` and its budget sampler forces that whole sequence token by token from the FORCING state, which `common_reasoning_budget_force` also enters for a runtime `reasoning_end`, so the message is emitted on the exhausted-budget path AND on the force-end path. mlxcel matches: `ThinkingState` gained a `ForceMessage` decision and an injection cursor, so the tokenized message is forced immediately before the close tag and nowhere else. A model that closes its own block within budget is untouched. The message is tokenized once against the model's vocabulary by the scheduler (memoised, so a configured message costs one encode for the life of the scheduler) with special-token parsing off, matching every other server-side tokenization. An absent or empty message leaves the forced close exactly as it was before #1470. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning-budget-message"
+        ],
+        "env": "LLAMA_ARG_THINK_BUDGET_MESSAGE",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning-effort",
+      "section": "example-specific params",
+      "spellings": [
+        "--reasoning-effort"
+      ],
+      "long_spellings": [
+        "--reasoning-effort"
+      ],
+      "value_hint": "LEVEL",
+      "env": "LLAMA_ARG_REASONING_EFFORT",
+      "default": "default",
+      "description": "reasoning effort level given to the chat template: 'default' to keep the template default, or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default) (env: LLAMA_ARG_REASONING_EFFORT)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "src/cli/chat_compat_args_tests.rs::a_reasoning_effort_level_becomes_the_template_kwarg",
+      "notes": "b10621 writes the level into the `reasoning_effort` template kwarg and ERASES the key for the literal `default`. mlxcel does the same, including the erase: `--chat-template-kwargs '{\"reasoning_effort\":\"high\"}' --reasoning-effort default` ends with no key at all, so a template testing `reasoning_effort is defined` sees it undefined. b10621 implements this by writing into `params.default_template_kwargs`, the same map `--chat-template-kwargs` fills, and mlxcel writes the same key into the same place: the server-wide `ChatTemplateKwargs` that `chat_template_kwargs::merge_server_and_request` merges under a per-request override. Whether the loaded template acts on the key is the template's business on both sides. The level is passed through without translation, matching the request-level `reasoning_effort` field's rule from #1164: OpenAI's vocabulary is `{minimal, low, medium, high}` and Qwen3.8's is `{xhigh, medium, low}`, so remapping would silently change the model's budget. The template decides and a refusal surfaces as the template's own message. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`.",
+      "divergence": [
+        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning-effort"
+        ],
+        "env": "LLAMA_ARG_REASONING_EFFORT",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning-format",
+      "section": "example-specific params",
+      "spellings": [
+        "--reasoning-format"
+      ],
+      "long_spellings": [
+        "--reasoning-format"
+      ],
+      "value_hint": "FORMAT",
+      "env": "LLAMA_ARG_THINK",
+      "default": "auto",
+      "description": "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of: - none: leaves thoughts unparsed in `message.content` - deepseek: puts thoughts in `message.reasoning_content` - deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content` (default: auto) (env: LLAMA_ARG_THINK)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 1470,
+      "test": "src/server/routes/chat.rs::reasoning_format_route_tests::each_format_places_the_thoughts_where_b10621_does",
+      "notes": "Chooses where a model's thoughts are reported: `none` leaves them unparsed in `message.content`, `deepseek` puts them in `message.reasoning_content`, `deepseek-legacy` does both, and `auto` detects from the template. mlxcel's pre-#1447 behavior was `deepseek` unconditionally, with no flag to change it, so a client that reads thoughts out of `content` saw an empty answer where llama-server showed the reasoning. All four values are honoured on the non-streaming and streaming chat paths, on the single-node route and the disaggregated router front alike. The thoughts-preserving content form is rebuilt from the parser's own content plus the extracted reasoning (`tool_calls::parser::content_with_thinking_block`) rather than from the raw text, so it can neither restore the tool-call syntax the parser removed nor lose the Gemma 4 `<|channel>` delimiters the raw-text cleaning pass strips. #1470 closed the streamed half: `StreamFilter` reports the CANONICAL marker pair for each thinking delimiter it consumes (Gemma 4's opener is matched as `<|channel>thought` but reported as `<|channel>`, which is what the non-streaming form writes), and the chat route and the router front re-emit those markers around the reasoning fragments, so a streamed `none` or `deepseek-legacy` response concatenates byte-identically to the non-streaming `message.content`. The rebuilt non-streaming form also keeps the whitespace the model emitted between its close marker and its answer, which the parser's own trim had been dropping: real-checkpoint validation measured a 608-byte stream against a 606-byte `message.content` on a generation that ended `</think>\\n\\n2 plus 2 equals 4.`, and those two bytes are exactly what `none` exists to keep. A prompt-primed block, whose open marker is never generated, has it synthesized from the family resolved out of the primed close marker, exactly as `content_with_thinking_block` synthesizes it from the close marker in the raw text. Interacts with `--skip-chat-parsing`, which turns every parser off and therefore supersedes this flag. Settled in #1470 against the full b10621 tree: `chat_parser_params.reasoning_in_content` is set in `tools/server/server-schema.cpp` and reported by `params_to_json`, and NO parser reads it (`common/chat.cpp`, `common/chat-peg-parser.cpp` and the auto-parser sources contain no reference). It is a dead field at this commit, so a streamed `deepseek-legacy` response carries the thoughts in BOTH fields exactly as the help text documents, which is what mlxcel implements. Accepted as a hidden compatibility argument.",
+      "divergence": [
+        "`auto` resolves to `deepseek` rather than being detected from the template: mlxcel's reasoning split uses one marker set for every family it supports, so there is nothing else to detect (#1470)."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "b10621's `auto` picks a placement per chat template because its parsers are family-specific. mlxcel splits reasoning with one marker table (`tool_calls::parser::THINKING_MARKER_PAIRS`, the Qwen-style `<think>` pair and the Gemma 4 `<|channel>` pair) that covers every reasoning family it serves, so there is no second placement for a detector to choose. For those families upstream's `auto` resolves to `deepseek` as well, which is why the resolved value is what `generation_settings.reasoning_format` reports and what `each_format_places_the_thoughts_where_b10621_does` pins: `Auto` and `DeepSeek` place the thoughts identically.",
+        "revisit_if": "mlxcel supporting a reasoning family whose thoughts belong somewhere other than `message.reasoning_content` would give `auto` a real choice to make, at which point it has to detect rather than resolve."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning-format"
+        ],
+        "env": "LLAMA_ARG_THINK",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reasoning-preserve",
+      "section": "example-specific params",
+      "spellings": [
+        "--reasoning-preserve",
+        "--no-reasoning-preserve"
+      ],
+      "long_spellings": [
+        "--reasoning-preserve",
+        "--no-reasoning-preserve"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_REASONING_PRESERVE",
+      "default": "enabled",
+      "description": "preserve reasoning trace in the full history, not just the last assistant message (default: enabled) compatible with certain templates having 'supports_preserve_reasoning' capability example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking (env: LLAMA_ARG_REASONING_PRESERVE)",
+      "discovery": "help-entry-head",
+      "state": "aliased",
+      "issue": 1447,
+      "test": "src/server/chat_request_tests.rs::the_reasoning_preserve_default_reaches_the_template",
+      "notes": "Writes the `preserve_reasoning` chat-template kwarg, enabled by default since the v1.2.0 pin, and passes it to the template under the names templates read: `preserve_thinking`, and the opposite value as `clear_thinking`, `truncate_history_thinking` and `drop_thinking`. An explicit value for one of those names wins. LLAMA_ARG_REASONING_PRESERVE and its LLAMA_ARG_NO_ alias are read at runtime with parse_bool_value rules.",
+      "divergence": [
+        "When `--chat-template-kwargs` sets the same key, the dedicated flag wins here and the collision is logged; b10621 applies whichever handler ran last on the command line. Upstream itself deprecates setting `enable_thinking` through the kwargs in favour of `--reasoning`, so the two agree whenever the flag came last."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reasoning-preserve",
+          "--no-reasoning-preserve"
+        ],
+        "env": "LLAMA_ARG_REASONING_PRESERVE",
+        "env_binding": "runtime",
+        "env_test": "src/cli/chat_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--skip-chat-parsing",
+      "section": "example-specific params",
+      "spellings": [
+        "--skip-chat-parsing",
+        "--no-skip-chat-parsing"
+      ],
+      "long_spellings": [
+        "--skip-chat-parsing",
+        "--no-skip-chat-parsing"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_SKIP_CHAT_PARSING",
+      "default": "disabled",
+      "description": "force a pure content parser, even if a Jinja template is specified; model will output everything in the content section, including any reasoning and/or tool calls (default: disabled) (env: LLAMA_ARG_SKIP_CHAT_PARSING)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1447,
+      "test": "tests/llama_chat_template_cli.rs::every_b10621_chat_template_spelling_reaches_mlxcels_own_classification",
+      "notes": "Forces a pure content parser: everything the model emitted goes to `message.content` verbatim, reasoning and tool-call syntax included, and no `reasoning_content` or `tool_calls` is produced. Honoured on the single-node chat route (streaming and non-streaming) and on the disaggregated router front, which serves the same `/v1/chat/completions`. Tool-call parsing is gated off with it on every path, so a call is never reported twice, once as raw syntax in `content` and once as a tool-call delta. The non-streaming path returns the raw generation before any shaping step, so nothing downstream can re-introduce a parser; the streaming path bypasses the stream filter and synthesizes its pass-through output, which keeps the per-token logprob bookkeeping on one code path (one position in, one emitted, none suppressed). Supersedes `--reasoning-format`, as it does upstream. Its environment variable is bound at runtime so the pair's vocabulary matches b10621's. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--skip-chat-parsing",
+          "--no-skip-chat-parsing"
+        ],
+        "env": "LLAMA_ARG_SKIP_CHAT_PARSING",
+        "env_binding": "runtime",
+        "env_test": "src/cli/chat_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--special",
+      "section": "example-specific params",
+      "spellings": [
+        "-sp",
+        "--special"
+      ],
+      "long_spellings": [
+        "--special"
+      ],
+      "value_hint": null,
+      "env": null,
+      "default": "false",
+      "description": "special tokens output enabled (default: false)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "tests/llama_chat_template_cli.rs::unsupported_values_are_rejected_with_the_option_and_the_accepted_set",
+      "notes": "b10621 renders special tokens in its output when this is set. mlxcel never does: its detokenizer drops them and the chat routes strip structural markers on top, with no switch to turn either off. The flag is rejected rather than accepted and ignored, since its only position is a request for output mlxcel cannot produce. Accepted as a hidden compatibility argument: it is a compatibility surface rather than an mlxcel feature, and mlxcel's own `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` and `--reasoning-budget` stay visible in `--help`. llama.cpp writes this option with a single dash and several letters, which clap reads as a cluster of one-letter shorts; the argv pre-pass in `src/cli/llama_short_flags.rs` rewrites the exact upstream token to the long spelling before clap sees it. The flag-surface dump the manifest gate reads is long-spelling-only, so `accepted_spellings` records the long form; `tests/llama_chat_template_cli.rs::every_b10621_chat_short_spelling_reaches_its_own_option` covers the short one.",
+      "divergence": [
+        "Rejected at startup; mlxcel has no way to render special tokens in a response."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--special"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:continue_final_message",
+      "field": "continue_final_message",
+      "aliases": [],
+      "parent": null,
+      "field_type": "json",
+      "description": "Whether to continue the final message of the chat template",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "b10621's native `/completion` accepts this field, which continues the final message of the chat template. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
+      "divergence": [
+        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `continue_final_message` to configure."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:echo",
+      "field": "echo",
+      "aliases": [],
+      "parent": null,
+      "field_type": "json",
+      "description": "Whether to include the continued assistant message in the output",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1470,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "Declared in #1470 and inert on this route, which is upstream's behaviour too. b10621's help text describes echoing the input tokens, but the field's only consumer is `task_result_state`, which primes the chat parser so a CONTINUATION's assistant prefill is not re-emitted; `POST /completion` takes a raw prompt, is never a continuation, and therefore never reaches that branch. The chat routes read the same key out of their own body and honour it against the #1470 assistant prefill, which is where it has an effect.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "echo"
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:reasoning_budget_end_tags",
+      "field": "reasoning_budget_end_tags",
+      "aliases": [
+        "reasoning_budget_end_tag"
+      ],
+      "parent": null,
+      "field_type": "json",
+      "description": "Token strings marking the end of the reasoning budget section; the first is forced when the budget expires",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "b10621's native `/completion` accepts this field, which names the token strings that close it. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`. mlxcel derives its thinking token ids from the tokenizer (`thinking_budget::resolve_thinking_token_ids`) rather than from per-request tag strings.",
+      "divergence": [
+        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `reasoning_budget_end_tags` to configure."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:reasoning_budget_message",
+      "field": "reasoning_budget_message",
+      "aliases": [],
+      "parent": null,
+      "field_type": "str",
+      "description": "Message to prepend to the reasoning budget end tag when forcing it",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "b10621's native `/completion` accepts this field, which is prepended to the forced end-of-thinking tag. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`. mlxcel derives its thinking token ids from the tokenizer (`thinking_budget::resolve_thinking_token_ids`) rather than from per-request tag strings.",
+      "divergence": [
+        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `reasoning_budget_message` to configure."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:reasoning_budget_start_tag",
+      "field": "reasoning_budget_start_tag",
+      "aliases": [],
+      "parent": null,
+      "field_type": "str",
+      "description": "Token string marking the start of the reasoning budget section",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "b10621's native `/completion` accepts this field, which names the token string that opens the reasoning budget. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`. mlxcel derives its thinking token ids from the tokenizer (`thinking_budget::resolve_thinking_token_ids`) rather than from per-request tag strings.",
+      "divergence": [
+        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `reasoning_budget_start_tag` to configure."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:reasoning_budget_tokens",
+      "field": "reasoning_budget_tokens",
+      "aliases": [],
+      "parent": null,
+      "field_type": "num",
+      "description": "Number of tokens in the reasoning budget (-1 = disabled)",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs",
+      "notes": "Accepted as a serde alias of thinking_budget_tokens.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "reasoning_budget_tokens"
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:reasoning_format",
+      "field": "reasoning_format",
+      "aliases": [],
+      "parent": null,
+      "field_type": "str",
+      "description": "Reasoning format for chain-of-thought models",
+      "discovery": "source-schema-declaration",
+      "state": "not_applicable",
+      "issue": 1447,
+      "test": "src/server/llama_compat_tests.rs::manifest_native_field_claims_match_native_completion_request",
+      "notes": "b10621's native `/completion` accepts this field, which chooses where thoughts are reported. mlxcel's `POST /completion` is a raw-prompt endpoint: it tokenizes the prompt as given, returns the generated text verbatim, and applies no chat template and no chat parsing. There is therefore no template output to append to, no parser to configure, and no thought placement to choose, so the field is not accepted and the test above holds the struct to that. The chat surface these belong to is `/v1/chat/completions`, where the corresponding server-wide options are `--reasoning-format`, `--skip-chat-parsing` and `--chat-template*`.",
+      "divergence": [
+        "Not accepted on `POST /completion`; mlxcel's is a raw-prompt endpoint with nothing for `reasoning_format` to configure."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    }
+  ]
+}

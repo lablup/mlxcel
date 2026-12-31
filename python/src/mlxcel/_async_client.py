@@ -12,8 +12,9 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, Iterable, List, Optional, cast
 
+import anyio
 import httpx
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, Timeout
 
 from ._common import (
     DEFAULT_TIMEOUT,
@@ -114,11 +115,12 @@ class AsyncLLM:
         self._server: Optional[ManagedServer] = None
         self._http_client: Optional[httpx.AsyncClient] = None
         self._model = model_id
+        self._model_lock: Optional[anyio.Lock] = None
         # Resolved API key, used to authorize native (/tokenize, /detokenize)
         # routes that bypass the OpenAI SDK's own Authorization injection. The
         # empty-or-None case stays unauthenticated to preserve the no-auth path.
         self._api_key = api_key
-        timeout = timeout or DEFAULT_TIMEOUT
+        timeout = DEFAULT_TIMEOUT if timeout is None else httpx.Timeout(timeout)
 
         managed = is_managed(model, base_url, socket, transport)
 
@@ -144,6 +146,8 @@ class AsyncLLM:
                 base_url=resolved_base,
                 api_key=api_key or "-",
                 http_client=self._http_client,
+                # The SDK treats httpx's 5s default as unset and may use httpx2.
+                timeout=Timeout(**timeout.as_dict()),
             )
             self._base_url = resolved_base
         except BaseException:
@@ -219,18 +223,26 @@ class AsyncLLM:
                 transport=uds_transport, base_url=UDS_BASE, timeout=timeout
             )
         else:
-            self._http_client = httpx.AsyncClient(base_url=resolved_base, timeout=timeout)
+            self._http_client = httpx.AsyncClient(
+                base_url=resolved_base, timeout=timeout, trust_env=False
+            )
         return resolved_base
 
     async def _resolve_model(self) -> str:
         if self._model is not None:
             return self._model
-        data = await self._client.models.list()
-        items = list(data.data)
-        if not items:
-            raise MlxcelError("Server reported no models from /v1/models.")
-        self._model = items[0].id
-        return self._model
+        # Create the lock inside the active HTTPX backend (asyncio or Trio).
+        if self._model_lock is None:
+            self._model_lock = anyio.Lock()
+        async with self._model_lock:
+            # Another caller may have resolved the model while we waited.
+            if self._model is None:
+                data = await self._client.models.list()
+                items = list(data.data)
+                if not items:
+                    raise MlxcelError("Server reported no models from /v1/models.")
+                self._model = items[0].id
+            return self._model
 
     # -- properties --------------------------------------------------------
 

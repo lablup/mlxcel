@@ -945,4 +945,4 @@ impl LanguageModel for Lfm3Model {
 
 #[cfg(test)]
 #[path = "lfm3_tests.rs"]
-mod lfm3_tests;
+pub(crate) mod lfm3_tests;

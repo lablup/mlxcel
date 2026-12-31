@@ -288,3 +288,25 @@ fn dots1_last_row_logits_match_the_full_forward() {
         crate::models::last_row_logits_harness::TOKENS,
     );
 }
+
+/// The sanitizer stacks the experts it finds, so a missing one moves every later
+/// expert down a slot. The short bank must fail the load on every backend.
+#[test]
+fn dots1_refuses_a_bank_with_a_missing_expert() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let (d, h) = (args.moe_intermediate_size as i32, args.hidden_size as i32);
+    for (leaf, rows, cols) in [("gate_proj", d, h), ("up_proj", d, h), ("down_proj", h, d)] {
+        let mut weights = tiny_weights(&args);
+        let key = format!("model.layers.1.mlp.experts.{leaf}.weight");
+        assert!(weights.contains_key(&key));
+        weights.insert(key.clone(), tensor(&[3, rows, cols], 1));
+        let err = Dots1Model::from_weights(&weights, &args)
+            .err()
+            .expect("three experts under a router with four rows");
+        assert!(
+            err.contains(&format!("{key}: expected 4 experts, found 3")),
+            "{err}"
+        );
+    }
+}

@@ -4,7 +4,7 @@
 // 38 rem panel width, a container query in settings.css). Advanced settings sit one drill-down
 // level in: a drill row opens the level in place of the section's top level, and Back returns.
 import React, { createContext, useContext, useEffect, useId, useRef } from 'react';
-import { Button, Icon, RowButton, Toggle } from '../../design-system/primitives';
+import { Button, Icon, List, ListRow, Toggle } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 
 /** A drill-down level inside one Settings tab. Levels are not in the hash: Back leaves Settings, as for tabs. */
@@ -23,14 +23,16 @@ export function useSettingsLevel(): LevelContextValue { return useContext(LevelC
 /** A header switch for a section that has an on/off of its own; it sits beside the heading, not in a row. */
 export interface SectionSwitch { readonly label: string; readonly checked: boolean; readonly onChange: (checked: boolean) => void; readonly disabled?: boolean; readonly testId?: string }
 
-/** A heading over a list of rows. `help` and `actions` sit in the header row; so does `toggle`, a section's own on/off. */
-export function SettingsSection(props: { title: string; help?: React.ReactNode; toggle?: SectionSwitch; actions?: React.ReactNode; status?: React.ReactNode; children?: React.ReactNode; className?: string; testId?: string; headingRef?: React.Ref<HTMLHeadingElement>; hidden?: boolean }): React.JSX.Element {
+/** A heading over a list of rows. `quietTitle` keeps the heading for assistive technology only, where the tab above already says it. `help` and `actions` sit in the header row; so does `toggle`, a section's own on/off. */
+export function SettingsSection(props: { title: string; quietTitle?: boolean; help?: React.ReactNode; toggle?: SectionSwitch; actions?: React.ReactNode; status?: React.ReactNode; children?: React.ReactNode; className?: string; testId?: string; headingRef?: React.Ref<HTMLHeadingElement>; hidden?: boolean }): React.JSX.Element {
   const titleId = useId();
   return (
     <section className={['settings-section', props.className].filter(Boolean).join(' ')} aria-labelledby={titleId} data-testid={props.testId} hidden={props.hidden}>
-      <div className="settings-section-header">
-        <h2 id={titleId} ref={props.headingRef} tabIndex={props.headingRef ? -1 : undefined}>{props.title}</h2>
-        {props.help}
+      <div className={props.quietTitle ? 'sr-only' : 'settings-section-header'}>
+        <div className="settings-section-heading">
+          <h2 id={titleId} ref={props.headingRef} tabIndex={props.headingRef ? -1 : undefined}>{props.title}</h2>
+          {props.help}
+        </div>
         {props.toggle ? <span className="settings-section-switch"><Toggle label={props.toggle.label} checked={props.toggle.checked} onChange={props.toggle.onChange} disabled={props.toggle.disabled} testId={props.toggle.testId} /></span> : null}
         {props.actions ? <div className="control-row settings-actions">{props.actions}</div> : null}
       </div>
@@ -53,13 +55,11 @@ export function ActionRow(props: { anchor: string; description?: string; childre
 /** A row that opens a drill-down level: label and description on the start side, a chevron on the end. */
 export function DrillRow(props: { level: SettingsLevel; label: string; description?: string; hidden?: boolean }): React.JSX.Element {
   const { open } = useSettingsLevel();
-  const descriptionId = useId();
   return (
     <div className="settings-row settings-row-drill" id={rowAnchorId(drillAnchor(props.level))} data-setting-row={drillAnchor(props.level)} hidden={props.hidden}>
-      <RowButton className="settings-drill" aria-describedby={props.description ? descriptionId : undefined} data-testid={`settings-drill-${props.level.replace(/\./g, '-')}`} onClick={() => open(props.level)}>
-        <span className="settings-drill-text"><span className="settings-drill-label">{props.label}</span>{props.description ? <small id={descriptionId}>{props.description}</small> : null}</span>
-        <Icon name="forward" />
-      </RowButton>
+      <List>
+        <ListRow className="settings-drill" testId={`settings-drill-${props.level.replace(/\./g, '-')}`} label={<span className="settings-drill-label">{props.label}</span>} description={props.description ? <small>{props.description}</small> : undefined} end={<Icon name="forward" />} onClick={() => open(props.level)} />
+      </List>
     </div>
   );
 }

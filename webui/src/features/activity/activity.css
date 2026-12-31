@@ -1,40 +1,44 @@
 /* Activity: a dashboard. Its header is the shell's fixed header and the body scrolls under it in the main landmark. Tokens only; no inline styles (CSP style-src 'self'). */
-.screen-stack.activity-page { gap: var(--mx-gap-4); }
-.activity-page h2 { margin: 0; font-size: var(--text-heading-4-size); }
-.activity-page h3 { margin: 0; font-size: var(--text-heading-4-size); }
+.screen-stack.activity-page { gap: var(--mx-gap-6); width: 100%; max-width: var(--mx-width-dashboard); margin-inline: auto; }
 .activity-muted { color: var(--color-text-secondary); }
 .activity-note { margin: 0; color: var(--color-text-secondary); overflow-wrap: anywhere; }
 .activity-raw { color: var(--color-text-secondary); font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
 
-/* The model picker: the first row of the content column under the page description, its visible label above the trigger. */
-.activity-model-picker { width: 18rem; max-width: 100%; min-width: 0; }
+/* The model picker, and the time of the snapshot everything below it comes from. */
+.activity-model-picker { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; }
+.activity-model-picker > .ds-field { flex: 0 1 18rem; min-width: 0; }
+.activity-updated { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
 
 /* Sections */
-.activity-runtime, .activity-operations-section, .activity-slots { display: grid; gap: var(--mx-gap-3); min-width: 0; }
+.activity-runtime, .activity-operations-section, .activity-slots { display: grid; gap: var(--mx-gap-2); min-width: 0; }
+.activity-measurement-details + .activity-slots { margin-block-start: var(--mx-gap-2); }
 .activity-section-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-3); min-width: 0; }
 .activity-counts { margin: 0; color: var(--color-text-secondary); }
 
+/* The dashboard fits a 1440x900 window, so its last row sits close to the status bar. */
+.app-content-grid:has(.activity-page) { padding-block-end: var(--mx-padding-3); }
+
 /* One stat-card row (StatCardRow): the rate, then the four counters. */
-.activity-metric { margin: 0; padding: var(--mx-padding-3); overflow-wrap: anywhere; }
+.activity-metric { margin: 0; overflow-wrap: anywhere; }
 /* The sparkline gives way before the value does: it narrows from 7.5 rem toward 3 rem beside the
    value, and moves below the value only when even 3 rem does not fit, instead of squeezing the
    value. Its flex basis is the 3 rem floor, so a value a few pixels wider in another platform's
    font narrows the plot instead of wrapping it and adding a line to the tile. */
-.activity-metric .uic-stat-card__value-line { flex-wrap: wrap; }
-.activity-metric .uic-stat-card__sparkline { flex: 1 1 3rem; min-width: 3rem; max-width: 7.5rem; justify-content: flex-end; }
+.activity-metric .uic-stat-card__value-line { flex-wrap: wrap; justify-content: flex-start; }
+.activity-metric .uic-stat-card__sparkline { flex: 1 1 3rem; min-width: 3rem; max-width: 7.5rem; margin-inline-start: var(--mx-gap-2); }
 .activity-sparkline { display: block; width: 100%; height: 2rem; color: var(--color-text-accent); }
-/* The plot stretches to its box (preserveAspectRatio="none"); the dots keep their size because the stroke does not scale. */
-.activity-sparkline path { fill: none; stroke: currentColor; stroke-width: 3.5px; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+/* The plot stretches to its box (preserveAspectRatio="none"); the bars keep their width because the stroke does not scale. */
+.activity-sparkline path { fill: none; stroke: currentColor; stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.activity-sparkline .activity-sparkline__base { stroke: var(--color-border); stroke-width: 1px; }
 
 /* Native disclosures: the measurement list, per-operation identifiers, an unrecognized slot reason. */
-.activity-disclosure > summary { cursor: pointer; padding: var(--mx-padding-1) var(--mx-padding-2); border-radius: var(--mx-radius-md); overflow-wrap: anywhere; }
-.activity-disclosure > summary:focus-visible { outline: 2px solid var(--color-text-accent); outline-offset: 2px; }
-.activity-disclosure > summary .ds-badge { margin-inline-start: var(--mx-gap-2); }
-.activity-disclosure[open] > summary { margin-bottom: var(--mx-gap-2); }
-.activity-measurement-details > p { margin: 0 0 var(--mx-gap-2); color: var(--color-text-secondary); }
+/* The disclosure's own box and focus ring are .ds-disclosure's (components.css). */
+.activity-disclosure > button .ds-badge { margin-inline-start: var(--mx-gap-2); }
+.activity-disclosure > button[aria-expanded="true"] { margin-bottom: var(--mx-gap-2); }
+.activity-measurement-details p { margin: 0 0 var(--mx-gap-2); color: var(--color-text-secondary); }
 .activity-measurements, .activity-raw-list { margin: 0 0 var(--mx-gap-3); padding: 0; list-style: none; display: grid; gap: var(--mx-gap-2); }
 .activity-measurements li { display: flex; flex-wrap: wrap; gap: var(--mx-gap-1) var(--mx-gap-3); padding-bottom: var(--mx-padding-2); border-bottom: 1px solid var(--color-border); overflow-wrap: anywhere; }
-.activity-measurement__name { font-weight: 650; }
+.activity-measurement__name { font-weight: 500; }
 .activity-measurements .activity-raw { flex-basis: 100%; }
 
 /* Slot table: one line of capacity facts, then the table. Past eight rows it scrolls here, not the page. */
@@ -57,20 +61,25 @@
 .activity-slot-scroll .activity-slot-col-occupancy { width: 40%; }
 .activity-slot-scroll .activity-slot-col-decoded, .activity-slot-scroll .activity-slot-col-cached { width: 18%; }
 @container (max-width: 48rem) {
-  .activity-slot-scroll :is(th, td) { padding: var(--mx-padding-2) var(--mx-padding-1); }
+  .activity-slot-scroll .ds-common-table :is(th, td) { padding: var(--mx-padding-2) var(--mx-padding-1); }
   .activity-slot-scroll th { font-size: var(--text-supporting-size); }
   .activity-slot-scroll .ds-status { gap: 3px; padding: 2px 6px; }
-  .activity-slot-scroll .activity-slot-col-slot { width: 11%; }
-  .activity-slot-scroll .activity-slot-col-state { width: 32%; }
-  .activity-slot-scroll .activity-slot-col-occupancy { width: 18%; }
-  .activity-slot-scroll .activity-slot-col-decoded { width: 21%; }
-  .activity-slot-scroll .activity-slot-col-cached { width: 18%; }
+  .activity-slot-scroll .activity-slot-col-slot { width: 10%; }
+  .activity-slot-scroll .activity-slot-col-state { width: 28%; }
+  .activity-slot-scroll .activity-slot-col-occupancy { width: 30%; }
+  .activity-slot-scroll .activity-slot-col-decoded { width: 17%; }
+  .activity-slot-scroll .activity-slot-col-cached { width: 15%; }
 }
 .activity-slot-occupancy .ds-progress { display: grid; gap: var(--mx-gap-1); }
 
 /* Operations and the active-request history: DataTable with the contract's row padding. The
    operations table takes its column widths from these shares, so long targets and Korean labels
    wrap inside their cell instead of widening the table. */
+/* Tables sit on the page, so their first column starts at its edge. */
+.activity-page .ds-common-table :is(th, td):first-child { padding-inline-start: 0; }
+/* The first column holds disclosures at the column's very edge, so nothing around the table clips sideways: their focus ring is drawn outside it. The table always fits (fixed layout below), and the height animation needs only its own axis. */
+.activity-operations .ds-table-scroll, .activity-operations tbody td:first-child { overflow: visible; }
+.activity-operations-section .ds-smooth-height { overflow-x: visible; overflow-y: clip; }
 .activity-operations table.ds-common-table { table-layout: fixed; width: 100%; }
 .activity-operations :is(th, td) { overflow-wrap: anywhere; vertical-align: top; }
 .activity-operations th { white-space: normal; }
@@ -79,10 +88,10 @@
 .activity-operations .activity-operation-col-updated { width: 20%; }
 .activity-operation__cell { display: grid; justify-items: start; gap: var(--mx-gap-1); min-width: 0; }
 .activity-operation__cell > .ds-progress { justify-self: stretch; }
-.activity-operation__kind { font-weight: 650; }
+.activity-operation__kind { font-weight: 500; }
 .activity-operation__reason { margin: 0; color: var(--color-text-error); overflow-wrap: anywhere; }
 @container (max-width: 40rem) {
-  .activity-operations :is(th, td) { padding-inline: var(--mx-padding-2); }
+  .activity-operations .ds-common-table :is(th, td) { padding-inline: var(--mx-padding-2); }
 }
 .activity-operations .ds-table-scroll { container-type: inline-size; }
 /* At most 150 samples: the history scrolls inside the open disclosure, never the page. */

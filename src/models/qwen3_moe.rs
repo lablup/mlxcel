@@ -25,7 +25,7 @@
 //! - RMSNorm normalization
 
 use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
-use crate::models::switch_layers::SwitchGLU;
+use crate::models::switch_layers::{SwitchGLU, build_with_stacked_experts};
 use mlxcel_core::cache::BatchedAttentionMetadata;
 use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode};
 use mlxcel_core::layers::{FusedQKVLinear, KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
@@ -270,14 +270,9 @@ impl SparseMoeBlock {
             };
             match fused {
                 Some(out) => out,
-                None => {
-                    let expert_out = self.experts.forward(&x_flat, &topk_indices);
-                    crate::models::switch_layers::moe_weighted_sum(
-                        &expert_out,
-                        &scores,
-                        mlxcel_core::array_dtype(&x_flat),
-                    )
-                }
+                None => self
+                    .experts
+                    .forward_weighted(&x_flat, &topk_indices, &scores),
             }
         };
 
@@ -350,19 +345,28 @@ impl SparseMoeBlock {
                 (out, "fused", expert_ms, 0.0)
             }
             None => {
-                let expert_out = self.experts.forward(&x_flat, &topk_indices);
-                mlxcel_core::eval(&expert_out);
-                let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+                if let Some(out) =
+                    self.experts
+                        .try_forward_routed_nvfp4(&x_flat, &topk_indices, &scores)
+                {
+                    mlxcel_core::eval(&out);
+                    let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
+                    (out, "routed_nvfp4", expert_ms, 0.0)
+                } else {
+                    let expert_out = self.experts.forward(&x_flat, &topk_indices);
+                    mlxcel_core::eval(&expert_out);
+                    let expert_ms = expert_start.elapsed().as_secs_f64() * 1000.0;
 
-                let combine_start = std::time::Instant::now();
-                let result = crate::models::switch_layers::moe_weighted_sum(
-                    &expert_out,
-                    &scores,
-                    mlxcel_core::array_dtype(&x_flat),
-                );
-                mlxcel_core::eval(&result);
-                let combine_ms = combine_start.elapsed().as_secs_f64() * 1000.0;
-                (result, "gather_qmm", expert_ms, combine_ms)
+                    let combine_start = std::time::Instant::now();
+                    let result = crate::models::switch_layers::moe_weighted_sum(
+                        &expert_out,
+                        &scores,
+                        mlxcel_core::array_dtype(&x_flat),
+                    );
+                    mlxcel_core::eval(&result);
+                    let combine_ms = combine_start.elapsed().as_secs_f64() * 1000.0;
+                    (result, "gather_qmm", expert_ms, combine_ms)
+                }
             }
         };
         let result = if orig_shape.len() > 2 {
@@ -1145,10 +1149,14 @@ impl Qwen3MoeModel {
         args.set_checkpoint_label(model_dir);
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        // The build borrows the map, so stack per-expert planes while it is ours.
+        let model = build_with_stacked_experts(
+            &mut weights,
+            args.num_hidden_layers,
+            Some(args.num_experts),
+            |map| Self::from_weights(map, &args),
+        )?;
 
         Ok((model, args))
     }
@@ -1211,12 +1219,9 @@ impl SparseMoeBlock {
         // (issues #929, #958, #973), and its `forward_fused_kernel` carries every
         // fused-kernel guard, the `MLXCEL_FUSED_MOE_MAX_DFF` bound included
         // (issue #1884).
-        let experts = SwitchGLU::from_weights(
-            weights,
-            &format!("{prefix}.switch_mlp"),
-            args.group_size(),
-            args.bits(),
-        )?;
+        let bank = format!("{prefix}.switch_mlp");
+        let experts = SwitchGLU::from_weights(weights, &bank, args.group_size(), args.bits())?;
+        experts.check_expert_count(&bank, args.num_experts)?;
 
         Ok(Self {
             router,

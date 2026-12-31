@@ -65,8 +65,16 @@ int mlxcel_mb_per_buffer_override();
 #endif
 
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+// From cublasLt.h, declared here because the bridge is compiled without the
+// CUDA headers. The final link already names cublasLt.
+extern "C" size_t cublasLtGetVersion();
+
 namespace mlx::core {
 // Defined in the mlxcel overlay of backend/cuda/quantized/quantized.cpp.
+uint64_t mlxcel_fp4_compiled_target_mask();
+uint64_t mlxcel_fp4_kernel_symbol_mask();
+uint64_t mlxcel_fp4_trace_execution_mask();
+void mlxcel_fp4_trace_reset_execution_mask();
 array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
     const array& gate_up_w,
@@ -95,12 +103,26 @@ array mlxcel_fused_moe_nvfp4(
     const array& gs_down,
     const array& in13,
     const array& in2,
-    int activation,
+    int activation, const std::string& phase,
+    StreamOrDevice s);
+// Defined in the mlxcel overlay backend/cuda/quantized/mxfp4_grouped.cpp.
+array mlxcel_trace_gather(array, const std::string&);
+array mlxcel_precision_qmm(const array&, const array&, const array&, bool, bool, const std::string&);
+bool mlxcel_grouped_mxfp4_qmm_available();
+array mlxcel_grouped_mxfp4_qmm(
+    const array& x,
+    const array& sorted_ids,
+    const array& weight,
+    const array& scales, const std::string& phase,
     StreamOrDevice s);
 } // namespace mlx::core
 #endif
 
 namespace mlx_cxx {
+// Called only while constructing the graph. The primitive retains the phase
+// for tracing on the evaluation worker.
+rust::Str fp4_trial_phase() noexcept;
+
 
 using namespace mlx::core;
 
@@ -3237,7 +3259,7 @@ std::unique_ptr<MlxArray> fused_moe_nvfp4(
     return std::make_unique<MlxArray>(::mlx::core::mlxcel_fused_moe_nvfp4(
         x.inner, topk_ids.inner, topk_weights.inner, w_gate.inner, w_gate_scales.inner, w_up.inner,
         w_up_scales.inner, w_down.inner, w_down_scales.inner, gs_gate.inner, gs_up.inner, gs_down.inner,
-        in13.inner, in2.inner, static_cast<int>(activation), {}));
+        in13.inner, in2.inner, static_cast<int>(activation), std::string(fp4_trial_phase()), {}));
 #else
     (void)x; (void)topk_ids; (void)topk_weights; (void)w_gate; (void)w_gate_scales; (void)w_up;
     (void)w_up_scales; (void)w_down; (void)w_down_scales; (void)gs_gate; (void)gs_up; (void)gs_down;
@@ -3255,6 +3277,83 @@ bool fused_moe_nvfp4_available() {
     }
 #else
     return false;
+#endif
+}
+
+std::unique_ptr<MlxArray> precision_qmm(
+    const MlxArray& x, const MlxArray& weight, const MlxArray& scales,
+    bool mx, bool enabled, rust::Str phase) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_precision_qmm(
+        x.inner, weight.inner, scales.inner, mx, enabled,
+        std::string(phase.data(), phase.size())));
+#else
+    (void)x; (void)weight; (void)scales; (void)mx; (void)enabled; (void)phase;
+    throw std::runtime_error("precision_qmm needs the CUDA backend");
+#endif
+}
+
+std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
+    const MlxArray& x,
+    const MlxArray& sorted_ids,
+    const MlxArray& weight,
+    const MlxArray& scales) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_grouped_mxfp4_qmm(
+        x.inner, sorted_ids.inner, weight.inner, scales.inner, std::string(fp4_trial_phase()), {}));
+#else
+    (void)x; (void)sorted_ids; (void)weight; (void)scales;
+    throw std::runtime_error("grouped_mxfp4_qmm needs the CUDA backend");
+#endif
+}
+
+bool grouped_mxfp4_qmm_available() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    try {
+        return ::mlx::core::mlxcel_grouped_mxfp4_qmm_available();
+    } catch (const std::exception&) {
+        return false;
+    }
+#else
+    return false;
+#endif
+}
+
+uint64_t fp4_compiled_target_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_compiled_target_mask();
+#else
+    return 0;
+#endif
+}
+
+uint64_t fp4_kernel_symbol_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_kernel_symbol_mask();
+#else
+    return 0;
+#endif
+}
+
+uint64_t cublaslt_version() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::cublasLtGetVersion();
+#else
+    return 0;
+#endif
+}
+
+uint64_t fp4_trace_execution_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return ::mlx::core::mlxcel_fp4_trace_execution_mask();
+#else
+    return 0;
+#endif
+}
+
+void fp4_trace_reset_execution_mask() {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    ::mlx::core::mlxcel_fp4_trace_reset_execution_mask();
 #endif
 }
 
@@ -4212,11 +4311,20 @@ std::unique_ptr<MlxArray> gather_qmm(
             std::optional<int>(group_size), std::optional<int>(bits),
             "affine", gs_opt, sorted_indices));
     }
-    return std::make_unique<MlxArray>(mlx::core::gather_qmm(
+    auto result = mlx::core::gather_qmm(
         x.inner, w.inner, scales.inner, biases_opt,
         lhs_opt, rhs_opt, transpose,
         std::optional<int>(group_size), std::optional<int>(bits),
-        std::string(mode.data(), mode.size()), gs_opt, sorted_indices));
+        std::string(mode.data(), mode.size()), gs_opt, sorted_indices);
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    if (bits == 4) {
+        auto phase = fp4_trial_phase();
+        if (phase.size()) {
+            result = mlx::core::mlxcel_trace_gather(std::move(result), std::string(phase));
+        }
+    }
+#endif
+    return std::make_unique<MlxArray>(std::move(result));
 }
 
 std::unique_ptr<MlxArray> quantized_matmul(
@@ -5440,6 +5548,11 @@ void clear_memory_cache() {
     mlx::core::clear_cache();
 }
 
+// Like try_async_eval, the Result declaration makes cxx catch MLX errors.
+void try_clear_memory_cache() {
+    clear_memory_cache();
+}
+
 void async_eval(const MlxArray& arr) {
     mlx::core::async_eval(const_cast<array&>(arr.inner));
 }
@@ -5459,6 +5572,10 @@ void async_eval_all(rust::Slice<const MlxArray* const> arrays) {
         arrs.push_back(a->inner);
     }
     mlx::core::async_eval(arrs);
+}
+
+void try_async_eval_all(rust::Slice<const MlxArray* const> arrays) {
+    async_eval_all(arrays);
 }
 
 void detach_all(rust::Slice<const MlxArray* const> arrays) {
@@ -5755,6 +5872,13 @@ bool default_device_is_gpu() {
     return mlx::core::default_device() == mlx::core::Device::gpu;
 }
 
+int32_t default_gpu_device_index() {
+    const auto device = mlx::core::default_device();
+    return device.type == mlx::core::Device::gpu
+        ? static_cast<int32_t>(device.index)
+        : -1;
+}
+
 // Whether the active MLX backend exposes at least one usable GPU (issue
 // #1421). This is the unclamped `device_count(Device::gpu)`, unlike
 // `gpu_device_count` above, which clamps to >= 1 so that `Device::gpu` is
@@ -5836,6 +5960,47 @@ rust::Vec<uint64_t> rocm_hipblaslt_handle_stats() {
     }
 #endif
     return out;
+}
+
+rust::Vec<uint64_t> rocm_hipblaslt_cache_stats() {
+    rust::Vec<uint64_t> out;
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto s = mlx::core::rocm::hipblaslt_cache_stats();
+    for (uint64_t v : {s.algo_selections, s.algo_entries, s.algo_evictions,
+                       s.algo_limit, s.pipe_entries, s.pipe_evictions,
+                       s.pipe_limit}) {
+        out.push_back(v);
+    }
+#else
+    for (int i = 0; i < 7; ++i) {
+        out.push_back(0);
+    }
+#endif
+    return out;
+}
+
+rust::Vec<uint16_t> rocm_hipblaslt_guarded_gemm_for_test(
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    bool bf16,
+    rust::Slice<const uint16_t> a,
+    rust::Slice<const uint16_t> b,
+    size_t guard,
+    bool at_start) {
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
+    const auto c = mlx::core::rocm::hipblaslt_guarded_gemm_for_test(
+        m, n, k, bf16, {a.begin(), a.end()}, {b.begin(), b.end()}, guard,
+        at_start);
+    rust::Vec<uint16_t> out;
+    out.reserve(c.size());
+    for (uint16_t v : c) {
+        out.push_back(v);
+    }
+    return out;
+#else
+    throw std::runtime_error("guarded GEMM: not a ROCm build");
+#endif
 }
 
 rust::Vec<uint64_t> rocm_encoder_stats() {

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace mlx::core::rocm {
 
@@ -156,6 +157,65 @@ class LRUCache {
       typename std::list<std::pair<size_t, Value>>::iterator>
       cache_map_;
   mutable std::mutex mutex_;
+};
+
+// LRU map with a fixed limit and no lock (lablup/mlxcel#4481): the caller owns
+// the synchronization, or keeps one map per thread. `find` returns a pointer
+// into the map, so a value need not be copyable; the pointer is valid until
+// the next `put` or `erase`.
+template <typename Key, typename Value, typename Hash = std::hash<Key>>
+class BoundedLRUMap {
+ public:
+  explicit BoundedLRUMap(size_t limit) : limit_(limit) {
+    if (limit_ == 0) {
+      throw std::runtime_error("BoundedLRUMap requires a limit > 0.");
+    }
+  }
+
+  // The entry, marked most recently used, or null.
+  Value* find(const Key& key) {
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+      return nullptr;
+    }
+    entries_.splice(entries_.begin(), entries_, it->second);
+    return &it->second->second;
+  }
+
+  // Inserts or replaces an entry. Returns how many others were evicted.
+  size_t put(const Key& key, Value value) {
+    if (Value* found = find(key)) {
+      *found = std::move(value);
+      return 0;
+    }
+    size_t evicted = 0;
+    while (entries_.size() >= limit_) {
+      index_.erase(entries_.back().first);
+      entries_.pop_back();
+      evicted++;
+    }
+    entries_.emplace_front(key, std::move(value));
+    index_[key] = entries_.begin();
+    return evicted;
+  }
+
+  void erase(const Key& key) {
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+      entries_.erase(it->second);
+      index_.erase(it);
+    }
+  }
+
+  size_t size() const {
+    return entries_.size();
+  }
+
+ private:
+  using Entries = std::list<std::pair<Key, Value>>;
+  size_t limit_;
+  Entries entries_;
+  std::unordered_map<Key, typename Entries::iterator, Hash> index_;
 };
 
 } // namespace mlx::core::rocm

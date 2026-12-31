@@ -1,6 +1,5 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-// The Settings route: one PageHeader whose description names the active section, the settings
-// search, then one tab per scope. Only the active tab's panel is mounted; while the search holds
+// The Settings route: one PageHeader, the settings search, then one tab per scope. Only the active tab's panel is mounted; while the search holds
 // a query, the matching rows of every tab replace the tabs (which stay mounted, so a draft in the
 // active tab survives a search). A tab can open one drill-down level, which resets on a tab change.
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -11,6 +10,7 @@ import { AppearanceSettings } from './appearance-settings';
 import { GenerationSettings } from './generation-settings';
 import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
 import { ModelSettings, ServerSettings } from './server-settings';
+import { useOnlyReadyModel } from '../chat/ready-model';
 import { recordServerSettings, useServerSettingsRecord } from './server-defaults';
 import { HelpTip } from './setting-control';
 import { schemaIndex, searchSettings, STATIC_INDEX, type IndexEntry } from './settings-index';
@@ -18,9 +18,9 @@ import { drillAnchor, rowAnchorId, SettingsLevelProvider, type SettingsLevel } f
 import { SECTION_LABEL, SettingsSearch, SettingsSearchResults } from './settings-search';
 import { useSettingsTarget } from './settings-target';
 
-// Appearance keeps the key and test id its header description has always had.
-const DESCRIPTION: Readonly<Record<SettingsSection, StringKey>> = { appearance: 'settings.browser_only', requests: 'settings.section.requests.description', model: 'settings.section.model.description', server: 'settings.section.server.description' };
-const DESCRIPTION_TEST_ID: Readonly<Record<SettingsSection, string>> = { appearance: testId('settings.appearance'), requests: testId('settings.section.requests.description'), model: testId('settings.section.model.description'), server: testId('settings.section.server.description') };
+// Where the values of the browser tabs live, said under their rows. The server tabs show the server's own values.
+const STORAGE_NOTE: Partial<Readonly<Record<SettingsSection, StringKey>>> = { appearance: 'settings.browser_only', requests: 'settings.section.requests.description' };
+const STORAGE_NOTE_TEST_ID: Partial<Readonly<Record<SettingsSection, string>>> = { appearance: testId('settings.appearance'), requests: testId('settings.section.requests.description') };
 
 function panel(section: SettingsSection, locale: Locale, appearance: AppearancePreferences, setAppearance: (next: AppearancePreferences) => void): React.ReactNode {
   if (section === 'appearance') return <AppearanceSettings appearance={appearance} setAppearance={setAppearance} />;
@@ -33,7 +33,7 @@ function panel(section: SettingsSection, locale: Locale, appearance: AppearanceP
 const FOCUS_FRAMES = 240;
 // A row that needs a Ready model while none is Ready will not appear: fall back on the next frames.
 const NO_MODEL_FRAMES = 2;
-const FOCUSABLE = 'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), button:not(:disabled, [aria-disabled="true"]), [role="combobox"]:not([aria-disabled="true"]), summary, a[href]';
+const FOCUSABLE = 'input:not([disabled], [aria-disabled="true"], [type="hidden"], [tabindex="-1"]), textarea:not([disabled], [aria-disabled="true"]), button:not(:disabled, [aria-disabled="true"]), [role="combobox"]:not([aria-disabled="true"]), [role="slider"], a[href]';
 
 /** Moves focus into a row once it is rendered and visible; a row with no control of its own takes focus itself. */
 function focusRow(anchor: string): boolean {
@@ -49,6 +49,7 @@ function focusRow(anchor: string): boolean {
 export function SettingsScreen(props: { appearance: AppearancePreferences; setAppearance: (next: AppearancePreferences) => void; section: SettingsSection; onSectionChange: (section: SettingsSection) => void }): React.JSX.Element {
   const locale = props.appearance.locale;
   const target = useSettingsTarget();
+  useOnlyReadyModel();
   const record = useServerSettingsRecord(target.scope);
   const [query, setQuery] = useState('');
   const [at, setAt] = useState<{ section: SettingsSection; level: SettingsLevel | null }>({ section: props.section, level: null });
@@ -63,6 +64,7 @@ export function SettingsScreen(props: { appearance: AppearancePreferences; setAp
   const index = useMemo(() => [...STATIC_INDEX, ...schemaIndex(record)], [record]);
   const results = useMemo(() => searchSettings(query, index), [query, index]);
   const searching = query.trim() !== '';
+  const storageNote = STORAGE_NOTE[props.section];
 
   useEffect(() => {
     if (pending === null) return undefined;
@@ -110,13 +112,14 @@ export function SettingsScreen(props: { appearance: AppearancePreferences; setAp
 
   return (
     <div className="screen-stack settings-screen">
-      <PageHeader title={t(locale, 'settings.title')} titleTestId={testId('settings.title')} description={t(locale, DESCRIPTION[props.section])} descriptionTestId={DESCRIPTION_TEST_ID[props.section]} actions={<HelpTip label={t(locale, 'settings.help.storage')} content={t(locale, 'settings.server.privacy.body')} />} />
+      <PageHeader title={t(locale, 'settings.title')} titleTestId={testId('settings.title')} actions={<HelpTip label={t(locale, 'settings.help.storage')} content={t(locale, 'settings.server.privacy.body')} />} />
       <SettingsSearch locale={locale} query={query} onQuery={setQuery} results={results} onPick={pick} inputRef={inputRef} listId={listId} />
       {searching ? <SettingsSearchResults locale={locale} results={results} modelReady={target.readyId !== null} onPick={pick} onClear={() => { setQuery(''); inputRef.current?.focus(); }} inputRef={inputRef} listId={listId} /> : null}
       <div ref={tabsRef} className="settings-tabs" hidden={searching}>
         <SettingsLevelProvider value={levelContext}>
           <Tabs label={t(locale, 'settings.sections')} active={props.section} onChange={(id) => { setAt({ section: id as SettingsSection, level: null }); props.onSectionChange(id as SettingsSection); }} tabs={SETTINGS_SECTIONS.map((section) => ({ id: section, label: t(locale, SECTION_LABEL[section]), panel: section === props.section ? panel(section, locale, props.appearance, props.setAppearance) : null }))} />
         </SettingsLevelProvider>
+        {storageNote === undefined ? null : <p className="settings-note settings-storage-note" data-testid={STORAGE_NOTE_TEST_ID[props.section]}>{t(locale, storageNote)}</p>}
       </div>
     </div>
   );

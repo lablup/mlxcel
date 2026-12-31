@@ -4,6 +4,8 @@
 
 Compatibility and performance testing for mlxcel models on **MacBook Pro M5 Max 128GB**, with same-host mlx-lm / mlx-vlm reference measurements and M1 Ultra ratios where available.
 
+The [MIR and Gemma BF16 comparison](mir-modes-m5max-2026-12-30.md) on 2026-12-30 uses a separate 384-token workload.
+
 ## Test Environment
 
 | Item | Value |

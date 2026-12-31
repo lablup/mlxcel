@@ -1098,6 +1098,29 @@ async fn preserve_thinking_false_strips_all_prior_think_blocks() {
     assert!(prepared.prompt.contains("Six."));
 }
 
+/// `--reasoning-preserve` reaches templates under the name they test (#4562),
+/// and a request can still opt out.
+#[tokio::test]
+async fn the_reasoning_preserve_default_reaches_the_template() {
+    let template = "{% if clear_thinking is defined and not clear_thinking %}[KEEP]\
+                    {% else %}[CLEAR]{% endif %}";
+    let processor = ChatTemplateProcessor::with_template(template.to_string());
+    let server = ChatTemplateKwargs::from_json_str(r#"{"preserve_reasoning": true}"#).unwrap();
+    let mut request = three_turn_request_with_think_blocks();
+    let prepared = prepare_chat_request(&processor, &request, Some(&server))
+        .await
+        .unwrap();
+    assert!(prepared.prompt.contains("[KEEP]"), "{}", prepared.prompt);
+
+    let mut map = serde_json::Map::new();
+    map.insert("preserve_reasoning".to_string(), false.into());
+    request.chat_template_kwargs = Some(map);
+    let prepared = prepare_chat_request(&processor, &request, Some(&server))
+        .await
+        .unwrap();
+    assert!(prepared.prompt.contains("[CLEAR]"), "{}", prepared.prompt);
+}
+
 #[tokio::test]
 async fn preserve_thinking_true_retains_all_think_blocks() {
     let mut request = three_turn_request_with_think_blocks();

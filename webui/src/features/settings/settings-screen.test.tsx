@@ -48,12 +48,13 @@ describe('Settings route sections', () => {
     expect(routeFromHash('')).toEqual({ route: 'models', section: 'appearance' });
   });
 
-  it('renders the four tabs, opens #settings/server directly and names the section in the one PageHeader', async () => {
+  it('renders the four tabs, opens #settings/server directly under the one page title', async () => {
     await renderAt('#settings/server');
     expect([...host.querySelectorAll('[role="tab"]')].map((tab) => visibleText(tab))).toEqual(['Appearance', 'Requests', 'Model', 'Server']);
     expect(activeTab()).toBe('Server');
     expect(host.querySelectorAll('h1')).toHaveLength(1);
-    expect(description()).toBe(t('en', 'settings.section.server.description'));
+    expect(description()).toBeUndefined();
+    expect(host.querySelector('.settings-storage-note')).toBeNull();
     // Signed out: the server tab explains itself instead of reading anything.
     expect(host.textContent).toContain(t('en', 'settings.server.unavailable.title'));
   });
@@ -61,7 +62,9 @@ describe('Settings route sections', () => {
   it('switches tabs by replacing the hash, so Back leaves Settings instead of stepping through tabs', async () => {
     await renderAt('#settings');
     expect(activeTab()).toBe('Appearance');
-    expect(description()).toBe(t('en', 'settings.browser_only'));
+    expect(description()).toBeUndefined();
+    // Where the choices are kept is said under them.
+    expect(host.querySelector('.settings-storage-note')?.textContent).toBe(t('en', 'settings.browser_only'));
     const depth = window.history.length;
     const push = vi.spyOn(window.history, 'pushState');
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Model')?.click());
@@ -69,6 +72,7 @@ describe('Settings route sections', () => {
     expect(activeTab()).toBe('Model');
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());
     expect(window.location.hash).toBe('#settings/requests');
+    expect(host.querySelector('.settings-storage-note')?.textContent).toBe(t('en', 'settings.section.requests.description'));
     expect(window.history.length).toBe(depth);
     expect(push).not.toHaveBeenCalled();
   });
@@ -129,7 +133,7 @@ describe('Settings search', () => {
     await renderAt('#settings');
     await typeInto(search(), 'reduce');
     await key(search(), 'ArrowDown');
-    const results = [...host.querySelectorAll<HTMLButtonElement>('.settings-result')];
+    const results = [...host.querySelectorAll<HTMLButtonElement>('.settings-result > button')];
     expect(results.length).toBeGreaterThanOrEqual(2);
     expect(document.activeElement).toBe(results[0]);
     await key(results[0], 'ArrowDown');
@@ -188,7 +192,7 @@ describe('Settings search', () => {
 describe('Settings drill-down levels', () => {
   it('opens a level in place of the top level, focuses its heading, and Back returns focus to the drill row', async () => {
     await renderAt('#settings/appearance');
-    const drill = host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-appearance-glass"]');
+    const drill = host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-appearance-glass"] > button');
     await act(async () => drill?.click());
     expect(visible(row('appearance.material'))).toBe(true);
     expect(visible(row('appearance.locale'))).toBe(false);
@@ -196,7 +200,7 @@ describe('Settings drill-down levels', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="settings-level-back"]')?.click());
     await frames();
     expect(visible(row('appearance.locale'))).toBe(true);
-    expect(document.activeElement).toBe(host.querySelector('[data-testid="settings-drill-appearance-glass"]'));
+    expect(document.activeElement).toBe(host.querySelector('[data-testid="settings-drill-appearance-glass"] > button'));
   });
 
   it('leaves the level when the hash moves to another tab and back', async () => {
@@ -232,10 +236,18 @@ describe('Settings saves browser-local values on choice', () => {
     expect(error('temperature')).toBeUndefined();
     await typeInto(field('top_p'), '2');
     expect(error('top_p')).toBe(t('en', 'settings.requests.not_saved'));
-    expect(hint('top_p')).toContain(t('en', 'settings.requests.unknown'));
+    // Nothing can be read here: the line above the fields says so once, and a field repeats only its name.
+    expect(host.querySelector('[data-testid="settings-requests-server"]')?.textContent).toBe(t('en', 'settings.requests.server_offline'));
+    expect(hint('top_p')).toBe('top_p');
     expect(field('top_p').value).toBe('2');
     await typeInto(field('top_p'), '');
     expect(error('top_p')).toBeUndefined();
+    // A text that is no number stays as typed and saves nothing; a native number input reports it as '', which cleared the saved default.
+    await typeInto(field('temperature'), '0.5e');
+    expect(field('temperature').value).toBe('0.5e');
+    expect(error('temperature')).toBe(t('en', 'settings.requests.not_saved'));
+    expect(hint('temperature')).toContain('Next request: 0.5 (session default)');
+    await typeInto(field('temperature'), '0.5');
     // The session default survives leaving the tab: it lives in the session store, not the form.
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Appearance')?.click());
     await act(async () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => visibleText(tab) === 'Requests')?.click());

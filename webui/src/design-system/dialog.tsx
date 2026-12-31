@@ -149,10 +149,10 @@ export function Dialog(props: DialogProps): React.JSX.Element {
 }
 
 // Do not steal focus from a newly opened modal or an intentionally focused control.
-function restoreModalFocus(dialog: HTMLDialogElement, target: HTMLElement | null): void {
-  if (dialog.isConnected && dialog.open) return;
+export function restoreModalFocus(dialog: HTMLDialogElement | null, target: HTMLElement | null): void {
+  if (dialog?.isConnected && dialog.open) return;
   const active = document.activeElement;
-  if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
+  if (active && active !== document.body && active !== document.documentElement && !dialog?.contains(active)) return;
   // Another dialog took over (a confirmation, or the navigation sheet); it owns focus now.
   if (document.querySelector('dialog[open]')) return;
   const usable = (element: HTMLElement | null): element is HTMLElement => !!element?.isConnected && element !== document.body && !element.matches(':disabled, [aria-disabled="true"]') && !element.closest('[inert], [hidden]');

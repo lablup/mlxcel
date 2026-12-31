@@ -45,6 +45,7 @@ export function RunStopPill({ entry, state, locale, busy, onRun, onStop, runTest
     return (
       <ActionButton
         verb="stop"
+        className="ds-button-outline-danger"
         locale={locale}
         data-testid={stopTestId}
         aria-label={named ? t(locale, 'models.library.unload_named', { name }) : actionVerb(locale, 'stop')}
@@ -60,7 +61,9 @@ export function RunStopPill({ entry, state, locale, busy, onRun, onStop, runTest
   const preparing = mode === 'preparing';
   return (
     <Button
-      tone="primary"
+      // A list holds one of these per row, so there it stays a grey pill; the detail dialog's is its one main action.
+      tone={named ? 'secondary' : 'primary'}
+      icon="run"
       data-testid={runTestId}
       // Always named: a busy button's spinner carries its own label, which would join the visible word.
       aria-label={named ? t(locale, preparing ? 'notice.model.preparing' : 'models.library.load_named', preparing ? { model: name } : { name }) : t(locale, preparing ? 'status.model.preparing' : 'models.run')}

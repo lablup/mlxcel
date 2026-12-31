@@ -26,18 +26,23 @@ export interface SseParserOptions {
 }
 
 const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
+const LF = 10;
+const CR = 13;
 
 export class SseParser {
   private readonly decoder = new TextDecoder('utf-8');
   private readonly maxFrameBytes: number;
   private readonly onMessage: (message: SseMessage) => void;
   private readonly onDone?: () => void;
+  /** The text of the line that is still open. */
   private buffered = '';
   private eventName = '';
   private dataLines: string[] = [];
   private id: string | null = null;
   private retry: number | null = null;
   private frameBytes = 0;
+  /** The last chunk ended in a carriage return, so a line feed that opens the next one ends no line. */
+  private afterReturn = false;
   private ended = false;
 
   get done(): boolean {
@@ -50,19 +55,34 @@ export class SseParser {
     this.onDone = options.onDone;
   }
 
+  /**
+   * Each byte is searched and decoded once, however the lines fall on the chunks, and counts toward
+   * the frame it belongs to: a browser that was busy can hand over many frames in one chunk.
+   */
   push(chunk: Uint8Array): void {
-    if (this.ended) return;
-    this.frameBytes += chunk.byteLength;
-    if (this.frameBytes > this.maxFrameBytes) throw new Error('SSE frame exceeded the configured byte limit.');
-    this.buffered += this.decoder.decode(chunk, { stream: true });
-    this.drainLines(false);
+    if (this.ended || chunk.length === 0) return;
+    let start = this.afterReturn && chunk[0] === LF ? 1 : 0;
+    this.afterReturn = false;
+    let lf = chunk.indexOf(LF, start);
+    let cr = chunk.indexOf(CR, start);
+    while (!this.ended && (lf !== -1 || cr !== -1)) {
+      const end = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
+      this.take(chunk.subarray(start, end + 1));
+      const line = this.buffered.slice(0, -1);
+      this.buffered = '';
+      start = end + 1;
+      if (end === cr && start === chunk.length) this.afterReturn = true;
+      if (end === cr && chunk[start] === LF) start++;
+      if (lf !== -1 && lf < start) lf = chunk.indexOf(LF, start);
+      if (cr !== -1 && cr < start) cr = chunk.indexOf(CR, start);
+      this.consumeLine(line);
+    }
+    if (!this.ended) this.take(chunk.subarray(start));
   }
 
   close(): void {
     if (this.ended) return;
-    const tail = this.decoder.decode();
-    if (tail.length > 0) this.buffered += tail;
-    this.drainLines(true);
+    this.buffered += this.decoder.decode();
     if (this.buffered.length > 0) {
       this.consumeLine(this.buffered);
       this.buffered = '';
@@ -70,22 +90,10 @@ export class SseParser {
     this.dispatch();
   }
 
-  private drainLines(final: boolean): void {
-    while (this.buffered.length > 0) {
-      const lf = this.buffered.indexOf('\n');
-      const cr = this.buffered.indexOf('\r');
-      let index: number;
-      if (lf === -1) index = cr;
-      else if (cr === -1) index = lf;
-      else index = Math.min(lf, cr);
-      if (index === -1) break;
-      if (this.buffered[index] === '\r' && this.buffered[index + 1] === undefined && !final) break;
-      const line = this.buffered.slice(0, index);
-      const next = this.buffered[index] === '\r' && this.buffered[index + 1] === '\n' ? index + 2 : index + 1;
-      this.buffered = this.buffered.slice(next);
-      this.consumeLine(line);
-    }
-    if (final && this.buffered.length === 0) this.dispatch();
+  private take(bytes: Uint8Array): void {
+    this.frameBytes += bytes.byteLength;
+    if (this.frameBytes > this.maxFrameBytes) throw new Error('SSE frame exceeded the configured byte limit.');
+    this.buffered += this.decoder.decode(bytes, { stream: true });
   }
 
   private consumeLine(line: string): void {

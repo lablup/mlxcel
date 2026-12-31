@@ -616,13 +616,22 @@ impl OlmoeModel {
         // Load weights
         let weights = crate::models::load_text_weights(model_dir, None)?;
 
-        // Sanitize weights (join expert weights if separate)
-        let weights = sanitize_weights(weights, &args)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let model = build_from_checkpoint(weights, &args)?;
 
         Ok((model, args))
+    }
+
+    /// Adapter checkpoints use the common SwitchGLU layout and count checks.
+    pub(crate) fn build_with_experts(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+    ) -> Result<Self, String> {
+        super::switch_layers::build_with_stacked_experts(
+            weights,
+            args.num_hidden_layers,
+            Some(args.num_experts),
+            |map| Self::from_weights(map, args),
+        )
     }
 
     /// Create model from loaded weights
@@ -678,12 +687,14 @@ impl SparseMoeBlock {
             args.bits(),
         )?;
 
+        let bank = format!("{prefix}.switch_mlp");
         let experts = crate::models::switch_layers::SwitchGLU::from_weights(
             weights,
-            &format!("{}.switch_mlp", prefix),
+            &bank,
             args.group_size(),
             args.bits(),
         )?;
+        experts.check_expert_count(&bank, args.num_experts)?;
 
         Ok(Self {
             router,
@@ -706,14 +717,29 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 ///
 /// Returns `Err` naming the key, the expert index and both shapes when one
 /// expert's plane differs in shape or dtype from expert 0's (issue #3320).
-fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
+fn build_from_checkpoint(weights: WeightMap, args: &ModelArgs) -> Result<OlmoeModel, String> {
     // Check if weights have separate expert format (e.g., mlp.experts.0.up_proj.weight)
     let check_key = "model.layers.0.mlp.experts.0.up_proj.weight";
     if !weights.contains_key(check_key) {
-        return Ok(weights);
+        return OlmoeModel::from_weights(&weights, args);
     }
 
-    // Join expert weights into stacked format
+    // Drop the map before trimming, including when the builder rejects a
+    // later tensor after all expert planes were evaluated.
+    let mut materialized = false;
+    let result = stack_planes(weights, args, &mut materialized)
+        .and_then(|map| OlmoeModel::from_weights(&map, args));
+    if materialized {
+        return crate::models::switch_layers::finish_stack_cache(result, None);
+    }
+    result
+}
+
+fn stack_planes(
+    mut weights: WeightMap,
+    args: &ModelArgs,
+    materialized: &mut bool,
+) -> Result<WeightMap, String> {
     for l in 0..args.num_hidden_layers {
         let prefix = format!("model.layers.{}", l);
         for proj_name in &["up_proj", "down_proj", "gate_proj"] {
@@ -725,9 +751,12 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMa
                     };
                     let mut expert_arrays = Vec::new();
                     for e in 0..args.num_experts {
-                        if let Some(w) = weights.remove(&expert_key(e)) {
-                            expert_arrays.push((e, w));
-                        }
+                        // A gap must not renumber the router's later experts.
+                        let key = expert_key(e);
+                        let w = weights
+                            .remove(&key)
+                            .ok_or_else(|| format!("{key} is missing"))?;
+                        expert_arrays.push((e, w));
                     }
                     if !expert_arrays.is_empty() {
                         let parts: Vec<(usize, &MlxArray)> = expert_arrays
@@ -744,15 +773,20 @@ fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<WeightMa
                         let expert_ptrs: Vec<*const MlxArray> =
                             parts.iter().map(|(_, a)| *a as *const MlxArray).collect();
                         let stacked = mlxcel_core::stack(&expert_ptrs, 0);
+                        drop(expert_arrays);
                         let target_key =
                             format!("{}.mlp.switch_mlp.{}.{}", prefix, proj_name, weight_name);
+                        crate::models::switch_layers::materialize_stacked_plane(
+                            &target_key,
+                            &stacked,
+                            materialized,
+                        )?;
                         weights.insert(target_key, stacked);
                     }
                 }
             }
         }
     }
-
     Ok(weights)
 }
 

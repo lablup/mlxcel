@@ -18,8 +18,8 @@
 use mlxcel_core::weights::WeightMap;
 
 use super::{
-    FusedMoeNvfp4Backend, FusedMoeNvfp4Mode, fused_moe_nvfp4_backend_from,
-    fused_moe_nvfp4_log_line, fused_moe_nvfp4_mode_from,
+    FusedMoeNvfp4Backend, FusedMoeNvfp4Mode, drain_expert_bank, fused_moe_nvfp4_backend_from,
+    fused_moe_nvfp4_log_line, fused_moe_nvfp4_mode_from, fused_moe_nvfp4_mode_with_global,
 };
 use crate::models::sanitize::{
     is_numbered_expert_projection, layer_input_scale_max, stack_expert_input_scale_max,
@@ -59,12 +59,50 @@ fn flag_is_off_unless_it_says_w4a4() {
 }
 
 #[test]
-fn backend_is_sm12x_only_with_the_flag_and_the_primitive() {
+fn global_mode_precedes_the_legacy_fused_moe_switch() {
+    use mlxcel_core::fp4_policy::{Fp4Mode, Fp4ModeSetting, Fp4ModeSource};
+    let setting = |mode, source| Fp4ModeSetting { mode, source };
+    let auto = setting(Fp4Mode::Auto, Fp4ModeSource::Environment);
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(auto, Some("w4a4")).0,
+        FusedMoeNvfp4Mode::W4a4
+    );
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(auto, Some("0")).0,
+        FusedMoeNvfp4Mode::Off
+    );
+    assert_eq!(
+        fused_moe_nvfp4_mode_with_global(
+            setting(Fp4Mode::W4a4, Fp4ModeSource::Environment),
+            Some("0"),
+        )
+        .0,
+        FusedMoeNvfp4Mode::W4a4
+    );
+    for global in [
+        setting(Fp4Mode::W4a16, Fp4ModeSource::Environment),
+        setting(Fp4Mode::W4a4, Fp4ModeSource::Invalid),
+    ] {
+        assert_eq!(
+            fused_moe_nvfp4_mode_with_global(global, Some("w4a4")).0,
+            FusedMoeNvfp4Mode::Off
+        );
+    }
+}
+
+#[test]
+fn backend_is_exact_blackwell_only_with_the_flag_and_the_primitive() {
     let on = FusedMoeNvfp4Mode::W4a4;
-    for cc in [(12, 0), (12, 1)] {
+    for (cc, expected) in [
+        ((10, 0), FusedMoeNvfp4Backend::CudaSm100x),
+        ((10, 3), FusedMoeNvfp4Backend::CudaSm100x),
+        ((11, 0), FusedMoeNvfp4Backend::CudaSm110),
+        ((12, 0), FusedMoeNvfp4Backend::CudaSm12x),
+        ((12, 1), FusedMoeNvfp4Backend::CudaSm12x),
+    ] {
         assert_eq!(
             fused_moe_nvfp4_backend_from(on, Some(cc), || true),
-            FusedMoeNvfp4Backend::CudaSm12x,
+            expected,
             "{cc:?}"
         );
         assert_eq!(
@@ -80,13 +118,17 @@ fn backend_is_sm12x_only_with_the_flag_and_the_primitive() {
     }
 }
 
-/// B200 (10.x), Hopper, Ampere and a non-CUDA backend (Metal, ROCm, CPU)
+/// Other 10.x/12.x minors, SM11x, Hopper, Ampere and a non-CUDA backend
 /// keep the existing path whatever the flag says, without asking the build.
 #[test]
 fn backend_is_none_on_other_architectures_and_off_cuda() {
     for cc in [
-        Some((10, 0)),
-        Some((10, 3)),
+        Some((10, 1)),
+        Some((10, 2)),
+        Some((10, 4)),
+        Some((11, 1)),
+        Some((12, 2)),
+        Some((13, 0)),
         Some((9, 0)),
         Some((8, 0)),
         Some((8, 9)),
@@ -101,6 +143,22 @@ fn backend_is_none_on_other_architectures_and_off_cuda() {
 
 #[test]
 fn startup_line_names_backend_mode_and_architecture() {
+    assert_eq!(
+        fused_moe_nvfp4_log_line(
+            FusedMoeNvfp4Mode::W4a4,
+            Some((11, 0)),
+            FusedMoeNvfp4Backend::CudaSm110
+        ),
+        "fused NVFP4 MoE: backend=cuda-sm110 mode=w4a4 compute_capability=11.0"
+    );
+    assert_eq!(
+        fused_moe_nvfp4_log_line(
+            FusedMoeNvfp4Mode::W4a4,
+            Some((10, 3)),
+            FusedMoeNvfp4Backend::CudaSm100x
+        ),
+        "fused NVFP4 MoE: backend=cuda-sm100x mode=w4a4 compute_capability=10.3"
+    );
     assert_eq!(
         fused_moe_nvfp4_log_line(
             FusedMoeNvfp4Mode::W4a4,
@@ -120,6 +178,7 @@ fn numbered_expert_projection_prefixes() {
     for yes in [
         "language_model.model.layers.0.experts.0.gate_proj",
         "model.layers.29.experts.127.up_proj",
+        "model.layers.29.block_sparse_moe.experts.127.w1",
         "experts.5.down_proj",
     ] {
         assert!(is_numbered_expert_projection(yes), "{yes}");
@@ -138,19 +197,13 @@ fn numbered_expert_projection_prefixes() {
 }
 
 #[test]
-fn layer_maximum_skips_zero_and_keeps_nan_visible() {
+fn layer_maximum_skips_zero_and_rejects_invalid_calibration() {
     assert_eq!(layer_input_scale_max(&[]), None);
+    assert_eq!(layer_input_scale_max(&[0.0, 0.0]), None);
     assert_eq!(layer_input_scale_max(&[0.0, 3.5, 244.0, 0.0]), Some(244.0));
-    assert!(
-        layer_input_scale_max(&[1.0, f32::NAN, 2.0])
-            .unwrap()
-            .is_nan()
-    );
-    assert_eq!(
-        layer_input_scale_max(&[1.0, f32::INFINITY]),
-        Some(f32::INFINITY)
-    );
-    assert_eq!(layer_input_scale_max(&[-2.0, -1.0]), Some(-1.0));
+    assert_eq!(layer_input_scale_max(&[1.0, f32::NAN, 2.0]), None);
+    assert_eq!(layer_input_scale_max(&[1.0, f32::INFINITY]), None);
+    assert_eq!(layer_input_scale_max(&[-2.0, -1.0]), None);
 }
 
 fn expert_map(scales: &[Option<f32>]) -> WeightMap {
@@ -205,4 +258,51 @@ fn stacking_stores_nothing_when_an_expert_lacks_the_scale() {
         "layers.0.experts.switch_glu.gate_proj",
     );
     assert!(!weights.contains_key("layers.0.experts.switch_glu.gate_proj.input_scale"));
+}
+
+#[test]
+fn generic_expert_stack_preserves_activation_scale_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = expert_map(&[Some(0.25), Some(0.0), Some(0.75)]);
+    let mut materialized = false;
+    drain_expert_bank(
+        &mut weights,
+        "layers.0.experts",
+        "gate_proj",
+        "layers.0.switch_mlp.gate_proj",
+        &mut materialized,
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(
+        mlxcel_core::utils::array_to_vec_f32(&weights["layers.0.switch_mlp.gate_proj.input_scale"]),
+        [0.25, 0.0, 0.75],
+        "router slots retain their original expert correspondence"
+    );
+}
+
+#[test]
+fn generic_expert_stack_drops_partial_or_invalid_activation_scale_banks() {
+    for scales in [
+        vec![Some(0.25), None, Some(0.75)],
+        vec![Some(0.25), Some(f32::NAN), Some(0.75)],
+        vec![Some(0.25), Some(f32::INFINITY), Some(0.75)],
+        vec![Some(0.0), Some(0.0), Some(0.0)],
+    ] {
+        let mut weights = expert_map(&scales);
+        let mut materialized = false;
+        drain_expert_bank(
+            &mut weights,
+            "layers.0.experts",
+            "gate_proj",
+            "layers.0.switch_mlp.gate_proj",
+            &mut materialized,
+            Some(3),
+        )
+        .unwrap();
+        assert!(
+            !weights.contains_key("layers.0.switch_mlp.gate_proj.input_scale"),
+            "optional bad calibration must not invalidate the W4A16 weight bank"
+        );
+    }
 }

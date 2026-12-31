@@ -42,7 +42,7 @@ fn other_dir() -> tempfile::TempDir {
     dir
 }
 
-fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
+pub(crate) fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
     let mut argv: Vec<String> = ["mlxcel", "generate", "-m"].map(String::from).to_vec();
     argv.push(model.display().to_string());
     argv.extend(["-p", "x"].map(String::from));
@@ -50,7 +50,7 @@ fn parse(model: &Path, flags: &[&str]) -> crate::GenerateArgs {
     try_parse(argv).expect("generate args parse")
 }
 
-fn try_parse(argv: Vec<String>) -> Result<crate::GenerateArgs, String> {
+pub(crate) fn try_parse(argv: Vec<String>) -> Result<crate::GenerateArgs, String> {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
@@ -236,8 +236,11 @@ fn the_resolved_mode_is_the_flag_then_the_checkpoint_default() {
     };
     let ar = nld_dir("");
     let diffusion = nld_dir(r#", "default_generation_mode": "diffusion""#);
-    let resolve =
-        |dir: &tempfile::TempDir, mode| validate_mode_request(dir.path(), &request(mode)).unwrap();
+    let resolve = |dir: &tempfile::TempDir, mode| {
+        validate_mode_request(dir.path(), &request(mode))
+            .unwrap()
+            .map(|(_, mode)| mode)
+    };
     assert_eq!(resolve(&ar, None), Some(NldGenerationMode::Ar));
     assert_eq!(
         resolve(&diffusion, None),

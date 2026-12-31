@@ -332,7 +332,10 @@ unsafe extern "C" {
         state_ranks: *const c_int,
         state_dims: *const i64,
         state_elems: *const c_int,
+        pool_bytes: u64,
     ) -> *mut XlaCtx;
+    /// Release the device pool's unused memory (issue #4469).
+    fn xla_llama_trim_pool(c: *mut XlaCtx);
     /// Start a recurrent sequence from the zero state without a prefill (an
     /// empty prompt prefix); the next decode imports it (issue #3339).
     fn xla_llama_state_reset(c: *mut XlaCtx) -> c_int;
@@ -398,6 +401,8 @@ unsafe extern "C" {
     /// Test support: fail the given 1-based chunk of every chunked prefill.
     #[cfg(feature = "test-support")]
     fn xla_test_set_prefill_chunk_failure(c: *mut XlaCtx, chunk: c_int);
+    #[cfg(feature = "test-support")]
+    fn xla_test_pool_probe(c: *const XlaCtx, out: *mut u64) -> c_int;
     /// Test support (issue #3340): allocations of the per-slot recurrent-state
     /// set and their device bytes.
     #[cfg(feature = "test-support")]
@@ -924,17 +929,30 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
             Dtype::F16 => Some(QuantScaleDtype::F16),
             Dtype::BF16 => Some(QuantScaleDtype::Bf16),
             Dtype::F32 => Some(QuantScaleDtype::F32),
-            // Block-float scales; `resolve_packed_specs` ties them to an MXFP4 bank.
+            // Block-float scales; `resolve_packed_specs` ties them to a block-float bank.
             Dtype::U8 => Some(QuantScaleDtype::U8),
             _ => None,
         };
         parts.push((name.as_str(), resolved, format!("{dtype:?}")));
     }
-    resolve_quant_scale_dtype(
+    let dtype = resolve_quant_scale_dtype(
         parts
             .iter()
             .map(|(name, dtype, raw)| (*name, *dtype, raw.as_str())),
-    )
+    )?;
+    // This pass reopens the shards after the expert format probe. Never
+    // compile a block-float decoder with floating scales, or vice versa.
+    if let RuntimeConfig::Dense(config) = cfg {
+        for ((layer, slot), spec) in &config.packed_expert_specs {
+            let block_float = spec.mode != mlxcel_model_spec::quant::QuantMode::Affine;
+            if block_float != (dtype == QuantScaleDtype::U8) {
+                return Err(format!(
+                    "layer {layer} {slot:?}: {spec} is incompatible with {dtype:?} scales"
+                ));
+            }
+        }
+    }
+    Ok(dtype)
 }
 
 fn checked_ffi_int(value: usize, name: &str) -> Result<c_int, String> {
@@ -993,7 +1011,7 @@ fn runtime_ffi_dimensions(
             dense_ple.map_or(0, |shape| shape[2]),
             "dense_ple_hidden",
         )?,
-        model_layers: checked_ffi_int(cfg.n_layers(), "model_layers")?,
+        model_layers: checked_ffi_int(cfg.visit_count(), "model_layers")?,
         deepstack_layers: checked_ffi_int(
             cfg.deepstack()
                 .map_or(0, |schema| schema.target_layer_indices.len()),
@@ -1043,6 +1061,7 @@ impl RuntimeConfig {
         // not settled rather than emit silently different output.
         config.check_ssm_norm_grouping()?;
         let config = config.with_context_capacity(context_capacity)?;
+        config.check_loop_buffers(rows)?;
         if device == "metal" {
             config.check_metal_buffers(rows)?;
         }
@@ -1068,6 +1087,16 @@ impl RuntimeConfig {
 
     fn has_recurrent_state(&self) -> bool {
         !self.state_tensors().is_empty()
+    }
+
+    /// The same model at another context capacity, for its plan and dimensions.
+    fn at_capacity(&self, capacity: usize) -> Self {
+        let mut config = self.clone();
+        match &mut config {
+            Self::Dense(config) => config.context_capacity = capacity,
+            Self::Gemma3n(config) => config.context_capacity = capacity,
+        }
+        config
     }
 
     /// How `entry` runs: in chunks, or in one pass and why (issue #4417).
@@ -1200,15 +1229,18 @@ impl RuntimeConfig {
         }
     }
 
-    fn n_layers(&self) -> usize {
+    /// The decoder layers one forward runs, counting every pass of a looped
+    /// range (issue #4280).
+    fn visit_count(&self) -> usize {
         match self {
-            Self::Dense(config) => config.n_layers,
+            Self::Dense(config) => config.visit_count(),
             Self::Gemma3n(config) => config.n_layers,
         }
     }
 
-    /// The KV cache row each decoder layer reads, in layer order: its own, or
-    /// its donor's for a KV-shared layer (issue #4248).
+    /// The KV cache row each of the [`Self::visit_count`] layers reads, in
+    /// execution order: its own, or its donor's for a KV-shared layer (issue
+    /// #4248).
     ///
     /// # Errors
     ///
@@ -1971,13 +2003,14 @@ fn member_compile_flags(
     let flags = bundle_compile_flags(device, cfg, embeds_cuda_ptx, cache)?;
     let decode = decode_compile_flags(cfg, decode_rows, &flags);
     Ok((
-        cuda_target::prefill_flags(device, &flags, capability),
+        cuda_target::prefill_flags(device, flags, capability),
         decode,
     ))
 }
 
 #[path = "iree_cuda_target.rs"]
 mod cuda_target;
+pub(crate) use cuda_target::{device_capability as cuda_device_capability, encoder_flags};
 #[path = "iree_packed_experts.rs"]
 mod packed_experts;
 #[path = "iree_packed_ple.rs"]
@@ -1999,6 +2032,16 @@ struct CompiledBundle {
     decode_vmfb: PathBuf,
     compatibility_fingerprint: u64,
     prefill_chunks: PrefillChunks,
+}
+
+/// Bytes in the device-local CUDA pool, for the device test of issue #4469.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+pub struct PoolProbe {
+    /// The least memory the pool held before a later chunk.
+    pub kept_between_chunks: u64,
+    /// The memory the pool holds now.
+    pub reserved_now: u64,
 }
 
 /// How the bundle's two chunkable prefill entries run, and the KV cache layout
@@ -2034,6 +2077,63 @@ impl PrefillChunks {
         } else {
             Err(format!("xla_llama_set_prefill_chunks failed (status {rc})"))
         }
+    }
+}
+
+/// Room in the CUDA pool for the scratch and results of one prefill chunk, so
+/// the next chunk reuses them (issue #4469). Ministral 3 3B, 32 query heads,
+/// needs 1.1 GiB at a capacity of 4096 and 3.6 GiB at 16896; its scratch is
+/// 6.4 GiB at 32768. A chunk that needs more maps the rest again.
+const CHUNK_SCRATCH_BYTES: u64 = 8 << 30;
+
+/// Bytes the CUDA pool may hold across synchronizations. `capacities` are those
+/// of every engine on the device: the first one opens it for all of them, and a
+/// server's first engine is usually too small for chunks itself. 0, the
+/// registry's setting, when none of them runs a prefill in chunks.
+///
+/// The driver compares everything in the pool with this limit, and a ragged
+/// decode step leaves the K/V of every row there. A limit for the scratch alone
+/// therefore stops working after the first decode.
+fn pool_bytes(cfg: &RuntimeConfig, rows: usize, capacities: &[usize]) -> u64 {
+    // The embeddings entry never runs in chunks where the token entry does not.
+    let chunked = |&capacity: &usize| {
+        cfg.at_capacity(capacity)
+            .prefill_plan(PrefillEntry::Tokens)
+            .chunk()
+            .is_some()
+    };
+    if !capacities.iter().any(chunked) {
+        return 0;
+    }
+    let positions = capacities
+        .iter()
+        .fold(0, |sum: usize, &capacity| sum.saturating_add(capacity));
+    let [layers, heads, width] = cfg.kv_row();
+    [positions, rows, layers, heads, width]
+        .into_iter()
+        .fold(2 * size_of::<f32>() as u64, |bytes, dim| {
+            bytes.saturating_mul(dim as u64)
+        })
+        .saturating_add(CHUNK_SCRATCH_BYTES)
+}
+
+#[cfg(test)]
+mod pool_bytes_tests {
+    use super::{CHUNK_SCRATCH_BYTES, RuntimeConfig, pool_bytes};
+
+    #[test]
+    fn the_pool_limit_covers_every_engine_of_the_device() {
+        let cfg = RuntimeConfig::Dense(Box::new(crate::emitter::Config::llama_3_2_1b()));
+        // 16 layers, 8 K/V heads of width 64, f32, keys and values.
+        let kv = |positions: u64| 2 * 4 * 4 * positions * 16 * 8 * 64;
+        assert_eq!(pool_bytes(&cfg, 4, &[4096]), kv(4096) + CHUNK_SCRATCH_BYTES);
+        assert_eq!(
+            pool_bytes(&cfg, 4, &[256, 4096]),
+            kv(256 + 4096) + CHUNK_SCRATCH_BYTES,
+            "the default server: its first engine has no chunks"
+        );
+        assert_eq!(pool_bytes(&cfg, 4, &[256, 1024]), 0, "no engine has chunks");
+        assert_eq!(pool_bytes(&cfg, 4, &[usize::MAX]), u64::MAX);
     }
 }
 
@@ -2734,6 +2834,71 @@ mod checkpoint_name_tests {
         assert!(error.contains("does not fit"));
     }
 
+    /// issue #4280: a looped layer is uploaded once, and every pass has its own
+    /// cache row or state row as appropriate for the mixer.
+    #[test]
+    fn layer_loop_sizes_the_runtime_by_visits() {
+        // A short conv, an attention layer and a short conv.
+        let json = include_str!("../assets/lfm2-tiny/config.json");
+        let runtime = |layer_loop: Option<crate::emitter::LayerLoop>| {
+            let mut config = Config::from_json_str(json).unwrap();
+            config.layer_loop = layer_loop;
+            RuntimeConfig::Dense(Box::new(config))
+        };
+        let plain = runtime(None);
+        let looped = runtime(Some(crate::emitter::LayerLoop {
+            start: 0,
+            end: 2,
+            passes: 3,
+            norm_between_passes: false,
+        }));
+        let weights = plain.weight_specs().len();
+        assert_eq!(looped.weight_specs().len(), weights);
+        let one = runtime_ffi_dimensions(&plain, weights).unwrap();
+        let three = runtime_ffi_dimensions(&looped, weights).unwrap();
+        assert_eq!((one.model_layers, three.model_layers), (3, 7));
+        assert_eq!((plain.kv_row()[0], looped.kv_row()[0]), (1, 3));
+        assert_eq!((one.state.dims[0], three.state.dims[0]), (2, 4));
+        assert_ne!(one.state.identity(), three.state.identity());
+        assert_ne!(plain.artifact_identity(), looped.artifact_identity());
+    }
+
+    #[test]
+    fn layer_loop_cache_key_distinguishes_same_shape_graphs() {
+        let keys = |start, norm_between_passes| {
+            let mut config = Config::from_json_str(include_str!("../assets/lfm2-tiny/config.json"))
+                .unwrap()
+                .with_context_capacity(8)
+                .unwrap();
+            config.layer_loop = Some(crate::emitter::LayerLoop {
+                start,
+                end: start + 2,
+                passes: 2,
+                norm_between_passes,
+            });
+            config.validate_layer_loop().unwrap();
+            let graph = crate::emitter::emit_decode_buffer_abi(&config, Precision::F32);
+            let path = cached_vmfb_path(
+                Path::new("iree-compile"),
+                &graph,
+                &["--test"],
+                Path::new("cache"),
+                "decode",
+                config.context_capacity,
+            );
+            (
+                RuntimeConfig::Dense(Box::new(config)).artifact_identity(),
+                path,
+            )
+        };
+        // Both ranges repeat one conv and one attention layer.
+        let (identity, path) = keys(0, false);
+        for (other_identity, other_path) in [keys(1, false), keys(0, true)] {
+            assert_ne!(identity, other_identity);
+            assert_ne!(path, other_path);
+        }
+    }
+
     #[test]
     fn gemma3n_repack_alias_covers_weight_and_quant_companions() {
         assert_eq!(
@@ -2937,10 +3102,25 @@ fn check_checkpoint_shapes(
             return Err(format!("quant part {name} dtype {dtype:?}, expected U32"));
         }
     }
+    // Recheck the mapped shards against the per-projection ABI chosen at
+    // probe time, even if the checkpoint has since been replaced.
+    let mut packed_experts = std::collections::HashMap::new();
+    if let RuntimeConfig::Dense(config) = cfg
+        && config.packed_expert_bank()
+    {
+        for layer in 0..config.n_layers {
+            for (slot, name) in crate::weights::moe_projection_names(config, layer) {
+                if let Some(spec) = config.packed_expert_spec(layer, slot) {
+                    packed_experts.insert(name, spec);
+                }
+            }
+        }
+    }
     crate::checkpoint_shapes::check_weight_shapes(
         &cfg.graph_weight_shapes()?,
         cfg.quantization().as_ref(),
         cfg.moe(),
+        &packed_experts,
         &resolved,
         &|name| {
             Ok(shards
@@ -3092,6 +3272,7 @@ where
                     };
                     let (code, expect) = match part {
                         QuantPart::Packed => (WDT_U32, Dtype::U32),
+                        QuantPart::GlobalScale => (WDT_F32, Dtype::F32),
                         // issue #603: the dtype the emitter declared for this arg.
                         QuantPart::Scales | QuantPart::Biases => {
                             let dtype = cfg.quant_scale_dtype();
@@ -3115,6 +3296,9 @@ where
                     // same row-major bytes flattened to `[E, out * cols]`, the
                     // shape `take_moe_weights` declares (one expert per row).
                     let shape = match t.shape() {
+                        // Header validation requires one f32 per expert
+                        // (one for a shared matrix). Keep the gather axis.
+                        _ if part == QuantPart::GlobalScale => [t.data().len() / 4, 1],
                         [rows, cols] => [*rows, *cols],
                         [experts, out, cols] if band.is_none() => [*experts, out * cols],
                         other => {
@@ -3566,8 +3750,9 @@ fn create_ctx(
     cfg: &RuntimeConfig,
     device: &str,
     bundle: &CompiledBundle,
+    pool_bytes: u64,
 ) -> Result<*mut XlaCtx, String> {
-    create_ctx_with_diagnostics(model_dir, cfg, device, bundle, None)
+    create_ctx_with_diagnostics(model_dir, cfg, device, bundle, None, pool_bytes)
 }
 
 fn create_ctx_with_diagnostics(
@@ -3576,6 +3761,7 @@ fn create_ctx_with_diagnostics(
     device: &str,
     bundle: &CompiledBundle,
     prefill_diagnostics_vmfb: Option<&Path>,
+    pool_bytes: u64,
 ) -> Result<*mut XlaCtx, String> {
     let load_started = std::time::Instant::now();
     // issue #572: the f16 GPU path uploads the projection weights f16-resident to
@@ -3659,6 +3845,7 @@ fn create_ctx_with_diagnostics(
             ffi.state.ranks_ptr(),
             ffi.state.dims_ptr(),
             ffi.state.elems_ptr(),
+            pool_bytes,
         )
     };
     if ctx.is_null() {
@@ -3839,7 +4026,8 @@ impl IreeLlama {
         )?;
         report_load_timing("language-emit-and-compile", compile_started);
         let context_started = std::time::Instant::now();
-        let ctx = create_ctx(model_dir, &cfg, device, &bundle)?;
+        let pool_bytes = pool_bytes(&cfg, 1, &[context_capacity]);
+        let ctx = create_ctx(model_dir, &cfg, device, &bundle, pool_bytes)?;
         report_load_timing("language-context", context_started);
         report_load_timing("language-total", load_started);
         Ok(Self {
@@ -3875,6 +4063,13 @@ impl IreeLlama {
     /// `real_len-1`) is unused by the seed-then-decode drive loop.
     pub fn prefill_seed(&mut self, token_ids: &[i32]) -> Result<(), String> {
         self.prefill_padded(token_ids).map(|_| ())
+    }
+
+    /// Give the pool memory a finished request left behind back to the driver
+    /// (issue #4469).
+    pub(crate) fn release_unused_memory(&mut self) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_llama_trim_pool(self.ctx) };
     }
 
     /// Forget the previous request's recurrent state before a new request
@@ -4358,7 +4553,8 @@ pub struct IreeRaggedLlama {
     n_weights: usize,
     has_adapter_modes: bool,
     final_logit_softcap: Option<f32>,
-    /// The KV cache row each layer reads, or why the model has no such map.
+    /// The KV cache row each layer of one forward reads (one per pass for a
+    /// looped layer), or why the model has no such map.
     #[cfg(any(feature = "test-support", feature = "diagnostics"))]
     kv_layer_rows: Result<Vec<c_int>, String>,
     dense_ple_shape: Option<[usize; 3]>,
@@ -4387,10 +4583,27 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             false,
             None,
+        )
+    }
+
+    /// Load the engine of `capacities[0]`, on a device sized for engines of all
+    /// `capacities`. The others follow with [`load_bucket`](Self::load_bucket).
+    pub fn load_for_buckets(
+        model_dir: &Path,
+        device: &str,
+        b_max: usize,
+        capacities: &[usize],
+    ) -> Result<Self, String> {
+        let first = *capacities
+            .first()
+            .ok_or("a capacity bucket set needs at least one capacity")?;
+        Self::load_inner(
+            model_dir, device, b_max, first, capacities, false, false, false, None,
         )
     }
 
@@ -4406,6 +4619,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             true,
             false,
             false,
@@ -4425,6 +4639,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             true,
             false,
@@ -4444,6 +4659,7 @@ impl IreeRaggedLlama {
             device,
             b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             true,
@@ -4466,6 +4682,7 @@ impl IreeRaggedLlama {
         device: &str,
         b_max: usize,
         context_capacity: usize,
+        device_capacities: &[usize],
         diagnostics: bool,
         all_layer_diagnostics: bool,
         deepstack_diagnostics: bool,
@@ -4623,6 +4840,7 @@ impl IreeRaggedLlama {
         #[cfg(not(feature = "diagnostics"))]
         debug_assert!(!diagnostics && !all_layer_diagnostics && !deepstack_diagnostics);
         let ctx_started = std::time::Instant::now();
+        let pool_bytes = pool_bytes(&cfg, b_max, device_capacities);
         let ctx = match base {
             Some(base) => create_bucket_ctx(base, &bundle, cfg.context_capacity())?,
             None => {
@@ -4634,11 +4852,12 @@ impl IreeRaggedLlama {
                         device,
                         &bundle,
                         diagnostic_vmfb.as_deref(),
+                        pool_bytes,
                     )?
                 }
                 #[cfg(not(feature = "diagnostics"))]
                 {
-                    create_ctx(model_dir, &cfg, device, &bundle)?
+                    create_ctx(model_dir, &cfg, device, &bundle, pool_bytes)?
                 }
             }
         };
@@ -4721,6 +4940,7 @@ impl IreeRaggedLlama {
             device,
             self.b_max,
             context_capacity,
+            &[context_capacity],
             false,
             false,
             false,
@@ -4807,6 +5027,20 @@ impl IreeRaggedLlama {
     pub fn test_set_prefill_chunk_failure(&mut self, chunk: i32) {
         // Safety: `self.ctx` remains valid for the lifetime of this engine.
         unsafe { xla_test_set_prefill_chunk_failure(self.ctx, chunk) };
+    }
+
+    /// Test support (issue #4469): what the CUDA pool held during and after the
+    /// last chunked prefill, `None` without a CUDA pool or a second chunk.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn test_pool_probe(&self) -> Option<PoolProbe> {
+        let mut out = [0u64; 2];
+        // Safety: the shim reads a live context and writes two values.
+        let rc = unsafe { xla_test_pool_probe(self.ctx, out.as_mut_ptr()) };
+        (rc == 0).then(|| PoolProbe {
+            kept_between_chunks: out[0],
+            reserved_now: out[1],
+        })
     }
 
     /// Return `rc` from ragged decode before executing the graph. Zero clears the hook.
@@ -4923,6 +5157,13 @@ impl IreeRaggedLlama {
     #[must_use]
     pub fn hidden_size(&self) -> usize {
         self.hidden_size
+    }
+
+    /// Give the pool memory that finished requests left behind back to the
+    /// driver (issue #4469). For an engine with nothing left to run.
+    pub(crate) fn release_unused_memory(&mut self) {
+        // Safety: `self.ctx` remains valid for the lifetime of this engine.
+        unsafe { xla_llama_trim_pool(self.ctx) };
     }
 
     pub(crate) const fn final_logit_softcap(&self) -> Option<f32> {
@@ -5204,7 +5445,8 @@ impl IreeRaggedLlama {
 
     /// The K/V every decoder layer reads at 0-based `position` of prefilled
     /// slot `slot`: `[layers, 2 (K,V), kv_width]`, head zero of each cache row.
-    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row.
+    /// A KV-shared layer (Gemma 4 E2B / E4B) returns its donor's row, and a
+    /// looped layer is listed once per pass, in execution order.
     ///
     /// Test support (issue #4248): it works after any slot prefill, including
     /// the token prefill of a bundle without an embeddings entry.

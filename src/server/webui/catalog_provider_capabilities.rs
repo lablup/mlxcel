@@ -46,8 +46,22 @@ pub(super) fn apply_provider_confirmed_capabilities(
     // Provider facts are emitted by the existing loaded generation provider, not
     // inferred from a family name or merely from an observed lifecycle label.
     if entry.lifecycle.state == ModelLifecycleState::Ready && entry.supported {
-        for task in [TaskKind::Chat, TaskKind::Completion] {
-            if entry.metadata.output_tasks.contains(&task) {
+        // Previews exist only in a chat stream, and only the running
+        // `--generation-mode` decides them; metadata does not know it.
+        let outputs = &entry.metadata.output_tasks;
+        let chat = outputs.contains(&TaskKind::Chat);
+        for (task, confirmed) in [
+            (TaskKind::Chat, chat),
+            (
+                TaskKind::Completion,
+                outputs.contains(&TaskKind::Completion),
+            ),
+            (
+                TaskKind::DenoisingPreview,
+                chat && provider.denoising_previews,
+            ),
+        ] {
+            if confirmed {
                 entry.capabilities.push(Capability {
                     task,
                     phase: "provider_ready".to_string(),
@@ -64,7 +78,10 @@ fn reset_provider_ready_capabilities(entry: &mut CatalogEntry) {
     // and rebuild only these runtime entries, avoiding duplicates and stale positives.
     entry.capabilities.retain(|capability| {
         capability.phase != "provider_ready"
-            || !matches!(capability.task, TaskKind::Chat | TaskKind::Completion)
+            || !matches!(
+                capability.task,
+                TaskKind::Chat | TaskKind::Completion | TaskKind::DenoisingPreview
+            )
     });
     for capability in &mut entry.capabilities {
         if capability.phase == "provider_ready" {

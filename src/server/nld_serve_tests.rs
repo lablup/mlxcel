@@ -38,6 +38,8 @@ fn startup<'a>(
         draft_model: false,
         no_batch: false,
         serving_mode: ServingMode::Hybrid,
+        max_batch_size: None,
+        temperature: None,
     }
 }
 
@@ -205,4 +207,153 @@ fn the_serve_mode_is_the_flag_then_the_checkpoint_default() {
         resolve_serve_mode(other_dir().path(), Some("diffusion")),
         None
     );
+}
+
+/// A MIR checkpoint directory with no weights.
+pub(crate) fn mir_dir() -> tempfile::TempDir {
+    use crate::models::mir::{MASK_TOKEN_ID, VOCAB_SIZE};
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        format!(r#"{{"model_type": "deepseek_v4", "vocab_size": {VOCAB_SIZE}}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        format!(r#"{{"added_tokens": [{{"id": {MASK_TOKEN_ID}, "content": "[MASK]"}}]}}"#),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn mir_modes_refuse_what_they_cannot_serve() {
+    let none = NldServeOptions::default();
+    let mir = mir_dir();
+    for mode in ["diffusion", "linear_speculative"] {
+        validate_startup(&startup(mir.path(), Some(mode), &none)).unwrap();
+        for (want, change) in [
+            (
+                "--draft-model",
+                (|s| s.draft_model = true) as fn(&mut NldServeStartup<'_>),
+            ),
+            ("tensor or pipeline parallelism", |s| s.parallel = true),
+            ("--no-batch", |s| s.no_batch = true),
+            ("hybrid serving role", |s| {
+                s.serving_mode = ServingMode::DecodeOnly
+            }),
+            ("--max-batch-size 4", |s| s.max_batch_size = Some(4)),
+            ("temperature 0.7", |s| s.temperature = Some(0.7)),
+        ] {
+            let mut bad = startup(mir.path(), Some(mode), &none);
+            change(&mut bad);
+            let err = refusal(&bad);
+            assert!(err.contains(want), "{mode}: {err}");
+            // Every one of them is fine for `ar`, with or without the flag.
+            for ar in [None, Some("ar")] {
+                bad.generation_mode = ar;
+                validate_startup(&bad).unwrap();
+            }
+        }
+        let mut fine = startup(mir.path(), Some(mode), &none);
+        fine.max_batch_size = Some(1);
+        fine.temperature = Some(0.0);
+        validate_startup(&fine).unwrap();
+    }
+
+    // A block of 6 is for self-speculation only, and is refused before loading.
+    let block = |length| NldServeOptions {
+        mir: MirServeOptions {
+            block_length: Some(length),
+            ..MirServeOptions::default()
+        },
+        ..NldServeOptions::default()
+    };
+    let (six, eight) = (block(6), block(8));
+    for (mode, options) in [
+        ("linear_speculative", &six),
+        ("linear_speculative", &eight),
+        ("diffusion", &eight),
+    ] {
+        validate_startup(&startup(mir.path(), Some(mode), options)).unwrap();
+    }
+    let err = refusal(&startup(mir.path(), Some("diffusion"), &six));
+    assert!(
+        err.contains("diffusion must be 8, 16 or 32, got 6"),
+        "{err}"
+    );
+    let err = refusal(&startup(mir.path(), None, &six));
+    assert!(
+        err.contains("--diffusion-block-length only applies"),
+        "{err}"
+    );
+
+    let ordinary = tempfile::tempdir().unwrap();
+    let config = r#"{"model_type": "deepseek_v4", "vocab_size": 129280}"#;
+    std::fs::write(ordinary.path().join("config.json"), config).unwrap();
+    for mode in ["diffusion", "linear_speculative"] {
+        let err = refusal(&startup(ordinary.path(), Some(mode), &none));
+        assert!(err.contains("ordinary DeepSeek-V4"), "{err}");
+    }
+    validate_startup(&startup(ordinary.path(), None, &none)).unwrap();
+}
+
+/// The router itself refuses, since it starts without a model to check. Were
+/// it to go on, the missing models directory would end this test.
+#[tokio::test]
+async fn a_router_refuses_a_block_length_its_mode_does_not_take() {
+    let block = |length| NldServeOptions {
+        mir: MirServeOptions {
+            block_length: length,
+            ..MirServeOptions::default()
+        },
+        ..NldServeOptions::default()
+    };
+    for (mode, length) in [
+        (Some("linear_speculative"), Some(6)),
+        (Some("diffusion"), Some(8)),
+        (Some("diffusion"), None),
+        (Some("ar"), Some(6)),
+        (None, Some(6)),
+    ] {
+        validate_router_block_length(mode, &block(length)).unwrap();
+    }
+
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    let startup = crate::server::ServerStartupConfig {
+        router_models_dir: Some(missing),
+        nld_generation_mode: Some("diffusion".to_string()),
+        nld_diffusion: block(Some(6)),
+        ..Default::default()
+    };
+    let started =
+        crate::server::router_server::run_router_server(startup, Default::default(), None);
+    let err = started.await.expect_err("refused").to_string();
+    assert!(
+        err.contains("diffusion must be 8, 16 or 32, got 6"),
+        "{err}"
+    );
+}
+
+#[test]
+fn queueing_and_previews_follow_the_model_and_mode() {
+    use crate::server::model_provider::uses_single_stream_queue_admission as single_stream;
+    let mir = mir_dir();
+    let nld = nld_config_dir("");
+    let gemma = tempfile::tempdir().unwrap();
+    let config = r#"{"model_type": "diffusion_gemma"}"#;
+    std::fs::write(gemma.path().join("config.json"), config).unwrap();
+
+    for (mode, canvas) in [
+        (None, false),
+        (Some("ar"), false),
+        (Some("diffusion"), true),
+        (Some("linear_speculative"), true),
+    ] {
+        assert_eq!(single_stream(mir.path(), mode), canvas, "{mode:?}");
+        assert_eq!(supports_previews(mir.path(), mode), canvas, "{mode:?}");
+        assert!(!supports_previews(nld.path(), mode));
+        assert!(!supports_previews(other_dir().path(), mode));
+    }
+    assert!(supports_previews(gemma.path(), None));
 }

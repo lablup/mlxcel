@@ -510,6 +510,11 @@ impl Filters {
         if self.task.is_some_and(|task| {
             !entry.metadata.input_tasks.contains(&task)
                 && !entry.metadata.output_tasks.contains(&task)
+                // `denoising_preview` is known only from the running provider.
+                && !entry
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap.task == task && cap.available)
         }) {
             return false;
         }
@@ -597,6 +602,7 @@ fn parse_task(task: Option<&str>) -> Result<Option<TaskKind>, CatalogError> {
         Some("vision_input") => Ok(Some(TaskKind::VisionInput)),
         Some("image_generation") => Ok(Some(TaskKind::ImageGeneration)),
         Some("music_generation") => Ok(Some(TaskKind::MusicGeneration)),
+        Some("denoising_preview") => Ok(Some(TaskKind::DenoisingPreview)),
         Some(_) => Err(CatalogError::InvalidField {
             field: "task",
             message: "task is not a recognized WebUI task".to_string(),

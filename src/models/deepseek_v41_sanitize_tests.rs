@@ -185,6 +185,39 @@ fn three_key_layouts_normalize_to_the_same_weight_map() {
     assert_eq!(expected.len(), canonical.len());
 }
 
+/// Two names can become one at any step of the renaming. The order of a hash
+/// map would then decide which tensor is served.
+#[test]
+fn two_tensors_for_one_name_are_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = toy_args();
+    for extra in [
+        // Equal without the prefix, and after the renames.
+        "language_model.norm.weight",
+        "model.norm.weight",
+        "language_model.model.norm.weight",
+        "language_model.lm_head.weight",
+        // Equal as one expert's plane, and once the experts are stacked.
+        "language_model.layers.0.ffn.experts.0.w1.weight",
+        "layers.0.ffn.experts.00.w1.weight",
+        "language_model.model.layers.0.mlp.experts.switch_mlp.gate_proj.weight",
+    ] {
+        let mut map = native_map();
+        ones(&mut map, extra, &[4]);
+        let err = sanitize_weights(&map, &args)
+            .err()
+            .unwrap_or_else(|| panic!("{extra} loaded"));
+        assert!(err.contains(" two "), "{extra}: {err}");
+    }
+    // Equal once `.scale` is spelled `.scales`.
+    let mut map = native_map();
+    ones(&mut map, "layers.0.attn.wq_a.scale", &[4, 1]);
+    sanitize_weights(&map, &args).expect("one scale plane");
+    ones(&mut map, "layers.0.attn.wq_a.scales", &[4, 1]);
+    let err = sanitize_weights(&map, &args).err().expect("refused");
+    assert!(err.contains("two tensors for"), "{err}");
+}
+
 #[test]
 fn native_wo_a_is_split_into_groups() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();

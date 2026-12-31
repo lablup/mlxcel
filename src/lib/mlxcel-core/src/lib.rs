@@ -24,7 +24,11 @@ mod metal_backend_build_policy;
 
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "mlx_cxx")]
-mod ffi {
+mod raw_ffi {
+    extern "Rust" {
+        fn fp4_trial_phase() -> &'static str;
+    }
+
     // Opaque types - these are defined in C++ and we just hold pointers to them
     unsafe extern "C++" {
         include!("mlx_cxx_bridge.h");
@@ -233,7 +237,8 @@ mod ffi {
         /// GPU. Intended for an already-row-contiguous `arr` (e.g. a
         /// `fused_sample` output); a non-contiguous array falls back to the safe
         /// `array_to_raw_bytes` copy rather than reading past the allocation.
-        /// Used by: the #632 lookahead decode pipeline.
+        /// Used by: the #632 lookahead decode pipeline, and MIR block decoding
+        /// (`src/models/mir/generate.rs`).
         fn array_evaluated_bytes(arr: &MlxArray) -> Result<Vec<u8>>;
 
         /// [`array_evaluated_bytes`] as one `memcpy` into `out`, for large
@@ -1203,6 +1208,16 @@ mod ffi {
             mode: &str,
         ) -> UniquePtr<MlxArray>;
 
+        /// Exact architecture-specific FP4 target images carried by this
+        /// binary. Kept separate from linked kernel-family symbols so reduced
+        /// builds and missing optional entry points have different reasons.
+        fn fp4_compiled_target_mask() -> u64;
+        fn fp4_kernel_symbol_mask() -> u64;
+        /// Version of the cuBLASLt library loaded at run time, 0 without CUDA.
+        fn cublaslt_version() -> u64;
+        fn fp4_trace_execution_mask() -> u64;
+        fn fp4_trace_reset_execution_mask();
+
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
         /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate
         /// and up stacked into one plane (gate rows first) as one block-scaled
@@ -1253,6 +1268,34 @@ mod ffi {
         /// True when this build carries the fused MoE kernels and the
         /// default GPU is compute capability 12.x. Always false off CUDA.
         fn fused_moe_nvfp4_available() -> bool;
+
+        fn precision_qmm(
+            x: &MlxArray,
+            weight: &MlxArray,
+            scales: &MlxArray,
+            mx: bool,
+            enabled: bool,
+            phase: &str,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Sorted MXFP4 expert projection with group-32 dynamic activation
+        /// quantization and native block-scaled grouped GEMM. `x` is `[P, K]`,
+        /// `sorted_ids` is `[P]`, and weight/scales are `[E, N, K/8]` /
+        /// `[E, N, K/32]`. Returns `[P, N]` in the same sorted order. The op
+        /// does not read routing metadata on the host and does not apply the
+        /// model's per-expert linear bias.
+        /// Used by: the shared SwitchLinear routed adapter and GPT-OSS's
+        /// custom bias-carrying expert adapter.
+        fn grouped_mxfp4_qmm(
+            x: &MlxArray,
+            sorted_ids: &MlxArray,
+            weight: &MlxArray,
+            scales: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// True when the build and default GPU carry an exact grouped MXFP4
+        /// kernel image.
+        fn grouped_mxfp4_qmm_available() -> bool;
 
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
@@ -1952,7 +1995,7 @@ mod ffi {
             v: &MlxArray,
             scale: f32,
             mask: *const MlxArray,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fast SDPA with optional attention sinks: an extra per-head logit added to the softmax denominator, with no value row
         /// Used by: GptOss, Laguna, DeepSeekV4, FalconOcr, MiMoV2Flash, OpenAIPrivacyFilter, HyV4
@@ -1964,14 +2007,14 @@ mod ffi {
             scale: f32,
             mask: *const MlxArray,
             sinks: *const MlxArray,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         fn try_cuda_causal_row_products(
             q: &MlxArray,
             k: &MlxArray,
             v: &MlxArray,
             scale: f32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// SDPA with explicit causal masking for prefill
         #[rust_name = "ffi_fast_scaled_dot_product_attention_causal"]
@@ -1980,7 +2023,7 @@ mod ffi {
             k: &MlxArray,
             v: &MlxArray,
             scale: f32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fused paged-attention decode Metal kernel (epic #116 Phase 6, #123).
         ///
@@ -2179,6 +2222,37 @@ mod ffi {
         /// build and on the CPU device of a GPU build, where a custom kernel
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
+
+        /// Whether [`hc_collapse_fused`] and [`hc_expand_fused`] run here: a
+        /// Metal build with the GPU as the default device.
+        fn hc_kernels_available() -> bool;
+
+        /// DeepSeek-V4 HyperConnection gate and collapse in one kernel:
+        /// `x` `[B, L, 4, D]` (`D` divisible by 4), f32 `mixes` `[B, L, 24]`,
+        /// `scale` `[3]` and `base` `[24]` give `collapsed` `[B, L, D]` in
+        /// `x`'s dtype, f32 `post` `[B, L, 4]` and f32 `comb` `[B, L, 4, 4]`.
+        #[allow(clippy::too_many_arguments)]
+        fn hc_collapse_fused(
+            x: &MlxArray,
+            mixes: &MlxArray,
+            scale: &MlxArray,
+            base: &MlxArray,
+            sinkhorn_iters: i32,
+            eps: f32,
+            collapsed_out: &mut UniquePtr<MlxArray>,
+            post_out: &mut UniquePtr<MlxArray>,
+            comb_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<()>;
+
+        /// `post * x + comb^T @ residual` in one kernel, computed in f32 and
+        /// returned as `[B, L, 4, D]` in `x`'s dtype, which `residual` shares.
+        /// `D` is at least 8.
+        fn hc_expand_fused(
+            x: &MlxArray,
+            residual: &MlxArray,
+            post: &MlxArray,
+            comb: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
         /// `new_residual = residual + rms_norm(h, w1)` and
@@ -2597,7 +2671,7 @@ mod ffi {
             softcap: f32,
             window_size: i32,
             use_metal4: bool,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// Native sliding-window causal SDPA (issue #2621): upstream MLX's
         /// `window_size` with `mask_mode = "causal"`, no mask array. The
@@ -2612,7 +2686,7 @@ mod ffi {
             v: &MlxArray,
             scale: f32,
             window_size: i32,
-        ) -> UniquePtr<MlxArray>;
+        ) -> Result<UniquePtr<MlxArray>>;
 
         /// MLX's own verdict on whether an SDPA over these shapes and dtypes
         /// runs a fused kernel (`true`) or the graph fallback (`false`).
@@ -3353,6 +3427,9 @@ mod ffi {
         /// Clear memory cache
         fn clear_memory_cache();
 
+        /// Report allocator exceptions when cleaning up after a failed load.
+        fn try_clear_memory_cache() -> Result<()>;
+
         /// Async eval single array
         fn async_eval(arr: &MlxArray);
 
@@ -3368,6 +3445,9 @@ mod ffi {
 
         /// Async eval multiple arrays at once
         unsafe fn async_eval_all(arrays: &[*const MlxArray]);
+        /// Fallible counterpart of [`async_eval_all`]; use
+        /// [`crate::async_eval_all_or_defer`].
+        unsafe fn try_async_eval_all(arrays: &[*const MlxArray]) -> Result<()>;
 
         /// Detach evaluated arrays from their construction graphs.
         unsafe fn detach_all(arrays: &[*const MlxArray]);
@@ -3474,6 +3554,10 @@ mod ffi {
         /// Check whether the current default device is GPU
         fn default_device_is_gpu() -> bool;
 
+        /// Index of the current thread's default GPU, or -1 on CPU. This reads
+        /// MLX device state only and performs no CUDA attribute query.
+        fn default_gpu_device_index() -> i32;
+
         /// True when the active MLX backend exposes at least one usable GPU
         /// (issue #1421): the unclamped `device_count(Device::gpu) > 0`, so
         /// a CPU-only build and a CUDA build on a host without a driver both
@@ -3532,6 +3616,25 @@ mod ffi {
         /// zeros off ROCm.
         /// Prefer [`crate::rocm_hipblaslt_handles::handle_stats`].
         fn rocm_hipblaslt_handle_stats() -> Vec<u64>;
+
+        /// Raw counters of the ROCm hipBLASLt GEMM caches (issue #4481).
+        /// Seven zeros off ROCm. Prefer
+        /// [`crate::rocm_hipblaslt_handles::cache_stats`].
+        fn rocm_hipblaslt_cache_stats() -> Vec<u64>;
+
+        /// Test-only (issue #4481): one guarded hipBLASLt product. Errors
+        /// off ROCm. Prefer
+        /// [`crate::rocm_hipblaslt_handles::guarded_gemm_for_test`].
+        fn rocm_hipblaslt_guarded_gemm_for_test(
+            m: i32,
+            n: i32,
+            k: i32,
+            bf16: bool,
+            a: &[u16],
+            b: &[u16],
+            guard: usize,
+            at_start: bool,
+        ) -> Result<Vec<u16>>;
 
         /// Raw counters of the ROCm command encoders (issue #4256): created,
         /// destroyed, reused, idle. Four zeros off ROCm. Prefer
@@ -4617,12 +4720,112 @@ mod ffi {
     }
 }
 
+// When the CUDA vector gate rejects mismatched K/V lengths, MLX's fallback
+// validates the score × V product during graph construction. Let cxx catch
+// the exception before it crosses the FFI boundary. Keep the infallible API
+// for callers, including those inside this crate, with a catchable Rust
+// panic instead of C++ terminating the process.
+mod ffi {
+    pub use super::raw_ffi::*;
+    use super::{UniquePtr, raw_ffi};
+
+    /// Fast SDPA with an optional array mask.
+    ///
+    /// # Safety
+    /// `mask` must be null or point to a live array for the duration of the call.
+    pub unsafe fn fast_scaled_dot_product_attention(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides a null or live mask.
+        unsafe { raw_ffi::fast_scaled_dot_product_attention(q, k, v, scale, mask) }
+            .expect("invalid SDPA")
+    }
+
+    /// Fast SDPA with an optional array mask and per-head sinks.
+    ///
+    /// # Safety
+    /// `mask` and `sinks` must each be null or point to a live array during the call.
+    pub unsafe fn fast_scaled_dot_product_attention_with_sinks(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+        sinks: *const MlxArray,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides null or live mask and sink pointers.
+        unsafe {
+            raw_ffi::fast_scaled_dot_product_attention_with_sinks(q, k, v, scale, mask, sinks)
+        }
+        .expect("invalid SDPA with sinks")
+    }
+
+    // The Metal 4 bridge also calls ordinary fast SDPA on non-Apple GPUs.
+    /// # Safety
+    /// `mask` must be null or point to a live array for the duration of the call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fused_metal4_attention(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        mask: *const MlxArray,
+        softcap: f32,
+        window_size: i32,
+        use_metal4: bool,
+    ) -> UniquePtr<MlxArray> {
+        // SAFETY: the caller provides a null or live mask.
+        unsafe {
+            raw_ffi::fused_metal4_attention(q, k, v, scale, mask, softcap, window_size, use_metal4)
+        }
+        .expect("invalid SDPA on the Metal 4 bridge")
+    }
+
+    pub fn try_cuda_causal_row_products(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::try_cuda_causal_row_products(q, k, v, scale)
+            .expect("invalid causal SDPA row products")
+    }
+
+    pub fn ffi_fast_scaled_dot_product_attention_causal(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::ffi_fast_scaled_dot_product_attention_causal(q, k, v, scale)
+            .expect("invalid causal SDPA")
+    }
+
+    pub fn ffi_fast_scaled_dot_product_attention_causal_window(
+        q: &MlxArray,
+        k: &MlxArray,
+        v: &MlxArray,
+        scale: f32,
+        window_size: i32,
+    ) -> UniquePtr<MlxArray> {
+        raw_ffi::ffi_fast_scaled_dot_product_attention_causal_window(q, k, v, scale, window_size)
+            .expect("invalid windowed SDPA")
+    }
+}
+
 // Re-export the FFI types and functions
 pub use ffi::*;
 
 mod deferred_eval;
 // Shadows the glob-exported FFI `try_eval`: see `deferred_eval`.
-pub use deferred_eval::{EvalError, take_deferred_eval_error, try_eval, try_eval_all};
+pub use deferred_eval::{
+    EvalError, async_eval_all_or_defer, eval_all_or_defer, take_deferred_eval_error, try_eval,
+    try_eval_all,
+};
 
 /// The sorted flags of one `GatherMM` or `GatherQMM` node, as the primitive
 /// carries them (issue #2241).
@@ -5400,6 +5603,10 @@ pub mod native_env;
 mod native_env_tests;
 
 #[cfg(test)]
+#[path = "dense_row_limit_tests.rs"]
+mod dense_row_limit_tests;
+
+#[cfg(test)]
 #[path = "affine_qmv_tc_tests.rs"]
 mod affine_qmv_tc_tests;
 
@@ -5541,6 +5748,28 @@ pub mod dtype;
 pub mod cuda_arch;
 pub mod rocm_arch;
 
+// Unified NVFP4 and MXFP4 activation-precision policy (#4535). The environment
+// parser is process-wide; checkpoint, layer and backend facts stay per call.
+pub mod fp4_policy;
+pub mod fp4_runtime;
+
+fn fp4_trial_phase() -> &'static str {
+    if fp4_runtime::active() {
+        fp4_runtime::phase().as_str()
+    } else {
+        ""
+    }
+}
+
+// Per-device FP4 kernel capability registry and exact target dispatch (#4537).
+pub mod fp4_capability;
+#[cfg(test)]
+#[path = "fp4_capability_tests.rs"]
+mod fp4_capability_tests;
+#[cfg(all(test, feature = "cuda"))]
+#[path = "mxfp4_w4a4_tests.rs"]
+mod mxfp4_w4a4_tests;
+
 // Counters of the ROCm QuantizedMatmul dequantized-weight cache (#2151), for
 // tests and memory diagnostics.
 pub mod rocm_qmm_cache;
@@ -5659,6 +5888,12 @@ mod ptx_cache_dirs;
 // Owner-private cache directories and files for artifacts loaded as code
 // (the OpenXLA/IREE caches, #3248). Shares the PTX cache's group-write repair.
 pub mod private_dir;
+
+// SHA-256 of files and atomic replacement of small files, shared by the
+// tuning profiles, the tactic cache and the external prefix cache (#4588).
+mod atomic_file;
+pub mod content_digest;
+
 // Plain-text check that the user's own group is private (#3248).
 mod private_group;
 
@@ -6087,8 +6322,8 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// Pin quantized-matmul activations to the full input dtype for this test
 /// process (#3877).
 ///
-/// With `MLX_ENABLE_INT8_QMM=1` (upstream ml-explore/mlx#4802; the default
-/// until ml-explore/mlx#5178 made it 0), on a NAX Apple GPU
+/// With `MLX_ENABLE_INT8_QMM=1`, or unset with 4-bit weights (upstream
+/// ml-explore/mlx#4802; the unset case is mlxcel's), on a NAX Apple GPU
 /// (`metal::is_nax_available()`, generation 17 and later on macOS 26.2+) an
 /// affine 4-, 6- or 8-bit `quantized_matmul` with at least 32 rows, group size
 /// 64 or more and a large enough output first quantizes each activation group
@@ -6099,7 +6334,7 @@ fn pin_full_precision_f32_matmuls_for_tests() {
 /// on `lablup-macmini14`, a NAX host, in the 2026-12-21 nightly. Upstream's
 /// own pytest conftest pins the same variable to 0 for its test session.
 /// `int8_qmm_pin_tests` fails if this pin stops taking effect. Shipped
-/// numerics stay on MLX defaults and an explicit operator setting wins; this
+/// numerics are not pinned and an explicit operator setting wins; this
 /// runs before `main`, before MLX latches the value into its process-wide
 /// static.
 #[cfg(test)]

@@ -43,21 +43,21 @@ jobs:
         run: brew install gnu-sed
 
       - name: Determine version tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.release_tag }}" ]; then
-            echo "VERSION=${{ github.event.inputs.release_tag }}" >> $GITHUB_ENV
-          else
-            TAG=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)
-            echo "VERSION=$TAG" >> $GITHUB_ENV
-          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)}"
+          if [[ ! "$tag" =~ ^v?[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+          echo "VERSION=$tag" >> "$GITHUB_ENV"
 
       - name: Clone Homebrew tap repository
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/lablup/homebrew-tap.git"
+          git clone https://github.com/lablup/homebrew-tap.git
           cd homebrew-tap
           git config user.name "GitHub Action"
           git config user.email "actions@github.com"
@@ -65,9 +65,9 @@ jobs:
       - name: Download release artifact and calculate SHA256
         run: |
           cd homebrew-tap
-          RAW_VERSION="${{ env.VERSION }}"
+          RAW_VERSION="${VERSION}"
           VERSION="${RAW_VERSION#v}"  # Strip leading 'v' if present
-          echo "VERSION_NO_V=$VERSION" >> $GITHUB_ENV
+          echo "VERSION_NO_V=$VERSION" >> "$GITHUB_ENV"
 
           MAC_URL="https://github.com/${{ github.repository }}/releases/download/v${VERSION}/mlxcel-macos-aarch64.zip"
 
@@ -87,13 +87,13 @@ jobs:
             exit 1
           fi
 
-          echo "mac_url=$MAC_URL" >> $GITHUB_ENV
-          echo "mac_sha=$(shasum -a 256 tmp/mac.zip | awk '{print $1}')" >> $GITHUB_ENV
+          echo "mac_url=$MAC_URL" >> "$GITHUB_ENV"
+          echo "mac_sha=$(shasum -a 256 tmp/mac.zip | awk '{print $1}')" >> "$GITHUB_ENV"
 
       - name: Update formula
         run: |
           cd homebrew-tap
-          VERSION="${{ env.VERSION_NO_V }}"
+          VERSION="${VERSION_NO_V}"
 
           # Each stanza is matched by name, never by line position. The previous
           # version of this step rewrote "whatever line follows the url" as the
@@ -146,7 +146,7 @@ jobs:
           ruby -c Formula/mlxcel.rb
           brew style Formula/mlxcel.rb
 
-          VERSION="${{ env.VERSION_NO_V }}"
+          VERSION="${VERSION_NO_V}"
           grep -qF "/releases/download/v${VERSION}/" Formula/mlxcel.rb || {
             echo "::error::url does not point at v${VERSION}."
             exit 1
@@ -166,13 +166,30 @@ jobs:
             exit 1
           }
 
+      - name: Generate Homebrew tap installation token
+        id: tap-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: lablup
+          repositories: homebrew-tap
+          permission-contents: write
+
       - name: Commit and push changes to tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
         run: |
           cd homebrew-tap
           if git diff --quiet Formula/mlxcel.rb; then
-            echo "Formula already up to date for v${{ env.VERSION_NO_V }} — nothing to push."
+            echo "Formula already up to date for v${VERSION_NO_V} — nothing to push."
             exit 0
           fi
           git add Formula/mlxcel.rb
-          git commit -m "bump: mlxcel to v${{ env.VERSION_NO_V }}"
-          git push origin main
+          git commit -m "bump: mlxcel to v${VERSION_NO_V}"
+          # Clear inherited helpers so the installation token stays out of the keychain.
+          # shellcheck disable=SC2016
+          git \
+            -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$HOMEBREW_TAP_TOKEN"; fi; }; f' \
+            push origin main

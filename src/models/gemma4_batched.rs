@@ -152,7 +152,7 @@ impl Attention {
             for (row_idx, (cache, row)) in caches.iter_mut().zip(&shared.rows).enumerate() {
                 cache.set_shared_offset(row.offset);
                 let query = slice_batch_row(&queries, row_idx);
-                outputs.push(self.attend(&query, &row.keys, &row.values, None, false, None));
+                outputs.push(self.attend(&query, &row.keys, &row.values, None, false, None, None));
             }
             concatenate_rows(outputs)
         } else {
@@ -191,7 +191,7 @@ impl Attention {
                         .as_interface_opt()
                         .expect("non-shared Gemma 4 attention requires KV cache storage")
                         .update_and_fetch(new_keys, new_values);
-                    outputs.push(self.attend(&query, &keys, &values, None, false, None));
+                    outputs.push(self.attend(&query, &keys, &values, None, false, None, None));
                     if let Some(rows) = stored_rows.as_mut() {
                         rows.push(SharedKvRow {
                             keys,

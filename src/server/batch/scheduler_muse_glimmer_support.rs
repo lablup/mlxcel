@@ -381,7 +381,7 @@ pub(super) fn collect_stream(rx: &mpsc::Receiver<GenerateEvent>) -> StreamSummar
             }
             Ok(GenerateEvent::Prefill(_)) => {}
             Ok(GenerateEvent::Done(result)) => return StreamSummary { tokens, result },
-            Ok(GenerateEvent::Admitted) => {}
+            Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => {}
             Ok(GenerateEvent::RequestMemoryRejected(error)) => {
                 panic!("unexpected memory rejection: {error}")
             }

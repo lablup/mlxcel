@@ -932,6 +932,15 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
     rust::Str mode
 );
 
+// Exact architecture-specific FP4 target images and linked kernel families.
+// The bit ABI is documented by mlxcel-core::fp4_capability.
+uint64_t fp4_compiled_target_mask();
+uint64_t fp4_kernel_symbol_mask();
+// Version of the cuBLASLt library loaded at run time, 0 without CUDA.
+uint64_t cublaslt_version();
+uint64_t fp4_trace_execution_mask();
+void fp4_trace_reset_execution_mask();
+
 // Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability 10.x
 // (gate and up stacked into one plane). Used by: Gemma 4 dense MLP.
 std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
@@ -967,6 +976,20 @@ std::unique_ptr<MlxArray> fused_moe_nvfp4(
 // True when this build carries the fused MoE kernels and the default GPU is
 // compute capability 12.x; false on every other build or device.
 bool fused_moe_nvfp4_available();
+// Sorted grouped MXFP4 projection: dynamic group-32 E8M0 activation packing
+// and native block-scaled grouped GEMM. Used by: GPT-OSS experts (explicit
+// W4A4 only). Throws on unsupported inputs before constructing a lazy op.
+std::unique_ptr<MlxArray> precision_qmm(
+    const MlxArray& x, const MlxArray& weight, const MlxArray& scales,
+    bool mx, bool enabled, rust::Str phase);
+
+std::unique_ptr<MlxArray> grouped_mxfp4_qmm(
+    const MlxArray& x,
+    const MlxArray& sorted_ids,
+    const MlxArray& weight,
+    const MlxArray& scales);
+// True only when the build and default GPU carry the exact MX kernel image.
+bool grouped_mxfp4_qmm_available();
 // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
 // sidecars folded in (issues #698/#705). The gate scale is applied before the
 // GeGLU activation, the up scale on the up product, and the down scale on the
@@ -1649,6 +1672,7 @@ std::unique_ptr<MlxArray> compiled_moe_expert_forward(
 
 // Memory and stream management.
 void clear_memory_cache();
+void try_clear_memory_cache();
 
 // Async evaluation
 void async_eval(const MlxArray& arr);
@@ -1657,6 +1681,7 @@ void async_eval(const MlxArray& arr);
 // aborting. Body is identical to `async_eval`.
 void try_async_eval(const MlxArray& arr);
 void async_eval_all(rust::Slice<const MlxArray* const> arrays);
+void try_async_eval_all(rust::Slice<const MlxArray* const> arrays);
 void detach_all(rust::Slice<const MlxArray* const> arrays);
 
 // Synchronize stream
@@ -1740,6 +1765,10 @@ void set_default_stream(const MlxStream& stream);
 // `set_default_device(false)`, on a machine that has a GPU.
 bool default_device_is_gpu();
 
+// GPU index of the current thread's default device, or -1 when the default is
+// CPU. This reads MLX's device value only; it does not query CUDA attributes.
+int32_t default_gpu_device_index();
+
 // True when the active MLX backend exposes at least one usable GPU: the
 // unclamped `device_count(Device::gpu) > 0` (compare `gpu_device_count`, which
 // clamps to >= 1). False on a CPU-only build and on a CUDA build without a
@@ -1789,6 +1818,24 @@ rust::Vec<uint64_t> rocm_host_shadow_stats();
 // hipblasLtMatmul failed, seats per handle, in that order. Six zeros off
 // ROCm.
 rust::Vec<uint64_t> rocm_hipblaslt_handle_stats();
+
+// `mlx::core::rocm::hipblaslt_cache_stats()` (lablup/mlxcel#4481): algorithm
+// selections, entries, evictions and limit, then the calling thread's pipeline
+// entries, all pipeline evictions and the per-thread limit. Seven zeros off
+// ROCm.
+rust::Vec<uint64_t> rocm_hipblaslt_cache_stats();
+
+// Test-only (lablup/mlxcel#4481):
+// `mlx::core::rocm::hipblaslt_guarded_gemm_for_test()`. Throws off ROCm.
+rust::Vec<uint16_t> rocm_hipblaslt_guarded_gemm_for_test(
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    bool bf16,
+    rust::Slice<const uint16_t> a,
+    rust::Slice<const uint16_t> b,
+    size_t guard,
+    bool at_start);
 
 // Counters of the ROCm command encoders (lablup/mlxcel#4256), as
 // `mlx::core::rocm::encoder_stats()` returns them: created, destroyed,
@@ -3127,6 +3174,25 @@ void fused_add_rms_norm(
 // backend (Metal, CUDA, ROCm since #2063) and the GPU as the default device.
 // The Rust helper consults this before committing to the fused path.
 bool fused_add_rms_norm_available();
+
+// Fused DeepSeek-V4 HyperConnection kernels (Metal), see
+// `src/lib/mlxcelverse/kernels/hyper_connection.h` for shapes and dtypes.
+bool hc_kernels_available();
+void hc_collapse_fused(
+    const MlxArray& x,
+    const MlxArray& mixes,
+    const MlxArray& scale,
+    const MlxArray& base,
+    int32_t sinkhorn_iters,
+    float eps,
+    std::unique_ptr<MlxArray>& collapsed_out,
+    std::unique_ptr<MlxArray>& post_out,
+    std::unique_ptr<MlxArray>& comb_out);
+std::unique_ptr<MlxArray> hc_expand_fused(
+    const MlxArray& x,
+    const MlxArray& residual,
+    const MlxArray& post,
+    const MlxArray& comb);
 
 // Fused Gemma sandwich norms (CUDA only), see
 // `src/lib/mlxcelverse/kernels/gemma_norm.cpp`. Each returns false, leaving

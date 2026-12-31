@@ -3,12 +3,12 @@
 // valid value (blank inherits); a value outside its range is not saved, keeps its text and says
 // so, while the "Next request" hint keeps naming the value still in use.
 import React, { useEffect, useState } from 'react';
-import { Button, useConfirm } from '../../design-system/primitives';
+import { Button, Field, useConfirm } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { describeEffectiveParameter, INTEGER_GENERATION_FIELDS, resolveEffectiveParameter, validateGenerationDefaults, type GenerationField } from './generation-defaults';
 import { useGenerationDefaults } from './generation-preferences';
 import { recordServerSettings, useServerGenerationDefaults } from './server-defaults';
-import { HelpTip, NumberField, settingLabel } from './setting-control';
+import { HelpTip, settingLabel } from './setting-control';
 import { LEVEL_TITLE, REQUEST_ADVANCED_FIELDS, REQUEST_MAIN_FIELDS } from './settings-index';
 import { ActionRow, DrillRow, LevelHeader, SettingRow, SettingsSection, useSettingsLevel } from './settings-layout';
 import { useSettingsTarget, type SettingsTarget } from './settings-target';
@@ -64,9 +64,11 @@ export function GenerationSettings({ locale }: { locale: Locale }): React.JSX.El
   const row = (name: GenerationField, hidden: boolean): React.JSX.Element => {
     const resolved = resolveEffectiveParameter(name, undefined, defaults[name], server?.[name]);
     const { label } = settingLabel(locale, `default_${name}`);
+    // While no server default can be read, the status line above says so once for every field.
+    const next = resolved.source === 'unknown' && read.state !== 'ready' ? null : t(locale, 'settings.requests.effective', { value: describeEffectiveParameter(locale, resolved, name) });
     return (
       <SettingRow key={name} anchor={`requests.${name}`} hidden={hidden}>
-        <NumberField label={label} value={text[name] ?? ''} step={INTEGER_GENERATION_FIELDS.has(name) ? '1' : 'any'} min={0} onChange={(value) => commit(name, value)} hint={`${name} · ${t(locale, 'settings.requests.effective', { value: describeEffectiveParameter(locale, resolved) })}`} error={errors[name]} testId={`settings-request-${name}`} />
+        <Field label={label} value={text[name] ?? ''} inputMode={INTEGER_GENERATION_FIELDS.has(name) ? 'numeric' : 'decimal'} onChange={(value) => commit(name, value)} hint={next === null ? name : `${name} · ${next}`} error={errors[name]} testId={`settings-request-${name}`} />
       </SettingRow>
     );
   };

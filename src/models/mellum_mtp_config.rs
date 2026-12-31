@@ -183,9 +183,12 @@ pub fn sanitize_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<(),
         }
     }
     if weights.contains_key(&format!("{LAYER_PREFIX}.mlp.experts.0.up_proj.weight")) {
-        for proj in ["gate_proj", "up_proj", "down_proj"] {
-            stack_experts(weights, LAYER_PREFIX, proj, args.num_experts)?;
-        }
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                stack_experts(weights, LAYER_PREFIX, proj, args.num_experts, materialized)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

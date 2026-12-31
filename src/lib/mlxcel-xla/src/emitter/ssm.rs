@@ -107,7 +107,7 @@ pub(super) fn scale(b: &mut Builder, x: &Val, factor: f32) -> Val {
     b.multiply(x, &f)
 }
 
-fn sigmoid(b: &mut Builder, x: &Val) -> Val {
+pub(super) fn sigmoid(b: &mut Builder, x: &Val) -> Val {
     let negative = b.negate(x);
     let exponential = b.exponential(&negative);
     let one = splat(b, 1.0, &x.ty.shape);

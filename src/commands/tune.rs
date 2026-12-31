@@ -35,6 +35,7 @@ use mlxcel_core::autotune::ops::cuda_kernel_knobs::{
     QmmShape, QmmTileOp, QmvMultirowOp, QmvShape, TILE_M_CAP_BLACKWELL,
 };
 use mlxcel_core::autotune::ops::paged_decode_splits::{DecodeShape, PagedDecodeSplitsOp};
+use mlxcel_core::autotune::precision::QualityBudget;
 use mlxcel_core::autotune::profile::{
     DEFAULT_MAX_REPS, DEFAULT_MIN_IMPROVEMENT, DEFAULT_REPS, DEFAULT_SAMPLE_BUDGET_US,
     DEFAULT_WARMUP, DEFAULT_WARMUP_BUDGET_US,
@@ -71,6 +72,33 @@ impl TuneOp {
     }
 }
 
+/// Flags that select what `--precision` excludes. The flags that belong to
+/// `--precision` name them too, because clap drops a `requires` whose target
+/// conflicts with a flag that is present.
+const OTHER_MODES: [&str; 10] = [
+    "serving",
+    "kernels",
+    "ops",
+    "rocm_qmm",
+    "rocm_qmm_exact",
+    "show_profile",
+    "knobs",
+    "serve_args",
+    "quick",
+    "context",
+];
+
+const COMBINED_CONFLICTS: [&str; 8] = [
+    "kernels",
+    "serving",
+    "ops",
+    "rocm_qmm",
+    "rocm_qmm_exact",
+    "show_profile",
+    "serve_args",
+    "context",
+];
+
 #[derive(Args, Debug)]
 pub(crate) struct TuneArgs {
     /// Ops to tune. Repeat the flag for several; omit to tune every op that
@@ -78,7 +106,8 @@ pub(crate) struct TuneArgs {
     #[arg(long = "op", value_enum)]
     pub(crate) ops: Vec<TuneOp>,
 
-    /// Print the tuning matrix and exit without profiling.
+    /// Print the tuning matrix, or the `--precision` plan, and exit without
+    /// profiling.
     #[arg(long)]
     pub(crate) dry_run: bool,
 
@@ -165,6 +194,15 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) kernels: bool,
 
+    /// Compare CUDA FP4 activation precision on checkpoint projection sizes.
+    /// Print JSON evidence and candidates for quality evaluation only.
+    #[arg(long, requires = "kernels", conflicts_with_all = ["serving", "rocm_qmm", "precision", "show_profile", "ops"])]
+    pub(crate) fp4_crossover: bool,
+
+    /// Internal, untimed dispatch witness for the FP4 comparison.
+    #[arg(long, hide = true, requires = "fp4_crossover")]
+    pub(crate) fp4_probe: bool,
+
     /// Tune ROCm BF16 quantized matmul routes separately from normalization.
     /// The quick pass uses one projection and the exact --parallel row count.
     #[arg(long, requires = "kernels", conflicts_with = "serving")]
@@ -187,6 +225,73 @@ pub(crate) struct TuneArgs {
     #[arg(long)]
     pub(crate) quick: bool,
 
+    /// Tune kernels and serving together. Add --include-numeric and a quality
+    /// budget to search FP4 precision before the final serving comparison.
+    #[arg(long, group = "quality_mode", requires = "model", conflicts_with_all = COMBINED_CONFLICTS)]
+    pub(crate) all: bool,
+
+    // Internal serving worker: use the same token counts as the final comparison.
+    #[arg(long, hide = true, requires = "serving", conflicts_with = "all")]
+    pub(crate) combined_serving: bool,
+
+    // Internal precision worker: load only the explicitly staged profile.
+    #[arg(long, hide = true, requires = "precision", conflicts_with = "all")]
+    pub(crate) combined_profile: bool,
+
+    /// Search FP4 activation precision for `-m` within a quality budget. The
+    /// flag itself is the consent to change arithmetic, so `--include-numeric`
+    /// is not needed. Use `--dry-run` for a metadata-only plan.
+    #[arg(
+        long,
+        requires = "model",
+        group = "quality_mode",
+        conflicts_with_all = OTHER_MODES
+    )]
+    pub(crate) precision: bool,
+
+    /// `--precision` / `--all`: largest perplexity increase over W4A16 to accept, as a
+    /// percentage with its sign, e.g. `2%`. There is no default.
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS,
+        allow_hyphen_values = true,
+        value_parser = super::tune_precision::parse_ppl_budget
+    )]
+    pub(crate) max_ppl_increase: Option<QualityBudget>,
+
+    /// `--precision` / `--all`: local UTF-8 text the quality of every candidate is
+    /// measured on. There is no default; profiles record only its hash.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS
+    )]
+    pub(crate) eval_corpus: Option<PathBuf>,
+
+    /// `--precision` / `--all`: most candidates to measure, 1 to 256 (default 16). The
+    /// two baseline runs are not counted.
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS,
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub(crate) max_trials: Option<u32>,
+
+    /// `--precision` / `--all`: what to improve (default: latency with one client,
+    /// throughput with more).
+    #[arg(
+        long,
+        value_enum,
+        requires = "quality_mode",
+        conflicts_with_all = COMBINED_CONFLICTS
+    )]
+    pub(crate) objective: Option<super::tune_precision::ObjectiveArg>,
+
     /// Print the tuning profile a start with `-m` would apply on this device
     /// (and the candidates it was chosen from), then exit.
     #[arg(long)]
@@ -200,19 +305,20 @@ pub(crate) struct TuneArgs {
     #[arg(long, default_value_t = 32768)]
     pub(crate) ctx_size: u32,
 
-    /// `--serving`: concurrent clients (default: `--parallel`).
+    /// `--serving` / `--precision`: concurrent clients (default: `--parallel`).
     #[arg(long)]
     pub(crate) clients: Option<u32>,
 
-    /// `--serving`: measured requests per candidate (default: 2 x clients).
+    /// `--serving` / `--precision`: measured requests per candidate (default:
+    /// 2 x clients).
     #[arg(long)]
     pub(crate) prompts: Option<u32>,
 
-    /// `--serving`: approximate prompt length in tokens.
+    /// `--serving` / `--precision`: approximate prompt length in tokens.
     #[arg(long, default_value_t = 512)]
     pub(crate) input_len: u32,
 
-    /// `--serving`: generated tokens per request.
+    /// `--serving` / `--precision`: generated tokens per request.
     #[arg(long, default_value_t = 128)]
     pub(crate) output_len: u32,
 
@@ -222,15 +328,16 @@ pub(crate) struct TuneArgs {
     pub(crate) knobs: Vec<String>,
 
     /// `--serving` / `--kernels`: also search knobs and launch tactics that
-    /// change arithmetic (split counts, reduction order), not only speed.
+    /// change arithmetic (split counts, reduction order). With --all, enable
+    /// the quality-gated FP4 search.
     #[arg(long)]
     pub(crate) include_numeric: bool,
 
-    /// `--serving`: relative throughput gain a value must clear to be kept.
+    /// `--serving` / `--precision`: relative objective gain a value must clear to be kept.
     #[arg(long, default_value_t = 0.015)]
     pub(crate) min_gain: f64,
 
-    /// `--serving` / `--kernels`: where to write the profile (default: the user tuning
+    /// `--serving` / `--kernels` / `--precision`: where to write the profile (default: the user tuning
     /// directory under the cache root).
     #[arg(long, value_name = "PATH")]
     pub(crate) output: Option<PathBuf>,
@@ -556,8 +663,14 @@ fn report(
 
 /// Entry point for `mlxcel tune`.
 pub(crate) fn run_tune(args: TuneArgs) -> Result<()> {
+    if args.all {
+        return super::tune_all::run(&args);
+    }
     if args.show_profile {
         return show_profile(args.model.as_deref());
+    }
+    if args.precision {
+        return super::tune_precision::run_precision_tune(&args);
     }
     if args.serving {
         return super::tune_serving::run_serving_tune(&args);
@@ -615,6 +728,7 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     use mlxcel_core::autotune::catalog::{
         DeviceSignature, ModelSignature, collect_profiles, plan_env, select_profile,
     };
+    use mlxcel_core::autotune::profile_file::printable;
     let device = DeviceSignature::current();
     let sig = model
         .and_then(ModelSignature::from_model_dir)
@@ -626,21 +740,28 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
     );
     println!(
         "model:  {} {} {} layers x {}",
-        sig.model_type, sig.quantization, sig.num_hidden_layers, sig.hidden_size
+        printable(&sig.model_type),
+        printable(&sig.quantization),
+        sig.num_hidden_layers,
+        sig.hidden_size
     );
     let (profiles, errors) = collect_profiles(model);
     for e in errors {
-        println!("unreadable: {e}");
+        println!("unreadable: {}", printable(&e));
     }
     for (source, p) in &profiles {
         if let Some(score) = p.match_score(&device, &sig) {
-            println!("match ({score} fields): '{}' from {source}", p.name);
+            let line = format!("match ({score} fields): '{}' from {source}", p.name);
+            println!("{}", printable(&line));
         }
     }
     match select_profile(profiles, &device, &sig) {
         Some((source, p)) => {
             let plan = plan_env(&p, &device, &sig, |n| std::env::var_os(n).is_some());
-            println!("applies: '{}' from {source}", p.name);
+            println!(
+                "{}",
+                printable(&format!("applies: '{}' from {source}", p.name))
+            );
             for (k, v) in plan.set {
                 println!("  {k}={v}");
             }
@@ -649,6 +770,11 @@ fn show_profile(model: Option<&Path>) -> Result<()> {
             }
         }
         None => println!("applies: none (built-in defaults)"),
+    }
+    if let Some(model) = model {
+        for line in super::tune_show_precision::precision_lines(model) {
+            println!("{line}");
+        }
     }
     Ok(())
 }

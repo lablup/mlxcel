@@ -377,9 +377,77 @@ pub(super) fn cold(prompt: &[i32], max_tokens: usize) -> (GenerationResult, usiz
     (result, sched.prefill_forward_lengths.iter().sum())
 }
 
+/// KV written under a precision selection has its own key, and a server
+/// without one keeps the key it always had (issue #4593).
+#[test]
+fn a_precision_selection_separates_stored_kv_and_its_absence_changes_no_key() {
+    let none = BTreeMap::new();
+    for regime in ["checkpoint", "rope-override:linear"] {
+        assert_eq!(super::numeric_regime(regime.into(), &none, None), regime);
+        let a = super::numeric_regime(regime.into(), &none, Some("a"));
+        assert_eq!(a, format!("{regime};precision:a"));
+        assert_ne!(a, super::numeric_regime(regime.into(), &none, Some("b")));
+    }
+}
+
+/// Settings that select the arithmetic separate stored KV too (issue #4620).
+#[test]
+fn numeric_settings_separate_stored_kv() {
+    use mlxcel_core::autotune::precision::PRECISION_SETTINGS;
+    let key = |settings: &[(&str, &str)]| {
+        let settings = settings
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        super::numeric_regime("checkpoint".into(), &settings, None)
+    };
+    let mut keys = vec![
+        key(&[]),
+        key(&[("MLXCEL_FP4_MODE", "w4a16")]),
+        key(&[("MLXCEL_FP4_MODE", "w4a4")]),
+        // One value that looks like two settings is not two settings.
+        key(&[("A", "1\";B=\"2")]),
+        key(&[("A", "1"), ("B", "2")]),
+    ];
+    for name in PRECISION_SETTINGS {
+        keys.push(key(&[(name, "1")]));
+    }
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
+}
+
 #[path = "external_prefix_fault_tests.rs"]
 mod fault_tests;
 #[path = "external_prefix_restore_tests.rs"]
 mod restore_tests;
 #[path = "external_prefix_store_fault_tests.rs"]
 mod store_fault_tests;
+
+/// The `--no-batch` worker's scheduler: one slot, dense storage and an
+/// unbounded queue. The pool must not wrap to a capacity of zero (#4619).
+#[test]
+fn an_unbounded_queue_leaves_the_pool_room_for_a_request() {
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        LoadedModel::Llama(tiny_f16_llama()),
+        MlxcelTokenizer::stub(),
+        Vec::new(),
+        rx,
+        1,
+        usize::MAX,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Dense,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    let first = submit(&mut sched, &tokens(5, 1), 3).0;
+    let second = submit(&mut sched, &tokens(6, 2), 3).0;
+    for rx in [first, second] {
+        let result = finish(&mut sched, &rx).expect("the request succeeds");
+        assert_eq!(result.completion_tokens, 3);
+    }
+}

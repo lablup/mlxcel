@@ -578,7 +578,7 @@ async fn over_a_socket(audio: Vec<u8>, pause: Duration) -> Vec<u8> {
             shutdown: tokio_util::sync::CancellationToken::new(),
             drain: Duration::from_secs(1),
         };
-        let _ = serve(&target, app, options, |address| {
+        let _ = serve(std::slice::from_ref(&target), app, options, |address| {
             let _ = announce.send(address.to_string());
         })
         .await;

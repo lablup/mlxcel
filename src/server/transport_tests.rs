@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use super::{
     DEFAULT_HTTP_TIMEOUT_SECS, HttpTimeouts, ListenTarget, resolve_api_prefix,
-    resolve_http_threads, resolve_listen_target, resolve_sse_ping_interval,
+    resolve_http_threads, resolve_listen_target, resolve_listen_targets, resolve_sse_ping_interval,
     timeout_migration_warning,
 };
 
@@ -216,4 +216,38 @@ fn timeout_migration_warning_names_both_spellings_and_defaults() {
     assert!(warning.contains("MLXCEL_DECODE_TIMEOUT"), "{warning}");
     assert!(warning.contains("3600"), "{warning}");
     assert!(warning.contains("600"), "{warning}");
+}
+
+#[test]
+fn a_host_list_resolves_every_address() {
+    let targets = |hosts, port| -> anyhow::Result<Vec<ListenTarget>> {
+        let resolved = resolve_listen_targets(hosts, port)?;
+        Ok(resolved.into_iter().map(|entry| entry.target).collect())
+    };
+    let tcp = |host: &str, port| ListenTarget::Tcp {
+        host: host.to_string(),
+        port,
+    };
+    let unix = |path: &str| ListenTarget::Unix(PathBuf::from(path));
+    assert_eq!(
+        targets("127.0.0.1, ::1 ,,/tmp/a.sock", 8080).expect("valid"),
+        [
+            tcp("127.0.0.1", 8080),
+            tcp("::1", 8080),
+            unix("/tmp/a.sock")
+        ]
+    );
+    assert_eq!(
+        targets(r#""/tmp/a,b.sock""#, 8080).expect("valid"),
+        [unix("/tmp/a,b.sock")]
+    );
+    // One TCP address may still take an ephemeral port.
+    assert_eq!(
+        targets("127.0.0.1,/tmp/a.sock", 0).expect("valid"),
+        [tcp("127.0.0.1", 0), unix("/tmp/a.sock")]
+    );
+    for (hosts, port) in [("", 8080), (" , ", 8080), ("127.0.0.1,::1", 0)] {
+        let error = targets(hosts, port).expect_err(hosts).to_string();
+        assert!(error.contains("--host"), "{error}");
+    }
 }

@@ -621,8 +621,9 @@ impl SparseMoeBlock {
         let router =
             UnifiedLinear::from_weights(weights, &format!("{}.mlp.gate", prefix), gs, bits)?;
 
-        let experts =
-            SwitchGLU::from_weights(weights, &format!("{prefix}.mlp.switch_mlp"), gs, bits)?;
+        let bank = format!("{prefix}.mlp.switch_mlp");
+        let experts = SwitchGLU::from_weights(weights, &bank, gs, bits)?;
+        experts.check_expert_count(&bank, config.num_experts)?;
 
         Ok(Self {
             router,
@@ -686,14 +687,9 @@ impl SparseMoeBlock {
             };
             match fused {
                 Some(out) => out,
-                None => {
-                    let expert_out = self.experts.forward(&x_flat, &topk_indices);
-                    crate::models::switch_layers::moe_weighted_sum(
-                        &expert_out,
-                        &scores,
-                        mlxcel_core::array_dtype(&x_flat),
-                    )
-                }
+                None => self
+                    .experts
+                    .forward_weighted(&x_flat, &topk_indices, &scores),
             }
         };
 

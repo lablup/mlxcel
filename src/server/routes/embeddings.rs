@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `POST /v1/embeddings` (and the `/embeddings` alias).
+//! OpenAI `POST /v1/embeddings` and native `POST /embedding` and `/embeddings`.
 //!
 //! Validation happens here, in request order, before any work reaches the
 //! worker: the parsed body, the served model id, `encoding_format`,
@@ -227,9 +227,8 @@ fn embed_items(
 /// b10621 routes `/embeddings` and `/embedding` to its native handler and
 /// `/v1/embeddings` to the OpenAI one, and the two shapes genuinely differ:
 /// the native one is a bare JSON array of `{index, embedding}` whose
-/// `embedding` is an array OF arrays, while the OpenAI one is an object with
-/// `object` / `data` / `model` / `usage` and a flat `embedding`. mlxcel used
-/// to answer the OpenAI shape on all three paths (#1441).
+/// `embedding` is always an array of rows. The OpenAI response wraps the
+/// results in `data` and flattens pooled float embeddings (#1441).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmbeddingShape {
     /// `POST /v1/embeddings`.
@@ -379,16 +378,14 @@ async fn embeddings_impl(state: AppState, body: Value, shape: EmbeddingShape) ->
 
     match shape {
         EmbeddingShape::Native => {
-            // A bare array of `{index, embedding}`, with `embedding` nested one
-            // level deeper than the OpenAI shape: upstream reports one row per
-            // pooled sequence, and mlxcel pools to exactly one.
+            // One row per pooled sequence or per real token for multi-vector models.
             let rows: Vec<Value> = vectors
                 .iter()
                 .enumerate()
                 .map(|(index, vector)| {
                     serde_json::json!({
                         "index": index,
-                        "embedding": [vector.values],
+                        "embedding": vector.rows().collect::<Vec<_>>(),
                     })
                 })
                 .collect();

@@ -458,7 +458,7 @@ struct ServerArgs {
     #[arg(long = "lora-fuse")]
     lora_fuse: bool,
 
-    /// Host address to bind to (a value ending in .sock is served as a Unix domain socket)
+    /// Addresses to listen on, comma-separated (one ending in .sock is served as a Unix domain socket)
     #[arg(long, env = "LLAMA_ARG_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -668,12 +668,11 @@ struct ServerArgs {
 
     /// Allowed origins for CORS (default: `*`)
     ///
-    /// Follows llama-server b10621: the value is emitted verbatim as
-    /// `Access-Control-Allow-Origin`, except for `*` (which echoes the request
-    /// `Origin` while `--cors-credentials` is on) and the special value
-    /// `localhost` (which echoes the `Origin` only when its host is
-    /// `localhost`, `127.0.0.1` or `::1`). For per-origin matching against a
-    /// list, use the mlxcel-native `--allowed-origins` instead; the two are
+    /// Follows llama-server v1.2.0: `*` allows every origin, `localhost`
+    /// allows same-origin requests only, and any other value is a
+    /// comma-separated list of allowed origins. Unless the value is `*`, other
+    /// cross-origin requests are refused with 403. The mlxcel-native
+    /// `--allowed-origins` only sets the response header; the two are
     /// mutually exclusive on the command line. Also reads
     /// `LLAMA_ARG_CORS_ORIGINS` after parsing (#2664): `--allowed-origins` on
     /// the command line makes it ignored, and setting it together with
@@ -1076,11 +1075,13 @@ struct ServerArgs {
     allowed_origins: Vec<String>,
 
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     max_denoising_steps: Option<usize>,
 
-    /// Emit a diffusion progress update every N denoising steps.
+    /// Emit a diffusion progress update every N denoising steps, or every
+    /// N rounds of MIR's self-speculation.
     #[arg(long, value_name = "N", default_value = "1")]
     diffusing_interval: std::num::NonZeroUsize,
 
@@ -1094,9 +1095,9 @@ struct ServerArgs {
     diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
-    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
-    /// `default_diffusion_threshold` first)
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (diffusion
+    /// models only; default 0.9, and Nemotron-Labs-Diffusion takes the
+    /// checkpoint's `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
@@ -1104,11 +1105,11 @@ struct ServerArgs {
     )]
     diffusion_threshold: Option<f32>,
 
-    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
-    /// for every request (default: the checkpoint's
-    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
-    /// scheduler; `diffusion` and `linear_speculative` serve one request at
-    /// a time. Other models refuse them.
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion or MIR
+    /// checkpoint in for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent and for MIR). `ar` keeps
+    /// the batched scheduler; `diffusion` and `linear_speculative` serve one
+    /// request at a time. Other models refuse them.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
@@ -1164,6 +1165,26 @@ struct ServerArgs {
         value_parser = parse_unit_interval
     )]
     ar_weight: Option<f32>,
+
+    /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
+    /// 16 or 32, and 6 for linear_speculative only (default 16; for
+    /// linear_speculative on Apple GPUs 8, or 6 when the model is quantized)
+    #[arg(
+        long = "diffusion-block-length",
+        value_name = "N",
+        value_parser = mlxcel::models::mir::parse_block_length
+    )]
+    diffusion_block_length: Option<usize>,
+
+    /// Let MIR block diffusion rewrite a token it already placed when its new
+    /// prediction reaches this confidence, with up to two extra passes per
+    /// block (0.9 is the checkpoint's setting; 0 or unset: no editing)
+    #[arg(
+        long = "diffusion-edit-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    diffusion_edit_threshold: Option<f32>,
 
     /// Preemption policy: "longest-first" (default) or "lowest-priority"
     #[arg(long = "preemption-policy", default_value = "longest-first")]
@@ -1454,7 +1475,11 @@ struct ServerArgs {
     sleep_idle_seconds: i64,
 
     /// Path to save slot kv cache (default: disabled)
-    #[arg(long = "slot-save-path", value_name = "PATH")]
+    #[arg(
+        long = "slot-save-path",
+        env = "LLAMA_ARG_SLOT_SAVE_PATH",
+        value_name = "PATH"
+    )]
     slot_save_path: Option<PathBuf>,
 
     /// Enable model warmup on startup
@@ -1467,7 +1492,12 @@ struct ServerArgs {
 
     // Default sampling parameters.
     /// Default sampling temperature
-    #[arg(long = "temp", visible_alias = "temperature", default_value_t = 0.8)]
+    #[arg(
+        long = "temp",
+        visible_alias = "temperature",
+        env = "LLAMA_ARG_TEMPERATURE",
+        default_value_t = 0.8
+    )]
     temp: f32,
 
     /// Default top-K sampling
@@ -1475,11 +1505,11 @@ struct ServerArgs {
     top_k: i32,
 
     /// Default top-P (nucleus) sampling
-    #[arg(long = "top-p", default_value_t = 0.95)]
+    #[arg(long = "top-p", env = "LLAMA_ARG_TOP_P", default_value_t = 0.95)]
     top_p: f32,
 
     /// Default min-P sampling
-    #[arg(long = "min-p", default_value_t = 0.05)]
+    #[arg(long = "min-p", env = "LLAMA_ARG_MIN_P", default_value_t = 0.05)]
     min_p: f32,
 
     /// Default locally typical sampling, parameter p (1.0 = disabled)
@@ -1540,15 +1570,27 @@ struct ServerArgs {
     repeat_last_n: usize,
 
     /// Default repetition penalty multiplier
-    #[arg(long = "repeat-penalty", default_value_t = 1.0)]
+    #[arg(
+        long = "repeat-penalty",
+        env = "LLAMA_ARG_REPEAT_PENALTY",
+        default_value_t = 1.0
+    )]
     repeat_penalty: f32,
 
     /// Default presence penalty
-    #[arg(long = "presence-penalty", default_value_t = 0.0)]
+    #[arg(
+        long = "presence-penalty",
+        env = "LLAMA_ARG_PRESENCE_PENALTY",
+        default_value_t = 0.0
+    )]
     presence_penalty: f32,
 
     /// Default frequency penalty
-    #[arg(long = "frequency-penalty", default_value_t = 0.0)]
+    #[arg(
+        long = "frequency-penalty",
+        env = "LLAMA_ARG_FREQUENCY_PENALTY",
+        default_value_t = 0.0
+    )]
     frequency_penalty: f32,
 
     // DRY sampling parameters.
@@ -2454,6 +2496,14 @@ struct ServerArgs {
     surgery: Option<PathBuf>,
 }
 
+/// Runs before any library constructor, so the threads OpenBLAS starts in one
+/// block the stop signals too (#4551). `settle` in `main` undoes it for
+/// commands that do not serve.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static BLOCK_STOP_SIGNALS: extern "C" fn() = mlxcel::server::stop_signals::block_before_main;
+
 fn main() -> anyhow::Result<()> {
     // reqwest is built without a bundled rustls provider; install ring before
     // any client exists (the client builders also do this, so it is belt only).
@@ -2510,6 +2560,9 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+
+    // Before anything below can start a thread, which would inherit the mask.
+    mlxcel::server::stop_signals::settle(cli.command.is_none());
 
     // Default the CUDA kernel JIT cache to a persistent, MLX-pin-scoped dir so
     // the first-run kernel compilation is paid once per machine, not every boot.
@@ -3317,14 +3370,18 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         warmup: args.warmup,
         no_warmup: args._no_warmup,
         temperature: args.temp,
-        temperature_was_set: long_cli_flag_was_set("temp") || long_cli_flag_was_set("temperature"),
+        temperature_was_set: long_cli_flag_was_set("temp")
+            || long_cli_flag_was_set("temperature")
+            || std::env::var_os("LLAMA_ARG_TEMPERATURE").is_some(),
         top_k: args.top_k,
         top_k_was_set: long_cli_flag_was_set("top-k")
             || std::env::var_os("LLAMA_ARG_TOP_K").is_some(),
         top_p: args.top_p,
-        top_p_was_set: long_cli_flag_was_set("top-p"),
+        top_p_was_set: long_cli_flag_was_set("top-p")
+            || std::env::var_os("LLAMA_ARG_TOP_P").is_some(),
         min_p: args.min_p,
-        min_p_was_set: long_cli_flag_was_set("min-p"),
+        min_p_was_set: long_cli_flag_was_set("min-p")
+            || std::env::var_os("LLAMA_ARG_MIN_P").is_some(),
         typical_p: args.typical_p,
         top_n_sigma: args.top_n_sigma,
         xtc_probability: args.xtc_probability,
@@ -3336,10 +3393,12 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
-        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty")
+            || std::env::var_os("LLAMA_ARG_REPEAT_PENALTY").is_some(),
         repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
-        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
+        presence_penalty_was_set: long_cli_flag_was_set("presence-penalty")
+            || std::env::var_os("LLAMA_ARG_PRESENCE_PENALTY").is_some(),
         frequency_penalty: args.frequency_penalty,
         dry_multiplier: args.dry_multiplier,
         dry_base: args.dry_base,
@@ -3494,6 +3553,10 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
             num_to_transfer: args.diffusion_num_to_transfer,
             max_transfer_per_step: args.diffusion_max_transfer_per_step,
             ar_weight: args.ar_weight,
+            mir: mlxcel::server::nld_serve::MirServeOptions {
+                block_length: args.diffusion_block_length,
+                edit_threshold: args.diffusion_edit_threshold,
+            },
         },
         rope: args.rope.clone(),
         cache_compat: args.cache_compat.clone(),
@@ -3698,6 +3761,30 @@ mod tests {
             );
         }
         assert!(try_parse_cli(["mlxcel-server", "--max-video-decode-bytes", "-1"]).is_err());
+    }
+
+    #[test]
+    fn mir_decode_flags_reach_the_startup_input() {
+        let _lock = cli_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let model = tmp.path().to_string_lossy().to_string();
+        let args = parse_server_args(&[
+            "mlxcel-server",
+            "-m",
+            &model,
+            "--generation-mode",
+            "diffusion",
+            "--diffusion-block-length",
+            "32",
+            "--diffusion-edit-threshold",
+            "0.95",
+        ]);
+        let input = build_startup_input(args).expect("startup input");
+        assert_eq!(input.nld_generation_mode.as_deref(), Some("diffusion"));
+        assert_eq!(input.nld_diffusion.mir.block_length, Some(32));
+        assert_eq!(input.nld_diffusion.mir.edit_threshold, Some(0.95));
+        assert!(try_parse_cli(["mlxcel-server", "--diffusion-block-length", "12"]).is_err());
+        assert!(try_parse_cli(["mlxcel-server", "--diffusion-edit-threshold", "2"]).is_err());
     }
 
     #[test]

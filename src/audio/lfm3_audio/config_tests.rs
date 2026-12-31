@@ -39,7 +39,7 @@ fn tiny_lfm3(layer_types: &[&str]) -> Value {
     })
 }
 
-fn checkpoint() -> Value {
+pub(in crate::audio::lfm3_audio) fn checkpoint() -> Value {
     json!({
         "model_type": "lfm3_audio",
         "codebooks": 12,

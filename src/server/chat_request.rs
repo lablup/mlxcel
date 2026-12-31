@@ -384,7 +384,9 @@ pub(crate) fn resolve_effective_kwargs(
         merged_extra_body.as_ref(),
     );
     map_reasoning_control_kwargs(processor, request, &mut per_request_kwargs);
-    merge_server_and_request(server_default_kwargs, &per_request_kwargs)
+    let mut merged = merge_server_and_request(server_default_kwargs, &per_request_kwargs);
+    merged.expand_preserve_reasoning();
+    merged
 }
 
 /// Map portable request reasoning controls onto chat-template kwargs.

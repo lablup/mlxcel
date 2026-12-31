@@ -1,0 +1,508 @@
+{
+  "schema_version": 4,
+  "area": "transport-tls-cors",
+  "entries": [
+    {
+      "kind": "option",
+      "id": "--api-prefix",
+      "section": "example-specific params",
+      "spellings": [
+        "--api-prefix"
+      ],
+      "long_spellings": [
+        "--api-prefix"
+      ],
+      "value_hint": "PREFIX",
+      "env": "LLAMA_ARG_API_PREFIX",
+      "default": "",
+      "description": "prefix path the server serves from, without the trailing slash (default: ) (env: LLAMA_ARG_API_PREFIX)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/api_prefix_tests.rs",
+      "notes": "create_app nests the whole route set under the prefix. Matching upstream, the public-endpoint list is compared against the unprefixed paths, so <prefix>/health requires authentication when an API key is configured; startup warns when both are set. mlxcel additionally rejects a prefix that would 404 every route (missing leading slash, trailing slash, empty segment, query or fragment) instead of accepting it silently.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--api-prefix"
+        ],
+        "env": "LLAMA_ARG_API_PREFIX",
+        "env_binding": "clap",
+        "defaults": [
+          ""
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--connect",
+      "section": "example-specific params",
+      "spellings": [
+        "--connect"
+      ],
+      "long_spellings": [
+        "--connect"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CONNECT",
+      "default": "disabled",
+      "description": "(experimental) open a peer-to-peer tunnel for server using llama-connect (default: disabled) (env: LLAMA_ARG_CONNECT)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::unsupported_values_are_rejected_with_option_value_limitation_and_alternative",
+      "notes": "Opens a peer-to-peer tunnel through the separate llama-connect program, which mlxcel does not ship. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [
+        "Rejected at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--connect"
+        ],
+        "env": "LLAMA_ARG_CONNECT",
+        "env_binding": "runtime",
+        "env_test": "src/cli/ggml_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--connect-code",
+      "section": "example-specific params",
+      "spellings": [
+        "--connect-code"
+      ],
+      "long_spellings": [
+        "--connect-code"
+      ],
+      "value_hint": "CODE",
+      "env": "LLAMA_ARG_CONNECT_CODE",
+      "default": "generate a new one for each run",
+      "description": "manually specify a 40-character code for --connect (default: generate a new one for each run) (env: LLAMA_ARG_CONNECT_CODE)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "tests/llama_ggml_runtime_cli.rs::every_b10621_ggml_spelling_reaches_mlxcels_own_classification",
+      "notes": "The code `--connect` uses. It has no effect without `--connect` upstream, so it is inert here, where `--connect` is rejected. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--connect-code"
+        ],
+        "env": "LLAMA_ARG_CONNECT_CODE",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cors-credentials",
+      "section": "example-specific params",
+      "spellings": [
+        "--cors-credentials",
+        "--no-cors-credentials"
+      ],
+      "long_spellings": [
+        "--cors-credentials",
+        "--no-cors-credentials"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_CORS_CREDENTIALS",
+      "default": "enabled",
+      "description": "whether to allow credentials for CORS (default: enabled) note: if this is enabled and --cors-origins is set to * (default), the Origin header will be echoed back, and credentials will always be allowed (env: LLAMA_ARG_CORS_CREDENTIALS)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/cors_tests.rs",
+      "notes": "Both spellings parse; --no-cors-credentials is hidden and resolved against --cors-credentials the same way --slots / --no-slots is. Enabled together with --cors-origins * echoes the request Origin and reports Access-Control-Allow-Credentials: true on a preflight, as upstream does. LLAMA_ARG_CORS_CREDENTIALS is honored at runtime (env_fallback_cors_credentials, src/server/cli_input.rs) rather than as a clap env attribute, because clap resolves a flag's env binding by treating only a truthy value as an occurrence, which would make a falsey value a silent no-op against the enabled-by-default flag.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cors-credentials",
+          "--no-cors-credentials"
+        ],
+        "env": "LLAMA_ARG_CORS_CREDENTIALS",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs",
+        "defaults": [
+          "true"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cors-headers",
+      "section": "example-specific params",
+      "spellings": [
+        "--cors-headers"
+      ],
+      "long_spellings": [
+        "--cors-headers"
+      ],
+      "value_hint": "HEADERS",
+      "env": "LLAMA_ARG_CORS_HEADERS",
+      "default": "*",
+      "description": "comma-separated list of allowed headers for CORS (default: *) (env: LLAMA_ARG_CORS_HEADERS)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/cors_tests.rs",
+      "notes": "Emitted verbatim as Access-Control-Allow-Headers on an OPTIONS preflight and on no other response, matching the upstream pre-routing handler. A value that is not a legal header value fails startup rather than being dropped at request time.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cors-headers"
+        ],
+        "env": "LLAMA_ARG_CORS_HEADERS",
+        "env_binding": "clap",
+        "defaults": [
+          "*"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cors-methods",
+      "section": "example-specific params",
+      "spellings": [
+        "--cors-methods"
+      ],
+      "long_spellings": [
+        "--cors-methods"
+      ],
+      "value_hint": "METHODS",
+      "env": "LLAMA_ARG_CORS_METHODS",
+      "default": "GET, POST, DELETE, OPTIONS",
+      "description": "comma-separated list of allowed methods for CORS (default: GET, POST, DELETE, OPTIONS) (env: LLAMA_ARG_CORS_METHODS)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/cors_tests.rs",
+      "notes": "Emitted verbatim as Access-Control-Allow-Methods on an OPTIONS preflight and on no other response, matching the upstream pre-routing handler.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cors-methods"
+        ],
+        "env": "LLAMA_ARG_CORS_METHODS",
+        "env_binding": "clap",
+        "defaults": [
+          "GET, POST, DELETE, OPTIONS"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--cors-origins",
+      "section": "example-specific params",
+      "spellings": [
+        "--cors-origins"
+      ],
+      "long_spellings": [
+        "--cors-origins"
+      ],
+      "value_hint": "ORIGINS",
+      "env": "LLAMA_ARG_CORS_ORIGINS",
+      "default": "*",
+      "description": "comma-separated list of allowed origins for CORS (default: *) if set to special value 'localhost', only allow same-origin requests (e.g. the built-in UI) (env: LLAMA_ARG_CORS_ORIGINS)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 4562,
+      "test": "src/server/cors_tests.rs::the_guard_refuses_cross_origin_requests_unless_the_policy_is_star",
+      "notes": "All three value shapes follow v1.2.0: `*` echoes the request Origin while credentials are enabled (the literal * when they are not), `localhost` allows same-origin requests only and sends no header, and any other value is a comma-separated list whose entries are echoed with `Vary: Origin`. Unless the value is `*`, other cross-origin requests get the 403 `permission_error`, and a loopback connection must name loopback or a listed origin in Host. The mlxcel-native --allowed-origins (#244) only sets the response header and is mutually exclusive with this flag at the CLI. LLAMA_ARG_CORS_ORIGINS is read at runtime (env_fallback_cors_origins, src/server/cli_input.rs, #2664).",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--cors-origins"
+        ],
+        "env": "LLAMA_ARG_CORS_ORIGINS",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs",
+        "defaults": [
+          "*"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--host",
+      "section": "example-specific params",
+      "spellings": [
+        "--host"
+      ],
+      "long_spellings": [
+        "--host"
+      ],
+      "value_hint": "HOST",
+      "env": "LLAMA_ARG_HOST",
+      "default": "127.0.0.1",
+      "description": "IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1) (env: LLAMA_ARG_HOST)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 4562,
+      "test": "src/server/listen_tests.rs::every_address_in_a_host_list_is_served_until_shutdown",
+      "notes": "A comma-separated list listens on every address, as v1.2.0 does: `::` is bound IPv6-only next to another TCP address, `--port 0` is refused with several of them, and nothing is served when one address cannot be bound. An entry ending in .sock is a Unix domain socket. The legacy mlxcel spelling (--port 0 with a filesystem path) still selects a socket and logs a deprecation warning. The WebUI, `--mcp-tools` and `--settings` exposure checks treat the server as local only when every address is.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--host"
+        ],
+        "env": "LLAMA_ARG_HOST",
+        "env_binding": "clap",
+        "defaults": [
+          "127.0.0.1"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--port",
+      "section": "example-specific params",
+      "spellings": [
+        "--port"
+      ],
+      "long_spellings": [
+        "--port"
+      ],
+      "value_hint": "PORT",
+      "env": "LLAMA_ARG_PORT",
+      "default": "9931",
+      "description": "port to listen (default: 9931) (env: LLAMA_ARG_PORT)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 4562,
+      "test": "tests/llama_compat_manifest.rs::manifest_option_claims_hold_on_both_server_binaries",
+      "notes": "Default 8080, which b10621 shared until upstream moved to 9931. --port 0 binds an ephemeral TCP port and logs the port it received, as upstream's bind_to_any_port does; it only selects a Unix socket when --host is a filesystem path, which is the deprecated mlxcel spelling covered on the --host entry.",
+      "divergence": [
+        "The default port is 8080; v1.2.0 defaults to 9931."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "8080 is the port existing mlxcel deployments, container images and the Helm chart use, and b10621 used it too. Following the new default would break them on upgrade, while a client that needs 9931 can pass --port or LLAMA_ARG_PORT.",
+        "revisit_if": "mlxcel makes a release that is allowed to change its default port."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--port"
+        ],
+        "env": "LLAMA_ARG_PORT",
+        "env_binding": "clap",
+        "defaults": [
+          "8080"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--reuse-port",
+      "section": "example-specific params",
+      "spellings": [
+        "--reuse-port"
+      ],
+      "long_spellings": [
+        "--reuse-port"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_REUSE_PORT",
+      "default": "disabled",
+      "description": "allow multiple sockets to bind to the same port (default: disabled) (env: LLAMA_ARG_REUSE_PORT)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/listen_tests.rs",
+      "notes": "Sets SO_REUSEPORT on the listening socket in addition to the unconditional SO_REUSEADDR, matching the upstream set_socket_options callback. On a platform without SO_REUSEPORT the flag warns and is ignored rather than failing startup, which is also what upstream does. LLAMA_ARG_REUSE_PORT is honored at runtime (env_fallback_value_less_server_flags, src/server/cli_input.rs) rather than as a clap env attribute, so it fires only on b10621's truthy set on/enabled/true/1 and ignores every other value instead of failing startup.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--reuse-port"
+        ],
+        "env": "LLAMA_ARG_REUSE_PORT",
+        "env_binding": "runtime",
+        "env_test": "src/server/cli_input_tests.rs"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--sse-ping-interval",
+      "section": "example-specific params",
+      "spellings": [
+        "--sse-ping-interval"
+      ],
+      "long_spellings": [
+        "--sse-ping-interval"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_SSE_PING_INTERVAL",
+      "default": null,
+      "description": "server SSE ping interval in seconds (-1 = disabled, default: 30) (env: LLAMA_ARG_SSE_PING_INTERVAL)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/transport_tests.rs",
+      "notes": "Sets the interval of the SSE comment ping emitted while a stream stays silent, on every SSE surface the server exposes, and a negative value disables the pings as upstream's -1 sentinel does. 0 is rejected with a diagnostic instead of emitting a comment on every scheduler pass. The per-request sse_ping_interval field overrides it.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--sse-ping-interval"
+        ],
+        "env": "LLAMA_ARG_SSE_PING_INTERVAL",
+        "env_binding": "clap",
+        "defaults": [
+          "30"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ssl-cert-file",
+      "section": "example-specific params",
+      "spellings": [
+        "--ssl-cert-file"
+      ],
+      "long_spellings": [
+        "--ssl-cert-file"
+      ],
+      "value_hint": "FNAME",
+      "env": "LLAMA_ARG_SSL_CERT_FILE",
+      "default": null,
+      "description": "path to file a PEM-encoded SSL certificate (env: LLAMA_ARG_SSL_CERT_FILE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/tls_tests.rs",
+      "notes": "Serves HTTPS through rustls when paired with --ssl-key-file. Upstream silently serves plaintext when only one of the pair is set; mlxcel refuses to start instead, because starting in plaintext on the port an operator meant to protect is the failure mode that matters. Unreadable or mismatched PEM material fails at bind time with the flag and path named.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ssl-cert-file"
+        ],
+        "env": "LLAMA_ARG_SSL_CERT_FILE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ssl-key-file",
+      "section": "example-specific params",
+      "spellings": [
+        "--ssl-key-file"
+      ],
+      "long_spellings": [
+        "--ssl-key-file"
+      ],
+      "value_hint": "FNAME",
+      "env": "LLAMA_ARG_SSL_KEY_FILE",
+      "default": null,
+      "description": "path to file a PEM-encoded SSL private key (env: LLAMA_ARG_SSL_KEY_FILE)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/tls_tests.rs",
+      "notes": "PKCS#8, PKCS#1 and SEC1 PEM keys are accepted, matching what OpenSSL accepts for upstream's httplib::SSLServer. See --ssl-cert-file for the half-configured-pair behavior.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ssl-key-file"
+        ],
+        "env": "LLAMA_ARG_SSL_KEY_FILE",
+        "env_binding": "clap"
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--threads-http",
+      "section": "example-specific params",
+      "spellings": [
+        "--threads-http"
+      ],
+      "long_spellings": [
+        "--threads-http"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_THREADS_HTTP",
+      "default": "-1",
+      "description": "number of threads used to process HTTP requests (default: -1) (env: LLAMA_ARG_THREADS_HTTP)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/transport_tests.rs",
+      "notes": "Sizes the Tokio runtime that serves HTTP, which is the same role upstream's httplib::ThreadPool plays: inference runs on its own dedicated worker threads on both servers. A value below 1 uses upstream's own automatic formula, max(n_parallel + 4, hardware_concurrency - 1). The runtime is built from this value before any model work, so it applies process-wide.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--threads-http"
+        ],
+        "env": "LLAMA_ARG_THREADS_HTTP",
+        "env_binding": "clap",
+        "defaults": [
+          "-1"
+        ]
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--timeout",
+      "section": "example-specific params",
+      "spellings": [
+        "-to",
+        "--timeout"
+      ],
+      "long_spellings": [
+        "--timeout"
+      ],
+      "value_hint": "N",
+      "env": "LLAMA_ARG_TIMEOUT",
+      "default": "3600",
+      "description": "server read/write timeout in seconds (default: 3600) (env: LLAMA_ARG_TIMEOUT)",
+      "discovery": "help-entry-head",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/listen_tests.rs",
+      "notes": "Resolved semantic collision. --timeout / LLAMA_ARG_TIMEOUT is now the HTTP socket read/write timeout with the b10621 default of 3600s. The deadline is armed per operation and cleared by progress, as the upstream select() deadline is, and the read half is additionally gated to the window in which the server is waiting for request bytes: upstream reads, handles and writes sequentially, while hyper keeps polling the read half during a response, so an ungated deadline would cut off any generation slower than --timeout. See src/server/read_budget.rs. The decode watchdog this spelling used to carry moved to the mlxcel-native --decode-timeout / MLXCEL_DECODE_TIMEOUT with its 600s default unchanged, and a command line that sets --timeout without --decode-timeout logs a migration warning. 0 is passed through rather than reinterpreted as disabled, matching upstream; a negative value is rejected at parse time instead of producing an unusable select() timeout.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--timeout"
+        ],
+        "env": "LLAMA_ARG_TIMEOUT",
+        "env_binding": "clap",
+        "defaults": [
+          "3600"
+        ]
+      }
+    },
+    {
+      "kind": "native_request_field",
+      "id": "field:sse_ping_interval",
+      "field": "sse_ping_interval",
+      "aliases": [],
+      "parent": null,
+      "field_type": "num",
+      "description": "Interval in seconds between SSE comment pings emitted while the stream stays silent, -1 disables pings",
+      "discovery": "source-schema-declaration",
+      "state": "supported",
+      "issue": 1432,
+      "test": "src/server/llama_compat_tests.rs",
+      "notes": "NativeCompletionRequest accepts the field and it overrides the server's --sse-ping-interval for that stream. Upstream's (-1, INT32_MAX) hard limits are enforced at request-parse time for streaming and non-streaming requests alike, so an out-of-domain value is a 400 rather than a silently ignored field.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "field": "sse_ping_interval"
+      }
+    }
+  ]
+}

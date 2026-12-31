@@ -16,12 +16,44 @@ const onEdit = vi.fn();
 const onReuse = vi.fn();
 const onRegenerate = vi.fn();
 function render(turns: ChatTurn[], busy = false, locale: 'en' | 'ko' = 'en', canSend = true): void { act(() => root.render(<MessageList turns={turns} onEdit={onEdit} onReuse={onReuse} onRegenerate={onRegenerate} busy={busy} canSend={canSend} locale={locale} />)); }
-const named = (label: string): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button')].filter((button) => button.getAttribute('aria-label') === label);
+const named = (label: string): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button')].filter((button) => button.getAttribute('aria-label') === label || button.textContent === label);
 
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); onEdit.mockReset(); onReuse.mockReset(); onRegenerate.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('MessageList', () => {
+  it('hides reasoning that is only line breaks, and leaves an opened Reasoning section open while the answer streams', () => {
+    const streaming = (patch: Partial<ChatTurn>): ChatTurn => turn('a', { status: 'streaming', content: '', finishReason: null, elapsedMs: null, ...patch });
+    const reasoning = (): HTMLElement | null => host.querySelector('.chat-reasoning');
+    const isOpen = (): string | null | undefined => reasoning()?.querySelector(':scope > button')?.getAttribute('aria-expanded');
+    render([streaming({ reasoning: '\n\n' })]);
+    expect(reasoning()).toBeNull();
+    expect(host.querySelector('.chat-waiting')?.textContent).toBe(t('en', 'chat.transcript.waiting'));
+    render([streaming({ reasoning: '\n\nFirst' })]);
+    expect(isOpen()).toBe('false');
+    expect(host.querySelector('.chat-reasoning-text')?.textContent).toBe('\n\nFirst');
+    act(() => reasoning()?.querySelector<HTMLButtonElement>(':scope > button')?.click());
+    render([streaming({ reasoning: '\n\nFirst thought', content: 'Answer' })]);
+    render([turn('a', { reasoning: '\n\nFirst thought', content: 'Answer' })]);
+    expect(isOpen()).toBe('true');
+    expect(host.querySelector('.chat-denoising, .chat-not-final')).toBeNull();
+  });
+  it('keeps the end in view when the list shrinks, but not a place the reader opened above it', () => {
+    let resized = (): void => undefined;
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resized = callback; } observe(): void { /* The test resizes. */ } disconnect(): void { /* Nothing to release. */ } });
+    render([turn('a')]);
+    const list = host.querySelector<HTMLElement>('.chat-messages');
+    if (!list) throw new Error('Missing list');
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    for (const key of ['scrollHeight', 'clientHeight'] as const) Object.defineProperty(list, key, { configurable: true, get: () => size[key] });
+    resized(); list.scrollTop = 600;
+    size.clientHeight = 300; resized();
+    expect(list.scrollTop).toBe(1000);
+    // Opening the reasoning of the last answer moves the end away without a scroll event.
+    list.scrollTop = 700; size.scrollHeight = 1600;
+    size.clientHeight = 260; resized();
+    expect(list.scrollTop).toBe(700);
+  });
   it('renders each turn as a user message and an assistant message with distinct role markup', () => {
     render([turn('a')]);
     const article = host.querySelector('article.chat-turn');
@@ -30,7 +62,7 @@ describe('MessageList', () => {
     const assistant = article?.querySelector('.chat-message--assistant[data-role="assistant"]');
     expect(user?.querySelector('.chat-role')?.textContent).toBe(t('en', 'chat.message.you'));
     expect(user?.querySelector('.chat-prompt')?.textContent).toBe('Prompt a');
-    expect(assistant?.querySelector('.astryx-badge')?.textContent).toBe('qwen3-0.6b-4bit');
+    expect(assistant?.querySelector('.chat-model-name')?.textContent).toBe('qwen3-0.6b-4bit');
     expect(assistant?.querySelector('.chat-markdown')?.textContent).toContain('Answer a');
     // Send time on the prompt, completion time on the answer.
     expect(user?.querySelector('time')?.getAttribute('dateTime')).toBe(new Date(STARTED).toISOString());
@@ -89,6 +121,10 @@ describe('MessageList', () => {
     expect(named(regenerate)).toHaveLength(1);
     expect(named(retry)).toHaveLength(0);
     render([turn('a'), turn('b', { status: 'error', error: 'Generation failed' })]);
+    // Retry is a labelled button right under the error, not one of the icons a mouse sees only on hover.
+    expect(named(retry)[0].textContent).toBe(retry);
+    expect(named(retry)[0].closest('.chat-message-actions')).toBeNull();
+    expect(named(retry)[0].previousElementSibling?.textContent).toBe('Generation failed');
     act(() => named(retry)[0].click());
     expect(onRegenerate).toHaveBeenCalledExactlyOnceWith('b');
     act(() => named(regenerate)[0].click());
@@ -118,12 +154,12 @@ describe('MessageList', () => {
     const panel = host.querySelector<HTMLElement>('.chat-details');
     expect(panel?.hidden).toBe(true);
     expect(panel?.getAttribute('aria-label')).toBe(t('en', 'chat.transcript.details'));
-    expect(panel?.querySelector('dl.chat-metrics')).not.toBeNull();
+    expect(panel?.querySelector('.chat-metrics > dl')).not.toBeNull();
   });
   it('keeps reasoning collapsed as plain text and shows tool calls as inert cards', () => {
     render([turn('a', { reasoning: '<b>thinking</b>', tools: [{ index: 0, id: 'call', name: '', arguments: '{"x":1}' }] })]);
-    const reasoning = host.querySelector<HTMLDetailsElement>('details.chat-reasoning');
-    expect(reasoning?.open).toBe(false);
+    const reasoning = host.querySelector('.chat-reasoning');
+    expect(reasoning?.querySelector(':scope > button')?.getAttribute('aria-expanded')).toBe('false');
     expect(reasoning?.querySelector('.chat-reasoning-text')?.textContent).toBe('<b>thinking</b>');
     expect(reasoning?.querySelector('b, pre')).toBeNull();
     const tool = host.querySelector('.chat-tool');
@@ -142,9 +178,8 @@ describe('MessageList', () => {
     expect(writeText).toHaveBeenLastCalledWith('Prompt a');
     expect(host.querySelector('.chat-message--user [role="status"]:not(button [role="status"])')?.textContent).toBe(t('en', 'chat.message.copied_prompt'));
   });
-  it('shows the empty copy when a conversation has no turns', () => {
-    render([], false, 'ko');
+  it('names the transcript in the active locale', () => {
+    render([turn('a')], false, 'ko');
     expect(host.querySelector('section[aria-label]')?.getAttribute('aria-label')).toBe(t('ko', 'chat.transcript.label'));
-    expect(host.querySelector('.chat-empty')?.textContent).toBe(t('ko', 'chat.transcript.empty'));
   });
 });

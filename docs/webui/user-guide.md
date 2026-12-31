@@ -24,7 +24,7 @@ Because no API key is configured, the server generates a restart-local session k
 mlxcel WebUI session key (shown once): mlxcel_webui_<generated>
 ```
 
-Open `http://127.0.0.1:8080/webui/`, paste the key into **Session key**, and press **Connect**. The key changes on every restart. It is never written to a file, a log line, or a URL.
+Open `http://127.0.0.1:8080/webui/`, paste the key into **Session key**, and press **Connect**. The **Show key** button in the field reveals what you pasted. The key changes on every restart. It is never written to a file, a log line, or a URL.
 
 ### Key file (services, scripts, and non-interactive shells)
 
@@ -96,24 +96,25 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 
 ## Finding your way around
 
-- **Sidebar.** Models, Chat, Activity and Settings. The arrow at its foot collapses it to a strip of icons and expands it again; the choice is remembered in this browser. On a narrow window the sidebar becomes a menu behind the button at the top left.
-- **Header.** The current page's title and its actions. When the window is too narrow for the actions, they move into one **More actions** menu (the three dots).
-- **Status bar.** Along the bottom: the models the server is running (select one to open it in Models), the tokens per second of the last answer of the observed model (the running model you have open, or the first running model when you have not chosen one), and whether the server is reachable. When the server stops answering, the bar says so and offers **Retry**. Tokens per second needs the metrics endpoint (`--metrics`) and the slots endpoint (on unless the server was started with `--no-slots`); without one of them the bar says which is off when you point at the information mark. On a narrow window the bar shows only its most important item.
-- **Activity.** A dashboard under the header: the observed model (pick one, or leave the picker on **Automatic** to follow the first running model), one row of figures led by the same tokens per second as the status bar, the request slots, and the operations of this server session. The figures are rounded; **All measurements and sources** lists the exact values and where each one comes from.
+- **Sidebar.** Chat, with **New conversation** and your conversations under it, then Models, Activity and Settings. A conversation opens with one click from any screen; the menu on its row (the three dots) renames or deletes it. The arrow collapses the sidebar to a strip of icons and expands it again; the choice is remembered in this browser. On a narrow window the sidebar becomes a menu behind the button at the top left.
+- **Top right.** **Command** (search for a page or a model, choose with the arrow keys and press Enter), **Keyboard help** and **Clear key**, the same on every page. A page's own actions stand beside its title. When the window is too narrow for them, they move into one **More actions** menu (the three dots).
+- **Status bar.** Along the bottom: the models the server is running (select one to open it in Models), the tokens per second of the last answer of the observed model (the running model you have open, or the first running model when you have not chosen one), and whether the server is reachable. Select **Server reachable** for the server's version and the connection details. When the server stops answering, the bar says so and offers **Retry**. Tokens per second needs the metrics endpoint (`--metrics`) and the slots endpoint (on unless the server was started with `--no-slots`); without one of them the bar says **tokens/s unavailable**, and pointing at the words says which is off. On a narrow window the bar shows the running models, which scroll sideways, and whether the server is reachable; on a very narrow one the latter is only a dot. It still opens the connection details.
+- **Activity.** A dashboard: the observed model (pick one, or leave the picker on **Automatic** to follow the first running model), one row of figures led by the same tokens per second as the status bar, the request slots, and the operations of this server session. The figures are rounded; **All measurements and sources** lists the exact values and where each one comes from.
 - A model that is starting shows as **Preparing** in the status bar and as one notice at the bottom right, which then tells you that it is running or that it did not start.
 
 ## Signing in and keys
 
 - The key you paste is held in the page's memory only. It is not stored in cookies, local storage, IndexedDB, or the URL, so a reload or a new tab asks for it again, and **Clear key** forgets it immediately.
 - Every UI API request sends the key as an `Authorization: Bearer` header. A request without it gets `401 Unauthorized`; the shell page and its static files are public, the data behind them is not.
+- When a session you were signed in to ends, the sign-in screen says so: "Your session ended. Enter the key again." On a first visit it says nothing. As with **Clear key**, the next session starts with the default Models search and filters.
 - A key the server rejects shows "The session key was rejected. Copy the latest key printed by the local server terminal." A generated key stops working when the server restarts, so copy the new one.
 - Never put the key in a link, a screenshot, or a bug report. No example in this documentation contains a real key.
 
 ## Models: supported, downloaded, and running
 
-Models is a list page. Its top holds one summary line (how many models, how many are running, and their size on disk), the notices, and the search and filters; on a wide, tall enough window it stays in place while the list scrolls under it. The header holds **Add model**, **Rescan local roots** and **Refresh server state**. While the library is empty, its empty state holds **Add model** and the configured roots instead.
+Models is a list page. Beside its title are **Add model**, **Rescan local roots** and **Refresh server state**, and under it one search field and the filters: buttons that show how many models each one keeps, by state, source and task. On a wide, tall enough window they stay in place while the list scrolls under them. The number of models and their size on disk stand under the list. While the library is empty, its empty state holds **Add model** and the configured roots instead.
 
-Each row has one pill, **Run**, **Preparing** or **Stop**, an information button that opens the model's details, and a **More actions** menu (the three dots) with the rest of what the row can do: **Use in Chat**, **Run with eviction** after a capacity failure, and **Delete** for a managed-store entry. Selecting a row, or its information button, opens the model's detail dialog. Its tabs are **Overview** (source, architecture, size, quantization, context, support), **Capabilities**, and **Advanced**, where a closed **Details** disclosure keeps the internal IDs, the server's raw reasons and the configured roots. The dialog's footer holds Use in Chat, Delete and the same Run / Stop pill.
+Each row shows the model's name with its path below, its state, its format and tasks, and its size. It has one pill, **Run**, **Preparing** or **Stop**, an information button that opens the model's details, and a **More actions** menu (the three dots) with the rest of what the row can do: **Use in Chat**, **Run with eviction** after a capacity failure, and **Delete** for a managed-store entry. Selecting a row, or its information button, opens the model's detail dialog. Its tabs are **Overview** (source, architecture, size, quantization, context, support), **Capabilities**, and **Advanced**, where a closed **Details** disclosure keeps the internal IDs, the server's raw reasons and the configured roots. The dialog's footer holds Use in Chat, Delete and the same Run / Stop pill.
 
 Models keeps separate facts that are easy to conflate:
 
@@ -121,7 +122,7 @@ Models keeps separate facts that are easy to conflate:
 - **Supported** means mlxcel's architecture registry recognizes the checkpoint, and **runnable** means that architecture is supported on this server's GPU backend (Metal, CUDA, or ROCm). Neither is a measured inference result.
 - **Running / Ready** is the live state of the server's model worker. Only a running model can answer chat requests.
 
-Selecting a model in Models or Chat only selects it. **Run** starts a server operation: the button returning means the request was accepted, not that the model is running. The pill reads **Preparing** while the server starts the model, and the state badge moves on to Ready (or Failed with a reason). When `--models-max` is reached, Run asks which running model to stop to make room and stops only the one you confirmed.
+Selecting a model in Models or Chat only selects it. When exactly one chat model is running, Chat opens with it, so you can type and press Enter, even if you last looked at a stopped model in Models. A model you choose in Chat stays chosen until you change it or leave Chat. The **Model** and **Server** tabs of Settings start with the only running model too, unless you have chosen another. **Run** starts a server operation: the button returning means the request was accepted, not that the model is running. The pill reads **Preparing** while the server starts the model, and the state badge moves on to Running (or Failed with a reason). When `--models-max` is reached, Run asks which running model to stop to make room and stops only the one you confirmed.
 
 **Stop** stops new requests to the model, waits for the active ones to finish (draining), and only then releases the worker. Its memory counts as in use until the server observes the worker exit. Closing a browser tab never stops a model.
 
@@ -147,9 +148,21 @@ Settings separates values by how long they live and who they affect:
 
 Each setting is one row. Browser-local values (Appearance, Requests and the next-run profile) are saved as soon as you choose them; there is no Save button, and a value outside its range says it was not saved. Live values on the **Model** tab work differently, because they change the server for everyone: edits stay a draft until **Apply live draft**, and if another client changed the settings in the meantime, Settings shows the new values and asks you to apply again. Less common settings (glass material, advanced sampling, the DRY, Diffusion, Template and Other live groups, and the server details) sit one level in: open the row, and use **Back** to return. **Search settings**, above the tabs, finds any setting by its English or Korean name, or by an internal name such as `top_k`; press Enter or choose a result to jump to it.
 
-Conversations are kept in memory by default and disappears on reload or sign-out. **Save conversations on this device (IndexedDB)**, in the **Local history and privacy** dialog (the shield button in Chat's header), is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import validates the file and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
+### Watching a diffusion model work
 
-The WebUI sends no telemetry and contacts no third-party server: the only requests it makes go to the server that served it. Model output is rendered as untrusted text (no raw HTML, no remote images). Tool calls a model emits are displayed and marked as not executed; neither the WebUI nor the server runs them. **Stop** ends the stream and keeps the partial answer; it is not a guarantee that generation already stopped on the server.
+Diffusion models such as DiffusionGemma, and MIR started with `--generation-mode diffusion` or `linear_speculative`, refine a whole block of text at once instead of writing one word after another. Chat shows this while it happens: the answer keeps changing in place, the characters that just changed are highlighted and underlined, and the finished answer replaces the draft. To see only finished text, turn off **Show denoising** in **Conversation parameters** (the sliders button in Chat's header). The option appears only while the selected model supports it, and returns to on after a reload.
+
+If you press **Stop** early, the last draft stays on screen marked as not final. It cannot be copied with the copy button, is not saved or exported, and is not sent with your next message. If your system or the **Appearance** settings ask for reduced motion, the draft is redrawn at most twice a second.
+
+### When an answer fails
+
+The error stands under the part of the answer that arrived, and **Retry response** under it sends the same message again in place of the failed answer. Nothing is retried on its own.
+
+### Conversation history
+
+A new conversation joins the sidebar once you write something in it: a first message, or a system prompt. There is room for 50. Conversations are kept in memory by default and disappear on reload or sign-out. **Save conversations on this device (IndexedDB)**, in the **Local history and privacy** dialog (the shield button in Chat's header), is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import takes a chosen or dropped file, validates it and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
+
+The WebUI sends no telemetry and contacts no third-party server: the only requests it makes go to the server that served it. Model output is rendered as untrusted text (no raw HTML, no remote images). A very long or malformed answer is cut on screen with the note "Display truncated"; copying still takes all of it. Tool calls a model emits are displayed and marked as not executed; neither the WebUI nor the server runs them. **Stop** ends the stream and keeps the partial answer; it is not a guarantee that generation already stopped on the server.
 
 ## Not in this release
 

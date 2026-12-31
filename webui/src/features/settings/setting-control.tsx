@@ -1,9 +1,9 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // One control per live-setting schema kind. The draft stays text, exactly what the
 // person typed; parseSettingInput remains the only validator and runs on Apply.
-import React, { useId, useState } from 'react';
+import React, { useState } from 'react';
 import { formatSettingValue, type SettingSpec } from '../../api/settings';
-import { Field, IconButton, Select, Toggle, Tooltip } from '../../design-system/primitives';
+import { Field, IconButton, Select, TextAreaField, Toggle, Tooltip } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { LIVE_SETTING_KEYS, STARTUP_SETTING_KEYS } from './strings';
 import { settingValueText } from './value-text';
@@ -32,46 +32,14 @@ export function settingHelp(locale: Locale, spec: SettingSpec): string {
   return LIVE_SETTING_KEYS.has(catalogKey) ? t(locale, catalogKey as StringKey) : spec.help;
 }
 
-/**
- * A labelled field with the Field primitive's hint and error wiring, built as a div so its label
- * row can also hold a control of its own (the "Leave unset" toggle) without nesting labels.
- */
-function FieldShell(props: { id: string; label: string; aside?: React.ReactNode; hint?: string; error?: string; innerDisabled?: boolean; children: React.ReactNode }): React.JSX.Element {
-  return (
-    <div className="ds-field setting-field" data-inner-disabled={props.innerDisabled || undefined}>
-      <div className="setting-label-row"><label htmlFor={props.id} id={`${props.id}-label`}>{props.label}</label>{props.aside}</div>
-      {props.children}
-      {props.hint ? <small id={`${props.id}-hint`} data-tone="hint">{props.hint}</small> : null}
-      {props.error ? <small id={`${props.id}-error`} data-tone="error">{props.error}</small> : null}
-    </div>
-  );
-}
-const describedBy = (id: string, hint?: string, error?: string): string | undefined => [hint ? `${id}-hint` : null, error ? `${id}-error` : null].filter(Boolean).join(' ') || undefined;
-
-/** A number input with the Field primitive's label, hint and error wiring. */
-export function NumberField(props: { label: string; value: string; onChange: (value: string) => void; step: 'any' | '1'; min?: number; max?: number; hint?: string; error?: string; disabled?: boolean; aside?: React.ReactNode; testId?: string }): React.JSX.Element {
-  const id = useId();
-  return (
-    <FieldShell id={id} label={props.label} aside={props.aside} hint={props.hint} error={props.error} innerDisabled={props.disabled}>
-      <input id={id} type="number" step={props.step} min={props.min} max={props.max} aria-labelledby={`${id}-label`} value={props.value} disabled={props.disabled} aria-invalid={props.error ? 'true' : undefined} aria-describedby={describedBy(id, props.hint, props.error)} data-testid={props.testId} onChange={(event) => props.onChange(event.currentTarget.value)} />
-    </FieldShell>
-  );
-}
-
 /** A JSON textarea that reports a parse failure when it loses focus; Apply still validates through parseSettingInput. */
 function JsonField(props: { label: string; value: string; onChange: (value: string) => void; hint?: string; error?: string; disabled?: boolean; aside?: React.ReactNode; locale: Locale; testId?: string }): React.JSX.Element {
-  const id = useId();
   const [invalid, setInvalid] = useState(false);
-  const error = props.error ?? (invalid ? t(props.locale, 'settings.control.invalid_json') : undefined);
   const validate = (text: string): void => {
     if (props.disabled) return;
     try { JSON.parse(text); setInvalid(false); } catch { setInvalid(true); }
   };
-  return (
-    <FieldShell id={id} label={props.label} aside={props.aside} hint={props.hint} error={error} innerDisabled={props.disabled}>
-      <textarea id={id} rows={2} spellCheck={false} aria-labelledby={`${id}-label`} value={props.value} disabled={props.disabled} aria-invalid={error ? 'true' : undefined} aria-describedby={describedBy(id, props.hint, error)} data-testid={props.testId} onChange={(event) => { setInvalid(false); props.onChange(event.currentTarget.value); }} onBlur={(event) => validate(event.currentTarget.value)} />
-    </FieldShell>
-  );
+  return <TextAreaField label={props.label} aside={props.aside} hint={props.hint} error={props.error ?? (invalid ? t(props.locale, 'settings.control.invalid_json') : undefined)} rows={2} spellCheck={false} value={props.value} disabled={props.disabled} testId={props.testId} onChange={(value) => { setInvalid(false); props.onChange(value); }} onBlur={validate} />;
 }
 
 export interface SettingControlProps {
@@ -87,7 +55,7 @@ export interface SettingControlProps {
   readonly locale: Locale;
 }
 
-/** Maps a schema kind to its control: bool Toggle, enum Select, text, int and float number inputs, JSON textarea, plus a null toggle for `_or_null` kinds. */
+/** Maps a schema kind to its control: bool Toggle, enum Select, text and number Field, JSON textarea, plus a null toggle for `_or_null` kinds. */
 export function SettingControl({ spec, value, draft, onChange, error, disabled = false, locale }: SettingControlProps): React.JSX.Element {
   const { label, key } = settingLabel(locale, spec.name);
   const nullable = spec.type.endsWith('_or_null');
@@ -111,9 +79,10 @@ export function SettingControl({ spec, value, draft, onChange, error, disabled =
   const testId = `setting-${spec.name}`;
   // A nullable setting is a named group, so "Leave unset" is announced with the setting it belongs to.
   const wrap = (children: React.ReactNode): React.JSX.Element => <div className="setting-control" data-kind={spec.type} role={nullable ? 'group' : undefined} aria-label={nullable ? label : undefined}>{children}</div>;
-  // Number and JSON fields carry the unset toggle in their label row; the shared Field and Select
-  // take no extra label content, so a nullable string keeps it on its own line below.
-  if (base === 'int' || base === 'float') return wrap(<NumberField label={label} value={text} step={base === 'int' ? '1' : 'any'} onChange={(next) => onChange(next)} disabled={innerDisabled} aside={unset} hint={hint} error={error} testId={testId} />);
+  // Number and JSON fields carry the unset toggle in their label row; a nullable string keeps it on
+  // its own line below, as a Select, which takes no extra label content, does. A live number may be
+  // negative, and the number keyboards of a touch screen have no minus sign, so none is asked for.
+  if (base === 'int' || base === 'float') return wrap(<Field label={label} value={text} onChange={(next) => onChange(next)} disabled={innerDisabled} aside={unset} hint={hint} error={error} testId={testId} />);
   if (base === 'array' || base === 'object') return wrap(<JsonField label={label} value={text} onChange={(next) => onChange(next)} disabled={innerDisabled} aside={unset} hint={hint} error={error} locale={locale} testId={testId} />);
   let control: React.JSX.Element;
   if (base === 'bool') control = <Toggle label={label} checked={shown === 'true'} onChange={(checked) => onChange(String(checked))} disabled={innerDisabled} hint={hint} error={error} testId={testId} />;
@@ -128,5 +97,5 @@ export function SettingControl({ spec, value, draft, onChange, error, disabled =
 
 /** A help button whose tooltip carries a contract statement that used to be inline prose. */
 export function HelpTip({ label, content }: { label: string; content: string }): React.JSX.Element {
-  return <Tooltip content={content}><IconButton label={label} icon="help" className="settings-help" /></Tooltip>;
+  return <Tooltip content={content}><IconButton label={label} icon="help" className="ds-help settings-help" /></Tooltip>;
 }

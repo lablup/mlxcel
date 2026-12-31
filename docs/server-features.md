@@ -105,7 +105,7 @@ the requested and allowed bytes, the frame count, the decoded resolution and
 the flag. See [`environment-variables.md`](environment-variables.md) for the
 other video limits.
 
-The checked-in b10621 manifest under `compat/llama-server/b10621/` is the
+The checked-in llama-server v1.2.0 manifest under `compat/llama-server/b13368/` is the
 authoritative compatibility inventory. It classifies every pinned option,
 route, and native completion field as supported, aliased, not applicable, or
 different by design; no entry is deferred. See
@@ -245,8 +245,12 @@ instead of serving without the tier.
 | `--external-prefix-weights-revision REV` | content hash | Immutable weights revision, for example a hub commit. Unset, the server hashes the weight files once at startup. |
 
 Keys bind the namespace, the content of the weights, tokenizer, chat template
-and adapter files, the request's template inputs, the tokens, and the KV
-layout including its element type (`float16` or `bfloat16`). The display model
+and adapter files, the scales and order of the adapters `--lora-fuse` bakes in,
+the settings that change the arithmetic (`MLXCEL_FP4_MODE` and the others a
+[precision entry](tuning-profiles.md#what-an-entry-is-bound-to) is bound to),
+an applied precision entry, the request's template inputs, the tokens, and the
+KV layout including its element type (`float16` or `bfloat16`). A setting counts
+as written, so `1` and `true` do not share. The display model
 name and the session key are not part of the key, so replicas that share a
 directory and namespace share prefixes. Any difference in the bound inputs is
 a miss. Chunk digests protect integrity, not authenticity: keep the directory
@@ -780,6 +784,11 @@ On the first signal the server logs `shutdown signal received: SIGTERM` (or
 | Drain hit `--shutdown-timeout` and aborted connections | `0` |
 | A second SIGTERM or SIGINT during the drain (`second shutdown signal; exiting without drain`) | `1` |
 
+On Linux the server takes both signals on a thread of its own and registers no
+handler, so a library that installs one, as NVRTC does while it compiles CUDA
+kernels, cannot change these outcomes. A signal during a compile waits for the
+compile, because the request that needs the kernel is drained like any other.
+
 A signal that arrives while the model is still loading is not lost: the server
 does not start serving once the load finishes and exits through the same worker
 join. Set the supervisor's grace period above `--shutdown-timeout` plus the
@@ -815,5 +824,5 @@ unavailable in router mode and on distributed launches (tensor-parallel, pipelin
 fail startup. See
 [`responses-api.md`](responses-api.md#mcp-tools-server-side-tool-loop).
 
-For every b10621 option and native field, including intentional differences
+For every llama-server option and native field, including intentional differences
 not repeated here, consult [`llama-server-compat.md`](llama-server-compat.md).

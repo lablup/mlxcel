@@ -1201,6 +1201,7 @@ fn probe_video(source: &VideoSource, limits: &VideoLimits) -> Result<VideoMeta, 
     ])
     .arg(source.ffmpeg_input());
     source.configure_child(&mut cmd);
+    crate::server::stop_signals::unblock_in_child(&mut cmd);
     let output = cmd.output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             VideoError::FfprobeMissing
@@ -2451,6 +2452,7 @@ fn extract_frames_single_pass(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     source.configure_child(&mut cmd);
+    crate::server::stop_signals::unblock_in_child(&mut cmd);
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             VideoError::FfmpegMissing

@@ -72,6 +72,18 @@ class SummarizeActivityEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             summarize.build_summary(full_evidence(), "not-run")
 
+    def test_paired_range_must_contain_both_interval_bounds(self) -> None:
+        data = full_evidence()
+        mode = data["activity_performance"][0]["summary"]["summaries"][0]  # type: ignore[index]
+        # The median (1%) fits both ranges, but one endpoint of [-1%, 3%] does not.
+        for bounds in ([0.0, 4.0], [-2.0, 2.0]):
+            with self.subTest(bounds=bounds):
+                mode["paired_range_percent"] = bounds
+                with self.assertRaisesRegex(AssertionError, "one-visible paired range"):
+                    summarize.build_summary(data)
+        mode["paired_range_percent"] = [-1.0, 3.0]
+        summarize.build_summary(data)
+
     def test_declared_deferral_still_enforces_the_verdict(self) -> None:
         summaries = lambda data: data["activity_performance"][0]["summary"]["summaries"]  # noqa: E731
         slowdown = visible_only_evidence()

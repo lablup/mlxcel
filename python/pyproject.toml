@@ -26,6 +26,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "anyio>=3.5,<5",
     "openai>=1.40",
     "httpx>=0.27",
     "platformdirs>=4.0",
@@ -34,6 +35,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "anyio[trio]>=4.8,<5",
     "ruff>=0.6",
     "mypy>=1.11",
 ]

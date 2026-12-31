@@ -38,7 +38,7 @@ API 변경은 생산자 스키마(`docs/webui/api.yaml`), 생성된 선언, 픽�
 
 ## 프런트엔드 빌드와 자산 재생성
 
-도구 버전은 정확히 고정되어 있습니다. Node 26.5.1, pnpm 12.30.1입니다. 저장소 루트에서 실행합니다.
+도구 버전은 정확히 고정되어 있습니다. Node 26.15.1, pnpm 12.31.0입니다. 저장소 루트에서 실행합니다.
 
 ```bash
 pnpm --dir webui install --frozen-lockfile
@@ -73,4 +73,4 @@ Cargo는 `make webui`로 빌드한 `src/webui/assets/`의 번들을, 없으면 �
 
 ## 라이선스
 
-번들에 들어가는 프런트엔드 런타임 의존성은 `webui/public/third-party-licenses.txt`(번들에 복사됨)에 라이선스 전문을, 최상위 `NOTICE`에 항목을 두어야 합니다. 다른 프로젝트에서 가져와 고친 파일은 `webui/src/design-system/themes/glass.css`처럼 출처를 밝히는 머리 주석을 둡니다. 글꼴 파일, Apple 디자인 키트 자산, SF Symbols, 다른 아이콘 세트는 추가하지 마세요. WebUI는 시스템 글꼴과, Astryx가 자체 컨트롤에 쓰는 것과 같은 lucide-react 아이콘을 씁니다.
+번들에 들어가는 프런트엔드 런타임 의존성은 `webui/public/third-party-licenses.txt`(번들에 복사됨)에 라이선스 전문을, 최상위 `NOTICE`에 항목을 두어야 합니다. 다른 프로젝트에서 가져와 고친 파일은 `webui/src/design-system/themes/glass.css`처럼 출처를 밝히는 머리 주석을 둡니다. `webui/src/design-system/fonts/`의 글꼴은 배포처가 공개한 파일을 수정 없이 담은 것이며 `fonts.json`에 체크섬이 고정되어 있습니다. 바꿀 때는 공개된 다른 파일로만 바꾸고, 해당 항목과 고지, 저장소의 바이너리 자산 한도를 함께 갱신하세요([글꼴 규칙](design-system.md#type-scale)). 다른 글꼴 파일, Apple 디자인 키트 자산, SF Symbols, 다른 아이콘 세트는 추가하지 마세요. WebUI는 Astryx가 자체 컨트롤에 쓰는 것과 같은 lucide-react 아이콘을 씁니다.

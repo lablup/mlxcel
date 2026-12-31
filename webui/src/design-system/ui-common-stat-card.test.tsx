@@ -37,17 +37,19 @@ describe('runtime tiles through the shared StatCard', () => {
     const summary = [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric:not(.activity-metric--rate)')];
     expect(summary).toHaveLength(4);
     expect(summary[0].textContent).toContain('Active requests');
-    expect(summary[0].textContent).toContain('2 requests');
-    expect(summary[0].querySelector('.uic-stat-card__hint')?.textContent).toMatch(/^Observed at /);
+    expect(summary[0].textContent).toContain('2requests');
+    expect(summary[0].querySelector('.uic-stat-card__value-suffix')?.textContent).toBe('requests');
     expect(summary[2].textContent).toContain('Total completion tokens');
-    expect(summary[2].textContent).toContain('0 tokens');
+    expect(summary[2].textContent).toContain('0tokens');
     for (const tile of [summary[1], summary[3]]) expect(tile.querySelector('.uic-stat-card__value')?.textContent).toBe('unknown');
-    const details = element.querySelector<HTMLDetailsElement>('.activity-measurement-details');
-    await act(async () => { details?.querySelector('summary')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const details = element.querySelector('.activity-measurement-details');
+    await act(async () => { details?.querySelector<HTMLButtonElement>(':scope > button')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     const rows = [...element.querySelectorAll('.activity-measurement-details .activity-measurements li')];
     expect(rows).toHaveLength(3);
     expect(rows[0].textContent).toContain('Authoritative route completions');
     expect(rows[0].textContent).toContain('Scope: Model');
+    // When a figure was observed is in its row here; the card shows the figure alone.
+    expect(rows[0].textContent).toContain('Observed at ');
     expect(rows[2].textContent).toContain('GPU utilization');
     expect(rows[2].textContent).toContain('unknown');
     expect(rows[2].textContent).toContain('Scope: Unknown');

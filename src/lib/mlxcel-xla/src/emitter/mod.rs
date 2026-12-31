@@ -70,9 +70,11 @@ mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
 mod gemma4_config;
+pub(crate) mod hyper_connection;
 mod jamba_config;
 mod kimi_linear_config;
 mod layer_attn;
+mod layer_loop;
 mod lfm2_config;
 mod llama4_config;
 mod mamba1_config;
@@ -133,13 +135,15 @@ mod falcon_h1_tests;
 #[cfg(test)]
 mod gpt_oss_tests;
 #[cfg(test)]
-mod hlo_eval_tests;
+pub(crate) mod hlo_eval_tests;
 #[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
 mod kimi_linear_tests;
 #[cfg(test)]
 mod mla_absorb_tests;
+#[cfg(test)]
+mod moe_block_float_tests;
 #[cfg(test)]
 mod moe_compile_tests;
 #[cfg(test)]
@@ -230,6 +234,8 @@ pub(crate) use gemma3n_schema::gemma3n_graph_weight_shapes;
 #[allow(unused_imports)]
 pub(crate) use gemma3n_weights::{Gemma3nWeightSpec, gemma3n_weight_specs};
 #[allow(unused_imports)]
+pub(crate) use layer_loop::{LayerLoop, LayerVisit};
+#[allow(unused_imports)]
 pub(crate) use mla_config::mla_absorb_requested;
 #[allow(unused_imports)]
 pub(crate) use phi4_audio::{
@@ -239,7 +245,7 @@ pub(crate) use phi4_audio::{
 };
 #[allow(unused_imports)]
 pub(crate) use quant_plan::{
-    HeaderEntry, HeaderProbe, XLA_QUANT_MODES, check_global_scale, check_packed_spec,
+    HeaderEntry, HeaderProbe, XLA_QUANT_MODES, check_packed_spec, check_tensor_spec,
     checkpoint_header, header_checkpoint_tensor, header_tensor, packed_spec_biases,
     parse_quantization, resolve_header_tensor, vision_tensor_packing,
 };

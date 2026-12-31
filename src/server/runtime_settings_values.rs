@@ -132,8 +132,9 @@ pub(super) fn cors_policy(policy: &CorsPolicy) -> Value {
     let (origin_policy, origins) = match &policy.origins {
         OriginPolicy::Wildcard => ("wildcard", vec!["*".to_string()]),
         OriginPolicy::Localhost => ("localhost", vec!["localhost".to_string()]),
-        OriginPolicy::Literal(value) => ("literal", vec![header_text(value)]),
-        OriginPolicy::AllowList(values) => ("allow_list", values.iter().map(header_text).collect()),
+        OriginPolicy::List(values) | OriginPolicy::AllowList(values) => {
+            ("allow_list", values.iter().map(header_text).collect())
+        }
     };
     json!({
         "origin_policy": origin_policy,

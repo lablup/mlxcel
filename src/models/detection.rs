@@ -1409,6 +1409,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "deepseekocr" => Ok(ModelType::DeepSeekOcrVLM),
         "deepseekocr_2" => Ok(ModelType::DeepSeekOcr2VLM),
         "unlimited-ocr" | "unlimited_ocr" => Ok(ModelType::UnlimitedOcrVLM),
+        // The original DeepSeek-OCR shares VL2's model_type. Only the wrapper's
+        // own architecture identifies it, not a nested text_config.
+        "deepseek_vl_v2" if v["architectures"][0] == "DeepseekOCRForCausalLM" => {
+            Ok(ModelType::DeepSeekOcrVLM)
+        }
         "deepseek_vl_v2" | "deepseek_vl2" => Ok(ModelType::DeepSeekVL2),
         "llava" | "llava_next" => {
             // The original IBM Granite Vision checkpoint ships as `llava_next`

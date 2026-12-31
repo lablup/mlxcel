@@ -299,13 +299,16 @@ fn block_diffusion_without_a_prompt_is_refused_before_loading() {
 
 #[test]
 fn self_speculative_and_sampler_flags_follow_the_block_diffusion_rules() {
-    // `linear_speculative` and the block-diffusion sampler flags run in
-    // `generate`'s driver too (#3792): one-shot stays there, the REPL refuses.
+    // `linear_speculative`, the block-diffusion sampler flags (#3792) and
+    // MIR's flags (#4601) run in `generate`'s driver too: one-shot stays
+    // there, the REPL refuses.
     let model = std::path::Path::new("/nonexistent/model");
     for flags in [
         &["--generation-mode", "linear_speculative"][..],
         &["--ar-weight", "0.5"][..],
         &["--diffusion-transfer-sampler", "fixed"][..],
+        &["--diffusion-block-length", "8"][..],
+        &["--diffusion-edit-threshold", "0.9"][..],
     ] {
         let mut argv = vec!["mlxcel", "run", "m", "-p", "x"];
         argv.extend_from_slice(flags);
@@ -320,4 +323,17 @@ fn self_speculative_and_sampler_flags_follow_the_block_diffusion_rules() {
         assert!(message.contains("one-shot prompt"), "{message}");
         assert!(message.contains(flags[0]), "{message}");
     }
+}
+
+#[test]
+fn the_denoising_view_reaches_the_generate_flow() {
+    let mut argv = vec!["mlxcel", "run", "m", "-p", "x"];
+    argv.extend(["--generation-mode", "diffusion"]);
+    argv.extend(["--diffusing", "--diffusing-interval", "2"]);
+    let args = parse_run(&argv);
+    let model = std::path::Path::new("/nonexistent/model");
+    assert!(super::one_shot_stays_on_generate(&args.generation, model));
+    let diffusion = args.into_generate_args().generation.diffusion;
+    assert!(diffusion.diffusing);
+    assert_eq!(diffusion.diffusing_interval.get(), 2);
 }

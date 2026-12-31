@@ -79,6 +79,9 @@ def activity_summary(records: list[Any], hidden_native: str = "measured") -> dic
         low = finite_number(pair_range[0], f"{mode} paired range low")
         high = finite_number(pair_range[1], f"{mode} paired range high")
         require(low <= high, f"{mode} paired range must be ordered")
+        # Both interval endpoints are order statistics of these same paired runs.
+        left, right = item["interval_percent"]
+        require(low <= left and right <= high, f"{mode} paired range must contain the interval")
         allowed.append({
             "mode": mode,
             "status": "within-target",

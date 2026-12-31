@@ -59,7 +59,13 @@ use super::transport::{HttpTimeouts, ListenTarget};
 /// exhaustion does not spin the loop at full speed.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
+/// The server-side address of the connection a request arrived on. Absent for
+/// a Unix domain socket and for a request dispatched in-process.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LocalAddr(pub SocketAddr);
+
 /// Everything the accept loop needs beyond the router itself.
+#[derive(Clone)]
 pub(crate) struct ServeOptions {
     pub timeouts: HttpTimeouts,
     pub reuse_port: bool,
@@ -71,56 +77,43 @@ pub(crate) struct ServeOptions {
     pub drain: Duration,
 }
 
-/// Bind `target` and serve `app` on it until `options.shutdown` fires.
-///
-/// `announce` is called once with the human-readable listening address after
-/// the socket is bound and before the first connection is accepted, so a
-/// `--port 0` bind can report the ephemeral port it actually got. A shutdown
-/// requested before the bind (a signal during model load) returns `Ok(())`
-/// without binding.
-pub(crate) async fn serve(
-    target: &ListenTarget,
-    app: Router,
-    options: ServeOptions,
-    announce: impl FnOnce(&str),
-) -> Result<()> {
-    if options.shutdown.is_cancelled() {
-        tracing::info!("shutdown requested before the listener was bound; not serving");
-        return Ok(());
-    }
-    match target {
-        ListenTarget::Tcp { host, port } => {
-            let listener = bind_tcp(host, *port, options.reuse_port)?;
-            let local = listener
-                .local_addr()
-                .context("failed to read the bound TCP address")?;
-            let scheme = if options.tls.is_some() {
-                "https"
-            } else {
-                "http"
-            };
-            announce(&format!("{scheme}://{local}"));
-            accept_tcp(listener, app, options).await
-        }
-        ListenTarget::Unix(path) => {
-            if options.tls.is_some() {
-                bail!(
-                    "--ssl-cert-file / --ssl-key-file cannot be combined with a Unix domain \
-                     socket ({}); terminate TLS in front of the socket, or listen on TCP",
-                    path.display()
-                );
+/// A bound listener and the address it is announced under.
+enum Bound {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix {
+        listener: UnixListener,
+        path: std::path::PathBuf,
+        identity: Option<super::shutdown::SocketIdentity>,
+    },
+}
+
+impl Bound {
+    /// Bind `target`. With `only_v6`, `::` does not also claim `0.0.0.0`.
+    fn bind(target: &ListenTarget, options: &ServeOptions, only_v6: bool) -> Result<Self> {
+        match target {
+            ListenTarget::Tcp { host, port } => {
+                bind_tcp(host, *port, options.reuse_port, only_v6).map(Self::Tcp)
             }
-            #[cfg(unix)]
-            {
-                let listener = bind_unix(path)?;
-                let bound = super::shutdown::socket_identity(path);
-                announce(&format!("unix://{}", path.display()));
-                accept_unix(listener, app, options, path, bound).await
-            }
-            // tokio has no Unix domain socket listener off Unix (#58).
-            #[cfg(not(unix))]
-            {
-                let _ = (app, announce);
+            ListenTarget::Unix(path) => {
+                if options.tls.is_some() {
+                    bail!(
+                        "--ssl-cert-file / --ssl-key-file cannot be combined with a Unix domain \
+                         socket ({}); terminate TLS in front of the socket, or listen on TCP",
+                        path.display()
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    let listener = bind_unix(path)?;
+                    Ok(Self::Unix {
+                        listener,
+                        path: path.clone(),
+                        identity: super::shutdown::socket_identity(path),
+                    })
+                }
+                // tokio has no Unix domain socket listener off Unix (#58).
+                #[cfg(not(unix))]
                 bail!(
                     "--host {} names a Unix domain socket, which this platform does not support; listen on TCP instead",
                     path.display()
@@ -128,6 +121,97 @@ pub(crate) async fn serve(
             }
         }
     }
+
+    fn address(&self, tls: bool) -> Result<String> {
+        match self {
+            Self::Tcp(listener) => {
+                let local = listener
+                    .local_addr()
+                    .context("failed to read the bound TCP address")?;
+                let scheme = if tls { "https" } else { "http" };
+                Ok(format!("{scheme}://{local}"))
+            }
+            #[cfg(unix)]
+            Self::Unix { path, .. } => Ok(format!("unix://{}", path.display())),
+        }
+    }
+
+    /// Accept until shutdown. A failed accept loop cancels the token it
+    /// shares with the other listeners, so the server never keeps running on
+    /// a part of the addresses it was given.
+    async fn accept(self, app: Router, options: ServeOptions) -> Result<()> {
+        let shutdown = options.shutdown.clone();
+        let served = match self {
+            Self::Tcp(listener) => accept_tcp(listener, app, options).await,
+            #[cfg(unix)]
+            Self::Unix {
+                listener,
+                path,
+                identity,
+            } => accept_unix(listener, app, options, &path, identity).await,
+        };
+        shutdown.cancel();
+        served
+    }
+}
+
+/// Bind every one of `targets` and serve `app` on them until
+/// `options.shutdown` fires.
+///
+/// `announce` is called once with the first listening address after all
+/// sockets are bound and before the first connection is accepted, so a
+/// `--port 0` bind can report the ephemeral port it actually got. When one
+/// target cannot be bound, none is served. A shutdown requested before the
+/// bind (a signal during model load) returns `Ok(())` without binding.
+pub(crate) async fn serve(
+    targets: &[ListenTarget],
+    app: Router,
+    mut options: ServeOptions,
+    announce: impl FnOnce(&str),
+) -> Result<()> {
+    if options.shutdown.is_cancelled() {
+        tracing::info!("shutdown requested before the listener was bound; not serving");
+        return Ok(());
+    }
+    let tcp = targets
+        .iter()
+        .filter(|target| matches!(target, ListenTarget::Tcp { .. }))
+        .count();
+    let mut listeners = Vec::with_capacity(targets.len());
+    for target in targets {
+        match Bound::bind(target, &options, tcp > 1) {
+            Ok(listener) => listeners.push(listener),
+            Err(error) => {
+                #[cfg(unix)]
+                for listener in listeners {
+                    if let Bound::Unix { path, identity, .. } = &listener {
+                        super::shutdown::remove_own_socket(path, *identity);
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    let addresses = listeners
+        .iter()
+        .map(|listener| listener.address(options.tls.is_some()))
+        .collect::<Result<Vec<_>>>()?;
+    let Some((first, others)) = addresses.split_first() else {
+        bail!("no address to listen on");
+    };
+    announce(first);
+    for address in others {
+        tracing::info!("Also listening on {address}");
+    }
+    options.shutdown = options.shutdown.child_token();
+    futures::future::join_all(
+        listeners
+            .into_iter()
+            .map(|listener| listener.accept(app.clone(), options.clone())),
+    )
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// Bind a TCP listener, applying the b10621 socket options.
@@ -139,7 +223,7 @@ pub(crate) async fn serve(
 /// unset there as std, mio and tokio do. `SO_REUSEPORT` is applied only for
 /// `--reuse-port` and, where the platform lacks it, produces the same warning
 /// upstream emits rather than a startup failure.
-fn bind_tcp(host: &str, port: u16, reuse_port: bool) -> Result<TcpListener> {
+fn bind_tcp(host: &str, port: u16, reuse_port: bool, only_v6: bool) -> Result<TcpListener> {
     let addr = resolve_socket_addr(host, port)?;
     let domain = socket2::Domain::for_address(addr);
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
@@ -148,6 +232,12 @@ fn bind_tcp(host: &str, port: u16, reuse_port: bool) -> Result<TcpListener> {
     socket
         .set_reuse_address(true)
         .with_context(|| format!("failed to set SO_REUSEADDR on the listener for {addr}"))?;
+
+    if only_v6 && addr.is_ipv6() {
+        socket
+            .set_only_v6(true)
+            .with_context(|| format!("failed to set IPV6_V6ONLY on the listener for {addr}"))?;
+    }
 
     if reuse_port {
         #[cfg(unix)]
@@ -323,6 +413,7 @@ async fn accept_tcp(listener: TcpListener, app: Router, options: ServeOptions) -
             Err(e) => break Err(e).context("TCP accept failed"),
         };
         let app = app.clone();
+        let local = stream.local_addr().ok();
         let timeouts = options.timeouts;
         let budget = ReadBudget::new();
         let graceful = connections.graceful();
@@ -337,6 +428,7 @@ async fn accept_tcp(listener: TcpListener, app: Router, options: ServeOptions) -
                             app,
                             budget,
                             graceful,
+                            local,
                         )
                         .await
                     }
@@ -348,6 +440,7 @@ async fn accept_tcp(listener: TcpListener, app: Router, options: ServeOptions) -
                 app,
                 budget,
                 graceful,
+                local,
             )),
         }
     };
@@ -388,6 +481,7 @@ async fn accept_unix(
             app.clone(),
             budget,
             connections.graceful(),
+            None,
         ));
     };
     // Unlink before the listener closes: while it still listens, a
@@ -443,6 +537,7 @@ async fn drive_connection<I>(
     app: Router,
     budget: Arc<ReadBudget>,
     graceful: CancellationToken,
+    local: Option<SocketAddr>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -451,7 +546,10 @@ async fn drive_connection<I>(
             let mut app = app.clone();
             let budget = budget.clone();
             async move {
-                let (parts, body) = request.into_parts();
+                let (mut parts, body) = request.into_parts();
+                if let Some(local) = local {
+                    parts.extensions.insert(LocalAddr(local));
+                }
                 let request = hyper::Request::from_parts(
                     parts,
                     axum::body::Body::new(BudgetBody::request(body, budget.clone())),

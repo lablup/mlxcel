@@ -358,6 +358,12 @@ pub(crate) fn generation_error_response(err: &anyhow::Error) -> ErrorResponse {
     if let Some(refusal) = video_decode_budget_refusal(&message) {
         return refusal;
     }
+    // A field the server's `--generation-mode` cannot honor (#4601).
+    if message.contains(crate::models::nemotron_labs_diffusion::MODE_REFUSAL_ADVICE) {
+        let mut response = ErrorResponse::new(message, "invalid_request_error");
+        response.status = axum::http::StatusCode::BAD_REQUEST;
+        return response;
+    }
     if message.contains("exceeds the available context size") {
         let mut response = ErrorResponse::new(message, "exceed_context_size_error");
         response.status = axum::http::StatusCode::BAD_REQUEST;

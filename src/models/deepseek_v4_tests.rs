@@ -24,7 +24,10 @@
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::weights::WeightMap;
 
-use super::compress::{PoolingCache, overlap_compress_kv, pool_visible_counts, simple_compress_kv};
+use super::attention::{BAND_ROWS, MAX_UNSPLIT_ROWS};
+use super::compress::{
+    OverlapRows, PoolingCache, overlap_compress_kv, pool_visible_counts, simple_compress_kv,
+};
 use super::indexer::{Indexer, use_hierarchy};
 use super::moe::{DeepseekV4MoE, LimitedMlp, MoEGate, limited_swiglu};
 use super::rope::{V4Rope, v4_rope_base_freqs, v4_rope_padded_freqs};
@@ -650,6 +653,367 @@ fn hc_expand_folds_output_back_into_widened_residual() {
     assert_close(&got, &expected, 2e-4, "hc_expand");
 }
 
+/// With one routed expert the branch skips the gate and the gather, and must
+/// return what they return. More experts keep the general path.
+#[test]
+fn single_routed_expert_matches_the_gated_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("json");
+    cfg["n_routed_experts"] = serde_json::json!(1);
+    cfg["num_experts_per_tok"] = serde_json::json!(1);
+    let args: ModelArgs = serde_json::from_value(cfg).expect("config");
+    let args = args.normalized().expect("valid");
+    let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let ids = mlxcel_core::from_slice_i32(&[3, 1, 4, 1, 5, 9], &[2, 3]);
+    let x = mlxcel_core::from_slice_f32(&noise(48, 77), &[2, 3, 8]);
+    for layer in 1..3 {
+        let prefix = format!("model.layers.{layer}.ffn");
+        let moe = DeepseekV4MoE::from_weights(&weights, &args, &prefix, layer).expect("moe");
+        let (shortcut, general) = moe.routed_both_ways(&x, &ids);
+        let shortcut = shortcut.expect("one dense expert takes the shortcut");
+        assert_eq!(mlxcel_core::array_shape(&shortcut), [2, 3, 8]);
+        assert_close(
+            &array_to_vec_f32(&shortcut),
+            &array_to_vec_f32(&general),
+            1e-6,
+            "single expert",
+        );
+        // The residual keeps its dtype when the expert ships a wider one.
+        let narrow = mlxcel_core::astype(&x, mlxcel_core::dtype::BFLOAT16);
+        let (shortcut, general) = moe.routed_both_ways(&narrow, &ids);
+        for out in [&shortcut.expect("shortcut"), &general] {
+            assert_eq!(mlxcel_core::array_dtype(out), mlxcel_core::dtype::BFLOAT16);
+        }
+    }
+
+    let args = tiny_args();
+    let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let moe = DeepseekV4MoE::from_weights(&weights, &args, "model.layers.1.ffn", 1).expect("moe");
+    assert!(moe.routed_both_ways(&x, &ids).0.is_none());
+}
+
+/// The shortcut also serves a quantized expert, tensor scale included.
+#[test]
+fn single_nvfp4_expert_matches_the_gated_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("json");
+    for (key, value) in [
+        ("hidden_size", 32),
+        ("moe_intermediate_size", 64),
+        ("n_routed_experts", 1),
+        ("num_experts_per_tok", 1),
+    ] {
+        cfg[key] = value.into();
+    }
+    cfg["quantization"] = serde_json::json!({"group_size": 16, "bits": 4, "mode": "nvfp4"});
+    let args: ModelArgs = serde_json::from_value(cfg).expect("config");
+    let args = args.normalized().expect("valid");
+    let mut weights =
+        super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("map");
+    let prefix = "model.layers.1.ffn";
+    for (proj, scale) in [("gate_proj", 0.5), ("up_proj", 2.0), ("down_proj", 0.25)] {
+        let path = format!("{prefix}.switch_mlp.{proj}");
+        let dense = &weights[&format!("{path}.weight")];
+        let packed = mlxcel_core::quantize_weights_with_mode(dense, 16, 4, "nvfp4");
+        for (leaf, plane) in [
+            ("weight", mlxcel_core::quantized_weights_w(&packed)),
+            ("scales", mlxcel_core::quantized_weights_scales(&packed)),
+            (
+                "inv_global_scale",
+                mlxcel_core::from_slice_f32(&[scale], &[1]),
+            ),
+        ] {
+            weights.insert(format!("{path}.{leaf}"), plane);
+        }
+    }
+    let moe = DeepseekV4MoE::from_weights(&weights, &args, prefix, 1).expect("moe");
+    let ids = mlxcel_core::from_slice_i32(&[3, 1, 4, 1, 5, 9], &[1, 6]);
+    let x = mlxcel_core::from_slice_f32(&noise(6 * 32, 77), &[1, 6, 32]);
+    let (shortcut, general) = moe.routed_both_ways(&x, &ids);
+    let general = array_to_vec_f32(&general);
+    assert!(general.iter().any(|v| v.abs() > 1e-3));
+    let shortcut = array_to_vec_f32(&shortcut.expect("one expert takes the shortcut"));
+    assert_close(&shortcut, &general, 1e-5, "nvfp4 expert");
+}
+
+/// Every query lands in one band, and a band starts at the oldest key any of
+/// its queries sees: position `p` sees the keys in `(p - window, p]`. That
+/// holds for the smallest and the largest window a config may declare; an i32
+/// that wraps would hand `slice_axis` a negative index, which it counts from
+/// the end.
+#[test]
+fn window_bands_cover_every_query_and_its_window() {
+    for (length, history, window) in [
+        (1, 0, 4),
+        (300, 0, 32),
+        (257, 31, 32),
+        (128, 5, 256),
+        (900, 255, 256),
+        (300, 0, 1),
+        (300, 40, i32::MAX),
+    ] {
+        for rows in [2, 128, i32::MAX] {
+            let mut next = 0;
+            for (start, end, first) in super::window_bands(length, history, window, rows) {
+                assert_eq!(start, next);
+                assert!(end > start && end - start <= rows);
+                let oldest = (0..history + end)
+                    .find(|key| (start..end).any(|query| history + query - key < window));
+                assert_eq!(
+                    Some(first),
+                    oldest,
+                    "{length} after {history}, {start}..{end}"
+                );
+                next = end;
+            }
+            assert_eq!(next, length);
+        }
+    }
+    let last = super::window_bands(300, i32::MAX - 300, 1, BAND_ROWS).last();
+    assert_eq!(last, Some((256, 300, i32::MAX - 44)));
+}
+
+/// A long prefill chunk is scored in bands (#4628), which must return what
+/// one pass over all of the keys returns: for a window narrower and wider than
+/// a band and at both ends of the accepted range, fresh and continued, last
+/// bands from one row to a full band, two sequences, and pooled rows that are
+/// absent, attended densely, or picked by `index_topk`.
+#[test]
+fn banded_attention_matches_one_pass_over_all_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
+        let mut args = tiny_args();
+        args.sliding_window = window as usize;
+        let weights = super::sanitize::sanitize_weights(&tiny_weight_map(&args), &args).unwrap();
+        for layer in 0..3 {
+            let prefix = format!("model.layers.{layer}.attn");
+            let attn = V4Attention::from_weights(&weights, &args, &prefix, layer).expect("attn");
+            for (b, l, history) in [
+                (1, 2 * BAND_ROWS + 1, 0),
+                (2, 2 * BAND_ROWS + 44, 5),
+                (1, 3 * BAND_ROWS, BAND_ROWS + 71),
+                (1, 3 * BAND_ROWS + 8, BAND_ROWS + 71),
+            ] {
+                // The cache keeps at most `window - 1` rows.
+                let history = history.min(window - 1);
+                // Wide enough that one missing key moves some output of every
+                // case by 3.6e-3 or more, so the tolerance can leave room for
+                // CUDA's TF32 matmuls.
+                let normal = |shape: &[i32], seed| {
+                    let n: i32 = shape.iter().product();
+                    let values: Vec<f32> =
+                        noise(n as usize, seed).iter().map(|v| v * 8.0).collect();
+                    mlxcel_core::from_slice_f32(&values, shape)
+                };
+                assert!(l > MAX_UNSPLIT_ROWS);
+                let q = normal(&[b, 2, l, 8], 11);
+                let kv = normal(&[b, 1, history + l, 8], 12);
+                let mask = create_sliding_window_prefill_mask(l, history, window);
+                // Keys the cache does not hold are cut off the front.
+                let wide = create_sliding_window_prefill_mask(l, history + 3, window);
+                let pool_sizes: &[i32] = if layer == 0 { &[0] } else { &[3, 20] };
+                for &np in pool_sizes {
+                    let pooled = (np > 0).then(|| normal(&[b, np, 8], 13));
+                    let k = np.min(args.index_topk as i32);
+                    let topk = (layer == 2).then(|| {
+                        let picks: Vec<i32> = (0..b * l)
+                            .flat_map(|row| (0..k).map(move |i| (row + i) % np))
+                            .collect();
+                        mlxcel_core::from_slice_i32(&picks, &[b, l, k])
+                    });
+                    let pool_mask = super::compress::pool_mask_additive(l, 16, 8, np);
+                    let run = |banded: bool| {
+                        let (pooled, topk) = (pooled.as_deref(), topk.as_deref());
+                        let pool_mask = pool_mask.as_deref();
+                        let out = if banded {
+                            attn.attend(&q, &kv, Some(&wide), pooled, topk, pool_mask)
+                        } else {
+                            attn.attend_rows(&q, &kv, Some(&mask), pooled, topk, pool_mask)
+                        };
+                        assert_eq!(mlxcel_core::array_shape(&out), [b, 2, l, 8]);
+                        array_to_vec_f32(&out)
+                    };
+                    let what = format!(
+                        "window {window}, layer {layer}, {b} x {l} after {history}, {np} pooled"
+                    );
+                    assert_close(&run(true), &run(false), 1e-3, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The same through the whole model: a prompt chunk longer than a band, fresh
+/// and continued, against chunks too short to be split, and against the
+/// read-only forward.
+#[test]
+fn tiny_model_long_chunk_matches_chunks_shorter_than_a_band() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut args = tiny_args();
+    // Keeps every pooled row in the softmax: past `index_topk`, equal scores
+    // may be picked differently by differently shaped calls.
+    args.index_topk = 512;
+    let (head, len) = (5, 2 * BAND_ROWS + 44);
+    let ids: Vec<i32> = (0..2 * (head + len))
+        .map(|v| (v * 7 + v / 31) % 31)
+        .collect();
+    let ids = mlxcel_core::from_slice_i32(&ids, &[2, head + len]);
+    for window in [32, BAND_ROWS + 72, 1, i32::MAX] {
+        args.sliding_window = window as usize;
+        let model = DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).unwrap();
+        let run = |ends: &[i32]| {
+            let mut caches = model.make_internal_caches();
+            let mut start = 0;
+            let mut logits = Vec::new();
+            for &end in ends {
+                let rows = mlxcel_core::utils::slice_axis(&ids, 1, start, end);
+                logits.push(model.forward_with_caches(&rows, &mut caches));
+                start = end;
+            }
+            let logits: Vec<_> = logits.iter().map(|l| &**l).collect();
+            mlxcel_core::concatenate_many(&logits, 1)
+        };
+        let short: Vec<i32> = (1..=4).map(|i| (i * 100).min(head + len)).collect();
+        let short = array_to_vec_f32(&run(&short));
+        for ends in [&[head + len][..], &[head, head + len]] {
+            let what = format!("window {window}, chunks up to {ends:?}");
+            assert_close(&array_to_vec_f32(&run(ends)), &short, 3e-3, &what);
+        }
+
+        let row = mlxcel_core::utils::slice_axis(&ids, 0, 0, 1);
+        let mut sequence = model.new_canvas_sequence();
+        let prompt = mlxcel_core::utils::slice_axis(&row, 1, 0, head);
+        let _ = model.forward_with_caches(&prompt, &mut sequence.caches);
+        let rest = mlxcel_core::utils::slice_axis(&row, 1, head, head + len);
+        let read = array_to_vec_f32(&model.read_causal(&rest, &sequence).0);
+        let written = &short[(head * 32) as usize..((head + len) * 32) as usize];
+        assert_close(&read, written, 3e-3, &format!("window {window}, read-only"));
+    }
+}
+
+/// The fused kernels against the graph ops at the real iteration count: for
+/// several rows and more channels than one threadgroup has threads, for a
+/// single narrow row, whose `post` MLX passes in another address space, and
+/// for the `hc_eps` of 0 that GLM5-Next configs may declare.
+#[test]
+fn fused_hyper_connection_kernels_match_graph_ops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::hc_kernels_available() {
+        eprintln!("skipped: no fused HyperConnection kernel on this backend");
+        return;
+    }
+    for (b, l, d, eps) in [(2, 3, 1032, 1e-6), (1, 1, 8, 1e-6), (2, 3, 16, 0.0)] {
+        check_fused_hyper_connection(b, l, d, eps);
+    }
+    // MLX passes fewer than 8 elements as `constant`, which `hc_expand` cannot
+    // load as vectors.
+    let narrow = mlxcel_core::from_slice_f32(&[1.0; 16], &[1, 1, 4, 4]);
+    assert!(!hyper::fused_state_eligible(&narrow));
+}
+
+/// The kernels launch 256 threads per token and index the state in 32 bits. A
+/// pass past either limit would wrap, so it keeps the graph ops, and the
+/// launchers refuse it. The states here are shapes only, never evaluated.
+#[test]
+fn a_state_too_large_for_one_launch_keeps_the_graph_ops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::hc_kernels_available() {
+        eprintln!("skipped: no fused HyperConnection kernel on this backend");
+        return;
+    }
+    let zeros = |shape: &[i32]| mlxcel_core::zeros(shape, mlxcel_core::dtype::FLOAT32);
+    let (scale, base) = (zeros(&[3]), zeros(&[24]));
+    for (d, most) in [(8, (1 << 23) - 1), (4096, (1 << 19) - 1)] {
+        for (l, fits) in [(most, true), (most + 1, false), (i32::MAX, false)] {
+            let state = zeros(&[1, l, 4, d]);
+            assert_eq!(hyper::fused_state_eligible(&state), fits, "{l} x {d}");
+            let mut out = [UniquePtr::null(), UniquePtr::null(), UniquePtr::null()];
+            let [collapsed, post, comb] = &mut out;
+            let mixes = zeros(&[1, l, 24]);
+            let collapse = mlxcel_core::hc_collapse_fused(
+                &state, &mixes, &scale, &base, 20, 1e-6, collapsed, post, comb,
+            );
+            assert_eq!(collapse.is_ok(), fits, "collapse {l} x {d}");
+            let (x, post, comb) = (zeros(&[1, l, d]), zeros(&[1, l, 4]), zeros(&[1, l, 4, 4]));
+            let expand = mlxcel_core::hc_expand_fused(&x, &state, &post, &comb);
+            assert_eq!(expand.is_ok(), fits, "expand {l} x {d}");
+        }
+    }
+}
+
+/// The round count of a config is a loop bound on the GPU. GLM5-Next and
+/// DeepSeek-V4.1 do not check it themselves, and a count past 32 bits used to
+/// be cut to its low half.
+#[test]
+fn an_implausible_sinkhorn_round_count_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let weights = hc_fixture_weights();
+    let load = |iters| {
+        hyper::HyperConnection::from_weights(&weights, "hc", 2, 4, iters, 1e-6, 1e-6).map(|_| ())
+    };
+    assert_eq!(load(hyper::MAX_SINKHORN_ITERS), Ok(()));
+    for iters in [hyper::MAX_SINKHORN_ITERS + 1, (1 << 32) + 20] {
+        let err = load(iters).unwrap_err();
+        assert!(
+            err.contains(&format!("hc_sinkhorn_iters ({iters})")),
+            "{err}"
+        );
+    }
+}
+
+fn check_fused_hyper_connection(b: i32, l: i32, d: i32, eps: f32) {
+    let noise = |n: i32, scale: f32, seed: u32| -> Vec<f32> {
+        let unit = noise(n as usize, seed);
+        unit.iter().map(|v| v * 2.0 * scale).collect()
+    };
+    let mut w = WeightMap::new();
+    let mut put = |name: &str, v: &[f32], shape: &[i32]| {
+        w.insert(name.to_string(), mlxcel_core::from_slice_f32(v, shape));
+    };
+    put("hc.fn", &noise(24 * 4 * d, 0.1, 1), &[24, 4 * d]);
+    put("hc.base", &noise(24, 4.0, 2), &[24]);
+    put("hc.scale", &[0.7, 1.3, 0.9], &[3]);
+    let load = |w: &WeightMap| {
+        hyper::HyperConnection::from_weights(w, "hc", d, 4, 20, eps, 1e-6).expect("hc loads")
+    };
+    let hc = load(&w);
+    // GLM5-Next ships `fn` in bf16.
+    let narrow = mlxcel_core::astype(&w["hc.fn"], mlxcel_core::dtype::BFLOAT16);
+    w.insert("hc.fn".to_string(), narrow);
+    let narrow = load(&w);
+    for (dtype, tol) in [
+        (mlxcel_core::dtype::FLOAT32, 1e-5),
+        (mlxcel_core::dtype::BFLOAT16, 1.6e-2),
+        (mlxcel_core::dtype::FLOAT16, 2e-3),
+    ] {
+        let cast = |v: &[f32], shape: &[i32]| {
+            mlxcel_core::astype(&mlxcel_core::from_slice_f32(v, shape), dtype)
+        };
+        let state = cast(&noise(b * l * 4 * d, 3.0, 3), &[b, l, 4, d]);
+        let v =
+            |a: &MlxArray| array_to_vec_f32(&mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32));
+        // `hc_expand` takes its kernel on the same condition.
+        assert!(hyper::fused_state_eligible(&state));
+        for hc in [&narrow, &hc] {
+            assert!(hc.fused_eligible(&state));
+            let (got, post, comb) = hc.forward(&state);
+            let (want, want_post, want_comb) = hc.forward_ops(&state);
+            assert_eq!(mlxcel_core::array_dtype(&got), dtype);
+            assert_eq!(mlxcel_core::array_shape(&got), [b, l, d]);
+            assert_close(&v(&got), &v(&want), tol, "collapsed");
+            assert_close(&v(&post), &v(&want_post), 1e-5, "post");
+            assert_close(&v(&comb), &v(&want_comb), 1e-5, "comb");
+        }
+
+        let (_, post, comb) = hc.forward_ops(&state);
+        let out = cast(&noise(b * l * d, 2.0, 4), &[b, l, d]);
+        let got = hyper::hc_expand(&out, &state, &post, &comb);
+        let want = hyper::hc_expand_ops(&out, &state, &post, &comb);
+        assert_eq!(mlxcel_core::array_dtype(&got), dtype);
+        assert_close(&v(&got), &v(&want), tol, "expanded");
+    }
+}
+
 #[test]
 fn hyper_head_collapse_is_sigmoid_gated_sum() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
@@ -940,9 +1304,7 @@ fn tiny_model_chunked_prefill_with_pool_remainder_matches_cpu() {
     // window across it while leaving a new remainder of 2, so the tail write
     // overlaps the rows the completed window reads. On ROCm before #2052 the
     // GPU wrote that tail into the buffer the window was still reading and
-    // the logits moved. The split also crosses a window boundary, so it is
-    // compared with the same split on the CPU stream rather than with a
-    // single pass (see `tiny_model_chunked_prefill_matches_single_pass`).
+    // the logits moved. The same split on the CPU stream is the control.
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -1018,9 +1380,149 @@ fn overlap_compress_matches_reference_math() {
     let kv = mlxcel_core::from_slice_f32(OC_KV, &[1, 2, 2, 4]);
     let gate = mlxcel_core::from_slice_f32(OC_GATE, &[1, 2, 2, 4]);
     let ape = mlxcel_core::from_slice_f32(OC_APE, &[2, 4]);
-    let out = overlap_compress_kv(&kv, &gate, &ape);
+    let out = overlap_compress_kv(&kv, &gate, &ape, None);
     assert_eq!(mlxcel_core::array_shape(&out), vec![1, 2, 2]);
     assert_close(&array_to_vec_f32(&out), OC_OUT, 2e-4, "overlap compress");
+}
+
+/// The second window on its own, given the first one's half, is the second
+/// row of the two-window call.
+#[test]
+fn overlap_compress_continues_from_the_previous_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let half = |v: &[f32]| mlxcel_core::from_slice_f32(&[v[0], v[1], v[4], v[5]], &[1, 2, 2]);
+    let previous = OverlapRows {
+        kv: half(OC_KV),
+        gate: half(OC_GATE),
+    };
+    let kv = mlxcel_core::from_slice_f32(&OC_KV[8..], &[1, 1, 2, 4]);
+    let gate = mlxcel_core::from_slice_f32(&OC_GATE[8..], &[1, 1, 2, 4]);
+    let ape = mlxcel_core::from_slice_f32(OC_APE, &[2, 4]);
+    let out = overlap_compress_kv(&kv, &gate, &ape, Some(&previous));
+    assert_close(
+        &array_to_vec_f32(&out),
+        &OC_OUT[2..],
+        2e-4,
+        "second window with its predecessor",
+    );
+}
+
+/// How the batching tests below cut a token stream into forwards.
+fn stream_cuts(len: i32) -> [(&'static str, Vec<i32>); 3] {
+    let mut chunks = vec![5, 3, 6, 1, 7];
+    chunks.push(len - chunks.iter().sum::<i32>());
+    [
+        ("one forward", vec![len]),
+        ("chunks", chunks),
+        ("single tokens", vec![1; len as usize]),
+    ]
+}
+
+/// #4601: pooled rows depend on the tokens, not on how they were batched.
+/// Without the carried window every row completed in a later call pools an
+/// empty prefix instead of its predecessor.
+#[test]
+fn pooled_rows_do_not_depend_on_batching() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let ix = Indexer::from_weights(&indexer_fixture(&args), &args, "ix", 4).expect("indexer");
+    let len = 34;
+    let x = mlxcel_core::from_slice_f32(&noise((len * 8) as usize, 21), &[1, len, 8]);
+
+    let mut whole: Option<Vec<f32>> = None;
+    for (how, cuts) in stream_cuts(len) {
+        let mut pool = PoolingCache::new(4);
+        let mut at = 0;
+        for n in cuts {
+            let part = mlxcel_core::utils::slice_axis(&x, 1, at, at + n);
+            let _ = ix.compressor.forward(&part, &mut pool, at);
+            pool.eval_state();
+            at += n;
+        }
+        assert_eq!(at, len);
+        let rows = pool.pooled().expect("pooled rows");
+        assert_eq!(mlxcel_core::array_shape(rows), vec![1, 8, 8]);
+        let rows = array_to_vec_f32(rows);
+        match &whole {
+            None => whole = Some(rows),
+            Some(whole) => assert_close(&rows, whole, 1e-5, how),
+        }
+    }
+}
+
+/// The same at model level, over scheduler-owned state: both pools of the
+/// sparse layer and the logits agree, and the carried window goes back into
+/// its slots after every forward.
+#[test]
+fn model_pooled_state_does_not_depend_on_batching() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let model = tiny_deepseek_v4_model();
+    let len = 26;
+    let tokens: Vec<i32> = (0..len).map(|v| (v * 3 + 1) % 31).collect();
+
+    let mut whole: Option<Vec<Vec<f32>>> = None;
+    for (how, cuts) in stream_cuts(len) {
+        let mut state = model.make_layer_state().expect("layer state");
+        let mut at = 0usize;
+        let mut last = Vec::new();
+        for n in cuts {
+            let ids = mlxcel_core::from_slice_i32(&tokens[at..at + n as usize], &[1, n]);
+            let logits = model
+                .forward_layer_state(&LayerStateForward::tokens(&ids), &mut [&mut state])
+                .expect("forward");
+            last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&logits, 1, n - 1, n));
+            at += n as usize;
+        }
+        let LayerState::Composite(parts) = &state[2] else {
+            panic!("the ratio-4 layer is composite");
+        };
+        assert_eq!(args.compress_ratios[2], 4);
+        let mut got = vec![last];
+        for part in &parts[1..] {
+            let pool = part.as_recurrent().expect("pool slots");
+            for slot in ["pooled", "overlap_kv", "overlap_gate"] {
+                got.push(array_to_vec_f32(pool.get(slot).expect(slot)));
+            }
+        }
+        match &whole {
+            None => whole = Some(got),
+            Some(whole) => {
+                for (got, whole) in got.iter().zip(whole) {
+                    assert_close(got, whole, 5e-3, how);
+                }
+            }
+        }
+    }
+}
+
+/// State without the carried window is refused, not continued with an empty
+/// prefix, and the refusal leaves it whole.
+#[test]
+fn pooled_state_without_its_overlap_window_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_deepseek_v4_model();
+    let mut state = model.make_layer_state().expect("layer state");
+    let ids = mlxcel_core::from_slice_i32(&[1, 2, 3, 4, 5, 6], &[1, 6]);
+    let request = LayerStateForward::tokens(&ids);
+    model
+        .forward_layer_state(&request, &mut [&mut state])
+        .expect("a fresh state runs");
+    if let LayerState::Composite(parts) = &mut state[2] {
+        parts[2]
+            .as_recurrent_mut()
+            .expect("indexer pool")
+            .put("overlap_kv", None);
+    }
+    let err = model
+        .forward_layer_state(&request, &mut [&mut state])
+        .err()
+        .expect("state without the overlap window must be refused");
+    assert!(
+        err.contains("layer 2") && err.contains("cannot be continued"),
+        "{err}"
+    );
+    assert!(state.iter().all(|layer| layer.offset() == 6));
 }
 
 #[test]
@@ -1375,32 +1877,447 @@ fn sanitize_maps_legacy_plane_onto_canonical_names() {
             20 + e,
         );
     }
-    let out = sanitize::sanitize_weights(&legacy, &args).expect("sanitize");
-    for key in [
-        "model.embed_tokens.weight",
-        "model.norm.weight",
-        "lm_head.weight",
-        "model.hc_head.fn",
-        "model.layers.0.attn_hc.fn",
-        "model.layers.0.ffn_hc.scale",
-        "model.layers.0.ffn.gate.e_score_correction_bias",
-        "model.layers.0.ffn.shared_experts.gate_proj.weight",
-        "model.layers.0.ffn.switch_mlp.down_proj.weight",
-    ] {
-        assert!(out.contains_key(key), "missing canonical key {key}");
+    for prefix in ["", "language_model."] {
+        let weights = legacy
+            .iter()
+            .map(|(k, v)| (format!("{prefix}{k}"), mlxcel_core::copy(v)))
+            .collect();
+        let out = sanitize::sanitize_weights(&weights, &args).expect("sanitize");
+        for key in [
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+            "model.hc_head.fn",
+            "model.layers.0.attn_hc.fn",
+            "model.layers.0.ffn_hc.scale",
+            "model.layers.0.ffn.gate.e_score_correction_bias",
+            "model.layers.0.ffn.shared_experts.gate_proj.weight",
+            "model.layers.0.ffn.switch_mlp.down_proj.weight",
+        ] {
+            assert!(out.contains_key(key), "missing canonical key {key}");
+        }
+        assert!(
+            !out.keys().any(|k| k.starts_with("mtp.")),
+            "mtp.* must be dropped"
+        );
+        assert!(
+            !out.keys().any(|k| k.contains("layers.7")),
+            "layers beyond num_hidden_layers must be dropped"
+        );
+        let stacked = out
+            .get("model.layers.0.ffn.switch_mlp.down_proj.weight")
+            .expect("stacked experts");
+        assert_eq!(mlxcel_core::array_shape(stacked), vec![4, 8, 8]);
     }
-    assert!(
-        !out.keys().any(|k| k.starts_with("mtp.")),
-        "mtp.* must be dropped"
+}
+
+/// mlx-vlm saves every name, and every quantization path, under
+/// `language_model.` (kwonhan/MIR-11B-preview-MLX-BF16).
+#[test]
+fn mlx_vlm_names_load_like_the_unprefixed_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let plain = tiny_weight_map(&args);
+    let mut prefixed = WeightMap::new();
+    for (k, v) in &plain {
+        prefixed.insert(format!("language_model.{k}"), mlxcel_core::copy(v));
+    }
+    let ids = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let logits = |weights: &WeightMap| {
+        let model = DeepSeekV4Model::from_weights(weights, &args).expect("load");
+        let logits = model.forward_with_caches(&ids, &mut model.make_internal_caches());
+        mlxcel_core::utils::array_to_vec_f32(&logits)
+    };
+    assert_eq!(logits(&plain), logits(&prefixed));
+}
+
+/// Two names can become one at any step of the renaming. The order of a hash
+/// map would then decide which tensor is served.
+#[test]
+fn two_tensors_for_one_name_are_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let refused = |names: &[String], what: &str| {
+        let mut weights = WeightMap::new();
+        for name in names {
+            put(&mut weights, name, &[8, 8], 1);
+            if name.ends_with(".wq_a.weight") {
+                let packed = mlxcel_core::astype(&weights[name], mlxcel_core::dtype::UINT8);
+                weights.insert(name.clone(), packed);
+            }
+        }
+        let err = sanitize::sanitize_weights(&weights, &args)
+            .err()
+            .unwrap_or_else(|| panic!("{names:?} loaded"));
+        assert!(err.contains(&format!("two tensors for `{what}`")), "{err}");
+    };
+    for (first, second, what) in [
+        // Equal without the prefix.
+        ("norm.weight", "language_model.norm.weight", "norm.weight"),
+        // Equal after the renames.
+        ("model.norm.weight", "norm.weight", "model.norm.weight"),
+        (
+            "model.norm.weight",
+            "language_model.norm.weight",
+            "model.norm.weight",
+        ),
+        (
+            "head.weight",
+            "language_model.lm_head.weight",
+            "lm_head.weight",
+        ),
+    ] {
+        refused(&[first.to_string(), second.to_string()], what);
+    }
+    // Equal once the experts are stacked.
+    let stacked = "model.layers.0.ffn.switch_mlp.gate_proj.weight";
+    for prefix in ["", "language_model."] {
+        let mut names: Vec<String> = (0..4)
+            .map(|e| format!("layers.0.ffn.experts.{e}.w1.weight"))
+            .collect();
+        names.push(format!("{prefix}{stacked}"));
+        refused(&names, stacked);
+    }
+    // Equal once `.scale` is spelled `.scales`.
+    let stem = "model.layers.0.attn.wq_a";
+    let names = ["scale", "scales", "weight"].map(|suffix| format!("{stem}.{suffix}"));
+    refused(&names, &format!("{stem}.scales"));
+}
+
+/// The names come from the checkpoint, so an error may not repeat a control
+/// character or an unbounded string.
+#[test]
+fn a_refused_tensor_name_is_printed_escaped_and_short() {
+    let name = format!("a\n\u{202e}{}", "b".repeat(5000));
+    let mut weights = WeightMap::new();
+    put(&mut weights, &name, &[1], 1);
+    put(&mut weights, &format!("language_model.{name}"), &[1], 2);
+    let err = sanitize::sanitize_weights(&weights, &tiny_args())
+        .err()
+        .expect("refused");
+    assert!(err.contains("two tensors for `a"), "{err}");
+    assert!(err.len() < 300, "{} bytes", err.len());
+    assert!(!err.contains(['\n', '\u{202e}']), "{err:?}");
+}
+
+#[test]
+fn mlx_vlm_quantization_paths_reach_their_modules() {
+    let mut args = tiny_args();
+    let block = serde_json::json!({
+        "group_size": 64, "bits": 4,
+        "language_model.model.layers.0.ffn.switch_mlp.up_proj": {"group_size": 32, "bits": 8}
+    });
+    args.quantization = Some(serde_json::from_value(block).unwrap());
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let found = args.quantization_override(path).expect("override");
+    assert_eq!((found.group_size, found.bits), (32, 8));
+    assert!(args.quantization_override("lm_head").is_none());
+}
+
+/// A conversion can list one module under both spellings. `true` only says
+/// that the module is quantized, and two sets of parameters have to agree.
+#[test]
+fn a_module_listed_under_both_quantization_paths_has_one_meaning() {
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let args = |plain: serde_json::Value, prefixed: serde_json::Value| {
+        let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+        cfg["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
+        cfg["quantization"][path] = plain;
+        cfg["quantization"][format!("language_model.{path}")] = prefixed;
+        serde_json::from_value::<ModelArgs>(cfg).unwrap()
+    };
+    let wide = serde_json::json!({"group_size": 32, "bits": 8});
+    let affine = serde_json::json!({"group_size": 32, "bits": 8, "mode": "affine"});
+    for (plain, prefixed) in [
+        (true.into(), wide.clone()),
+        (wide.clone(), true.into()),
+        (wide.clone(), affine),
+    ] {
+        let args = args(plain, prefixed).normalized().expect("valid");
+        assert_eq!(args.expert_quantization(path), (32, 8, "affine".into()));
+    }
+    let other = serde_json::json!({"group_size": 64, "bits": 8});
+    let err = args(wide, other).normalized().expect_err("refused");
+    assert!(err.contains("different parameters"), "{err}");
+}
+
+/// 32/8 describes as many packed bits as 64/4, so only the input width shows
+/// that the override does not fit the plane. `gather_qmm` would abort on it.
+#[test]
+fn an_expert_override_of_another_width_is_refused_at_load() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["hidden_size"] = 64.into();
+    cfg["quantization"] = serde_json::json!({"group_size": 64, "bits": 4});
+    let args: ModelArgs = serde_json::from_value(cfg.clone()).unwrap();
+    let mut weights = tiny_weight_map(&args.clone().normalized().unwrap());
+    let path = "model.layers.0.ffn.switch_mlp.up_proj";
+    let key = format!("{path}.weight");
+    let packed = mlxcel_core::quantize_weights(&weights[&key], 64, 4);
+    weights.insert(key, mlxcel_core::quantized_weights_w(&packed));
+    weights.insert(
+        format!("{path}.scales"),
+        mlxcel_core::quantized_weights_scales(&packed),
     );
-    assert!(
-        !out.keys().any(|k| k.contains("layers.7")),
-        "layers beyond num_hidden_layers must be dropped"
+    weights.insert(
+        format!("{path}.biases"),
+        mlxcel_core::quantized_weights_biases(&packed),
     );
-    let stacked = out
-        .get("model.layers.0.ffn.switch_mlp.down_proj.weight")
-        .expect("stacked experts");
-    assert_eq!(mlxcel_core::array_shape(stacked), vec![4, 8, 8]);
+    DeepSeekV4Model::from_weights(&weights, &args).expect("the layout that was saved");
+
+    cfg["quantization"][format!("language_model.{path}")] =
+        serde_json::json!({"group_size": 32, "bits": 8});
+    let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+    let err = DeepSeekV4Model::from_weights(&weights, &args)
+        .err()
+        .expect("refused");
+    assert!(err.contains("input width"), "{err}");
+}
+
+/// The block-float recipe mlx-vlm quantizes DeepSeek-V4 with: MXFP4 routed
+/// experts, MXFP8 shared experts and attention projections, and an affine
+/// default. The FP4 marks go on before the names change, and the expert mode
+/// comes from the override table, so both have to follow the prefix. The
+/// config of a conversion that kept its quantization still lists the paths
+/// without it.
+#[test]
+fn a_quantized_mlx_vlm_conversion_loads_like_the_unprefixed_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    for (key, value) in [
+        ("hidden_size", 32),
+        ("moe_intermediate_size", 32),
+        ("head_dim", 32),
+        ("q_lora_rank", 32),
+        ("o_lora_rank", 16),
+    ] {
+        cfg[key] = value.into();
+    }
+    let args: ModelArgs = serde_json::from_value(cfg.clone()).unwrap();
+    let mut plain = tiny_weight_map(&args.normalized().unwrap());
+    let mut modes = Vec::new();
+    for name in plain.keys() {
+        let Some(path) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if path.contains(".ffn.switch_mlp.") {
+            modes.push((path.to_string(), 4, "mxfp4"));
+        } else if [".ffn.shared_experts.", ".attn.w", ".attn.indexer.wq"]
+            .iter()
+            .any(|part| path.contains(part))
+        {
+            modes.push((path.to_string(), 8, "mxfp8"));
+        }
+    }
+    for (path, bits, mode) in &modes {
+        let key = format!("{path}.weight");
+        let packed = mlxcel_core::quantize_weights_with_mode(&plain[&key], 32, *bits, mode);
+        plain.insert(key, mlxcel_core::quantized_weights_w(&packed));
+        plain.insert(
+            format!("{path}.scales"),
+            mlxcel_core::quantized_weights_scales(&packed),
+        );
+    }
+
+    let ids = mlxcel_core::from_slice_i32(&(0..26).collect::<Vec<i32>>(), &[1, 26]);
+    let logits = |weight_prefix: &str, path_prefix: &str| {
+        let mut quantization = serde_json::json!({"group_size": 64, "bits": 8, "mode": "affine"});
+        for (path, bits, mode) in &modes {
+            quantization[format!("{path_prefix}{path}")] =
+                serde_json::json!({"group_size": 32, "bits": bits, "mode": mode});
+        }
+        let mut cfg = cfg.clone();
+        cfg["quantization"] = quantization;
+        let mut weights: WeightMap = plain
+            .iter()
+            .map(|(k, v)| (format!("{weight_prefix}{k}"), mlxcel_core::copy(v)))
+            .collect();
+        crate::models::annotate_dense_fp4_execution(&mut weights, Some(&cfg), None).unwrap();
+        let marked = format!(
+            "{weight_prefix}model.layers.0.ffn.switch_mlp.up_proj{}",
+            mlxcel_core::layers::DENSE_FP4_WEIGHT_ONLY_MARKER
+        );
+        assert!(weights.contains_key(&marked), "{marked}");
+        let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+        let model = DeepSeekV4Model::from_weights(&weights, &args).expect("load");
+        assert!(model.is_quantized());
+        array_to_vec_f32(&model.forward_with_caches(&ids, &mut model.make_internal_caches()))
+    };
+    assert!(!tiny_deepseek_v4_model().is_quantized());
+    let expected = logits("", "");
+    assert!(expected.iter().all(|x| x.is_finite()));
+    assert_eq!(logits("language_model.", "language_model."), expected);
+    assert_eq!(logits("language_model.", ""), expected);
+}
+
+/// One quantized module is enough, under its legacy name too. The dense model
+/// has hyper-connection `.scale` parameters, which are not quantization.
+#[test]
+fn a_checkpoint_with_one_quantized_module_is_quantized() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["hidden_size"] = 32.into();
+    cfg["quantization"] = serde_json::json!({"group_size": 32, "bits": 8});
+    let args: ModelArgs = serde_json::from_value(cfg).unwrap();
+    let dense = tiny_weight_map(&args.clone().normalized().unwrap());
+    let quantized = |weights: &WeightMap| {
+        let model = DeepSeekV4Model::from_weights(weights, &args).expect("load");
+        model.is_quantized()
+    };
+    assert!(dense.keys().any(|name| name.ends_with(".scale")));
+    assert!(!quantized(&dense));
+
+    let packed = mlxcel_core::quantize_weights(&dense["lm_head.weight"], 32, 8);
+    for name in ["lm_head", "head"] {
+        let mut weights: WeightMap = dense
+            .iter()
+            .filter(|(k, _)| *k != "lm_head.weight")
+            .map(|(k, v)| (k.clone(), mlxcel_core::copy(v)))
+            .collect();
+        for (suffix, plane) in [
+            ("weight", mlxcel_core::quantized_weights_w(&packed)),
+            ("scales", mlxcel_core::quantized_weights_scales(&packed)),
+            ("biases", mlxcel_core::quantized_weights_biases(&packed)),
+        ] {
+            weights.insert(format!("{name}.{suffix}"), plane);
+        }
+        assert!(quantized(&weights), "{name}");
+    }
+}
+
+/// The `nvfp4/` export of MIR-11B-preview: the declaration it ships.
+fn fp8_nvfp4_declaration() -> serde_json::Value {
+    let experts = ["w1", "w2", "w3"].map(|w| {
+        (
+            format!("layers.0.ffn.experts.0.{w}"),
+            serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}),
+        )
+    });
+    serde_json::json!({
+        "quant_method": "fp8", "activation_scheme": "dynamic", "fmt": "e4m3",
+        "scale_fmt": "ue8m0", "weight_block_size": [128, 128], "moe_quant_algo": "NVFP4",
+        "quantized_layers": serde_json::Map::from_iter(experts),
+    })
+}
+
+fn args_with_declaration(declaration: serde_json::Value) -> Result<ModelArgs, String> {
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).unwrap();
+    cfg["n_routed_experts"] = 1.into();
+    cfg["num_experts_per_tok"] = 1.into();
+    cfg["quantization_config"] = declaration;
+    serde_json::from_value(cfg).map_err(|e| e.to_string())
+}
+
+#[test]
+fn the_fp8_nvfp4_declaration_becomes_an_mlx_block() {
+    let args = args_with_declaration(fp8_nvfp4_declaration()).expect("parses");
+    let args = args.normalized().expect("valid");
+    assert_eq!((args.group_size(), args.bits()), (32, 8));
+    for proj in ["gate_proj", "down_proj", "up_proj"] {
+        let path = format!("model.layers.0.ffn.switch_mlp.{proj}");
+        assert_eq!(args.expert_quantization(&path), (16, 4, "nvfp4".into()));
+    }
+
+    for (key, value) in [
+        ("fmt", serde_json::json!("e5m2")),
+        ("scale_fmt", serde_json::json!("f32")),
+        ("weight_block_size", serde_json::json!([64, 64])),
+        ("moe_quant_algo", serde_json::json!(null)),
+        ("quantized_layers", serde_json::json!(null)),
+        (
+            "quantized_layers",
+            serde_json::json!({"layers.0.ffn.experts.0.w1": {"quant_algo": "FP8", "group_size": 16}}),
+        ),
+        (
+            "quantized_layers",
+            serde_json::json!({"layers.0.attn.wq_a": {"quant_algo": "NVFP4", "group_size": 16}}),
+        ),
+    ] {
+        let mut declaration = fp8_nvfp4_declaration();
+        declaration[key] = value;
+        let err = args_with_declaration(declaration).expect_err(key);
+        assert!(err.contains("DeepSeek-V4 fp8 quantization_config"), "{err}");
+    }
+}
+
+/// The planes built from the export's bytes hold the weights those bytes
+/// define: E4M3 times the E8M0 scale of the 128x128 block, and E2M1 times the
+/// block scale times the tensor scale.
+#[test]
+fn fp8_blocks_and_nvfp4_experts_keep_their_values() {
+    use mlxcel_core::dtype::{FLOAT32, UINT8};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = args_with_declaration(fp8_nvfp4_declaration()).expect("parses");
+    let bytes = |values: Vec<i32>, shape: &[i32]| {
+        mlxcel_core::astype(&mlxcel_core::from_slice_i32(&values, shape), UINT8)
+    };
+    let e4m3 = |b: i32| crate::models::sanitize::f8_e4m3_to_f32(b as u8);
+    let e2m1 = |n: i32| {
+        let v = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 == 0 { v } else { -v }
+    };
+
+    // 256x256: four blocks with different scales. 0x7F and 0xFF are NaN.
+    let fp8: Vec<i32> = (0..256 * 256).map(|i| (i * 7 + i / 256) % 127).collect();
+    let blocks = [120, 125, 127, 130];
+    // 32x64 NVFP4: two codes per byte, one block scale per 16 inputs.
+    let codes: Vec<i32> = (0..32 * 32).map(|i| (i * 11 + i / 32) % 256).collect();
+    let scales: Vec<i32> = (0..32 * 4).map(|i| 40 + i % 60).collect();
+    let tensor_scale = 0.037f32;
+
+    let mut weights = WeightMap::new();
+    let (p, x) = ("layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1");
+    weights.insert(format!("{p}.weight"), bytes(fp8.clone(), &[256, 256]));
+    weights.insert(format!("{p}.scale"), bytes(blocks.to_vec(), &[2, 2]));
+    weights.insert(format!("{x}.weight"), bytes(codes.clone(), &[32, 32]));
+    weights.insert(format!("{x}.weight_scale"), bytes(scales.clone(), &[32, 4]));
+    for (leaf, value) in [("weight_scale_2", tensor_scale), ("input_scale", 0.5)] {
+        weights.insert(
+            format!("{x}.{leaf}"),
+            mlxcel_core::from_slice_f32(&[value], &[]),
+        );
+    }
+    let out = sanitize::sanitize_weights(&weights, &args).expect("sanitize");
+    assert!(!out.keys().any(|k| k.contains("input_scale")));
+
+    let identity = |n: i32, lead: &[i32]| {
+        let shape: Vec<i32> = lead.iter().copied().chain([n, n]).collect();
+        let eye: Vec<f32> = (0..n * n).map(|i| f32::from(i / n == i % n)).collect();
+        mlxcel_core::from_slice_f32(&eye, &shape)
+    };
+    // `I @ W^T`: entry `[col, row]` is the weight at `[row, col]`.
+    let layer =
+        mlxcel_core::layers::UnifiedLinear::from_weights(&out, "model.layers.0.attn.wq_a", 32, 8)
+            .expect("fp8 layer");
+    let got = array_to_vec_f32(&mlxcel_core::astype(
+        &layer.forward(&identity(256, &[])),
+        FLOAT32,
+    ));
+    for row in 0..256usize {
+        for col in 0..256usize {
+            let scale = 2f32.powi(blocks[row / 128 * 2 + col / 128] - 127);
+            assert_eq!(got[col * 256 + row], e4m3(fp8[row * 256 + col]) * scale);
+        }
+    }
+
+    let prefix = "model.layers.0.ffn.switch_mlp.gate_proj";
+    let expert = crate::models::switch_layers::SwitchLinear::from_weights_with_mode(
+        &out, prefix, 16, 4, "nvfp4",
+    )
+    .expect("nvfp4 expert");
+    let first = mlxcel_core::astype(
+        &mlxcel_core::from_slice_i32(&[0], &[1]),
+        mlxcel_core::dtype::UINT32,
+    );
+    let got = array_to_vec_f32(&expert.forward(&identity(64, &[1]), &first, false));
+    for row in 0..32usize {
+        for col in 0..64usize {
+            let byte = codes[row * 32 + col / 2];
+            let code = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
+            let want = e2m1(code) * e4m3(scales[row * 4 + col / 16]) * tensor_scale;
+            assert_close(&[got[col * 32 + row]], &[want], 1e-6, "nvfp4 weight");
+        }
+    }
 }
 
 /// A legacy-namespace MLX quant ships `embed.{weight,scales,biases}` and
@@ -1515,6 +2432,27 @@ fn weight_coverage_rejects_missing_and_unknown_tensors() {
         err.contains("kv_b_proj"),
         "error must name the unknown tensor: {err}"
     );
+}
+
+/// The loaders mark every FP4 projection in the weight map before the model
+/// checks it, so a mark on a projection is not an unknown tensor.
+#[test]
+fn weight_coverage_accepts_fp4_markers_on_projections_only() {
+    let args = tiny_args();
+    let mut w = sanitize::sanitize_weights(&tiny_weight_map(&args), &args).expect("sanitize");
+    let mark = |w: &mut WeightMap, base: &str| {
+        for key in mlxcel_core::layers::dense_fp4_marker_keys(base) {
+            w.insert(key, mlxcel_core::from_slice_f32(&[1.0], &[1]));
+        }
+    };
+    for base in ["switch_mlp.up_proj", "shared_experts.down_proj"] {
+        mark(&mut w, &format!("model.layers.0.ffn.{base}"));
+    }
+    sanitize::validate_weight_coverage(&w, &args).expect("markers are not checkpoint tensors");
+
+    mark(&mut w, "model.layers.0.ffn.stray_proj");
+    let err = sanitize::validate_weight_coverage(&w, &args).unwrap_err();
+    assert!(err.contains("stray_proj"), "{err}");
 }
 
 #[test]
@@ -1676,13 +2614,7 @@ fn tiny_model_chunked_prefill_matches_single_pass() {
     // 18 tokens keep the sparse layer's Np at 4 <= index_topk, so both the
     // single pass and the chunked pass stay on the DENSE local+pooled path
     // (above index_topk the top-k indexer can legitimately tie-break exact
-    // zero ReLU scores differently between differently-shaped calls). The
-    // 16 + 2 split also keeps every completed overlap window inside one
-    // call: the reference's `_overlap_compress_kv` shifts the first feature
-    // half one window back WITHIN the ready batch, so a ratio-4 window
-    // completed at a chunk boundary sees a zero/-inf overlap prefix instead
-    // of its predecessor. That is reference behavior, not a chunking bug
-    // here; see the deepseek_v4_compress module docs.
+    // zero ReLU scores differently between differently-shaped calls).
     let prompt: Vec<i32> = (0..18).map(|v| (v * 3 + 1) % 31).collect();
 
     let input = mlxcel_core::from_slice_i32(&prompt, &[1, 18]);
@@ -1690,15 +2622,15 @@ fn tiny_model_chunked_prefill_matches_single_pass() {
     let full = model.forward_with_caches(&input, &mut caches);
     let full_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&full, 1, 17, 18));
 
-    // Same prompt in two chunks (16 + 2) through fresh caches: the pooling
+    // Same prompt in two chunks (10 + 8) through fresh caches: the pooling
     // remainder path and the rotating continuation append must reproduce the
     // single-pass last-position logits.
     let mut caches = model.make_internal_caches();
-    let chunk_a = mlxcel_core::from_slice_i32(&prompt[..16], &[1, 16]);
+    let chunk_a = mlxcel_core::from_slice_i32(&prompt[..10], &[1, 10]);
     let _ = model.forward_with_caches(&chunk_a, &mut caches);
-    let chunk_b = mlxcel_core::from_slice_i32(&prompt[16..], &[1, 2]);
+    let chunk_b = mlxcel_core::from_slice_i32(&prompt[10..], &[1, 8]);
     let chunked = model.forward_with_caches(&chunk_b, &mut caches);
-    let chunked_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&chunked, 1, 1, 2));
+    let chunked_last = array_to_vec_f32(&mlxcel_core::utils::slice_axis(&chunked, 1, 7, 8));
 
     assert_close(&chunked_last, &full_last, 5e-3, "chunked prefill parity");
 }
@@ -1730,16 +2662,12 @@ fn tiny_model_cache_barrier_is_observationally_neutral() {
 
     let mut barriered = model.make_internal_caches();
     let _ = model.forward_with_caches(&input, &mut barriered);
-    for cache in &barriered {
-        cache.eval_state();
-    }
+    eval_cache_state(&barriered, false);
     let mut barriered_last = Vec::new();
     for &tok in &steps {
         let step = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
         barriered_last = array_to_vec_f32(&model.forward_with_caches(&step, &mut barriered));
-        for cache in &barriered {
-            cache.eval_state();
-        }
+        eval_cache_state(&barriered, false);
     }
 
     assert_eq!(plain_last.len(), 32);
@@ -1960,17 +2888,25 @@ fn routed_and_shared_experts_clamp_swiglu_identically() {
         mlxcel_core::dtype::INT32,
     );
 
-    let got = array_to_vec_f32(&moe.forward(&x, &ids));
     let shared_only = array_to_vec_f32(&shared.forward(&x));
-    let scale = 1.0 + args.routed_scaling_factor;
-    assert_eq!(got.len(), shared_only.len());
-    for (i, (g, s)) in got.iter().zip(shared_only.iter()).enumerate() {
-        let want = scale * s;
-        assert!(
-            (g - want).abs() < 1e-4,
-            "channel {i}: routed and shared clamp differently, got {g}, expected \
-             {scale} * {s} = {want}"
-        );
+    // One dense expert takes a shortcut in `forward`, so check the gated path
+    // on its own too.
+    let scale = args.routed_scaling_factor;
+    let gated = moe.routed_both_ways(&x, &ids).1;
+    for (path, out, scale) in [
+        ("block", moe.forward(&x, &ids), 1.0 + scale),
+        ("gated experts", gated, scale),
+    ] {
+        let got = array_to_vec_f32(&out);
+        assert_eq!(got.len(), shared_only.len());
+        for (i, (g, s)) in got.iter().zip(shared_only.iter()).enumerate() {
+            let want = scale * s;
+            assert!(
+                (g - want).abs() < 1e-4,
+                "{path}, channel {i}: routed and shared clamp differently, got {g}, expected \
+                 {scale} * {s} = {want}"
+            );
+        }
     }
     // Guard the guard: an unclamped block would land far from this value, so
     // the identity above is only meaningful if the clamp actually bound.
@@ -2139,11 +3075,8 @@ fn deepseek_v4_config_rejects_an_unusable_sliding_window() {
 /// and each last-logits entry point returns the full forward's row as
 /// `[1, 1, vocab]`.
 ///
-/// This does not use the shared harness because its chunked check splits the
-/// prompt in half, and a DeepSeek-V4 chunk boundary that completes a
-/// compression window is not a single pass by reference behavior (see
-/// `tiny_model_chunked_prefill_matches_single_pass`). The chunked check here
-/// uses that test's 16 + 2 split and tolerance.
+/// The chunked check splits 16 + 2 at the tolerance of
+/// `tiny_model_chunked_prefill_matches_single_pass`.
 #[test]
 fn deepseek_v4_last_row_logits_match_the_full_forward() {
     use mlxcel_core::cache::SequenceId;
@@ -2271,7 +3204,61 @@ fn deepseek_v4_bare_wrapper_refuses_sequence_id() {
     );
 }
 
+/// What a sequence keeps alive is its state: no row, hidden state or graph node
+/// of an earlier step. The window's values are the tensor nothing else reads.
+#[test]
+fn decoding_retains_nothing_beyond_the_sequence_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = tiny_deepseek_v4_model();
+    let mut caches = model.make_internal_caches();
+    let retained = |caches: &[V4LayerCache]| {
+        let state: usize = caches
+            .iter()
+            .flat_map(V4LayerCache::state_arrays)
+            .map(mlxcel_core::array_nbytes)
+            .sum();
+        mlxcel_core::memory::active_memory() as i64 - state as i64
+    };
+    let decode = |steps: i32, caches: &mut Vec<V4LayerCache>| {
+        for token in 0..steps {
+            let step = mlxcel_core::from_slice_i32(&[token % 31], &[1, 1]);
+            mlxcel_core::eval(&model.forward_with_caches(&step, caches));
+        }
+    };
+    decode(256, &mut caches);
+    let before = retained(&caches);
+    decode(256, &mut caches);
+    let growth = retained(&caches) - before;
+    assert!(growth < 4096, "256 more steps retain {growth} bytes");
+}
+
 pub(crate) fn tiny_deepseek_v4_model() -> DeepSeekV4Model {
     let args = tiny_args();
     DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds")
+}
+
+/// `[MASK]` of [`tiny_mir_model`].
+pub(crate) const TINY_MASK: i32 = 40;
+
+/// A tiny MIR: vocabulary 80 with `[MASK]` at [`TINY_MASK`], a window of 48,
+/// and one layer per entry of `ratios`.
+pub(crate) fn tiny_mir_model(ratios: &[i64]) -> DeepSeekV4Model {
+    let mut model = tiny_mir_base(ratios, |_| {});
+    model.enable_mir_with(TINY_MASK, 80).expect("MIR decoding");
+    model
+}
+
+/// The checkpoint of [`tiny_mir_model`] with its weights changed by `edit`,
+/// before MIR decoding is enabled.
+pub(crate) fn tiny_mir_base(ratios: &[i64], edit: impl FnOnce(&mut WeightMap)) -> DeepSeekV4Model {
+    let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
+    cfg["vocab_size"] = serde_json::json!(80);
+    cfg["sliding_window"] = serde_json::json!(48);
+    cfg["num_hidden_layers"] = serde_json::json!(ratios.len());
+    cfg["compress_ratios"] = serde_json::json!(ratios);
+    let args: ModelArgs = serde_json::from_value(cfg).expect("parse");
+    let args = args.normalized().expect("validate");
+    let mut weights = tiny_weight_map(&args);
+    edit(&mut weights);
+    DeepSeekV4Model::from_weights(&weights, &args).expect("tiny MIR builds")
 }

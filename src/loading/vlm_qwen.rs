@@ -888,6 +888,13 @@ pub(crate) fn load_qwen3_vl(model_path: &Path) -> Result<LoadedModel> {
 }
 
 pub(crate) fn load_qwen3_vl_moe(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_qwen3_vl_moe_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_qwen3_vl_moe_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     use vision::encoders::qwen3_vl::Qwen3VLVisionConfig;
 
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
@@ -904,8 +911,16 @@ pub(crate) fn load_qwen3_vl_moe(model_path: &Path) -> Result<LoadedModel> {
     let mut weights = remap_qwen3_vl_weights(load_vlm_weights_common(model_path, None)?, true);
     models::sanitize_tied_embeddings(&mut weights, &full_config);
 
-    let text_model = models::Qwen3VLMoeModel::from_weights(&weights, &text_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load Qwen3VLMoe text model: {}", e))?;
+    let text_model = crate::models::switch_layers::stack_experts_in_range(
+        &mut weights,
+        0..text_config.num_hidden_layers,
+        Some(text_config.num_experts),
+    )
+    .and_then(|stacked| {
+        *materialized = stacked;
+        models::Qwen3VLMoeModel::from_weights(&weights, &text_config)
+    })
+    .map_err(|e| anyhow::anyhow!("Failed to load Qwen3VLMoe text model: {}", e))?;
 
     let vision_encoder = load_qwen_vision_encoder(has_vision, || {
         load_qwen3_vl_vision_encoder(&mut weights, &vision_config, "vision_tower")
@@ -1006,6 +1021,17 @@ fn load_qwen3_5_vlm_with_variant(
     model_path: &Path,
     variant: Qwen35VlmVariant,
 ) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_qwen3_5_vlm_with_variant_tracked(model_path, variant, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_qwen3_5_vlm_with_variant_tracked(
+    model_path: &Path,
+    variant: Qwen35VlmVariant,
+    materialized: &mut bool,
+) -> Result<LoadedModel> {
     use vision::encoders::qwen3_vl::Qwen3VLVisionConfig;
 
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
@@ -1093,20 +1119,18 @@ fn load_qwen3_5_vlm_with_variant(
         .map_err(|e| anyhow::anyhow!("Failed to parse Qwen3.5 text config: {}", e))?;
     text_config.validate_supported()?;
 
-    let mut text_weights = models::qwen3_5::sanitize_weights(text_weights, &text_config)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    models::sanitize_tied_embeddings(&mut text_weights, &full_config);
+    let mut text_model = models::qwen3_5::with_text_weights_tracked(text_weights, &text_config, materialized, |text_weights| {
+    models::sanitize_tied_embeddings(text_weights, &full_config);
 
     let mut text_model = models::Qwen35Model::from_weights_with_hadamard(
-        &text_weights,
+        text_weights,
         &text_config,
         hadamard.as_ref(),
     )
-    .map_err(|e| anyhow::anyhow!("Failed to load Qwen3.5 text model: {}", e))?;
+    .map_err(|e| format!("Failed to load Qwen3.5 text model: {}", e))?;
     if let Some(plan) = &loop_plan {
         text_model
-            .install_loop(plan, &text_weights)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            .install_loop(plan, text_weights)?;
         tracing::info!(
             "[SenseNova Loop] {} visits over {} layers ({} full-attention KV slots), mHC {}",
             plan.plan.len(),
@@ -1118,6 +1142,9 @@ fn load_qwen3_5_vlm_with_variant(
             )),
         );
     }
+
+        Ok(text_model)
+    }).map_err(anyhow::Error::msg)?;
 
     let mrope_section = text_config
         .rope_parameters
@@ -1480,6 +1507,13 @@ pub(crate) fn load_glm4v_moe(model_path: &Path) -> Result<LoadedModel> {
 /// [`load_qwen3_omni_speech`], so this default path stays zero-cost.
 /// Sub-configs live under `thinker_config`, as do the multimodal token ids.
 pub(crate) fn load_qwen3_omni_moe(model_path: &Path) -> Result<LoadedModel> {
+    crate::models::switch_layers::with_owned_stack_cache(
+        |materialized| load_qwen3_omni_moe_tracked(model_path, materialized),
+        anyhow::Error::msg,
+    )
+}
+
+fn load_qwen3_omni_moe_tracked(model_path: &Path, materialized: &mut bool) -> Result<LoadedModel> {
     use vision::encoders::qwen3_vl::Qwen3VLVisionConfig;
 
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
@@ -1557,8 +1591,16 @@ pub(crate) fn load_qwen3_omni_moe(model_path: &Path) -> Result<LoadedModel> {
     }
     models::sanitize_tied_embeddings(&mut weights, &full_config);
 
-    let text_model = models::Qwen3VLMoeModel::from_weights(&weights, &text_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load Qwen3-Omni text model: {}", e))?;
+    let text_model = crate::models::switch_layers::stack_experts_in_range(
+        &mut weights,
+        0..text_config.num_hidden_layers,
+        Some(text_config.num_experts),
+    )
+    .and_then(|stacked| {
+        *materialized = stacked;
+        models::Qwen3VLMoeModel::from_weights(&weights, &text_config)
+    })
+    .map_err(|e| anyhow::anyhow!("Failed to load Qwen3-Omni text model: {}", e))?;
 
     let vision_encoder = load_qwen3_vl_vision_encoder(&mut weights, &vision_config, "vision_tower")
         .map_err(|e| anyhow::anyhow!("Failed to load Qwen3-Omni vision encoder: {}", e))?;

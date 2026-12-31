@@ -12,10 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Validate the checked-in llama-server b10621 compatibility manifest.
+"""Validate the checked-in llama-server compatibility manifest.
 
-Offline structural gate for ``compat/llama-server/b10621/`` (issue #1443,
-epic #1431). Runs without network or the b10621 archive; the binary-facing
+Offline structural gate for ``compat/llama-server/b13368/`` (issue #1443,
+epic #1431). Runs without network or the official archive; the binary-facing
 half of the gate lives in ``tests/llama_compat_manifest.rs`` (option
 spellings, env bindings, and defaults against the two server binaries) and
 ``src/server/llama_compat_tests.rs`` (mounted routes and native request
@@ -106,13 +106,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[2]
-MANIFEST_DIR = REPO / "compat" / "llama-server" / "b10621"
+MANIFEST_DIR = REPO / "compat" / "llama-server" / "b13368"
 
 VALID_STATES = {"supported", "aliased", "not_applicable", "deferred", "by_design"}
 KIND_ORDER = {"option": 0, "route": 1, "native_request_field": 2}
 
 # Manifest document schema, independent of the pinned llama.cpp release.
-# Bumped alongside `scripts/compat/extract_b10621_manifest.py`,
+# Bumped alongside `scripts/compat/extract_llama_server_manifest.py`,
 # `tests/llama_compat_manifest.rs`, and `src/server/llama_compat_tests.rs`:
 # 2 when pin.json's `shards` field changed from a bare name list to a mapping
 # of shard name to its owning-issue set, 3 when every entry gained the
@@ -122,7 +122,7 @@ KIND_ORDER = {"option": 0, "route": 1, "native_request_field": 2}
 MANIFEST_SCHEMA_VERSION = 4
 
 # Fact keys the extractor owns, per entry kind, in the order it emits them.
-# Mirrors `FACT_KEYS` in `scripts/compat/extract_b10621_manifest.py`.
+# Mirrors `FACT_KEYS` in `scripts/compat/extract_llama_server_manifest.py`.
 ENTRY_FACT_KEYS = {
     "option": [
         "kind",
@@ -150,7 +150,7 @@ ENTRY_FACT_KEYS = {
 }
 
 # Policy keys every entry carries, in the order the extractor writes them.
-# Mirrors `NEW_POLICY` in `scripts/compat/extract_b10621_manifest.py`; the two
+# Mirrors `NEW_POLICY` in `scripts/compat/extract_llama_server_manifest.py`; the two
 # orders must stay byte-identical, because the extractor's canonical merge is
 # what fixes key order on regeneration and a mismatch would make a manifest
 # that validates once and then churns on every regeneration.
@@ -187,22 +187,22 @@ MLXCEL_CLAIM_KEYS = {
     "field",
 }
 
-# Frozen-reference invariants for the b10621 pin. These are properties of
+# Frozen-reference invariants for the v1.2.0 (b13368) pin. These are properties of
 # the pinned upstream release, so they can never drift while the pin holds;
 # a mismatch means the manifest was corrupted or regenerated against the
 # wrong binary.
-EXPECTED_HELP_ENTRIES = 249
-EXPECTED_LONG_SPELLINGS = 323
-EXPECTED_LLAMA_ENVS = 134
+EXPECTED_HELP_ENTRIES = 270
+EXPECTED_LONG_SPELLINGS = 345
+EXPECTED_LLAMA_ENVS = 160
 # Routes and native request fields are frozen properties of the pin too.
 # They need their OWN constants rather than a pin.json comparison alone:
 # pin.json is written by the same extractor run that writes the shards, so
 # a regression in `parse_routes` / `parse_schema` that drops entries also
 # lowers the recorded count and the two agree on the wrong number.
-EXPECTED_ROUTES = 53
-EXPECTED_NATIVE_FIELDS = 74
+EXPECTED_ROUTES = 66
+EXPECTED_NATIVE_FIELDS = 70
 EXPECTED_ARCHIVE_SHA256 = (
-    "429c8270608600188035e5e92f7d78dffb7900904fe7dd7e6a84f48068cd13cf"
+    "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c"
 )
 
 errors: list[str] = []
@@ -603,7 +603,7 @@ def main() -> int:
         type=Path,
         default=MANIFEST_DIR,
         help="manifest directory to validate (default: the checked-in "
-        "compat/llama-server/b10621). Referenced test paths are still resolved "
+        "compat/llama-server/b13368). Referenced test paths are still resolved "
         "against the repository root, so a copy elsewhere validates the same "
         "way; this exists for the companion negative test "
         "scripts/ci/check_llama_compat_manifest_test.sh",
@@ -727,7 +727,7 @@ def main() -> int:
     if len(llama_envs) != EXPECTED_LLAMA_ENVS:
         err(f"expected {EXPECTED_LLAMA_ENVS} LLAMA_* env vars, found {len(llama_envs)}")
     if routes != EXPECTED_ROUTES:
-        err(f"expected {EXPECTED_ROUTES} b10621 routes, found {routes}")
+        err(f"expected {EXPECTED_ROUTES} routes, found {routes}")
     if fields != EXPECTED_NATIVE_FIELDS:
         err(
             f"expected {EXPECTED_NATIVE_FIELDS} native request fields, "

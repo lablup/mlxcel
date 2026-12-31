@@ -22,7 +22,7 @@
 //! rest of the llama-server b10621 UI / tools / proxy / agent group
 //! (`src/cli/ui_compat_args.rs`) stays hidden and keeps failing startup with
 //! its existing one-line diagnostic. The manifest records the same split
-//! in `compat/llama-server/b10621/ui-tools-mcp-gcp.json`, and
+//! in `compat/llama-server/b13368/ui-tools-mcp-gcp.json`, and
 //! `tests/llama_compat_manifest.rs` checks those `hidden` claims against the
 //! dumped flag surface; this file checks what an operator actually sees.
 

@@ -32,7 +32,8 @@ use mlxcel_core::layers::UnifiedLinear;
 /// `widths` is the output width of the gate and up projections and the input
 /// width of the down projection.
 ///
-/// Used by: [`check_swiglu_shapes`], Mixtral's stacked experts
+/// Used by: [`check_swiglu_shapes`], the stacked experts of Mixtral and
+///          GraniteMoe
 pub(crate) fn served_intermediate_size(prefix: &str, widths: [i32; 3], declared: usize) -> usize {
     static REPORTED: LazyLock<Mutex<HashSet<(usize, usize)>>> = LazyLock::new(Mutex::default);
 
@@ -64,7 +65,7 @@ pub(crate) fn served_intermediate_size(prefix: &str, widths: [i32; 3], declared:
 /// it, a projection of another width aborts the process at the first forward.
 ///
 /// Used by: Llama3 (and Mistral, Qwen2, Mllama and the Idefics2 connector,
-///          which share its MLP), Qwen3, Gemma3, IQuestLoopCoder
+///          which share its MLP), Qwen3, Gemma3, IQuestLoopCoder, Granite
 pub(crate) fn check_swiglu_shapes(
     prefix: &str,
     gate_proj: &UnifiedLinear,

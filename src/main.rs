@@ -370,6 +370,7 @@ enum Commands {
     ///     mlxcel tune --op paged-decode-splits               # one op
     ///     mlxcel tune -m models/llama-3.2-1b-instruct-4bit   # head geometry from a checkpoint
     ///     mlxcel tune --dry-run                              # print the matrix, profile nothing
+    ///     mlxcel tune --precision --dry-run -m models/gpt-oss-20b-mxfp4-q4  # plan an FP4 precision search
     ///
     /// Then run with `MLXCEL_AUTOTUNE=cache` to consume the tuned tactics, or
     /// `MLXCEL_AUTOTUNE=1` to additionally tune unseen shapes on first use.
@@ -1421,7 +1422,8 @@ fn parse_reasoning_effort(s: &str) -> Result<String, String> {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionCliOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
@@ -1435,7 +1437,7 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (default 0.9;
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (default 0.9;
     /// Nemotron-Labs-Diffusion takes the checkpoint's
     /// `default_diffusion_threshold` first)
     #[arg(
@@ -1464,9 +1466,10 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_full_canvas: bool,
 
     /// Decode mode for models trained for autoregressive, block-diffusion
-    /// and self-speculative decoding (Nemotron-Labs-Diffusion; default: the
-    /// checkpoint's `default_generation_mode`, `ar` when absent). Other
-    /// models refuse `diffusion` and `linear_speculative` and ignore `ar`.
+    /// and self-speculative decoding (Nemotron-Labs-Diffusion and MIR;
+    /// default: the checkpoint's `default_generation_mode`, `ar` when absent
+    /// and for MIR). Other models refuse `diffusion` and
+    /// `linear_speculative` and ignore `ar`.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
@@ -1474,13 +1477,32 @@ pub(crate) struct DiffusionCliOptions {
     )]
     pub(crate) generation_mode: Option<String>,
 
+    /// Show the block being denoised in the terminal, redrawn in place with
+    /// the changed characters underlined (DiffusionGemma, and MIR's
+    /// diffusion and linear_speculative modes; other models and interactive
+    /// chat print a notice and run as usual). No effect when stdout is not a
+    /// terminal or TERM=dumb
+    #[arg(long = "diffusing", default_value_t = false)]
+    pub(crate) diffusing: bool,
+
+    /// With `--diffusing`, update the shown block every N denoising steps,
+    /// or every N rounds of MIR's self-speculation
+    #[arg(
+        long = "diffusing-interval",
+        value_name = "N",
+        default_value = "1",
+        requires = "diffusing"
+    )]
+    pub(crate) diffusing_interval: std::num::NonZeroUsize,
+
     #[command(flatten)]
     pub(crate) nld: NldDiffusionCliOptions,
 }
 
-/// Block-diffusion sampler flags of Nemotron-Labs-Diffusion, shared by
-/// `generate`/`run` and `serve`. They apply with `--generation-mode
-/// diffusion` only and are refused for every other family and mode.
+/// Flags of the Nemotron-Labs-Diffusion and MIR decode modes, shared by
+/// `generate`/`run` and `serve`. The last two are MIR's; the others are
+/// Nemotron-Labs-Diffusion's block-diffusion sampler. Each is refused for
+/// every other family and mode.
 #[derive(Args, Debug, Clone, Default, PartialEq)]
 pub(crate) struct NldDiffusionCliOptions {
     /// Reveal rule of Nemotron-Labs-Diffusion block diffusion: native,
@@ -1531,10 +1553,31 @@ pub(crate) struct NldDiffusionCliOptions {
         value_parser = parse_unit_interval
     )]
     pub(crate) ar_weight: Option<f32>,
+
+    /// Tokens per block of MIR's diffusion and linear_speculative modes: 8,
+    /// 16 or 32, and 6 for linear_speculative only (default 16; for
+    /// linear_speculative on Apple GPUs 8, or 6 when the model is quantized)
+    #[arg(
+        long = "diffusion-block-length",
+        value_name = "N",
+        value_parser = mlxcel::models::mir::parse_block_length
+    )]
+    pub(crate) diffusion_block_length: Option<usize>,
+
+    /// Let MIR block diffusion rewrite a token it already placed when its new
+    /// prediction reaches this confidence, with up to two extra passes per
+    /// block (0.9 is the checkpoint's setting; 0 or unset: no editing)
+    #[arg(
+        long = "diffusion-edit-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    pub(crate) diffusion_edit_threshold: Option<f32>,
 }
 
 impl NldDiffusionCliOptions {
-    /// The first of these flags the command line set, as it is spelled.
+    /// The first Nemotron-Labs-Diffusion flag the command line set, as it is
+    /// spelled.
     pub(crate) fn first_set(&self) -> Option<&'static str> {
         [
             (
@@ -1562,6 +1605,22 @@ impl NldDiffusionCliOptions {
         .into_iter()
         .find_map(|(set, flag)| set.then_some(flag))
     }
+
+    /// The first MIR flag the command line set, as it is spelled.
+    pub(crate) fn first_mir_set(&self) -> Option<&'static str> {
+        [
+            (
+                self.diffusion_block_length.is_some(),
+                "--diffusion-block-length",
+            ),
+            (
+                self.diffusion_edit_threshold.is_some(),
+                "--diffusion-edit-threshold",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag))
+    }
 }
 
 /// Validate `--diffusion-transfer-sampler` at parse time against the
@@ -1582,6 +1641,8 @@ impl Default for DiffusionCliOptions {
             diffusion_max_canvas_length: None,
             diffusion_full_canvas: false,
             generation_mode: None,
+            diffusing: false,
+            diffusing_interval: std::num::NonZeroUsize::MIN,
             nld: NldDiffusionCliOptions::default(),
         }
     }
@@ -1947,7 +2008,7 @@ pub(crate) struct ServeArgs {
     #[arg(short = 'a', long, env = "LLAMA_ARG_ALIAS", value_name = "NAME")]
     alias: Option<String>,
 
-    /// Host address to bind to (a value ending in .sock is served as a Unix domain socket)
+    /// Addresses to listen on, comma-separated (one ending in .sock is served as a Unix domain socket)
     #[arg(long, env = "LLAMA_ARG_HOST", default_value = "127.0.0.1")]
     host: String,
 
@@ -2707,12 +2768,11 @@ pub(crate) struct ServeArgs {
 
     /// Allowed origins for CORS (default: `*`)
     ///
-    /// Follows llama-server b10621: the value is emitted verbatim as
-    /// `Access-Control-Allow-Origin`, except for `*` (which echoes the request
-    /// `Origin` while `--cors-credentials` is on) and the special value
-    /// `localhost` (which echoes the `Origin` only when its host is
-    /// `localhost`, `127.0.0.1` or `::1`). For per-origin matching against a
-    /// list, use the mlxcel-native `--allowed-origins` instead; the two are
+    /// Follows llama-server v1.2.0: `*` allows every origin, `localhost`
+    /// allows same-origin requests only, and any other value is a
+    /// comma-separated list of allowed origins. Unless the value is `*`, other
+    /// cross-origin requests are refused with 403. The mlxcel-native
+    /// `--allowed-origins` only sets the response header; the two are
     /// mutually exclusive on the command line. Also reads
     /// `LLAMA_ARG_CORS_ORIGINS` after parsing (#2664): `--allowed-origins` on
     /// the command line makes it ignored, and setting it together with
@@ -2822,7 +2882,11 @@ pub(crate) struct ServeArgs {
     sleep_idle_seconds: i64,
 
     /// Path to save slot kv cache (default: disabled)
-    #[arg(long = "slot-save-path", value_name = "PATH")]
+    #[arg(
+        long = "slot-save-path",
+        env = "LLAMA_ARG_SLOT_SAVE_PATH",
+        value_name = "PATH"
+    )]
     slot_save_path: Option<PathBuf>,
 
     /// Enable model warmup on startup
@@ -2835,7 +2899,12 @@ pub(crate) struct ServeArgs {
 
     // Default sampling parameters.
     /// Default sampling temperature
-    #[arg(long = "temp", visible_alias = "temperature", default_value_t = 0.8)]
+    #[arg(
+        long = "temp",
+        visible_alias = "temperature",
+        env = "LLAMA_ARG_TEMPERATURE",
+        default_value_t = 0.8
+    )]
     temp: f32,
 
     /// Default top-K sampling
@@ -2843,11 +2912,11 @@ pub(crate) struct ServeArgs {
     top_k: i32,
 
     /// Default top-P (nucleus) sampling
-    #[arg(long, default_value_t = 0.95)]
+    #[arg(long, env = "LLAMA_ARG_TOP_P", default_value_t = 0.95)]
     top_p: f32,
 
     /// Default min-P sampling
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, env = "LLAMA_ARG_MIN_P", default_value_t = 0.05)]
     min_p: f32,
 
     /// Default locally typical sampling, parameter p (1.0 = disabled)
@@ -2908,15 +2977,15 @@ pub(crate) struct ServeArgs {
     repeat_last_n: usize,
 
     /// Default repetition penalty multiplier
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, env = "LLAMA_ARG_REPEAT_PENALTY", default_value_t = 1.0)]
     repeat_penalty: f32,
 
     /// Default presence penalty
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, env = "LLAMA_ARG_PRESENCE_PENALTY", default_value_t = 0.0)]
     presence_penalty: f32,
 
     /// Default frequency penalty
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, env = "LLAMA_ARG_FREQUENCY_PENALTY", default_value_t = 0.0)]
     frequency_penalty: f32,
 
     // DRY sampling parameters.
@@ -3778,11 +3847,13 @@ pub(crate) struct ServeArgs {
 #[command(next_help_heading = "Diffusion Options")]
 pub(crate) struct DiffusionServeOptions {
     /// Maximum denoising steps per canvas block (diffusion models only;
-    /// default: the checkpoint's generation_config, typically 48)
+    /// default: the checkpoint's generation_config, typically 48; MIR's
+    /// default is its block length, plus 2 with editing)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
 
-    /// Emit a diffusion progress update every N denoising steps.
+    /// Emit a diffusion progress update every N denoising steps, or every
+    /// N rounds of MIR's self-speculation.
     #[arg(long, value_name = "N", default_value = "1")]
     pub(crate) diffusing_interval: std::num::NonZeroUsize,
 
@@ -3796,9 +3867,9 @@ pub(crate) struct DiffusionServeOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
-    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
-    /// `default_diffusion_threshold` first)
+    /// and for Nemotron-Labs-Diffusion and MIR block diffusion (diffusion
+    /// models only; default 0.9, and Nemotron-Labs-Diffusion takes the
+    /// checkpoint's `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
@@ -3806,11 +3877,11 @@ pub(crate) struct DiffusionServeOptions {
     )]
     pub(crate) diffusion_threshold: Option<f32>,
 
-    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
-    /// for every request (default: the checkpoint's
-    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
-    /// scheduler; `diffusion` and `linear_speculative` serve one request at
-    /// a time. Other models refuse them.
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion or MIR
+    /// checkpoint in for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent and for MIR). `ar` keeps
+    /// the batched scheduler; `diffusion` and `linear_speculative` serve one
+    /// request at a time. Other models refuse them.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
@@ -3924,6 +3995,14 @@ fn cli_model_dir(command: &Commands) -> Option<&std::path::Path> {
     }
 }
 
+/// Runs before any library constructor, so the threads OpenBLAS starts in one
+/// block the stop signals too (#4551). `settle` in `main` undoes it for
+/// commands that do not serve.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static BLOCK_STOP_SIGNALS: extern "C" fn() = mlxcel::server::stop_signals::block_before_main;
+
 fn main() -> anyhow::Result<()> {
     // reqwest is built without a bundled rustls provider; install ring before
     // any client exists (the client builders also do this, so it is belt only).
@@ -4003,6 +4082,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Before anything below can start a thread, which would inherit the mask.
+    mlxcel::server::stop_signals::settle(matches!(cli.command, Commands::Serve(_)));
+
     init_cli_tracing(&cli.command);
 
     // Fix `--mla-latent-quant` (or `MLXCEL_MLA_LATENT_QUANT`) for the process
@@ -4076,9 +4158,35 @@ fn main() -> anyhow::Result<()> {
     // `mlxcel tune --serving`, or from the model directory, a shared catalog
     // or the built-in one). Operator-set variables win; must run before any
     // MLX op or worker thread. `tune` sets its children's knobs itself.
-    if !matches!(cli.command, Commands::Tune(_)) {
+    // The combined search checks quality under the staged tactics and knobs.
+    // Other tune commands never read a catalog entry implicitly.
+    let staged = matches!(&cli.command, Commands::Tune(args) if args.combined_profile);
+    if staged {
+        let Commands::Tune(args) = &cli.command else {
+            unreachable!()
+        };
+        let path = args
+            .output
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing staged profile"))?;
+        anyhow::ensure!(
+            std::env::var_os(mlxcel_core::autotune::catalog::TUNING_PROFILE_ENV).as_deref()
+                == Some(path.as_os_str()),
+            "mismatched staged profile"
+        );
+    }
+    if staged || !matches!(cli.command, Commands::Tune(_)) {
         let lines =
             mlxcel_core::autotune::catalog::apply_tuning_profile(cli_model_dir(&cli.command));
+        if staged {
+            anyhow::ensure!(
+                !lines.is_empty()
+                    && !lines
+                        .iter()
+                        .any(|line| line.starts_with("tuning profile: ignored")),
+                "could not load the staged profile"
+            );
+        }
         for line in lines {
             match &mut cli.command {
                 Commands::Serve(args) => args

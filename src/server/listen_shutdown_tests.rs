@@ -84,7 +84,7 @@ async fn start(target: ListenTarget, drain: Duration) -> Running {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let served = tokio::spawn(async move {
         let mut tx = Some(tx);
-        serve(&target, router(), options, |addr| {
+        serve(std::slice::from_ref(&target), router(), options, |addr| {
             let _ = tx.take().expect("announced once").send(addr.to_string());
         })
         .await
@@ -253,7 +253,9 @@ async fn a_shutdown_requested_before_the_bind_does_not_serve() {
     let mut announced = false;
     let served = tokio::time::timeout(
         Duration::from_secs(5),
-        serve(&target, router(), options, |_| announced = true),
+        serve(std::slice::from_ref(&target), router(), options, |_| {
+            announced = true
+        }),
     )
     .await
     .expect("returns at once");

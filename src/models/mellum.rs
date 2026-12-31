@@ -1115,8 +1115,13 @@ impl MellumModel {
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
         // Stack per-expert tensors and drop a tied lm_head in place (no copy) so
         // the constructor sees the same pre-stacked layout as upstream.
-        Self::sanitize(&mut weights, &args)?;
-        let model = Self::from_weights(&weights, &args)?;
+        let model = crate::models::switch_layers::with_stack_cache(
+            &mut weights,
+            |weights, materialized| {
+                Self::prepare_checkpoint(weights, &args, materialized)?;
+                Self::from_weights(weights, &args)
+            },
+        )?;
         Ok((model, args))
     }
 
@@ -1189,6 +1194,16 @@ impl MellumModel {
     /// naming the key, the expert index and both shapes when one expert's
     /// plane differs in shape or dtype from expert 0's (issue #3320).
     pub fn sanitize(weights: &mut WeightMap, args: &ModelArgs) -> Result<(), String> {
+        crate::models::switch_layers::with_stack_cache(weights, |weights, materialized| {
+            Self::prepare_checkpoint(weights, args, materialized)
+        })
+    }
+
+    fn prepare_checkpoint(
+        weights: &mut WeightMap,
+        args: &ModelArgs,
+        materialized: &mut bool,
+    ) -> Result<(), String> {
         if args.tie_word_embeddings {
             weights.remove("lm_head.weight");
         }
@@ -1197,18 +1212,15 @@ impl MellumModel {
         // never reads it; the MTP drafter loads it on its own (issue #3263).
         weights.retain(|name, _| !mlxcel_core::drafter::is_native_mtp_tensor_name(name));
 
-        let probe = "model.layers.0.mlp.experts.0.up_proj.weight";
-        if !weights.contains_key(probe) {
-            return Ok(());
-        }
-
+        // Layer zero may be dense or already stacked. stack_experts checks
+        // each projection for numbered tensors before consuming anything.
         for l in 0..args.num_hidden_layers {
             if !args.is_moe_layer(l) {
                 continue;
             }
             let prefix = format!("model.layers.{}", l);
             for proj in ["gate_proj", "up_proj", "down_proj"] {
-                stack_experts(weights, &prefix, proj, args.num_experts)?;
+                stack_experts(weights, &prefix, proj, args.num_experts, materialized)?;
             }
         }
         Ok(())
@@ -1216,7 +1228,10 @@ impl MellumModel {
 }
 
 /// Stack `{prefix}.mlp.experts.{e}.{proj}.{suffix}` across experts into
-/// `{prefix}.mlp.switch_mlp.{proj}.{suffix}` for weight/scales/biases.
+/// `{prefix}.mlp.switch_mlp.{proj}.{suffix}` including ModelOpt output multipliers.
+///
+/// Set `materialized` when a stack was evaluated here (CUDA only, issue #4211): the
+/// caller then clears the buffer cache once, after its last layer.
 ///
 /// Used by: [`MellumModel::sanitize`], the Mellum MTP drafter's sanitize.
 pub(crate) fn stack_experts(
@@ -1224,37 +1239,16 @@ pub(crate) fn stack_experts(
     prefix: &str,
     proj: &str,
     num_experts: usize,
+    materialized: &mut bool,
 ) -> Result<(), String> {
-    for suffix in ["weight", "scales", "biases"] {
-        let first = format!("{}.mlp.experts.0.{}.{}", prefix, proj, suffix);
-        if !weights.contains_key(&first) {
-            continue;
-        }
-        let mut parts = Vec::with_capacity(num_experts);
-        for e in 0..num_experts {
-            let key = format!("{}.mlp.experts.{}.{}.{}", prefix, e, proj, suffix);
-            match weights.remove(&key) {
-                Some(w) => parts.push(w),
-                None => return Ok(()),
-            }
-        }
-        // `stack_owned` aborts on a shape mismatch, so refuse one before it
-        // runs (issue #3320).
-        let borrowed: Vec<(usize, &MlxArray)> = parts
-            .iter()
-            .enumerate()
-            .map(|(e, part)| (e, part.as_ref().expect("weight map holds no null handles")))
-            .collect();
-        crate::models::switch_layers::refuse_mismatched_expert_parts(&borrowed, |e| {
-            format!("{}.mlp.experts.{}.{}.{}", prefix, e, proj, suffix)
-        })?;
-        let stacked = mlxcel_core::stack_owned(&parts, 0);
-        weights.insert(
-            format!("{}.mlp.switch_mlp.{}.{}", prefix, proj, suffix),
-            stacked,
-        );
-    }
-    Ok(())
+    crate::models::switch_layers::drain_expert_bank(
+        weights,
+        &format!("{prefix}.mlp.experts"),
+        proj,
+        &format!("{prefix}.mlp.switch_mlp.{proj}"),
+        materialized,
+        Some(num_experts),
+    )
 }
 
 pub(crate) fn get_weight_copy(

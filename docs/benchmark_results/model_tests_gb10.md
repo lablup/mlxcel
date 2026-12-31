@@ -6,6 +6,8 @@ Compatibility and single-stream decode/prefill performance for mlxcel models on 
 
 Three rows were re-measured on 2026-11-04 after the failures in the first pass were fixed: the BitNet pair (a CUDA grid-axis limit in `bitlinear_matmul`) and DiffusionGemma (the bench harness now drives the model-owned block-diffusion loop the server serves). Those rows come from `benchmarks/cuda_gb10_2026-11-04_recheck.csv` and `benchmarks/cuda_gb10_vlm_2026-11-04_recheck.csv`, at `630aaeba` plus the two uncommitted fixes, recorded as `630aaeba-dirty`.
 
+The [MIR and Gemma BF16 comparison](mir-modes-gb10-2026-12-30.md) on 2026-12-30 uses a separate 384-token workload. The sweep below retains its original prompt and output lengths.
+
 ## Test Environment
 
 | Item | Value |

@@ -353,6 +353,43 @@ foreach(_pf ${_all_patches})
   endforeach()
 endforeach()
 
+# CUDA 12.9 family targets occupy the same real-code slot as their generic
+# architecture. nvcc therefore rejects target-wide `sm_100` and `sm_100f` in
+# one translation unit. Keep a plain 100 unchanged by default; it gets an
+# exact 100a image only on the FP4 sources below, so unrelated CUDA objects
+# retain their existing code. When the operator explicitly asks for both 100
+# and a real 100f target, retain generic compute_100 PTX but let the requested
+# family target provide the only real image.
+if(MLX_BUILD_CUDA AND DEFINED MLX_CUDA_ARCHITECTURES)
+  set(_mlxcel_requested_cuda_architectures "${MLX_CUDA_ARCHITECTURES}")
+  set(_mlxcel_requested_has_plain_sm100 OFF)
+  set(_mlxcel_requested_has_sm100f_real OFF)
+  foreach(_entry IN LISTS _mlxcel_requested_cuda_architectures)
+    if(_entry STREQUAL "100")
+      set(_mlxcel_requested_has_plain_sm100 ON)
+    elseif(_entry STREQUAL "100f" OR _entry STREQUAL "100f-real")
+      set(_mlxcel_requested_has_sm100f_real ON)
+    endif()
+  endforeach()
+  if(_mlxcel_requested_has_plain_sm100 AND
+     _mlxcel_requested_has_sm100f_real)
+    set(_mlxcel_normalized_cuda_architectures "")
+    foreach(_entry IN LISTS _mlxcel_requested_cuda_architectures)
+      if(_entry STREQUAL "100")
+        list(APPEND _mlxcel_normalized_cuda_architectures "100-virtual")
+      else()
+        list(APPEND _mlxcel_normalized_cuda_architectures "${_entry}")
+      endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _mlxcel_normalized_cuda_architectures)
+    set(MLX_CUDA_ARCHITECTURES "${_mlxcel_normalized_cuda_architectures}")
+    message(
+      STATUS
+        "Normalized CUDA architectures '${_mlxcel_requested_cuda_architectures}' "
+        "to '${MLX_CUDA_ARCHITECTURES}' to avoid duplicate SM100 family code")
+  endif()
+endif()
+
 add_subdirectory(${mlx_SOURCE_DIR} ${mlx_BINARY_DIR})
 
 # ----------------------------- CUDA CCCL ---------------------------------
@@ -429,7 +466,141 @@ if(MLX_BUILD_CUDA)
     endif()
   endif()
 
-  # ------------------- Routed NVFP4 MoE (lablup/mlxcel#4390) ---------------
+  # -------------------- FP4 kernel target registry -------------------------
+  # Blackwell FP4 MMA images do not follow the generic CUDA cubin/PTX
+  # compatibility rules. Record every architecture-specific (`a`) or
+  # family-specific (`f`) image this build emits, so both the low-level
+  # dispatcher and mlxcel-core can distinguish compiled support from the live
+  # device check. A plain 100 gets its exact per-source 100a image, which keeps
+  # the pre-CUDA-12.9 path and does not change unrelated CUDA sources. An
+  # explicit 100f target opts into the compatible 10.x family image. A plain
+  # 103 gets its exact 103a image. Qualified generic entries do not gain an
+  # image implicitly.
+  set(_mlxcel_fp4_target_definitions "")
+  foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
+    if(_entry STREQUAL "100")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM100A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
+    elseif(_entry MATCHES "^100f(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM100F_TARGET=1)
+    elseif(_entry MATCHES "^100a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM100A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM100A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM100_TARGET=1)
+    elseif(_entry STREQUAL "103" OR _entry MATCHES "^103a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM103A_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM103A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM103_TARGET=1)
+    elseif(_entry STREQUAL "110" OR _entry MATCHES "^110a(-real|-virtual)?$")
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM110_CUBLAS_TARGET=1
+           MLXCEL_FP4_NV_GROUPED_SM110A_TARGET=1
+           MLXCEL_FP4_MX_DENSE_SM110_TARGET=1)
+    elseif(_entry MATCHES "^120(a(-real|-virtual)?|-real|-virtual)?$")
+      if(_entry STREQUAL "120" OR _entry MATCHES "^120a")
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_GROUPED_SM120_TARGET=1
+             MLXCEL_FP4_MX_DENSE_SM120_TARGET=1)
+      endif()
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM120_CUBLAS_TARGET=1)
+    elseif(_entry MATCHES "^121(a(-real|-virtual)?|-real|-virtual)?$")
+      if(_entry STREQUAL "121" OR _entry MATCHES "^121a")
+        list(APPEND _mlxcel_fp4_target_definitions
+             MLXCEL_FP4_NV_GROUPED_SM121_TARGET=1
+             MLXCEL_FP4_MX_DENSE_SM121_TARGET=1)
+      endif()
+      list(APPEND _mlxcel_fp4_target_definitions
+           MLXCEL_FP4_NV_DENSE_SM121_CUBLAS_TARGET=1)
+    endif()
+  endforeach()
+  if(_mlxcel_fp4_target_definitions)
+    list(REMOVE_DUPLICATES _mlxcel_fp4_target_definitions)
+    # Only these translation units consume fp4_capability.h or publish the
+    # registry masks. Keeping the manifest source-local avoids rebuilding or
+    # changing unrelated CUDA kernels when the FP4 image set changes.
+    set(_mlxcel_fp4_registry_sources
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/quantized.cpp"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe.cpp"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_dense.cu"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cu"
+        "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/qmm/fp_qmv.cu")
+    foreach(_src IN LISTS _mlxcel_fp4_registry_sources)
+      set_property(
+        SOURCE "${_src}"
+        TARGET_DIRECTORY mlx
+        APPEND
+        PROPERTY COMPILE_DEFINITIONS ${_mlxcel_fp4_target_definitions})
+    endforeach()
+  endif()
+  message(
+    STATUS
+      "FP4 kernel target registry: ${_mlxcel_fp4_target_definitions}")
+
+  # ----------------------- Dense MXFP4 GEMM -------------------------------
+  # This is a separate translation unit because MXFP4 owns group-32 UE8M0
+  # scaling and must never be reached through the NVFP4 cuBLASLt mode. Plain
+  # Blackwell targets receive the architecture-specific image required by the
+  # native block-scaled MMA instruction; already-qualified targets need no
+  # duplicate generate-code entry.
+  set(_mlxcel_mxfp4_dense
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_dense.cu")
+  if(EXISTS "${_mlxcel_mxfp4_dense}")
+    target_sources(mlx PRIVATE "${_mlxcel_mxfp4_dense}")
+    set(_mlxcel_mxfp4_arch_flags "")
+    foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
+      if(_entry MATCHES "^(100|103|110|120|121)$")
+        set(_sm "${CMAKE_MATCH_1}")
+        list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
+        list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a-real" _a_real_index)
+        if(_a_index EQUAL -1 AND _a_real_index EQUAL -1)
+          list(APPEND _mlxcel_mxfp4_arch_flags
+               "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
+        endif()
+      endif()
+    endforeach()
+    set_property(
+      SOURCE "${_mlxcel_mxfp4_dense}"
+      TARGET_DIRECTORY mlx
+      APPEND
+      PROPERTY COMPILE_OPTIONS ${_mlxcel_mxfp4_arch_flags})
+    message(
+      STATUS
+        "Dense MXFP4 kernel: mxfp4_dense.cu extra flags "
+        "'${_mlxcel_mxfp4_arch_flags}'")
+  endif()
+
+  # ---------------------- Grouped MXFP4 GEMM -----------------------------
+  # Keep the routed implementation separate from the dense translation unit:
+  # it owns device-side expert histograms and pointer-array grouped GEMM, while
+  # reusing the same exact-target MX MMA contract and architecture images.
+  set(_mlxcel_mxfp4_grouped_cpp
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cpp")
+  set(_mlxcel_mxfp4_grouped_cu
+      "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/mxfp4_grouped.cu")
+  if(EXISTS "${_mlxcel_mxfp4_grouped_cpp}" AND
+     EXISTS "${_mlxcel_mxfp4_grouped_cu}")
+    target_sources(
+      mlx PRIVATE
+      "${_mlxcel_mxfp4_grouped_cpp}"
+      "${_mlxcel_mxfp4_grouped_cu}")
+    set_property(
+      SOURCE "${_mlxcel_mxfp4_grouped_cu}"
+      TARGET_DIRECTORY mlx
+      APPEND
+      PROPERTY COMPILE_OPTIONS ${_mlxcel_mxfp4_arch_flags})
+    message(
+      STATUS
+        "Grouped MXFP4 kernel: mxfp4_grouped.cu extra flags "
+        "'${_mlxcel_mxfp4_arch_flags}'")
+  endif()
+
+  # ---------------- Routed NVFP4 MoE (lablup/mlxcel#4390, #4542) -----------
   # The overlay copy above puts new files into the MLX source tree, but MLX's
   # own CMake lists its CUDA sources by name, so a file with no upstream
   # counterpart is copied and never compiled. Register the MoE files here by
@@ -443,23 +614,30 @@ if(MLX_BUILD_CUDA)
     target_sources(mlx PRIVATE "${mlx_SOURCE_DIR}/${_src}")
   endforeach()
   message(STATUS "Routed NVFP4 MoE sources: ${_mlxcel_fused_moe_sources}")
-  # The grouped GEMM in fused_moe_sm120.cu issues the block-scaled NVFP4 MMA,
-  # which CUTLASS compiles only under `CUTLASS_ARCH_MMA_SM120A_ENABLED` /
-  # `SM121A_ENABLED`, that is for the architecture-specific `120a`/`121a`
-  # targets. A plain `121` image would build the kernel with its MMA compiled
-  # out. CUTLASS's `CUTLASS_ARCH_MMA_SM12x_SUPPORTED` follows the nvcc version
-  # only, so it cannot tell the host pass whether any 12.x target is being
-  # built. Both are settled here, for this one translation unit, the same way
-  # as fp_quantize.cu below: plain 120/121 entries also get their `a` image,
-  # and `MLXCEL_MOE_SM12X_TARGET` marks that a 12.x target exists. Without
-  # it the file compiles only the host stubs, so an sm_80/90/100 build carries
-  # no MoE kernel. The file exports host entry points only (no `-rdc`).
+  # The shared grouped source issues architecture-specific block-scaled NVFP4
+  # MMA on exact SM100a, SM103a, SM110a, SM120a and SM121a images. Plain Blackwell
+  # entries get their exact `a` image for this translation unit only, while
+  # already-qualified entries are left alone. The source definitions say
+  # which CUTLASS families must be instantiated; without either family it
+  # compiles host stubs only. The file exports host entry points (no `-rdc`).
   set(_mlxcel_moe_kernels
       "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fused_moe_sm120.cu")
   set(_mlxcel_moe_arch_flags "")
+  set(_mlxcel_moe_has_sm100 OFF)
   set(_mlxcel_moe_has_sm12x OFF)
   foreach(_entry IN LISTS MLX_CUDA_ARCHITECTURES)
-    if(_entry MATCHES "^(12[01])a")
+    if(_entry MATCHES "^(100|103|110)a")
+      set(_mlxcel_moe_has_sm100 ON)
+    elseif(_entry MATCHES "^(100|103|110)$")
+      set(_mlxcel_moe_has_sm100 ON)
+      set(_sm "${CMAKE_MATCH_1}")
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a" _a_index)
+      list(FIND MLX_CUDA_ARCHITECTURES "${_sm}a-real" _a_real_index)
+      if(_a_index EQUAL -1 AND _a_real_index EQUAL -1)
+        list(APPEND _mlxcel_moe_arch_flags
+             "--generate-code=arch=compute_${_sm}a,code=[sm_${_sm}a]")
+      endif()
+    elseif(_entry MATCHES "^(12[01])a")
       set(_mlxcel_moe_has_sm12x ON)
     elseif(_entry MATCHES "^(12[01])$")
       set(_mlxcel_moe_has_sm12x ON)
@@ -474,19 +652,27 @@ if(MLX_BUILD_CUDA)
       endif()
     endif()
   endforeach()
-  if(_mlxcel_moe_has_sm12x AND EXISTS "${_mlxcel_moe_kernels}")
+  set(_mlxcel_moe_definitions "")
+  if(_mlxcel_moe_has_sm100)
+    list(APPEND _mlxcel_moe_definitions MLXCEL_MOE_SM100_TARGET=1)
+  endif()
+  if(_mlxcel_moe_has_sm12x)
+    list(APPEND _mlxcel_moe_definitions MLXCEL_MOE_SM12X_TARGET=1)
+  endif()
+  if((_mlxcel_moe_has_sm100 OR _mlxcel_moe_has_sm12x)
+     AND EXISTS "${_mlxcel_moe_kernels}")
     set_source_files_properties(
       "${_mlxcel_moe_kernels}" TARGET_DIRECTORY mlx
       PROPERTIES COMPILE_OPTIONS "${_mlxcel_moe_arch_flags}"
-                 COMPILE_DEFINITIONS "MLXCEL_MOE_SM12X_TARGET=1")
+                 COMPILE_DEFINITIONS "${_mlxcel_moe_definitions}")
     message(
       STATUS
-        "Routed NVFP4 MoE kernels: fused_moe_sm120.cu built for 12.x, extra "
-        "flags '${_mlxcel_moe_arch_flags}'")
+        "Routed NVFP4 MoE kernels: fused_moe_sm120.cu definitions "
+        "'${_mlxcel_moe_definitions}', extra flags '${_mlxcel_moe_arch_flags}'")
   else()
     message(
       STATUS
-        "Routed NVFP4 MoE kernels: no 12.x target in MLX_CUDA_ARCHITECTURES, "
+        "Routed NVFP4 MoE kernels: no exact SM100/103/110/120/121 target, "
         "host stubs only")
   endif()
   # fused_moe_sm120.cu is modified from a CUTLASS example at one commit, and
@@ -514,17 +700,18 @@ if(MLX_BUILD_CUDA)
   # MLX compiles its hardware NVFP4/MXFP4 converters, the
   # `cvt.rn.satfinite.e2m1x2.f32` family in
   # mlx/backend/cuda/quantized/nvfp4_quantize.cuh, only when nvcc is compiling
-  # for an architecture-specific target, which it signals with
-  # `__CUDA_ARCH_SPECIFIC__` and which CMake spells as the `a` suffix. Every
+  # for an architecture- or family-specific target, signaled by
+  # `__CUDA_ARCH_SPECIFIC__` / `__CUDA_ARCH_FAMILY_SPECIFIC__` and spelled by
+  # CMake with the `a` / `f` suffix. Every
   # architecture list this project shipped named Blackwell plainly, so those
   # converters were compiled out of every release artifact and every test, and
   # block-float quantization silently took a scalar CUTLASS fallback (#1934).
   #
-  # Naming the whole target `<sm>a` fixes that and charges every kernel for it.
-  # CUTLASS derives `CUTLASS_ARCH_MMA_SM121A_ENABLED` from the same macro, so
-  # the decode kernels compile differently too, and on a device the suffix
-  # matches, the architecture-specific image is the one the driver loads rather
-  # than an alternative it can ignore.
+  # Naming the whole target `<sm>a` or `<sm>f` fixes that and charges every
+  # kernel for it. CUTLASS derives its feature gates from the same macros, so
+  # the decode kernels compile differently too, and on a compatible device the
+  # feature-specific image is the one the driver loads rather than an
+  # alternative it can ignore.
   #
   # `fp_quantize.cu` is the only translation unit that can reach the
   # converters: it is the only file that includes `fp_quantize.cuh`, which is
@@ -539,7 +726,7 @@ if(MLX_BUILD_CUDA)
   set(_fp_quantize
       "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/fp_quantize.cu")
   #
-  # A capability the list already names architecture-specific needs nothing
+  # A capability the list already names architecture- or family-specific needs nothing
   # added: the whole target is compiled that way for it, and asking nvcc for the
   # same `--generate-code` twice is an error rather than a no-op. This is not
   # hypothetical, it is what an operator following the pre-#1934 advice to build
@@ -568,6 +755,9 @@ if(MLX_BUILD_CUDA)
       endif()
     endif()
   endforeach()
+  if(_fp_quantize_arch_flags)
+    list(REMOVE_DUPLICATES _fp_quantize_arch_flags)
+  endif()
   if(_fp_quantize_arch_flags)
     if(NOT EXISTS "${_fp_quantize}")
       # Silence here is the original defect: the capability disappears and

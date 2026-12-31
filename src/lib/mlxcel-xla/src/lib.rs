@@ -160,6 +160,8 @@ mod ssm_probe;
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod delta_probe;
 #[cfg(any(feature = "iree", test))]
+mod hyper_probe;
+#[cfg(any(feature = "iree", test))]
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod tuning;
 #[cfg(feature = "iree")]
@@ -278,6 +280,8 @@ pub use emitter::{
     run_gemma3n_qmv_diagnostic_probe, run_gemma3n_rms_diagnostic_probe,
     run_gemma3n_sdpa_vector_context_diagnostic_probe,
 };
+#[cfg(feature = "iree")]
+pub use hyper_probe::run_hyper_probe;
 /// Test support only (issue #2954): the single-sequence engine exposes the
 /// prefill C entry with caller-supplied positions, so a device test can prove
 /// the C boundary bounds values the public API never forwards.
@@ -291,7 +295,7 @@ pub use iree::IreeRaggedLlama;
 pub use iree::{DeepStackPrefillDiagnostics, PreparedPrefillDiagnostics};
 /// Test support only (issue #2923): batch-KV allocation instrumentation.
 #[cfg(feature = "test-support")]
-pub use iree::{batch_kv_allocation_counters, reset_batch_kv_allocation_counters};
+pub use iree::{PoolProbe, batch_kv_allocation_counters, reset_batch_kv_allocation_counters};
 /// Test support only (issue #3340): per-slot recurrent-state allocation
 /// instrumentation.
 #[cfg(feature = "test-support")]
@@ -328,6 +332,9 @@ pub fn set_prefill_chunk_for_thread(chunk: Option<usize>) {
 /// Test support only (issue #2961): resident-weight upload instrumentation.
 #[cfg(feature = "test-support")]
 pub use iree::{reset_weight_upload_counters, weight_upload_counters};
+/// Test support only (issue #4574): a device open that fails late.
+#[cfg(feature = "test-support")]
+pub use local_task::open_device_failing_late;
 pub use local_task::{
     LOCAL_TASK_WORKERS_ENV, is_local_task_device, local_task_workers_for, parse_local_task_workers,
 };
@@ -841,9 +848,12 @@ impl XlaInferenceSession {
             ));
         }
         let decode_started = std::time::Instant::now();
-        let first = self.decode_step(prompt_tokens[split])?;
-        let tokens = self.drive_greedy(first, max_new_tokens, eos_token_ids, on_token)?;
+        let tokens = self
+            .decode_step(prompt_tokens[split])
+            .and_then(|first| self.drive_greedy(first, max_new_tokens, eos_token_ids, on_token));
         let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+        self.release_unused_memory();
+        let tokens = tokens?;
         Ok((
             tokens,
             GreedyTiming {
@@ -891,6 +901,13 @@ impl XlaInferenceSession {
         drive_greedy_loop(first, max_new_tokens, eos_token_ids, on_token, |token| {
             self.decode_step(token)
         })
+    }
+
+    /// Give the device memory a finished request left in the pool back
+    /// (issue #4469).
+    fn release_unused_memory(&mut self) {
+        #[cfg(feature = "iree")]
+        self.engine.release_unused_memory();
     }
 
     /// Seed KV from a complete token prompt and return the prefill argmax.
@@ -989,7 +1006,9 @@ impl XlaInferenceSession {
         )
         .map_err(|error| error.to_string())?;
         let first = self.prefill_deepstack_prepared(request)?;
-        self.drive_greedy(first, max_new_tokens, eos_token_ids, |_| true)
+        let tokens = self.drive_greedy(first, max_new_tokens, eos_token_ids, |_| true);
+        self.release_unused_memory();
+        tokens
     }
 
     /// Greedy generation seeded by Gemma3n post-scale embeddings and dense PLE.
@@ -1010,7 +1029,9 @@ impl XlaInferenceSession {
         )
         .map_err(|error| error.to_string())?;
         let first = self.prefill_gemma3n_prepared(request)?;
-        self.drive_greedy(first, max_new_tokens, eos_token_ids, |_| true)
+        let tokens = self.drive_greedy(first, max_new_tokens, eos_token_ids, |_| true);
+        self.release_unused_memory();
+        tokens
     }
 
     /// Streaming greedy generation from prepared embeddings. The embeddings
@@ -1031,7 +1052,9 @@ impl XlaInferenceSession {
         validate_request_capacity(prepared.sequence_len, max_new_tokens, self.context_capacity)
             .map_err(|error| error.to_string())?;
         let first = self.prefill_prepared(prepared)?;
-        self.drive_greedy(first, max_new_tokens, eos_token_ids, on_token)
+        let tokens = self.drive_greedy(first, max_new_tokens, eos_token_ids, on_token);
+        self.release_unused_memory();
+        tokens
     }
 }
 

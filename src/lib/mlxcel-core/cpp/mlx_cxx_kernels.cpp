@@ -156,6 +156,7 @@ namespace {
     // warp=32 at device bind. A wave64 target (gfx9) would need the reduction to
     // start at 32, not 16, so the launch below pins the block to 32 lanes and
     // this constant travels with it.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* BITLINEAR_HIP_SOURCE = R"(
         // The fold below starts at 16, which is correct only for a 32-lane
         // wavefront. On a wave64 target (CDNA: gfx90a, gfx942) it would fold
@@ -214,6 +215,7 @@ namespace {
             }
         }
     )";
+#endif
 
     struct BitlinearKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -454,6 +456,7 @@ namespace {
     // rather than a template argument, so hipRTC compiles one kernel per
     // dtype instead of one per activation size (the ROCm JIT cache has no
     // eviction).
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* XIELU_HIP_SOURCE = R"(
         {
         #pragma clang fp contract(off)
@@ -476,6 +479,7 @@ namespace {
         out[i] = static_cast<T>(selected + bx);                             // add
         }
     )";
+#endif
 
     struct XieluKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -751,6 +755,7 @@ namespace {
     // fold inside those 32 lanes: on a wave32 target (gfx11, gfx12) they are
     // the whole wave, and on a wave64 target (CDNA) the width splits the wave
     // into two 32-lane segments that are again exactly two rows.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* SSM_HIP_SOURCE = R"(
         // The wave32 guard every #1814 port carries (#2067 port
         // requirements), spelled as the bitlinear port spells it because
@@ -807,6 +812,7 @@ namespace {
             out[d_idx] = (T)(acc + x_ * (float)D[h_idx]);
         }
     )";
+#endif
 
     struct SsmKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -2869,6 +2875,7 @@ __device__ __forceinline__ T mamba1_decay(T dt, TA a) {
     // a custom kernel cannot reproduce. The template args are the Metal ones
     // (T, N, Dm); `A` and the state arrive as float32 for this variant, every
     // other input as T.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* MAMBA1_SCAN_HIP_SOURCE = R"(
         // 32-lane wavefront only. The guard is inert on AMD clang 23; the
         // port is held to 32-lane devices by `port_for` (#2147), see
@@ -2920,6 +2927,7 @@ __device__ __forceinline__ T mamba1_decay(T dt, TA a) {
             state_out[((size_t)b * Dm + d) * N + lane] = s;
         }
     )";
+#endif
 
     struct Mamba1ScanKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -3488,6 +3496,7 @@ namespace {
     // same, so the hipRTC cache key carries `T` exactly as the CUDA key does.
     // Precise `expf`/`tanhf` as in CUDA; hipRTC compiles at -O3 without
     // fast-math, so they stay the precise library calls.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* MOE_GATEUP_HIP_SOURCE = R"(
         // The fold below starts at 16 and covers one 32-lane row. Every
         // shuffle states width 32, so on a wave64 target (CDNA: gfx90a,
@@ -3556,6 +3565,7 @@ namespace {
             }
         }
     )";
+#endif
 
     struct MoeGateUpKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -3625,6 +3635,7 @@ const mlxcel::KernelPorts& moe_gateup_ports() {
     // `moe_down_ports()`: SwitchGLU and GeGLU through
     // `run_fused_moe_two_kernel`, and Nemotron-H's opt-in squared-ReLU path
     // through `moe_down_kernel_fn()`.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* MOE_DOWN_HIP_SOURCE = R"(
         // 32-lane wavefront only; see MOE_GATEUP_HIP_SOURCE.
         #if defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ != 32
@@ -3691,6 +3702,7 @@ const mlxcel::KernelPorts& moe_gateup_ports() {
             out[eslot * Din + h] = (float)scores[eslot] * d;
         }
     )";
+#endif
 
     struct MoeDownKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -3803,6 +3815,7 @@ const mlxcel::KernelPorts& moe_down_ports() {
     // template args are the Metal ones (T, K, Din, Dff, bits, group_size), so
     // the hipRTC cache key carries the activation dtype `T`; `indices` is
     // always uint32 and the weights always packed uint32.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* MOE_FC1_RELU2_HIP_SOURCE = R"(
         // 32-lane wavefront only. The guard is inert on AMD clang 23; the
         // port is held to 32-lane devices by `port_for` (#2147), see
@@ -3845,6 +3858,7 @@ const mlxcel::KernelPorts& moe_down_ports() {
             act_g[eslot * Dff + f] = r * r;       // ^2
         }
     )";
+#endif
 
     struct MoeFc1Relu2KernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -4566,6 +4580,7 @@ namespace {
     // instead of being re-read from `x_out`; its values are the T values
     // written there. `D <= 6656` (the caller's cap) bounds the register array
     // at 28 floats per thread.
+#ifdef MLXCEL_BRIDGE_ROCM_BACKEND
     static const char* ADD3_LN_HIP_SOURCE = R"(
         // The folds below assume 32-lane wavefronts and a 256-thread block of
         // eight of them, as layer_norm.hip's WARP_SIZE does on RDNA. Every
@@ -4682,6 +4697,7 @@ namespace {
             }
         }
     )";
+#endif
 
     struct Add3LayerNormKernelHolderHip {
         std::optional<mlx::core::fast::CustomKernelFunction> kernel;

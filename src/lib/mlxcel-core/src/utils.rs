@@ -777,7 +777,8 @@ pub fn array_to_vec_f32(arr: &MlxArray) -> Vec<f32> {
 ///
 /// Used by: Kokoro (`src/models/kokoro/ops.rs`), Qwen3-Omni code2wav
 /// (`src/audio/qwen3_omni_moe/code2wav_blocks.rs`), ACE-Music decoder
-/// (`src/musicgen/ace_music/decoder/mod.rs`).
+/// (`src/musicgen/ace_music/decoder/mod.rs`), FP4 quality gate
+/// (`src/precision_quality/mod.rs`).
 pub fn try_array_to_vec_f32(arr: &MlxArray) -> Result<Vec<f32>, String> {
     let bytes = ffi::try_array_to_raw_bytes(&ffi::astype(arr, dtype::FLOAT32))
         .map_err(|e| e.to_string())?;
@@ -1365,6 +1366,100 @@ pub fn create_causal_mask_with_window_full(
     window: Option<i32>,
 ) -> UniquePtr<MlxArray> {
     additive_causal_window_mask(size, offset, window)
+}
+
+/// The sliding-window mask with the vision block-wise bidirectional overlay for
+/// one query chunk `[query_start, query_start + size)` of a longer prefill
+/// (issue #4472).
+///
+/// Returns the additive f32 `[size, key_len]` mask (`0.0` attend, `-inf`
+/// blocked): row `r` is logical position `(key_len - total_q) + query_start + r`
+/// on the key axis whose column `c` is logical key position `c`. `window > 0`
+/// applies the sliding band and bounds the overlay the way
+/// `overlay_block_bidirectional_windowed` does (same-block keys ahead of the
+/// query open, keys behind it only while `q - k < window`); `window <= 0`
+/// leaves the band off and the overlay unbounded, matching
+/// `overlay_block_bidirectional`.
+///
+/// This is the chunk-sized form of taking the dense
+/// `create_causal_mask_with_window_full(total_q, kept_prior, Some(window))`
+/// mask, overlaying the block ids on it, and slicing out the chunk's rows: the
+/// same iota comparisons build it, so a prefill can build and release one
+/// `[chunk, key_len]` mask per chunk instead of retaining a dense `[q, k]` f32
+/// mask for the whole prompt.
+///
+/// `block_ids` is an int32 `[>= query_start + size]` vector assigning each
+/// position a block id (non-negative for a contiguous image/video span, `-1`
+/// otherwise). Key-side ids left-pad with `-1` when `key_len > total_q` (a
+/// cached prefix cannot match), and take the trailing `key_len` ids when it is
+/// shorter, exactly as the dense overlay does.
+///
+/// Used by: `layers::vision_sliding_prefill_attention`
+/// (`src/lib/mlxcel-core/src/layers.rs`), the query-chunked Gemma 4 vision
+/// sliding path (`Attention::attend`, issue #4472).
+pub fn sliding_window_vision_mask_chunk(
+    size: i32,
+    key_len: i32,
+    query_start: i32,
+    total_q: i32,
+    window: i32,
+    block_ids: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    debug_assert!(size > 0, "chunk size must be positive, got {size}");
+    debug_assert!(
+        key_len >= total_q,
+        "key axis {key_len} is shorter than the query axis {total_q}"
+    );
+    let kept_prior = key_len - total_q;
+    let q_pos0 = kept_prior + query_start;
+
+    // Row coordinates as logical positions [size, 1]; columns [1, key_len].
+    let q_pos = ffi::reshape(&ffi::arange_i32(q_pos0, q_pos0 + size, 1), &[size, 1]);
+    let k_pos = ffi::reshape(&ffi::arange_i32(0, key_len, 1), &[1, key_len]);
+
+    // Base causal band: k <= q and, with a window, k >= q - window + 1.
+    let mut allowed = ffi::less_equal(&k_pos, &q_pos);
+    if window > 0 {
+        let q_low = ffi::reshape(
+            &ffi::arange_i32(q_pos0 - window + 1, q_pos0 - window + 1 + size, 1),
+            &[size, 1],
+        );
+        allowed = ffi::logical_and(&allowed, &ffi::greater_equal(&k_pos, &q_low));
+    }
+
+    // Block-wise bidirectional overlay: same non-negative id on the query and
+    // key side, bounded behind the query by the same window when one is set.
+    let q_ids = ffi::slice(block_ids, &[query_start], &[query_start + size]);
+    let q_ids = ffi::reshape(&q_ids, &[size, 1]);
+    let id_len = ffi::array_shape(block_ids)[0];
+    let k_ids = if key_len == id_len {
+        ffi::reshape(block_ids, &[1, key_len])
+    } else if key_len < id_len {
+        let tail = ffi::slice(block_ids, &[id_len - key_len], &[id_len]);
+        ffi::reshape(&tail, &[1, key_len])
+    } else {
+        let padded = ffi::pad(block_ids, &[key_len - id_len, 0], -1.0);
+        ffi::reshape(&padded, &[1, key_len])
+    };
+    let zero = ffi::from_slice_i32(&[0], &[1]);
+    let q_non_neg = ffi::greater_equal(&q_ids, &zero);
+    let eq = ffi::equal(&q_ids, &k_ids);
+    let mut same_block = ffi::logical_and(&q_non_neg, &eq);
+    if window > 0 {
+        // `k_pos > q_pos - window` right-aligned on the key axis, built from
+        // two 1-D iota columns so no [size, key_len] distance array is formed.
+        let q_floor = ffi::reshape(
+            &ffi::arange_i32(q_pos0 - window, q_pos0 - window + size, 1),
+            &[size, 1],
+        );
+        let in_window = ffi::greater(&k_pos, &q_floor);
+        same_block = ffi::logical_and(&same_block, &in_window);
+    }
+    allowed = ffi::logical_or(&allowed, &same_block);
+
+    let zero_f32 = crate::from_slice_f32(&[0.0], &[1, 1]);
+    let neg_inf = crate::from_slice_f32(&[f32::NEG_INFINITY], &[1, 1]);
+    ffi::where_cond(&allowed, &zero_f32, &neg_inf)
 }
 
 /// Build the sliding-window attention mask for a multi-token prefill
@@ -2018,18 +2113,7 @@ pub fn align_to_na_tile_floor(len: usize) -> usize {
     (len / NA_TILE_SIZE) * NA_TILE_SIZE
 }
 
-/// SplitMix64's output for the state `value`: adjacent inputs give unrelated
-/// outputs, which is what deriving one seed from another needs.
-///
-/// Used by: Qwen4ExpPle (n-gram hash multipliers) and StageDecode (one random
-/// key per token of the ACE-Music song stages).
-#[must_use]
-pub fn splitmix64(value: u64) -> u64 {
-    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
+pub use mlxcel_model_spec::qwen4_ngram::splitmix64;
 
 /// Create a causal attention mask for a tile-aligned padded prefill.
 ///
@@ -2212,6 +2296,10 @@ mod prefill_causal_mode_tests;
 #[cfg(test)]
 #[path = "utils_prefill_sliding_mask_tests.rs"]
 mod prefill_sliding_mask_tests;
+
+#[cfg(test)]
+#[path = "utils_vision_mask_chunk_tests.rs"]
+mod vision_mask_chunk_tests;
 
 #[cfg(test)]
 mod tests {

@@ -46,6 +46,7 @@ struct FakeServingEngine {
     during_pump: Option<Box<dyn FnOnce() + Send>>,
     active: BTreeSet<u64>,
     text_submissions: Vec<Vec<i32>>,
+    last_text_params: Option<SampleParams>,
     /// The budget each admitted text request was submitted with, so the
     /// admission-budget clamp is observable.
     text_budgets: Vec<usize>,
@@ -87,8 +88,9 @@ impl XlaServingEngine for FakeServingEngine {
         &mut self,
         prompt: &[i32],
         max_new_tokens: usize,
-        _params: SampleParams,
+        params: SampleParams,
     ) -> Result<u64, String> {
+        self.last_text_params = Some(params);
         self.text_submissions.push(prompt.to_vec());
         self.text_budgets.push(max_new_tokens);
         Ok(self.activate())
@@ -562,8 +564,8 @@ fn receive_done(rx: &mpsc::Receiver<GenerateEvent>) -> GenerationResult {
             | GenerateEvent::TokenWithLogprobs(_, _, _)
             | GenerateEvent::Prefill(_) => {}
             GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-            GenerateEvent::Admitted => {
-                panic!("unexpected Metal memory admission on the XLA worker")
+            GenerateEvent::Admitted | GenerateEvent::Preview(_) => {
+                panic!("unexpected Metal memory admission or preview on the XLA worker")
             }
             GenerateEvent::RequestMemoryRejected(error) => {
                 panic!("unexpected Metal memory rejection on the XLA worker: {error}")
@@ -609,8 +611,10 @@ fn receive_until_done(rx: &mpsc::Receiver<GenerateEvent>) -> Vec<Seen> {
                 return seen;
             }
             GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-            GenerateEvent::Admitted | GenerateEvent::RequestMemoryRejected(_) => {
-                panic!("unexpected Metal memory event on the XLA worker")
+            GenerateEvent::Admitted
+            | GenerateEvent::Preview(_)
+            | GenerateEvent::RequestMemoryRejected(_) => {
+                panic!("unexpected Metal memory or preview event on the XLA worker")
             }
         }
     }
@@ -1172,6 +1176,102 @@ fn unsupported_output_features_are_rejected_before_engine_admission() {
     assert!(worker.engine.prepared_submissions.is_empty());
 }
 
+fn admit_sampled_text(
+    worker: &mut XlaServeWorker<FakeServingEngine>,
+    options: ServerGenerateOptions,
+) -> mpsc::Receiver<GenerateEvent> {
+    let (tx, rx) = mpsc::channel();
+    worker.admit(
+        String::new(),
+        Some(vec![1]),
+        options,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        media(0, 0, 0),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    rx
+}
+
+fn assert_sampler_rejected(name: &str, configure: impl FnOnce(&mut crate::SamplingConfig)) {
+    let mut worker = worker(None);
+    let mut opts = options(1);
+    opts.sampling.temperature = 0.8;
+    opts.sampling.top_k = 40;
+    configure(&mut opts.sampling);
+
+    let rx = admit_sampled_text(&mut worker, opts);
+    assert!(worker.engine.text_submissions.is_empty(), "{name}");
+    assert!(worker.states.is_empty(), "{name}");
+    let Ok(GenerateEvent::Error(error)) = rx.try_recv() else {
+        panic!("expected an admission error for {name}");
+    };
+    assert!(
+        error.contains(&format!("does not support {name}")),
+        "{error}"
+    );
+}
+
+#[test]
+fn sampler_admission_rejects_top_n_sigma() {
+    assert_sampler_rejected("top_n_sigma", |s| s.top_n_sigma = 1.0);
+}
+
+#[test]
+fn sampler_admission_rejects_typical_p() {
+    assert_sampler_rejected("typical_p", |s| s.typical_p = 0.5);
+}
+
+#[test]
+fn sampler_admission_rejects_p_less() {
+    assert_sampler_rejected("p_less", |s| s.p_less = true);
+}
+
+#[test]
+fn sampler_admission_rejects_xtc_probability() {
+    assert_sampler_rejected("xtc_probability", |s| {
+        s.xtc_probability = 1.0;
+        s.xtc_threshold = 0.5;
+    });
+    assert_sampler_rejected("xtc_probability", |s| {
+        s.temperature = 0.0;
+        s.xtc_probability = 0.5;
+    });
+}
+
+#[test]
+fn sampler_admission_preserves_supported_and_inactive_filters() {
+    for (temperature, top_k, probability, threshold) in [
+        (0.8, 40, 0.0, 0.3),
+        (0.8, 40, 1.0, 1.0),
+        (0.0, 40, 0.0, 0.3),
+        (0.8, 1, 0.0, 0.3),
+    ] {
+        let mut worker = worker(None);
+        let mut opts = options(1);
+        opts.sampling.temperature = temperature;
+        opts.sampling.top_k = top_k;
+        opts.sampling.top_p = 0.9;
+        opts.sampling.min_p = 0.05;
+        opts.sampling.xtc_probability = probability;
+        opts.sampling.xtc_threshold = threshold;
+        if temperature == 0.0 || top_k == 1 {
+            opts.sampling.top_n_sigma = 1.0;
+            opts.sampling.typical_p = 0.5;
+            opts.sampling.p_less = true;
+        }
+
+        let rx = admit_sampled_text(&mut worker, opts);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(worker.engine.text_submissions, vec![vec![1]]);
+        let params = worker.engine.last_text_params.unwrap();
+        assert_eq!(params.top_p, 0.9);
+        assert_eq!(params.min_p, 0.05);
+    }
+}
+
 #[test]
 fn declared_audio_video_and_unqualified_images_never_fall_back_to_text() {
     let mut worker = worker(None);
@@ -1323,7 +1423,9 @@ fn stop_finish_without_a_token_event_returns_empty_content_and_no_completion_tok
             panic!("a second prefill report was sent: {stats:?}")
         }
         GenerateEvent::Error(error) => panic!("unexpected generation failure: {error}"),
-        GenerateEvent::Admitted => panic!("unexpected Metal memory admission on the XLA worker"),
+        GenerateEvent::Admitted | GenerateEvent::Preview(_) => {
+            panic!("unexpected Metal memory admission or preview on the XLA worker")
+        }
         GenerateEvent::RequestMemoryRejected(error) => {
             panic!("unexpected Metal memory rejection on the XLA worker: {error}")
         }

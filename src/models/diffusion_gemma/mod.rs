@@ -39,11 +39,11 @@
 //! `None` and the text path stays byte-identical to phase 1. Server serving
 //! is phase 3.
 
-mod generate;
+pub(crate) mod generate;
 
 pub use generate::{
     DiffusionFinishReason, DiffusionGenerateOptions, DiffusionGenerationStats,
-    DiffusionSamplerKind, diffusion_debug_canvas_enabled,
+    DiffusionSamplerKind, SnapshotCallback, diffusion_debug_canvas_enabled,
 };
 
 use crate::models::gemma4::{

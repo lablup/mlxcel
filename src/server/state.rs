@@ -589,6 +589,11 @@ pub struct AppState {
     effective_context_size: usize,
     /// Static media-input capability flags resolved once at startup.
     pub media_support: ModelMediaSupport,
+    /// Whether this server answers `"diffusing": true` with replacement
+    /// previews, resolved once from the model and `--generation-mode`.
+    ///
+    /// Used by: the WebUI catalog and the queue of a streaming response.
+    pub denoising_previews: bool,
     /// `MLXCEL_VIDEO_DIR_ALLOWLIST`, canonicalized once at startup (issue
     /// #1766).
     ///
@@ -911,7 +916,8 @@ pub(crate) fn attach_native_chat_renderer_for_model(
 /// keeps Jinja: an operator `--chat-template` / `--chat-template-file`
 /// override keeps the Jinja path, and so does a checkpoint template that
 /// already renders DSML itself (`｜DSML｜` in its source), which a future
-/// release may ship.
+/// release may ship. MIR shares the architecture but not the vocabulary, so
+/// the encoder's role tokens are plain text to it.
 fn deepseek_v4_uses_native_encoder(
     model_dir: &std::path::Path,
     chat_template: &ChatTemplateProcessor,
@@ -924,6 +930,7 @@ fn deepseek_v4_uses_native_encoder(
             crate::models::get_model_type(model_dir),
             Ok(crate::models::ModelType::DeepSeekV4)
         )
+        && !crate::models::mir::is_mir_checkpoint(model_dir)
 }
 
 impl AppState {
@@ -939,6 +946,8 @@ impl AppState {
         let slots_debug = slots_debug_from_env();
         let slots = build_slot_registry(&config, slots_debug);
         let effective_context_size = resolve_effective_context_size(&config, &model_path);
+        let denoising_previews =
+            super::nld_serve::supports_previews(&model_path, config.nld_generation_mode.as_deref());
         let mut startup_settings = config.live_settings();
         startup_settings.resolved_token_bias =
             super::model_provider::model_worker::resolve_worker_token_bias(
@@ -964,6 +973,7 @@ impl AppState {
             model_path,
             effective_context_size,
             media_support: ModelMediaSupport::default(),
+            denoising_previews,
             video_dir_allowlist: Arc::new(Vec::new()),
             batch_metrics,
             batch_observability: Arc::new(BatchObservability::new()),
@@ -1016,6 +1026,8 @@ impl AppState {
         let slots_debug = slots_debug_from_env();
         let slots = build_slot_registry(&config, slots_debug);
         let effective_context_size = resolve_effective_context_size(&config, &model_path);
+        let denoising_previews =
+            super::nld_serve::supports_previews(&model_path, config.nld_generation_mode.as_deref());
         let mut startup_settings = config.live_settings();
         startup_settings.resolved_token_bias =
             super::model_provider::model_worker::resolve_worker_token_bias(
@@ -1041,6 +1053,7 @@ impl AppState {
             model_path,
             effective_context_size,
             media_support: ModelMediaSupport::default(),
+            denoising_previews,
             video_dir_allowlist: Arc::new(Vec::new()),
             batch_metrics,
             batch_observability,

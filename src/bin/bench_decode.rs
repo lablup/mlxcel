@@ -36,6 +36,7 @@ use mlxcel::cli::turbo_args::{
     TurboKvCacheArgs, kv_cache_mode_precedence_notice, resolve_and_announce_kv_cache_mode,
     resolve_kv_cache_mode,
 };
+use mlxcel::models::nemotron_labs_diffusion::NldGenerationMode;
 use mlxcel::sampling::{ResolvedSamplingParams, build_sampling_config};
 use mlxcel::server::chat_front::load_model_chat_template;
 use mlxcel::server::chat_template::{ChatMessage, ChatTemplateProcessor};
@@ -49,6 +50,8 @@ use mlxcel_core::cache::KVCacheMode;
 use mlxcel_core::engine::{DirectEngine, DirectRequest};
 use mlxcel_core::generate::LanguageModel;
 
+#[path = "bench_decode/mir.rs"]
+mod mir;
 #[path = "bench_decode/phase_marks.rs"]
 mod phase_marks;
 
@@ -81,6 +84,14 @@ struct Args {
     /// per-model decode tok/s incomparable across the table.
     #[arg(long)]
     ignore_eos: bool,
+
+    /// MIR generation mode (ar, diffusion or linear_speculative).
+    #[arg(long, value_parser = NldGenerationMode::parse)]
+    generation_mode: Option<NldGenerationMode>,
+
+    /// Override the MIR diffusion or self-speculation block length.
+    #[arg(long)]
+    diffusion_block_length: Option<usize>,
 
     /// Sampling temperature for both passes. The default 0 is greedy argmax,
     /// which is what the published sweeps measure; a positive value routes
@@ -474,6 +485,14 @@ fn warmup(
     if max_tokens == 0 {
         return Ok(());
     }
+    if args
+        .generation_mode
+        .is_some_and(|mode| mode != NldGenerationMode::Ar)
+    {
+        mir::run(model, args, &prepared.tokens, max_tokens, false)?;
+        mlxcel_core::synchronize_default();
+        return Ok(());
+    }
     if let LoadedModel::DiffusionGemma(diffusion) = model {
         run_diffusion(diffusion, args, prepared, max_tokens)?;
         mlxcel_core::synchronize_default();
@@ -497,6 +516,14 @@ fn measured(
     sampling: &SamplingConfig,
     kv_cache_mode: KVCacheMode,
 ) -> Result<(mlxcel::GenerationStats, phase_marks::Stamp)> {
+    if args
+        .generation_mode
+        .is_some_and(|mode| mode != NldGenerationMode::Ar)
+    {
+        let result = mir::run(model, args, &prepared.tokens, max_tokens, true)?;
+        mlxcel_core::synchronize_default();
+        return Ok(result);
+    }
     if let LoadedModel::DiffusionGemma(diffusion) = model {
         let stats = run_diffusion(diffusion, args, prepared, max_tokens)?;
         let end = phase_marks::Stamp::now();
@@ -521,6 +548,7 @@ fn measured(
     }
     let run = run.map_err(|err| anyhow::anyhow!("measured generation failed: {err}"))?;
     mlxcel_core::synchronize_default();
+    print_ids(&run.tokens);
     Ok((run.stats, end))
 }
 
@@ -552,8 +580,16 @@ fn describe_cache_limit(limit: Option<usize>) -> String {
     }
 }
 
+fn print_ids(ids: &[i32]) {
+    if std::env::var_os("MLXCEL_PRINT_TOKEN_IDS").is_some() {
+        let text = ids.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
+        eprintln!("[token ids ({}): {text}]", ids.len());
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    mir::validate(&args)?;
 
     // `--prompt-tokens` synthesizes a text-only prompt, so the image arguments
     // below would be dropped on the floor. Refusing the combination is what
@@ -616,6 +652,7 @@ fn main() -> Result<()> {
     args.turbo.apply_to_environment();
 
     let runtime = mlxcel::initialize_runtime();
+    println!("Runtime device: {}", runtime.device);
     mlxcel_core::synchronize_default();
     mlxcel_core::clear_memory_cache();
     // Which buffer-cache bound this run measured under: the backend default
@@ -731,7 +768,12 @@ fn main() -> Result<()> {
 
     println!("[Profile Results]");
     stats.print();
-    println!("  Decode path:      {}", decode_path(&model));
+    let path = match args.generation_mode {
+        Some(NldGenerationMode::Diffusion) => "mir_diffusion",
+        Some(NldGenerationMode::LinearSpeculative) => "mir_linear_speculative",
+        _ => decode_path(&model),
+    };
+    println!("  Decode path:      {path}");
     // MLX allocator high-water mark for the whole run (model load + prefill +
     // decode). This is the number an OOM budget must fit, independent of how
     // much the cudaMallocAsync pool has returned to the OS (issue #672).

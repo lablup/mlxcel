@@ -48,7 +48,7 @@ describe('profile saves on choice', () => {
   it('stores a valid value as it is typed, keeps an out-of-range one unsaved, and opens the CLI flags in a dialog', async () => {
     await render();
     expect(button('Save pending profile')).toBeUndefined();
-    await type(field('Context size (1–262144)'), '4096');
+    await type(field('Context size (1–262,144)'), '4096');
     expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });
     await type(field('Parallel slots (1–32)'), '64');
     expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });
@@ -68,7 +68,7 @@ describe('profile fields save on choice', () => {
   const typeInto = async (input: HTMLInputElement, value: string): Promise<void> => { await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); }); };
   it('keeps an unsaved out-of-range value and its notice when another field saves', async () => {
     await render();
-    const [ctx, parallel] = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')];
+    const [ctx, parallel] = [...host.querySelectorAll<HTMLInputElement>('input[inputmode="numeric"]')];
     await typeInto(ctx, '999999999');
     expect(host.textContent).toContain(t('en', 'settings.profile.not_saved'));
     await typeInto(parallel, '4');

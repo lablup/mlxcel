@@ -52,6 +52,8 @@ pub enum TaskKind {
     VisionInput,
     ImageGeneration,
     MusicGeneration,
+    /// Replacement previews of the denoising steps (`"diffusing": true`).
+    DenoisingPreview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

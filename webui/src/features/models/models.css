@@ -1,15 +1,18 @@
 /* Feature layout only; all controls use the shared ui-common token bridge. */
-/* A denser rhythm than .screen-stack's, so a 900 px viewport holds fifteen rows. */
+/* A list page: a 900 px column in the middle of the content pane. */
 .screen-stack.models-library {
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--mx-gap-4, 16px);
+  width: 100%;
+  max-width: var(--mx-width-list);
+  margin-inline: auto;
 }
 .models-library > * {
   min-width: 0;
   max-width: 100%;
 }
-/* The list page's top: the summary line, the notices and the toolbar, over the list. It stays
+/* The list page's top: the notices, the search field and the filter chips, over the list. It stays
    in place while the main landmark scrolls the list under it, where the viewport is tall enough
    for that not to crowd the rows out (the compact layout and short windows scroll it away). */
 .models-library .models-top {
@@ -24,7 +27,9 @@
     top: 0;
     z-index: 1;
     padding-block: var(--mx-padding-2, 8px);
-    background: var(--color-background-body);
+    /* The canvas again, light included and fixed to the window as the shell's is, so the strip has no edge. */
+    background: var(--mx-canvas-light), var(--color-background-body);
+    background-attachment: fixed;
   }
 }
 .models-library .models-error-actions {
@@ -38,56 +43,94 @@
   min-width: 0;
   color: var(--color-text-primary);
 }
-.models-library .models-error-details summary {
-  cursor: pointer;
-  min-height: 24px;
-}
 .models-library .models-error-details p {
   margin: var(--mx-gap-1, 4px) 0 0;
 }
 .models-library .models-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  align-items: end;
+  gap: var(--mx-gap-2) var(--mx-gap-4);
+  align-items: center;
 }
-.models-toolbar > .ds-field {
-  flex: 1 1 150px;
+.models-toolbar > .ds-search {
+  flex: 1 1 18rem;
+  max-width: 24rem;
 }
 
-/* The list: one line per row. Cells never wrap; the Actions column is fixed and the others share
-   the rest; the name truncates with its full text in `title`. Narrower than its columns, the table scrolls inside
-   its own box (a focusable region then), never the page. */
+@media (max-width: 720px) {
+  .models-toolbar > .ds-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
+/* The list: rows on the page, separated by hairlines. A row has two lines, the name over the path;
+   other cells never wrap. The Actions column is fixed and the others share the rest. Narrower than
+   its columns, the table scrolls inside its own box (a focusable region then), never the page. */
+.models-library .ds-common-table {
+  background: transparent;
+  border-radius: 0;
+}
 .models-library table.models-table {
   min-width: 18rem;
 }
 .models-library .models-table :is(th, td) {
-  padding: 3px 10px;
+  padding: var(--mx-padding-1) var(--mx-padding-2);
   white-space: nowrap;
   word-break: normal;
   overflow-wrap: normal;
+}
+.models-library .models-table :is(th, td):first-child {
+  padding-inline-start: var(--mx-padding-1);
 }
 .models-library .models-table th {
   text-transform: none;
   letter-spacing: normal;
   font-size: var(--text-supporting-size);
+  font-weight: 400;
+}
+.models-library .models-table td {
+  height: 3.5rem;
+}
+.models-library .ds-table-state {
+  white-space: normal;
 }
 .models-library .models-name {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--mx-gap-2, 8px);
+  gap: 0 var(--mx-gap-2, 8px);
   min-width: 0;
 }
 .models-library .models-name > .truncate {
   flex: 0 1 auto;
+  font-size: var(--font-size-base);
+}
+.models-library .models-path {
+  flex: 0 0 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-secondary);
+  font-size: var(--text-supporting-size);
 }
 .models-library .models-name > .ds-badge,
-.models-library .models-tasks .ds-badge {
+.models-library .models-tags .ds-badge {
   flex: none;
   white-space: nowrap;
 }
-.models-library .models-download-row .models-name {
-  flex-wrap: wrap;
+.models-library .models-col-state {
+  width: 8rem;
+}
+/* At rest is the usual state, so it is plain text; a badge marks the rows where something runs or failed. */
+.models-library .ds-status-wrap[data-state="unloaded"] .ds-status {
+  padding-inline: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+.models-library .ds-status-wrap[data-state="unloaded"] .ds-status__dot {
+  display: none;
 }
 .models-library .models-row-note {
   flex-basis: 100%;
@@ -96,50 +139,73 @@
   overflow-wrap: anywhere;
 }
 .models-library .models-col-size {
+  width: 7rem;
+  text-align: end;
   font-variant-numeric: tabular-nums;
+}
+.models-library .models-download-row .models-col-size {
+  text-align: start;
 }
 .models-library .models-col-size .ds-progress {
   min-width: 8rem;
   white-space: normal;
 }
-.models-library .models-tasks {
-  display: inline-flex;
-  gap: var(--mx-gap-1, 4px);
-}
-.models-library .models-row-actions {
+/* One line of whole tags: a tag without room wraps to a line that is cut off, so no word is. */
+.models-library .models-tags {
   display: flex;
   flex-wrap: wrap;
+  align-content: flex-start;
+  height: max(20px, 1.5rem);
+  overflow: hidden;
+  gap: var(--mx-gap-4) var(--mx-gap-1);
+}
+/* Three slots with fixed edges: the pill, Inspect, the overflow menu. Every pill is as wide as its slot and a
+   row without a menu keeps the menu's place, so each control stands in one column down the list. */
+.models-library .models-row-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--mx-control-height) var(--mx-control-height);
   align-items: center;
-  gap: 6px;
+  gap: var(--mx-gap-1);
 }
-/* A row control keeps its whole label: the set wraps in the cell before a button would shrink. */
-.models-library .models-row-actions > :is(.ds-button, .ds-icon-button) {
-  flex: none;
+.models-library .models-row-actions > .ds-button {
+  padding-inline: var(--mx-padding-2);
+  white-space: nowrap;
 }
-/* With a fine pointer, row controls drop from the 32 px toolbar size to 28 px (above the 24 px
-   target minimum), so fifteen rows fit a 900 px viewport whatever the platform's font metrics.
-   Touch keeps the full size. */
-@media (pointer: fine) {
-  .models-library .models-row-actions .ds-button,
-  .models-library .models-row-actions .ds-icon-button {
-    min-height: 28px;
-  }
-  .models-library .models-row-actions .ds-button {
-    padding: 3px 12px;
-  }
-  .models-library .models-row-actions .ds-icon-button {
-    min-width: 28px;
-    padding: 0 6px;
-  }
-  .models-library .models-table :is(th, td) {
-    padding-block: 2px;
-  }
+.models-library .models-row-actions > .ds-row-primary {
+  grid-column: 2;
 }
-.models-library .models-selected {
+/* A download row has one action and no menu, so it takes the whole cell. */
+.models-library .models-row-actions:not(:has(.ds-row-primary)) {
+  display: flex;
+  justify-content: flex-end;
+}
+/* The header cells line up with what is under them: figures and actions end at the column's edge. */
+/* Wide enough for a row's pill (the longest is Korean Preparing), Inspect and the menu on one line, at any text size. */
+.models-library .models-col-actions {
+  width: 13.25rem;
+}
+.models-library th:is(.models-col-size, .models-col-actions) {
+  text-align: end;
+}
+.models-library th.models-col-size > * > * {
+  justify-content: flex-end;
+}
+/* Nothing to head: an empty library shows only its message. */
+.models-library .models-table--empty thead {
+  display: none;
+}
+.models-library .models-row-actions .ds-icon-button {
+  background: transparent;
+}
+.models-library .models-row-actions .ds-icon-button:hover:where(:not(:disabled, [aria-disabled="true"])) {
   background: var(--color-overlay-hover);
 }
-/* Columns give way as the list narrows, and the detail dialog keeps everything they held: tasks
-   first, then quantization and size, then the State column, whose badge moves under the name.
+/* The model Chat and Settings work with: the selection tint, as in the sidebar. */
+.models-library .models-selected {
+  background: var(--color-accent-muted);
+}
+/* Columns give way as the list narrows, and the detail dialog keeps everything they held: the
+   format tags first, then the size, then the State column, whose badge moves under the name.
    A download row has no detail dialog, so its progress moves under its name with the Size column.
    The fallbacks are display: none until then, so one progress bar and one state are ever exposed.
    A column that gives way keeps its slot in the fixed table layout at zero width and hidden:
@@ -151,8 +217,8 @@
 .models-library .models-name-progress {
   display: none;
 }
-@container (max-width: 60rem) {
-  .models-library .models-table .models-col-tasks {
+@container (max-width: 46rem) {
+  .models-library .models-table .models-col-quantization {
     width: 0;
     padding-inline: 0;
     border-inline-width: 0;
@@ -160,8 +226,8 @@
     visibility: hidden;
   }
 }
-@container (max-width: 44rem) {
-  .models-library .models-table :is(.models-col-quantization, .models-col-size) {
+@container (max-width: 38rem) {
+  .models-library .models-table .models-col-size {
     width: 0;
     padding-inline: 0;
     border-inline-width: 0;
@@ -183,26 +249,30 @@
     overflow: hidden;
     visibility: hidden;
   }
-  .models-library .models-name {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
   .models-library .models-name > .truncate {
     flex-basis: 100%;
   }
   .models-library .models-name-state {
     display: block;
   }
-  .models-library .models-table :is(th, td) {
-    padding-block: 6px;
+  .models-library .models-table td {
+    padding-block: var(--mx-padding-2);
   }
 }
-.models-library .models-pagination {
+.models-library .models-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  padding-block: 12px;
+  justify-content: space-between;
+  gap: var(--mx-gap-2) var(--mx-gap-4);
+  padding-block: var(--mx-padding-4);
+  color: var(--color-text-secondary);
+  font-size: var(--text-supporting-size);
+}
+.models-library .models-pagination {
+  display: flex;
+  align-items: center;
+  gap: var(--mx-gap-2);
 }
 .models-library .ds-common-table {
   max-width: 100%;
@@ -228,23 +298,19 @@
 }
 .models-detail h3 {
   margin: var(--mx-gap-2, 8px) 0 0;
-  font-size: var(--text-supporting-size, 0.9rem);
   overflow-wrap: anywhere;
 }
-.models-detail .models-overview {
+.models-detail .models-overview > dl {
+  gap: 4px;
+}
+.models-detail .models-overview > dl > div {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px 12px;
-  margin: 0;
 }
 .models-detail .models-overview dt {
   color: var(--color-text-secondary);
   font-size: var(--text-supporting-size);
-}
-.models-detail .models-overview dd {
-  margin: 0;
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 .models-detail .models-capabilities {
   display: flex;
@@ -254,9 +320,7 @@
   padding: 0;
   list-style: none;
 }
-.models-detail .models-details summary {
-  cursor: pointer;
-  min-height: 24px;
+.models-detail .models-details > button {
   padding-block: 8px;
   font-weight: 650;
 }
@@ -296,4 +360,22 @@
 }
 .models-detail-actions {
   display: contents;
+}
+/* The 195 px floor: the row's actions stack, so the name keeps half of the row. */
+@container (max-width: 16rem) {
+  .models-library .models-table .models-col-actions {
+    width: 50%;
+    padding-inline: 0;
+  }
+  .models-library .models-row-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-items: center;
+  }
+  .models-library .models-row-actions > .ds-button {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .models-library .models-row-actions > .ds-row-primary {
+    grid-column: 1;
+  }
 }

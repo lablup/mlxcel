@@ -37,6 +37,13 @@ _EXTRA_BODY_FIELDS: Tuple[str, ...] = (
 _RESERVED: FrozenSet[str] = frozenset({"model", "prompt", "messages", "stream"})
 
 
+def _reject_reserved(fields: Dict[str, Any], source: str) -> None:
+    reserved = _RESERVED.intersection(fields)
+    if reserved:
+        names = ", ".join(sorted(reserved))
+        raise TypeError(f"{names} is set by the mlxcel client and cannot be passed {source}")
+
+
 def _keyword_params(create: Callable[..., Any]) -> FrozenSet[str]:
     params = inspect.signature(create).parameters
     return frozenset(name for name in params if name != "self") - _RESERVED - {"extra_body"}
@@ -106,14 +113,13 @@ def build_params(kwargs: Dict[str, Any], *, chat: bool = True) -> Dict[str, Any]
         TypeError: A reserved argument (``model``, ``prompt``, ``messages``,
             ``stream``) was passed, or ``extra_body`` is not a mapping.
     """
-    reserved = _RESERVED.intersection(kwargs)
-    if reserved:
-        names = ", ".join(sorted(reserved))
-        raise TypeError(f"{names} is set by the mlxcel client and cannot be passed as a kwarg")
+    _reject_reserved(kwargs, "as a kwarg")
 
     caller_extra_body = kwargs.get("extra_body")
-    if caller_extra_body is not None and not isinstance(caller_extra_body, dict):
-        raise TypeError("extra_body must be a mapping")
+    if caller_extra_body is not None:
+        if not isinstance(caller_extra_body, dict):
+            raise TypeError("extra_body must be a mapping")
+        _reject_reserved(caller_extra_body, "in extra_body")
 
     fields = {k: v for k, v in kwargs.items() if k != "extra_body" and v is not None}
     if not chat:

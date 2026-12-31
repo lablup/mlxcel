@@ -4,7 +4,7 @@
 // Material and glass intensity sit one level in.
 import React from 'react';
 import type { AppearancePreferences, ColorSchemePreference, ContrastPreference, ThemeFamily } from '../../design-system/preferences';
-import { Select, Toggle } from '../../design-system/primitives';
+import { Select, SliderField, Toggle } from '../../design-system/primitives';
 import { t, testId } from '../../i18n/catalog';
 import { APPEARANCE_GLASS_ROWS, APPEARANCE_ROWS, LEVEL_TITLE } from './settings-index';
 import { DrillRow, LevelHeader, SettingRow, SettingsSection, useSettingsLevel } from './settings-layout';
@@ -23,13 +23,13 @@ export function AppearanceSettings(props: { appearance: AppearancePreferences; s
     'appearance.reduce_motion': <Toggle label={t(locale, 'settings.reduce_motion')} checked={appearance.reduceMotion} onChange={(checked) => set({ reduceMotion: checked })} testId={testId('settings.reduce_motion')} />,
     'appearance.reduce_transparency': <Toggle label={t(locale, 'settings.reduce_transparency')} checked={appearance.reduceTransparency} onChange={(checked) => set({ reduceTransparency: checked })} testId={testId('settings.reduce_transparency')} />,
     'appearance.material': <Select locale={locale} label={t(locale, 'settings.material')} value={appearance.material} onChange={(value) => set({ material: value as AppearancePreferences['material'] })} options={[{ value: 'glass', label: t(locale, 'settings.material.glass') }, { value: 'tinted', label: t(locale, 'settings.material.tinted') }, { value: 'opaque', label: t(locale, 'settings.material.opaque') }]} testId={testId('settings.material')} />,
-    'appearance.glass_intensity': <label className="ds-field"><span>{t(locale, 'settings.glass_intensity')}: {appearance.glassIntensity}</span><input type="range" min="0" max="100" value={appearance.glassIntensity} onChange={(event) => set({ glassIntensity: Number(event.currentTarget.value) })} data-testid={testId('settings.glass_intensity')} /></label>,
+    'appearance.glass_intensity': <SliderField label={t(locale, 'settings.glass_intensity')} value={appearance.glassIntensity} onChange={(glassIntensity) => set({ glassIntensity })} testId={testId('settings.glass_intensity')} />,
   };
   const glassTitle = t(locale, LEVEL_TITLE['appearance.glass']);
   return (
     <div className="screen-stack settings-sections">
       <LevelHeader locale={locale} parent={t(locale, 'settings.section.appearance')} title={glassTitle} hidden={!glass} />
-      <SettingsSection title={t(locale, 'settings.appearance.title')} hidden={glass}>
+      <SettingsSection title={t(locale, 'settings.appearance.title')} quietTitle hidden={glass}>
         {APPEARANCE_ROWS.map((row) => <SettingRow key={row.anchor} anchor={row.anchor}>{controls[row.anchor]}</SettingRow>)}
         <DrillRow level="appearance.glass" label={glassTitle} description={t(locale, 'settings.level.glass.description')} />
       </SettingsSection>

@@ -39,6 +39,9 @@
 #include <iree/async/util/proactor_pool.h>
 #include <iree/base/threading/numa.h>
 #include <iree/base/tooling/flags.h>
+#if defined(XLA_GATE_CUDA)
+#include <iree/hal/drivers/cuda/api.h>
+#endif
 #include <iree/hal/drivers/local_task/task_driver.h>
 #include <iree/hal/local/loaders/registration/init.h>
 #include <iree/task/api.h>
@@ -165,13 +168,10 @@ static iree_status_t xla_local_task_create_driver(
   return status;
 }
 
-static iree_status_t xla_open_local_task_device(
-    int32_t local_task_workers, iree_allocator_t host_allocator,
+// Open the default device of `driver`, which the device retains.
+static iree_status_t xla_open_driver_default_device(
+    iree_hal_driver_t* driver, iree_allocator_t host_allocator,
     iree_hal_device_t** out_device) {
-  iree_hal_driver_t* driver = NULL;
-  IREE_RETURN_IF_ERROR(
-      xla_local_task_create_driver(local_task_workers, host_allocator, &driver));
-
   // The same proactor pool `iree_runtime_instance_try_create_default_device`
   // hands every driver; the device retains it.
   iree_async_proactor_pool_t* proactor_pool = NULL;
@@ -186,9 +186,103 @@ static iree_status_t xla_open_local_task_device(
     status = iree_hal_driver_create_default_device(driver, &create_params,
                                                    host_allocator, out_device);
   }
+  // A CUDA device that fails late is released but still stored here.
+  if (!iree_status_is_ok(status)) *out_device = NULL;
   iree_async_proactor_pool_release(proactor_pool);
+  return status;
+}
+
+static iree_status_t xla_open_local_task_device(
+    int32_t local_task_workers, iree_allocator_t host_allocator,
+    iree_hal_device_t** out_device) {
+  iree_hal_driver_t* driver = NULL;
+  IREE_RETURN_IF_ERROR(
+      xla_local_task_create_driver(local_task_workers, host_allocator, &driver));
+  iree_status_t status =
+      xla_open_driver_default_device(driver, host_allocator, out_device);
   iree_hal_driver_release(driver);
   return status;
+}
+
+#if defined(XLA_GATE_CUDA)
+// The device index IREE's CUDA factory picks: the local MPI rank, else 0.
+static int xla_cuda_default_device_index(void) {
+  static const char* const kRanks[] = {"PMI_RANK", "OMPI_COMM_WORLD_LOCAL_RANK"};
+  for (size_t i = 0; i < IREE_ARRAYSIZE(kRanks); ++i) {
+    const char* value = getenv(kRanks[i]);
+    int32_t rank = 0;
+    if (value && value[0] != '\0' &&
+        iree_string_view_atoi_int32(iree_make_cstring_view(value), &rank)) {
+      return rank;
+    }
+  }
+  return 0;
+}
+#endif
+
+bool xla_device_keeps_pool_memory(const char* device_uri, uint64_t pool_bytes) {
+#if defined(XLA_GATE_CUDA)
+  return pool_bytes > 0 && device_uri && strcmp(device_uri, "cuda") == 0;
+#else
+  (void)device_uri;
+  (void)pool_bytes;
+  return false;
+#endif
+}
+
+iree_status_t xla_open_model_device(iree_runtime_instance_t* instance,
+                                    const char* device_uri,
+                                    int32_t local_task_workers,
+                                    uint64_t pool_bytes,
+                                    iree_hal_device_t** out_device) {
+#if defined(XLA_GATE_CUDA)
+  if (xla_device_keeps_pool_memory(device_uri, pool_bytes)) {
+    *out_device = NULL;
+    iree_allocator_t host_allocator =
+        iree_runtime_instance_host_allocator(instance);
+    // Everything but the threshold repeats what IREE's factory passes
+    // (`iree/hal/drivers/cuda/registration/driver_module.c`). The plain
+    // defaults differ from it: they record command buffers as CUDA graphs.
+    iree_hal_cuda_driver_options_t options;
+    iree_hal_cuda_driver_options_initialize(&options);
+    options.default_device_index = xla_cuda_default_device_index();
+    iree_hal_cuda_device_params_t params;
+    iree_hal_cuda_device_params_initialize(&params);
+    params.command_buffer_mode = IREE_HAL_CUDA_COMMAND_BUFFER_MODE_STREAM;
+    params.stream_tracing = 2;
+    params.async_allocations = true;
+    params.memory_pools.device_local.release_threshold = pool_bytes;
+    iree_hal_driver_t* driver = NULL;
+    IREE_RETURN_IF_ERROR(iree_hal_cuda_driver_create(
+        iree_make_cstring_view("cuda"), &options, &params, host_allocator,
+        &driver));
+    iree_status_t status =
+        xla_open_driver_default_device(driver, host_allocator, out_device);
+    iree_hal_driver_release(driver);
+    return status;
+  }
+#endif
+  return xla_open_device(instance, device_uri, local_task_workers, out_device);
+}
+
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+// Test support (issue #4574): the registry fails as IREE's CUDA driver does
+// after it stored the device, leaving a pointer that must not be used.
+static _Thread_local bool xla_test_registry_fails_late = false;
+#endif
+
+static iree_status_t xla_open_registry_device(iree_runtime_instance_t* instance,
+                                              const char* device_uri,
+                                              iree_hal_device_t** out_device) {
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+  if (xla_test_registry_fails_late) {
+    *out_device = (iree_hal_device_t*)(uintptr_t)16;
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "test hook: the device failed late");
+  }
+#endif
+  return iree_runtime_instance_try_create_default_device(
+      instance, iree_make_cstring_view(device_uri), out_device);
 }
 
 iree_status_t xla_open_device(iree_runtime_instance_t* instance,
@@ -197,9 +291,15 @@ iree_status_t xla_open_device(iree_runtime_instance_t* instance,
                               iree_hal_device_t** out_device) {
   *out_device = NULL;
   if (!xla_device_uri_is_local_task(device_uri)) {
-    IREE_RETURN_IF_ERROR(iree_runtime_instance_try_create_default_device(
-        instance, iree_make_cstring_view(device_uri), out_device));
-    iree_status_t status = xla_check_single_rocm_runtime();
+    iree_status_t status =
+        xla_open_registry_device(instance, device_uri, out_device);
+    if (!iree_status_is_ok(status)) {
+      // A CUDA device that fails late is released but still stored here, and
+      // every caller releases what it finds (issue #4574).
+      *out_device = NULL;
+      return status;
+    }
+    status = xla_check_single_rocm_runtime();
     if (!iree_status_is_ok(status)) {
       iree_hal_device_release(*out_device);
       *out_device = NULL;
@@ -219,6 +319,22 @@ iree_status_t xla_open_device(iree_runtime_instance_t* instance,
   }
   return iree_ok_status();
 }
+
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+// Open a registry device that fails late. Returns the status code and whether
+// the caller is left with a pointer to release.
+int xla_test_open_device_failing_late(bool* out_left_pointer) {
+  iree_hal_device_t* device = NULL;
+  xla_test_registry_fails_late = true;
+  iree_status_t status = xla_open_device(/*instance=*/NULL, "cuda",
+                                         /*local_task_workers=*/0, &device);
+  xla_test_registry_fails_late = false;
+  *out_left_pointer = device != NULL;
+  int code = (int)iree_status_code(status);
+  iree_status_ignore(status);
+  return code;
+}
+#endif
 
 // Test support for issue #2790: build the local-task executor exactly as
 // `xla_open_device` does and report its worker count and the stack size it

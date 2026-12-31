@@ -10,25 +10,27 @@ import { WebUiHttpError, type ChatStreamHandlers } from '../../api/client';
 import { t } from '../../i18n/catalog';
 import { Chat } from './chat';
 import { clockTime } from '../activity/format';
-import { consumeNewConversationRequest, newConversation, replaceConversations, requestNewConversation, useConversations } from './session';
+import { ConversationNav } from './conversation-nav';
+import { consumeChatRequest, newConversation, replaceConversations, requestChat, useConversations, useCurrentConversation } from './session';
 import type { ChatConversation, ChatTurn } from './history';
 import { useGenerationDefaults } from '../settings/generation-preferences';
 import { isDisabled } from '../../design-system/disabled';
 let preferences: ReturnType<typeof useGenerationDefaults>;
 function DefaultsControl(): null { preferences = useGenerationDefaults(); return null; }
-let conversationCount = 0;
-function ConversationsProbe(): null { conversationCount = useConversations().length; return null; }
+let conversationCount = 0, currentId: string | null = null;
+function ConversationsProbe(): null { conversationCount = useConversations().length; currentId = useCurrentConversation(); return null; }
+// Chat with the conversations the shell shows beside it.
+function Composition(): React.JSX.Element { return <><DefaultsControl/><ConversationNav locale="en" active onRequest={requestChat}/><Chat locale="en"/></>; }
 function key(target: EventTarget, init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent { const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }); if (init.keyCode !== undefined) Object.defineProperty(event, 'keyCode', { value: init.keyCode }); act(() => { target.dispatchEvent(event); }); return event; }
 function parameter(name: string, value: string): void {
- const label = Array.from(host.querySelectorAll('label')).find(item => item.textContent?.startsWith(`Next turn ${name}`));
- const field = label?.querySelector('input'); if (!field) throw new Error(`Missing parameter ${name}`);
+ const field = host.querySelector<HTMLInputElement>(`input[aria-label="Next turn ${name}"]`); if (!field) throw new Error(`Missing parameter ${name}`);
  act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })); });
 }
 const completion = async (_id:string,_body:unknown,handlers:ChatStreamHandlers): Promise<void> => { handlers.onFrame({data:JSON.stringify({choices:[{index:0,delta:{content:'Hello'},finish_reason:'stop'}]}),event:'message',id:null,retry:null}); };
 const mocked = vi.hoisted(() => ({ snapshot: null as WebUiSnapshot | null, stream: vi.fn(), select: vi.fn(), runtime: vi.fn(), load: vi.fn() }));
 vi.mock('../../state', () => ({useWebUi:()=>mocked.snapshot,useWebUiActions:()=>({streamChatCompletions:mocked.stream,selectModel:mocked.select,refreshRuntime:mocked.runtime,loadModel:mocked.load})}));
 let host: HTMLDivElement, root: Root;
-function button(name:string): HTMLButtonElement { const value=Array.from(host.querySelectorAll('button')).find(item=>item.textContent===name);if(!value)throw new Error(`Missing ${name}`);return value; }
+function button(name:string): HTMLButtonElement { const value=Array.from(host.querySelectorAll('button')).find(item=>item.textContent===name||item.getAttribute('aria-label')===name);if(!value)throw new Error(`Missing ${name}`);return value; }
 // The draft guard's confirmation: answer it, then let the resolved promise run its action.
 async function answerDiscard(confirm: boolean): Promise<void> { const dialog = document.querySelector('[data-testid="chat-discard-draft-dialog"]'); if (!dialog) throw new Error('Missing discard dialog'); await act(async () => { document.querySelector<HTMLButtonElement>(`[data-testid="chat-discard-draft-dialog-${confirm ? 'confirm' : 'cancel'}"]`)?.click(); }); }
 function input(text:string): HTMLTextAreaElement {const field=host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');if(!field)throw new Error('Missing composer');act(()=>{Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')?.set?.call(field,text);field.dispatchEvent(new Event('input',{bubbles:true}));});return field;}
@@ -39,7 +41,7 @@ beforeEach(()=>{
  const entry={...catalog.items[0],lifecycle:{...catalog.items[0].lifecycle,state:'ready'},capabilities:[{task:'chat',phase:'provider_ready',available:true,reason:null}]};
  mocked.snapshot={...initialSnapshot(),auth:{status:'authenticated',tokenPresent:true},bootstrap,connection:'ready',catalog:[entry],selectedModelId:entry.identity.id} as WebUiSnapshot;
  mocked.stream.mockReset();mocked.runtime.mockReset();mocked.runtime.mockResolvedValue({measurements:{}});mocked.load.mockReset();mocked.select.mockReset();
- host=document.createElement('div');document.body.append(host);root=createRoot(host);act(()=>root.render(<><DefaultsControl/><Chat locale="en"/></>));act(()=>preferences.reset());
+ host=document.createElement('div');document.body.append(host);root=createRoot(host);act(()=>root.render(<Composition/>));act(()=>preferences.reset());
 });
 afterEach(()=>{act(()=>preferences.reset());act(()=>root.unmount());host.remove();replaceConversations([]);vi.unstubAllGlobals();});
 describe('Chat real component composition',()=>{
@@ -128,7 +130,7 @@ describe('Chat real component composition',()=>{
   act(() => preferences.setDefaults({ temperature: 0.9 })); parameter('max_tokens', '128');
   const previous = mocked.snapshot?.catalog[0]; if (!previous || !mocked.snapshot) throw new Error('Missing fixture');
   mocked.snapshot = { ...mocked.snapshot, selectedModelId: 'second', catalog: [...mocked.snapshot.catalog, { ...previous, identity: { ...previous.identity, id: 'second', inference_id: 'second-inference', revision: 42 } }] };
-  act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
+  act(() => root.render(<Composition/>));
   expect(mocked.stream.mock.calls[0][1]).toEqual(body); expect(mocked.stream).toHaveBeenCalledOnce();
   await act(async () => finish?.()); mocked.stream.mockImplementation(completion);
   input('Second'); await act(async () => button('Send').click());
@@ -161,40 +163,44 @@ describe('Chat real component composition',()=>{
    await act(async () => { key(field, { key: 'Enter', metaKey: true }); });
    expect(mocked.stream).not.toHaveBeenCalled();
   });
-  it('starts a new empty conversation with Ctrl+N from the composer on a non-Apple platform, but not mid-composition or with an extra modifier', async () => {
+  const kept = (): string => { const item = newConversation('Kept'); act(() => replaceConversations([item])); act(() => requestChat({ kind: 'select', id: item.id })); expect(currentId).toBe(item.id); return item.id; };
+  it('starts a new conversation with Ctrl+N from the composer on a non-Apple platform, but not mid-composition or with an extra modifier', async () => {
    renderChat();
-   expect(conversationCount).toBe(0);
+   const id = kept();
    input('draft text');
    const first = key(composer(), { key: 'n', ctrlKey: true });
    expect(first.defaultPrevented).toBe(true);
    // The draft is not discarded silently: Cancel keeps it, Discard starts the conversation.
    await answerDiscard(false);
-   expect(conversationCount).toBe(0);
+   expect(currentId).toBe(id);
    expect(composer().value).toBe('draft text');
-   key(composer(), { key: 'n', ctrlKey: true });
-   await answerDiscard(true);
-   expect(conversationCount).toBe(1);
-   expect(composer().value).toBe('');
    key(composer(), { key: 'n', ctrlKey: true, isComposing: true });
    key(composer(), { key: 'n', ctrlKey: true, altKey: true });
    key(composer(), { key: 'n', ctrlKey: true, shiftKey: true });
+   expect(document.querySelector<HTMLDialogElement>('dialog[data-testid="chat-discard-draft-dialog"]')?.open ?? false).toBe(false);
+   key(composer(), { key: 'n', ctrlKey: true });
+   await answerDiscard(true);
+   expect(currentId).toBeNull();
+   expect(composer().value).toBe('');
+   // Nothing is stored until something is written in it.
    expect(conversationCount).toBe(1);
   });
   it('creates with Meta+N but leaves Ctrl+N as the native caret-movement binding on an Apple platform', async () => {
    const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
    try {
     renderChat();
+    const id = kept();
     input('draft text');
     // Ctrl+N on macOS is Cocoa/Emacs "move down a line" inside a textarea; it must fall
     // through untouched, without preventDefault, so the native caret movement still happens.
     const ctrlEvent = key(composer(), { key: 'n', ctrlKey: true });
     expect(ctrlEvent.defaultPrevented).toBe(false);
-    expect(conversationCount).toBe(0);
+    expect(currentId).toBe(id);
     expect(composer().value).toBe('draft text');
     const metaEvent = key(composer(), { key: 'N', metaKey: true });
     expect(metaEvent.defaultPrevented).toBe(true);
     await answerDiscard(true);
-    expect(conversationCount).toBe(1);
+    expect(currentId).toBeNull();
     expect(composer().value).toBe('');
    } finally {
     platform.mockRestore();
@@ -202,66 +208,87 @@ describe('Chat real component composition',()=>{
   });
   it('ignores a held key repeat for the composer new-conversation shortcut', async () => {
    renderChat();
+   const id = kept();
    input('draft text');
    key(composer(), { key: 'n', ctrlKey: true, repeat: true });
-   expect(conversationCount).toBe(0);
+   expect(currentId).toBe(id);
    expect(document.querySelector('[data-testid="chat-discard-draft-dialog"]')).toBeNull();
    expect(composer().value).toBe('draft text');
    key(composer(), { key: 'n', ctrlKey: true });
    await answerDiscard(true);
-   expect(conversationCount).toBe(1);
+   expect(currentId).toBeNull();
   });
-  it('consumes a pending request exactly once on mount under StrictMode', () => {
+  it('answers a pending request exactly once on mount under StrictMode', () => {
+   const item = newConversation('Kept');
    act(() => root.render(<ConversationsProbe/>));
-   requestNewConversation();
+   act(() => replaceConversations([item]));
+   requestChat({ kind: 'select', id: item.id });
    renderChat();
-   expect(conversationCount).toBe(1);
+   expect(currentId).toBe(item.id);
    expect(host.querySelector('[data-testid="chat-title"]')).not.toBeNull();
-   act(() => root.render(<ConversationsProbe/>));
-   renderChat();
-   expect(conversationCount).toBe(1);
-   expect(consumeNewConversationRequest()).toBe(false);
+   expect(consumeChatRequest()).toBeNull();
   });
-  it('consumes a request raised while Chat is already mounted', () => {
+  it('answers a request raised while Chat is already mounted, leaving no unused conversation behind', () => {
    renderChat();
-   act(() => requestNewConversation());
+   kept();
+   act(() => requestChat({ kind: 'new' }));
+   act(() => requestChat({ kind: 'new' }));
+   expect(currentId).toBeNull();
    expect(conversationCount).toBe(1);
-   act(() => requestNewConversation());
-   expect(conversationCount).toBe(2);
   });
-  it('drops a request at the 50-conversation cap without creating one', () => {
-   replaceConversations(Array.from({ length: 50 }, () => newConversation('Kept')));
-   requestNewConversation();
+  it('keeps the message and says why when the 50-conversation cap refuses the first send', async () => {
+   act(() => replaceConversations(Array.from({ length: 50 }, () => newConversation('Kept'))));
    renderChat();
+   mocked.stream.mockImplementation(completion);
+   input('One more'); await act(async () => button('Send').click());
+   expect(mocked.stream).not.toHaveBeenCalled();
    expect(conversationCount).toBe(50);
-   expect(consumeNewConversationRequest()).toBe(false);
-   key(composer(), { key: 'n', metaKey: true });
+   expect(composer().value).toBe('One more');
+   expect(currentId).toBeNull();
+   expect(host.querySelector('.chat-footer [role="alert"]')).not.toBeNull();
+  });
+  it('says why a system prompt typed at the 50-conversation cap is not kept', () => {
+   act(() => replaceConversations(Array.from({ length: 50 }, () => newConversation('Kept'))));
+   renderChat();
+   const dialog = host.querySelector('dialog[data-testid="chat-settings-drawer"]');
+   const prompt = dialog?.querySelector('textarea');
+   if (!prompt) throw new Error('Missing system prompt');
+   expect(dialog?.querySelector('[role="alert"]')).toBeNull();
+   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
    expect(conversationCount).toBe(50);
+   expect(currentId).toBeNull();
+   expect(dialog?.querySelector('[role="alert"]')?.textContent).toBe(t('en', 'chat.error.conversation_limit'));
+   expect(prompt.getAttribute('aria-describedby')).toBe(dialog?.querySelector('[role="alert"]')?.id);
   });
  });
 });
 
 describe('conversation view', () => {
  const conversation = (title: string, updatedAt: number, turns: ChatTurn[] = []): ChatConversation => ({ ...newConversation(title), updatedAt, turns });
- const rows = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('button.chat-row-select'));
- const titles = (): string[] => rows().map((row) => row.querySelector('.chat-row-title')?.textContent ?? '');
+ // The heading names the conversation once it has a message.
+ const answered: ChatTurn = { id: 'turn', modelId: 'model', modelRevision: 1, inferenceId: 'model', modelName: 'Model', prompt: 'Hi', content: 'Hello', reasoning: '', tools: [], status: 'complete', finishReason: 'stop', usage: null, ttftMs: null, elapsedMs: null, error: null, parameters: {}, images: [], startedAt: 1 };
+ const withTurn = (item: ChatConversation): ChatConversation => ({ ...item, turns: [answered] });
+ const rows = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('.chat-row > button'));
+ const titles = (): string[] => rows().map((row) => row.textContent ?? '');
  const labelled = (label: string): HTMLButtonElement => { const found = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.getAttribute('aria-label') === label); if (!found) throw new Error(`Missing ${label}`); return found; };
- const heading = (): string => host.querySelector('.chat-conversation-title')?.textContent ?? '';
+ const heading = (): string => host.querySelector('[data-testid="chat-title"]')?.textContent ?? '';
  const frames = async (count = 4): Promise<void> => { for (let index = 0; index < count; index++) await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())); }); };
  const type = (field: HTMLInputElement, value: string): void => act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })); });
- const renameField = (): HTMLInputElement => { const field = host.querySelector<HTMLInputElement>('input.chat-row-rename'); if (!field) throw new Error('Missing rename field'); return field; };
+ const menu = async (title: string, action: string): Promise<void> => {
+  await act(async () => labelled(t('en', 'chat.list.actions', { title })).click());
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((entry) => entry.textContent?.includes(action)); if (!item) throw new Error(`Missing ${action}`);
+  await act(async () => item.click());
+ };
+ const renameField = (): HTMLInputElement => { const field = host.querySelector<HTMLInputElement>('.chat-row-rename input'); if (!field) throw new Error('Missing rename field'); return field; };
  beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
  });
  it('lists conversations newest first, marks the current one and switches in one click, asking before it drops a draft', async () => {
-  act(() => replaceConversations([conversation('Older', 1_000), conversation('Newer', 5_000)]));
+  act(() => replaceConversations([conversation('Older', 1_000), conversation('Newer', 5_000)].map(withTurn)));
   expect(titles()).toEqual(['Newer', 'Older']);
-  expect(host.querySelector('nav.chat-list-pane')?.getAttribute('aria-label')).toBe(t('en', 'chat.list.label'));
-  // Conversation navigation lives in the list: New conversation heads it.
-  expect(host.querySelector('nav.chat-list-pane')?.contains(button(t('en', 'chat.new_conversation')))).toBe(true);
-  expect(host.querySelector('[aria-current="true"]')).toBeNull();
-  expect(rows()[1].textContent).toContain(t('en', 'chat.list.no_messages'));
+  expect(host.querySelector('[data-testid="chat-list"]')?.getAttribute('aria-label')).toBe(t('en', 'chat.list.label'));
+  expect(host.querySelector('[aria-current]')).toBeNull();
   act(() => rows()[0].click());
   expect(heading()).toBe('Newer');
   input('draft text');
@@ -271,7 +298,7 @@ describe('conversation view', () => {
   expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('draft text');
   act(() => rows()[1].click());
   await answerDiscard(true);
-  expect(rows()[1].getAttribute('aria-current')).toBe('true');
+  expect(rows()[1].getAttribute('aria-current')).toBe('page');
   expect(heading()).toBe('Older');
   expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('');
  });
@@ -280,7 +307,8 @@ describe('conversation view', () => {
   mocked.stream.mockImplementation(() => new Promise<void>(() => undefined));
   input('Hello'); await act(async () => button('Send').click());
   expect(heading()).toBe('Hello');
-  expect(rows().every(isDisabled)).toBe(true);
+  expect(rows().map((row) => [row.textContent, isDisabled(row)])).toEqual([['Hello', false], ['Other', true]]);
+  expect(isDisabled(labelled(t('en', 'chat.list.actions', { title: 'Hello' })))).toBe(true);
   act(() => rows().find((row) => row.textContent?.includes('Other'))?.click());
   expect(heading()).toBe('Hello');
  });
@@ -293,44 +321,111 @@ describe('conversation view', () => {
   key(rows()[2], { key: 'Home' }); expect(document.activeElement).toBe(rows()[0]);
   key(rows()[0], { key: 'ArrowUp' }); expect(document.activeElement).toBe(rows()[0]);
  });
- it('renames inline: Enter or blur commits up to 120 characters, Escape and blank input keep the title', () => {
+ it('renames inline: Enter or blur commits up to 120 characters, Escape and blank input keep the title', async () => {
   act(() => replaceConversations([conversation('Plan', 1_000)]));
-  act(() => labelled('Rename Plan').click());
+  await menu('Plan', t('en', 'chat.list.rename'));
   expect(document.activeElement).toBe(renameField()); expect(renameField().value).toBe('Plan');
   type(renameField(), 'Draft'); key(renameField(), { key: 'Escape' });
   expect(titles()).toEqual(['Plan']);
-  act(() => labelled('Rename Plan').click()); type(renameField(), 'Trip'); key(renameField(), { key: 'Enter' });
+  await menu('Plan', t('en', 'chat.list.rename')); type(renameField(), 'Trip'); key(renameField(), { key: 'Enter' });
   expect(titles()).toEqual(['Trip']);
-  act(() => labelled('Rename Trip').click()); type(renameField(), 'x'.repeat(130)); act(() => renameField().blur());
+  await menu('Trip', t('en', 'chat.list.rename')); type(renameField(), 'x'.repeat(130)); act(() => renameField().blur());
   expect(titles()).toEqual(['x'.repeat(120)]);
-  act(() => labelled(`Rename ${'x'.repeat(120)}`).click()); type(renameField(), '   '); key(renameField(), { key: 'Enter' });
+  await menu('x'.repeat(120), t('en', 'chat.list.rename')); type(renameField(), '   '); key(renameField(), { key: 'Enter' });
   expect(titles()).toEqual(['x'.repeat(120)]);
-  act(() => labelled(`Rename ${'x'.repeat(120)}`).click()); type(renameField(), 'Composing');
+  await menu('x'.repeat(120), t('en', 'chat.list.rename')); type(renameField(), 'Composing');
   key(renameField(), { key: 'Enter', isComposing: true });
   expect(renameField().value).toBe('Composing');
  });
  it('deletes a conversation only after confirming, and clears it when it was current', async () => {
-  act(() => replaceConversations([conversation('Keep', 1_000), conversation('Drop', 2_000)]));
+  act(() => replaceConversations([conversation('Keep', 1_000), conversation('Drop', 2_000)].map(withTurn)));
   act(() => rows()[0].click()); expect(heading()).toBe('Drop');
   const dialog = (): HTMLDialogElement | null => document.querySelector('dialog[data-testid="chat-delete-conversation-dialog"]');
-  await act(async () => labelled('Delete Drop').click());
+  await menu('Drop', t('en', 'common.delete'));
   expect(dialog()?.open).toBe(true); expect(dialog()?.textContent).toContain(t('en', 'chat.list.delete.confirm.title', { title: 'Drop' }));
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-delete-conversation-dialog-cancel"]')?.click());
   expect(titles()).toEqual(['Drop', 'Keep']);
-  await act(async () => labelled('Delete Drop').click());
+  await menu('Drop', t('en', 'common.delete'));
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-delete-conversation-dialog-confirm"]')?.click());
-  expect(titles()).toEqual(['Keep']); expect(heading()).toBe(t('en', 'chat.conversation.default_title'));
+  expect(titles()).toEqual(['Keep']); expect(heading()).toBe(t('en', 'chat.title'));
+  expect(document.querySelector('[data-testid="chat-greeting"]')).not.toBeNull();
  });
- it('shows an empty list and still creates a conversation on the first send', async () => {
-  expect(host.querySelector('[data-testid="chat-list-empty"]')?.textContent).toContain(t('en', 'chat.list.empty.title'));
+ it('opens with a greeting and no conversation, and creates one on the first send', async () => {
+  expect(rows()).toHaveLength(0);
+  expect(host.querySelector('[data-testid="chat-greeting"]')?.textContent).toBe(t('en', 'chat.greeting'));
   mocked.stream.mockImplementation(completion);
   input('First prompt'); await act(async () => button('Send').click());
   expect(titles()).toEqual(['First prompt']);
+  expect(host.querySelector('[data-testid="chat-greeting"]')).toBeNull();
  });
- it('explains the 50-conversation cap next to the disabled New conversation button', () => {
+ it('selects the one model that is ready to chat, and leaves the choice open with two or with a selection', () => {
+  const ready = mocked.snapshot?.catalog[0]; if (!ready || !mocked.snapshot) throw new Error('Missing fixture');
+  const other = { ...ready, identity: { ...ready.identity, id: 'other' } };
+  const stopped = { ...other, lifecycle: { ...other.lifecycle, state: 'unloaded' as const } };
+  const base = mocked.snapshot;
+  const chosen = (catalogEntries: typeof base.catalog, selectedModelId: string | null): unknown[][] => {
+   mocked.select.mockClear();
+   mocked.snapshot = { ...base, catalog: catalogEntries, selectedModelId };
+   act(() => root.render(<Chat key={Math.random()} locale="en"/>));
+   return mocked.select.mock.calls;
+  };
+  expect(chosen([ready, stopped], null)).toEqual([[ready.identity.id]]);
+  expect(chosen([ready, other], null)).toEqual([]);
+  expect(chosen([stopped], null)).toEqual([]);
+  // One brought from elsewhere gives way on arrival when it cannot answer, unless it is on its way.
+  expect(chosen([ready, stopped], 'other')).toEqual([[ready.identity.id]]);
+  expect(chosen([ready, { ...other, capabilities: [] }], 'other')).toEqual([[ready.identity.id]]);
+  expect(chosen([ready, { ...other, lifecycle: { ...other.lifecycle, state: 'loading' as const } }], 'other')).toEqual([]);
+  expect(chosen([ready, { ...stopped, lifecycle: { ...stopped.lifecycle, busy: true } }], 'other')).toEqual([]);
+  expect(chosen([ready, other], 'other')).toEqual([]);
+ });
+ it('never replaces a selection made in Chat, and keeps the draft when a model stops or starts', () => {
+  const ready = mocked.snapshot?.catalog[0]; if (!ready || !mocked.snapshot) throw new Error('Missing fixture');
+  const base = mocked.snapshot;
+  const at = (entry: typeof ready, state: 'ready' | 'unloaded'): typeof ready => ({ ...entry, lifecycle: { ...entry.lifecycle, state } });
+  const other = { ...ready, identity: { ...ready.identity, id: 'other' } };
+  const show = (catalogEntries: typeof base.catalog, selectedModelId: string | null): void => { mocked.snapshot = { ...base, catalog: catalogEntries, selectedModelId }; act(() => root.render(<Chat locale="en"/>)); };
+  const field = (): HTMLTextAreaElement => { const node = host.querySelector<HTMLTextAreaElement>('textarea[aria-label]'); if (!node) throw new Error('Missing composer'); return node; };
+  mocked.select.mockClear();
+  show([at(ready, 'ready'), at(other, 'ready')], ready.identity.id);
+  input('Half a question');
+  // The selected model stops; the other one stays ready. What was typed waits for the person's own choice.
+  show([at(ready, 'unloaded'), at(other, 'ready')], ready.identity.id);
+  expect(mocked.select.mock.calls).toEqual([]);
+  expect(field().value).toBe('Half a question');
+  // A stopped model picked here, to be run here, stays picked.
+  show([at(ready, 'ready'), at(other, 'unloaded')], 'other');
+  expect(mocked.select.mock.calls).toEqual([]);
+  expect(field().value).toBe('Half a question');
+  // The only model comes back while nothing is selected.
+  show([at(ready, 'unloaded')], null);
+  show([at(ready, 'ready')], null);
+  expect(mocked.select.mock.calls).toEqual([[ready.identity.id]]);
+  expect(field().value).toBe('Half a question');
+ });
+ it('says the 50-conversation cap under the list', () => {
   act(() => replaceConversations(Array.from({ length: 50 }, (_, index) => conversation(`Chat ${index}`, index))));
-  expect(isDisabled(button(t('en', 'chat.new_conversation')))).toBe(true);
   expect(host.querySelector('[data-testid="chat-list-limit"]')?.textContent).toBe(t('en', 'chat.list.limit'));
+ });
+ it('folds older conversations behind Show all, but never the open one', async () => {
+  act(() => replaceConversations(Array.from({ length: 12 }, (_, index) => conversation(`Chat ${index}`, index))));
+  expect(titles()).toEqual([11, 10, 9, 8, 7, 6, 5, 4].map((index) => `Chat ${index}`));
+  const more = (): HTMLButtonElement => { const item = host.querySelector<HTMLButtonElement>('.chat-list-more'); if (!item) throw new Error('Missing Show all'); return item; };
+  expect([more().textContent, more().getAttribute('aria-expanded')]).toEqual([t('en', 'chat.list.show_all', { count: '12' }), 'false']);
+  act(() => more().click());
+  expect(titles()).toHaveLength(12);
+  await act(async () => rows()[11].click());
+  act(() => more().click());
+  expect(titles()).toHaveLength(9);
+  expect(titles().at(-1)).toBe('Chat 0');
+ });
+ it('stores a system prompt written before the first message', () => {
+  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
+  if (!prompt) throw new Error('Missing system prompt');
+  act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
+  expect(titles()).toEqual([t('en', 'chat.conversation.default_title')]);
+  expect(rows()[0].getAttribute('aria-current')).toBe('page');
+  expect(prompt.value).toBe('Be brief.');
  });
  it('marks the Parameters tool with a dot while overrides or a system prompt differ from the defaults, and says so in its description', async () => {
   const tool = (): HTMLButtonElement | null => host.querySelector<HTMLButtonElement>('[data-testid="chat-settings-open"]');
@@ -348,7 +443,7 @@ describe('conversation view', () => {
   expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
   act(() => replaceConversations([conversation('Prompted', 1_000)]));
   act(() => rows()[0].click());
-  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
   expect(description()).toBe(t('en', 'chat.params.changed_system'));
@@ -373,7 +468,7 @@ describe('conversation view', () => {
   expect(privacy?.querySelector('h2')?.textContent).toBe(t('en', 'chat.privacy.summary'));
   expect(privacy?.querySelector('input[type="checkbox"]')).not.toBeNull();
   expect(host.querySelector('.astryx-drawer')).toBeNull();
-  expect(host.querySelectorAll('.chat-panes details')).toHaveLength(0);
+  expect(host.querySelectorAll('.chat-screen > :not(dialog) details')).toHaveLength(0);
   expect(parameters?.querySelectorAll('details')).toHaveLength(0);
  });
  it('keeps the Parameters dialog open on an Escape that only ends an IME composition, and closes on a plain Escape', async () => {
@@ -383,7 +478,7 @@ describe('conversation view', () => {
   await frames();
   const dialog = host.querySelector<HTMLDialogElement>('dialog[data-testid="chat-settings-drawer"]');
   expect(dialog?.open).toBe(true);
-  const prompt = Array.from(dialog?.querySelectorAll('label') ?? []).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const prompt = Array.from(dialog?.querySelectorAll('label') ?? []).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.parentElement?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => prompt.focus());
   await act(async () => { key(prompt, { key: 'Escape', isComposing: true }); key(prompt, { key: 'Escape', keyCode: 229 }); });
@@ -398,7 +493,7 @@ describe('conversation view', () => {
   expect(host.querySelector('.chat-status')?.getAttribute('data-status')).toBe('error');
   input('unsent draft');
   mocked.stream.mockImplementation(completion);
-  await act(async () => labelled(t('en', 'chat.message.retry')).click());
+  await act(async () => button(t('en', 'chat.message.retry')).click());
   expect(mocked.stream).toHaveBeenCalledTimes(2);
   expect(mocked.stream.mock.calls[1][1]).toMatchObject({ messages: [{ role: 'user', content: 'Tell me a story' }] });
   expect(host.querySelectorAll('article.chat-turn')).toHaveLength(1);
@@ -447,39 +542,10 @@ describe('conversation view', () => {
   expect(edit?.textContent).toContain(t('en', 'chat.draft.discard.note'));
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-edit-dialog-cancel"]')?.click());
  });
- it('keeps focus on an enabled control when panes switch while a request runs', async () => {
-  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 960px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined })));
-  act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
-  mocked.stream.mockImplementation(() => new Promise<void>(() => undefined));
-  input('Hello'); await act(async () => button('Send').click());
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
-  await frames(2);
-  expect(document.activeElement).toBe(host.querySelector('[data-testid="chat-list-back"]'));
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-back"]')?.click());
-  await frames(2);
-  expect(document.activeElement).toBe(button(t('en', 'chat.stop')));
- });
- it('shows one pane at a time at 960px and below, switching from the conversation header and on selection', async () => {
-  const listeners = new Set<() => void>();
-  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 960px)', media: query, addEventListener: (_: string, listener: () => void) => listeners.add(listener), removeEventListener: (_: string, listener: () => void) => listeners.delete(listener) })));
-  act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
-  act(() => replaceConversations([conversation('Mobile', 1_000)]));
-  const panes = (): string | null => host.querySelector('.chat-panes')?.getAttribute('data-pane') ?? null;
-  expect(panes()).toBe('conversation');
-  expect(host.querySelector('nav.chat-list-pane')).not.toBeNull();
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
-  expect(panes()).toBe('list');
-  await frames(2);
-  expect(document.activeElement).toBe(button(t('en', 'chat.new_conversation')));
-  await act(async () => rows()[0].click());
-  expect(panes()).toBe('conversation');
+ it('continues in the message field after a switch', async () => {
+  act(() => replaceConversations([conversation('Mobile', 1_000)].map(withTurn)));
+  await act(async () => { rows()[0].click(); await new Promise((resolve) => window.setTimeout(resolve, 5)); });
   expect(heading()).toBe('Mobile');
-  await frames(2);
   expect(document.activeElement).toBe(host.querySelector('textarea[aria-label="Message"]'));
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
-  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-back"]')?.click());
-  expect(panes()).toBe('conversation');
-  expect(host.querySelector('[data-testid="chat-list-drawer"]')).toBeNull();
  });
-
 });

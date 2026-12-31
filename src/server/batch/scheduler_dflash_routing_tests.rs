@@ -171,7 +171,7 @@ fn receive_error(rx: &mpsc::Receiver<GenerateEvent>) -> String {
         }
         Ok(GenerateEvent::Done(_)) => panic!("unexpected done event"),
         Ok(GenerateEvent::Prefill(_)) => panic!("unexpected prefill event"),
-        Ok(GenerateEvent::Admitted) => panic!("unexpected admission event"),
+        Ok(GenerateEvent::Admitted | GenerateEvent::Preview(_)) => panic!("unexpected event"),
         Ok(GenerateEvent::RequestMemoryRejected(error)) => {
             panic!("unexpected memory rejection: {error}")
         }

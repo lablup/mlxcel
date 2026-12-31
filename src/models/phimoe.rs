@@ -743,11 +743,7 @@ impl PhiMoeModel {
         // Load weights
         let weights = crate::models::load_text_weights(model_dir, None)?;
 
-        // Sanitize weights (stack expert weights if needed)
-        let weights = Self::sanitize_weights(&weights, &args)?;
-
-        // Create model
-        let model = Self::from_weights(&weights, &args)?;
+        let model = Self::build_from_checkpoint(weights, &args)?;
 
         Ok((model, args))
     }
@@ -782,6 +778,43 @@ impl PhiMoeModel {
             layers,
             norm,
             lm_head,
+        })
+    }
+
+    /// [`Self::sanitize_weights`] for a loader that owns the checkpoint map.
+    ///
+    /// The sanitized map shares its handles with the one it was built from, so
+    /// a stack evaluated while `raw` is alive frees none of its per-expert
+    /// sources. Drop `raw` first, then evaluate the stacks one at a time (CUDA
+    /// only, issue #4211).
+    pub(crate) fn build_from_checkpoint(raw: WeightMap, args: &ModelArgs) -> Result<Self, String> {
+        let mut weights = Self::sanitize_weights(&raw, args)?;
+        // The keys the checkpoint does not have are the planes stacked above;
+        // a pre-stacked checkpoint has none.
+        let stacked: Vec<String> = weights
+            .keys()
+            .filter(|key| !raw.contains_key(*key))
+            .cloned()
+            .collect();
+        drop(raw);
+        if stacked.is_empty() {
+            // The SwitchGLU gate/up/down layout bypasses the w1/w3/w2 remap.
+            return crate::models::switch_layers::build_with_stacked_experts(
+                &mut weights,
+                args.num_hidden_layers,
+                Some(args.num_local_experts),
+                |map| Self::from_weights(map, args),
+            );
+        }
+        crate::models::switch_layers::with_stack_cache(&mut weights, |weights, materialized| {
+            for key in &stacked {
+                crate::models::switch_layers::materialize_stacked_plane(
+                    key,
+                    &weights[key],
+                    materialized,
+                )?;
+            }
+            Self::from_weights(weights, args)
         })
     }
 
@@ -829,7 +862,7 @@ impl PhiMoeModel {
                         prefix, orig_name, weight_type
                     );
 
-                    if weights.contains_key(&first_key) {
+                    if *weight_type == "weight" || weights.contains_key(&first_key) {
                         // Borrowed pointers, not copies (issue #948). The
                         // intermediate `mlxcel_core::copy` produced a `Copy`
                         // graph node per expert tensor that the following
@@ -850,19 +883,40 @@ impl PhiMoeModel {
                                 prefix, e, orig_name, weight_type
                             )
                         };
-                        let parts: Vec<(usize, &MlxArray)> = (0..args.num_local_experts)
-                            .filter_map(|e| {
-                                weights.get(&expert_key(e)).map(|w| {
-                                    (e, w.as_ref().expect("weight map holds no null handles"))
+                        let parts: Vec<(usize, &MlxArray)> = if *weight_type == "input_scale" {
+                            (0..args.num_local_experts)
+                                .filter_map(|e| {
+                                    weights.get(&expert_key(e)).map(|w| {
+                                        (e, w.as_ref().expect("weight map holds no null handles"))
+                                    })
                                 })
-                            })
-                            .collect();
+                                .collect()
+                        } else {
+                            (0..args.num_local_experts)
+                                .map(|e| {
+                                    // Skipping a missing expert shifts every later router index.
+                                    let key = expert_key(e);
+                                    let w = weights
+                                        .get(&key)
+                                        .ok_or_else(|| format!("Missing weight: {key}"))?;
+                                    Ok((e, w.as_ref().expect("weight map holds no null handles")))
+                                })
+                                .collect::<Result<_, String>>()?
+                        };
 
                         if !parts.is_empty() {
+                            if *weight_type == "input_scale"
+                                && !crate::models::switch_layers::expert_input_scale_bank_usable(
+                                    &parts,
+                                    args.num_local_experts,
+                                )
+                            {
+                                continue;
+                            }
                             // `stack` aborts on a shape mismatch, so refuse
                             // one before it runs (issue #3320). The sidecar
                             // is concatenated, not stacked.
-                            if *weight_type != "global_scale" {
+                            if !matches!(*weight_type, "global_scale" | "input_scale") {
                                 crate::models::switch_layers::refuse_mismatched_expert_parts(
                                     &parts, expert_key,
                                 )?;
@@ -909,12 +963,14 @@ impl SparseMoeBlock {
             args.bits(),
         )?;
 
+        let bank = format!("{prefix}.switch_mlp");
         let experts = crate::models::switch_layers::SwitchGLU::from_weights(
             weights,
-            &format!("{}.switch_mlp", prefix),
+            &bank,
             args.group_size(),
             args.bits(),
         )?;
+        experts.check_expert_count(&bank, args.num_local_experts)?;
 
         Ok(Self {
             router,

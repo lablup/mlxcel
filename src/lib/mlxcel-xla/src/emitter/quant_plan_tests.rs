@@ -202,6 +202,28 @@ fn packed_paths_take_only_word_aligned_affine_widths() {
     }
 }
 
+#[test]
+fn packed_experts_accept_nvfp4() {
+    let spec = QuantSpec {
+        mode: QuantMode::Nvfp4,
+        bits: 4,
+        group_size: 16,
+        global_scale: true,
+    };
+    assert_eq!(check_packed_spec(spec), Ok(()));
+}
+
+#[test]
+fn packed_experts_accept_mxfp8() {
+    let spec = QuantSpec {
+        mode: QuantMode::Mxfp8,
+        bits: 8,
+        group_size: 32,
+        global_scale: false,
+    };
+    assert_eq!(check_packed_spec(spec), Ok(()));
+}
+
 /// Issue #4309: the header, not the top-level `quantization`, says whether a
 /// vision tensor is packed, and what a packed one is packed as.
 #[test]

@@ -789,7 +789,7 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-/// Per-request DiffusionGemma controls. Autoregressive workers ignore these.
+/// Per-request block-diffusion controls. Autoregressive workers ignore these.
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(default)]
 pub struct DiffusionRequestOptions {
@@ -798,6 +798,11 @@ pub struct DiffusionRequestOptions {
     pub diffusion_sampler: Option<crate::models::diffusion_gemma::DiffusionSamplerKind>,
     #[serde(deserialize_with = "deserialize_diffusion_threshold")]
     pub diffusion_threshold: Option<f32>,
+    /// The request's own `temperature`, copied when the generate options are
+    /// built. A greedy-only decode mode refuses a non-zero one, and must not
+    /// mistake the server default for it.
+    #[serde(skip)]
+    pub temperature: Option<f32>,
 }
 
 fn deserialize_diffusion_threshold<'de, D: serde::Deserializer<'de>>(
@@ -1752,7 +1757,9 @@ pub struct NativeCompletionRequest {
     /// b10621 `speculative.ngram_size_n` (inert upstream and here).
     #[serde(rename = "speculative.ngram_size_n", default)]
     pub speculative_ngram_size_n: Option<serde_json::Value>,
-    /// Repetition penalty
+    /// Repetition penalty. llama-server v1.2.0 added the `repetition_penalty`
+    /// spelling.
+    #[serde(alias = "repetition_penalty")]
     pub repeat_penalty: Option<f32>,
     /// Repetition penalty last N tokens
     pub repeat_last_n: Option<usize>,
@@ -2289,6 +2296,16 @@ mod tests {
         assert_eq!(request.params.thinking_budget_tokens, Some(9));
         assert_eq!(request.params.stop, Some(vec!["END".to_string()]));
         assert_eq!(request.params.seed, None);
+    }
+
+    #[test]
+    fn native_completion_accepts_both_repetition_penalty_spellings() {
+        for key in ["repeat_penalty", "repetition_penalty"] {
+            let request: NativeCompletionRequest =
+                serde_json::from_value(serde_json::json!({"prompt": "hello", (key): 1.3}))
+                    .expect("native request must deserialize");
+            assert_eq!(request.repeat_penalty, Some(1.3), "{key}");
+        }
     }
 
     #[test]

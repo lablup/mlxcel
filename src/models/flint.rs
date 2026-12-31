@@ -21,7 +21,7 @@
 //! sliding-only RoPE fallback follows mlx-lm's Flint model.
 
 pub use super::flint_config::ModelArgs;
-use super::flint_sanitize::sanitize;
+use super::flint_sanitize::prepare_checkpoint;
 use super::laguna::{DecoderFamily, LagunaModel, RouterScoreFunc};
 use super::laguna_layers::{
     Attention, DecoderLayer, GateMode, MLP, MLPType, SparseMoeBlock, get_weight_copy,
@@ -48,7 +48,13 @@ pub fn load<P: AsRef<Path>>(dir: P) -> Result<(LagunaModel, ModelArgs), String> 
 /// Both the ordinary directory loader and the in-memory loader run sanitize.
 pub fn from_weights(weights: &mut WeightMap, args: &ModelArgs) -> Result<LagunaModel, String> {
     let window = args.validate()?;
-    sanitize(weights, args)?;
+    super::switch_layers::with_stack_cache(weights, |weights, materialized| {
+        prepare_checkpoint(weights, args, materialized)?;
+        build(weights, args, window)
+    })
+}
+
+fn build(weights: &WeightMap, args: &ModelArgs, window: i32) -> Result<LagunaModel, String> {
     let b = Builder { weights, args };
     let (group, bits) = args.quant("model.embed_tokens")?;
     b.matrix_rows("model.embed_tokens", args.vocab_size)?;

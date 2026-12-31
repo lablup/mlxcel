@@ -1,0 +1,688 @@
+{
+  "schema_version": 4,
+  "area": "ui-tools-mcp-gcp",
+  "entries": [
+    {
+      "kind": "option",
+      "id": "--agent",
+      "section": "example-specific params",
+      "spellings": [
+        "-ag",
+        "--agent",
+        "-no-ag",
+        "--no-agent"
+      ],
+      "long_spellings": [
+        "--agent",
+        "--no-agent"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_AGENT",
+      "default": "disabled",
+      "description": "whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled) note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_AGENT)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "Agent mode enables the CORS proxy plus every built-in tool for the browser-UI agent; mlxcel implements neither, so --agent fails startup while --no-agent is inert (upstream's default). The single-dash -ag and -no-ag spellings rewrite to the long forms through the argv pre-pass in src/cli/llama_short_flags.rs before clap parses, like every other llama-server short token; the claim records the long spellings the parser itself accepts. LLAMA_ARG_AGENT resolves at runtime with parse_bool_value rules.",
+      "divergence": [
+        "b10621 with the flag turns on server tools and the CORS proxy; mlxcel rejects it at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--agent",
+          "--no-agent"
+        ],
+        "defaults": [
+          "false"
+        ],
+        "env": "LLAMA_ARG_AGENT",
+        "env_binding": "runtime",
+        "env_test": "src/cli/ui_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--allow-unauthenticated-tools",
+      "section": "example-specific params",
+      "spellings": [
+        "--allow-unauthenticated-tools"
+      ],
+      "long_spellings": [
+        "--allow-unauthenticated-tools"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",
+      "default": "disabled",
+      "description": "allow server tools, MCP servers or MCP proxy on a non-loopback address without an API key - only for trusted networks (default: disabled) (env: LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS)",
+      "discovery": "help-entry-head",
+      "state": "deferred",
+      "issue": 4563,
+      "test": null,
+      "notes": "Opts out of the refusal to expose server tools on a non-loopback address without an API key. mlxcel refuses `--mcp-tools` in that case and has no opt-out.",
+      "divergence": [
+        "Not accepted; the refusal cannot be turned off."
+      ],
+      "rationale": null,
+      "mlxcel": null
+    },
+    {
+      "kind": "option",
+      "id": "--mcp-servers-config",
+      "section": "example-specific params",
+      "spellings": [
+        "--mcp-servers-config"
+      ],
+      "long_spellings": [
+        "--mcp-servers-config"
+      ],
+      "value_hint": "PATH",
+      "env": "LLAMA_ARG_MCP_SERVERS_CONFIG",
+      "default": "none",
+      "description": "experimental: path to JSON file with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none) note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_MCP_SERVERS_CONFIG)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 1457,
+      "test": "src/server/mcp/config_tests.rs::server_set_without_opt_in_fails_and_names_the_opt_in",
+      "notes": "Accepted on both binaries, visible under `MCP Tool Options`, and only together with mlxcel's `--mcp-tools` opt-in (#1457): the Cursor-compatible `mcpServers` file is parsed strictly at startup (stdio entries only) and its servers are started as child processes for the server-side MCP tool loop, which a client reaches through the OpenAI Responses built-in `mcp` tool on `/v1/responses`. Without `--mcp-tools` the flag, or `LLAMA_ARG_MCP_SERVERS_CONFIG`, fails startup with a diagnostic naming the opt-in. The loop is an mlxcel product feature outside b10621 compatibility; see docs/responses-api.md.",
+      "divergence": [
+        "b10621 starts the configured MCP servers on this flag alone; mlxcel requires its own `--mcp-tools` opt-in beside it and fails startup without it (#1457).",
+        "b10621 exposes the servers' tools to its browser UI through `/tools`; mlxcel exposes them through the built-in `mcp` tool of `/v1/responses`, and `/tools` keeps answering 403 feature_disabled (#1457).",
+        "Only stdio entries are accepted; an entry with `url`, `headers`, another transport or an unknown key fails startup (#1457).",
+        "b10621 limits `--cors-origins` to localhost when the option is set; mlxcel leaves the CORS policy alone and instead refuses to start on a non-loopback TCP listener without API keys (#1457).",
+        "Router mode refuses the flag: the tool loop runs beside one loaded chat model (#1457)."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "MCP servers are child processes that run with the server's privileges, and b10621 documents the option as unsafe in untrusted environments. mlxcel treats starting them as a decision the operator must state on its own command line, so the b10621 spelling alone, and above all its environment variable inherited from a llama.cpp deployment, never spawns a process. The consumer differs for the same kind of reason: b10621 feeds the tools to its browser UI through `/tools`, an endpoint its own developer documentation marks UI-internal, while mlxcel has no such UI client and exposes tool execution through the documented OpenAI Responses `mcp` tool contract, where approval, bounds and errors have a defined wire shape.",
+        "revisit_if": "mlxcel serves a `/tools` endpoint with b10621's contract for a UI that consumes it, or the maintainers decide that the server-set flag alone is sufficient consent to start MCP child processes."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--mcp-servers-config"
+        ],
+        "env": "LLAMA_ARG_MCP_SERVERS_CONFIG",
+        "env_binding": "clap",
+        "hidden": false
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--mcp-servers-json",
+      "section": "example-specific params",
+      "spellings": [
+        "--mcp-servers-json"
+      ],
+      "long_spellings": [
+        "--mcp-servers-json"
+      ],
+      "value_hint": "JSON",
+      "env": "LLAMA_ARG_MCP_SERVERS_JSON",
+      "default": "none",
+      "description": "experimental: inline JSON with MCP server definitions (Cursor-compatible format) - do not enable in untrusted environments (default: none) note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_MCP_SERVERS_JSON)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 1457,
+      "test": "src/server/mcp/config_tests.rs::server_set_without_opt_in_fails_and_names_the_opt_in",
+      "notes": "The inline-JSON spelling of --mcp-servers-config; identical classification, opt-in and diagnostic (#1457). Passing both spellings fails startup.",
+      "divergence": [
+        "b10621 starts the configured MCP servers on this flag alone; mlxcel requires its own `--mcp-tools` opt-in beside it and fails startup without it (#1457).",
+        "b10621 exposes the servers' tools to its browser UI through `/tools`; mlxcel exposes them through the built-in `mcp` tool of `/v1/responses`, and `/tools` keeps answering 403 feature_disabled (#1457).",
+        "Only stdio entries are accepted; an entry with `url`, `headers`, another transport or an unknown key fails startup (#1457).",
+        "b10621 limits `--cors-origins` to localhost when the option is set; mlxcel leaves the CORS policy alone and instead refuses to start on a non-loopback TCP listener without API keys (#1457).",
+        "Router mode refuses the flag: the tool loop runs beside one loaded chat model (#1457)."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "MCP servers are child processes that run with the server's privileges, and b10621 documents the option as unsafe in untrusted environments. mlxcel treats starting them as a decision the operator must state on its own command line, so the b10621 spelling alone, and above all its environment variable inherited from a llama.cpp deployment, never spawns a process. The consumer differs for the same kind of reason: b10621 feeds the tools to its browser UI through `/tools`, an endpoint its own developer documentation marks UI-internal, while mlxcel has no such UI client and exposes tool execution through the documented OpenAI Responses `mcp` tool contract, where approval, bounds and errors have a defined wire shape.",
+        "revisit_if": "mlxcel serves a `/tools` endpoint with b10621's contract for a UI that consumes it, or the maintainers decide that the server-set flag alone is sufficient consent to start MCP child processes."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--mcp-servers-json"
+        ],
+        "env": "LLAMA_ARG_MCP_SERVERS_JSON",
+        "env_binding": "clap",
+        "hidden": false
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--path",
+      "section": "example-specific params",
+      "spellings": [
+        "--path"
+      ],
+      "long_spellings": [
+        "--path"
+      ],
+      "value_hint": "PATH",
+      "env": "LLAMA_ARG_STATIC_PATH",
+      "default": "",
+      "description": "path to serve static files from (default: ) (env: LLAMA_ARG_STATIC_PATH)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "Upstream serves the directory at / in place of the embedded UI bundle, and only while the UI is enabled. mlxcel serves only its bundled WebUI under ${api-prefix}/webui/ and does not expose an operator-selected static directory, so any --path value fails startup with the UI diagnostic.",
+      "divergence": [
+        "b10621 serves the named directory at /; mlxcel rejects the flag at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--path"
+        ],
+        "env": "LLAMA_ARG_STATIC_PATH",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--tools",
+      "section": "example-specific params",
+      "spellings": [
+        "--tools"
+      ],
+      "long_spellings": [
+        "--tools"
+      ],
+      "value_hint": "TOOL1,TOOL2,...",
+      "env": "LLAMA_ARG_TOOLS",
+      "default": "no tools",
+      "description": "experimental: whether to enable built-in tools for AI agents - do not enable in untrusted environments (default: no tools) specify \"all\" to enable all tools available tools: read_file, file_glob_search, grep_search, exec_shell_command, write_file, edit_file, get_info note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_TOOLS)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "Server-executed tools exist for b10621's browser-UI agent; the agent loop runs in the browser and upstream's own README-dev marks /tools UI-internal. mlxcel executes no server-side tools (client-declared `tools` in chat requests are still parsed for tool-call extraction), so any value fails startup. GET/POST /tools answer upstream's disabled 403 feature_disabled envelope.",
+      "divergence": [
+        "b10621 executes the named tools server-side for its UI; mlxcel rejects the flag at startup and /tools always answers the disabled 403."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--tools"
+        ],
+        "env": "LLAMA_ARG_TOOLS",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--tools-runtime",
+      "section": "example-specific params",
+      "spellings": [
+        "--tools-runtime"
+      ],
+      "long_spellings": [
+        "--tools-runtime"
+      ],
+      "value_hint": "OPTION",
+      "env": "LLAMA_ARG_TOOLS_RUNTIME",
+      "default": "none, use host environment",
+      "description": "experimental: run tools in a separate runtime environment (default: none, use host environment) available options: 'docker:<image>', 'podman:<image>': spin up a new container and reuse it for all invocations, clean up on server exit 'docker-container:<id>', 'podman-container:<id>': use an existing container by ID, won't stop on server exit 'ssh:<target>': run tools on a remote POSIX host over SSH, key-based auth and a trusted host key are required (env: LLAMA_ARG_TOOLS_RUNTIME)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "Selects where b10621 executes its built-in tools (docker:, podman:, ssh:); mlxcel executes none, so any value fails startup with the tools diagnostic.",
+      "divergence": [
+        "b10621 runs its tools in the named runtime; mlxcel rejects the flag at startup."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--tools-runtime"
+        ],
+        "env": "LLAMA_ARG_TOOLS_RUNTIME",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui",
+        "--webui",
+        "--no-ui",
+        "--no-webui"
+      ],
+      "long_spellings": [
+        "--ui",
+        "--webui",
+        "--no-ui",
+        "--no-webui"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI",
+      "default": "enabled",
+      "description": "whether to enable Llama Chat, the built-in chat app (default: enabled) (env: LLAMA_ARG_UI)",
+      "discovery": "help-entry-head",
+      "state": "by_design",
+      "issue": 1838,
+      "test": "src/cli/ui_compat_args_tests.rs::webui_enable_disable_resolves_with_last_flag_winning",
+      "notes": "mlxcel accepts --ui/--webui as aliases for the bundled WebUI and accepts --no-ui/--no-webui as explicit disables. LLAMA_ARG_UI resolves at runtime with b10621's parse_bool_value rules (LLAMA_ARG_NO_UI wins and means false), CLI flags take precedence, and repeated flag pairs use clap's last-wins override behavior. --webui and --no-webui are mlxcel's own product flags and are listed in --help under WebUI Options on both server binaries (#1900); --ui and --no-ui stay hidden aliases of the same two arguments, and every other entry in this shard stays hidden (tests/webui_cli_help.rs).",
+      "divergence": [
+        "b10621 enables its Web UI by default at /; mlxcel keeps the WebUI opt-in and serves it at ${api-prefix}/webui/."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "mlxcel keeps the browser surface opt-in and under ${api-prefix}/webui/ so existing llama-compatible API deployments do not expose a static shell by default or repurpose / away from the health handler.",
+        "revisit_if": "mlxcel intentionally adopts llama.cpp WebUI default-on behavior and moves the shell to /."
+      },
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui",
+          "--webui",
+          "--no-ui",
+          "--no-webui"
+        ],
+        "defaults": [
+          "false"
+        ],
+        "env": "LLAMA_ARG_UI",
+        "env_binding": "runtime",
+        "env_test": "src/cli/ui_compat_args_tests.rs",
+        "hidden": false
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-agent",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-agent"
+      ],
+      "long_spellings": [
+        "--ui-agent"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI_AGENT",
+      "default": null,
+      "description": "deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server (env: LLAMA_ARG_UI_AGENT)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/ui_compat_args_tests.rs::v1_2_0_ui_flags_are_inert",
+      "notes": "Deprecated and ignored upstream, and ignored here. LLAMA_ARG_UI_AGENT is not read, which has the same effect. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-agent"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-config",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-config",
+        "--webui-config"
+      ],
+      "long_spellings": [
+        "--ui-config",
+        "--webui-config"
+      ],
+      "value_hint": "JSON",
+      "env": "LLAMA_ARG_UI_CONFIG",
+      "default": null,
+      "description": "JSON that provides default UI settings (overrides UI defaults) (env: LLAMA_ARG_UI_CONFIG)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "Configures llama-server's own web UI. mlxcel's bundled WebUI (--webui) keeps its preferences in the browser and does not consume upstream UI JSON, so any value fails startup with the UI diagnostic, also when --webui is on.",
+      "divergence": [
+        "b10621 applies the JSON to its web UI; mlxcel rejects the flag at startup because its bundled WebUI does not read upstream UI settings."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-config",
+          "--webui-config"
+        ],
+        "env": "LLAMA_ARG_UI_CONFIG",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-config-file",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-config-file",
+        "--webui-config-file"
+      ],
+      "long_spellings": [
+        "--ui-config-file",
+        "--webui-config-file"
+      ],
+      "value_hint": "PATH",
+      "env": "LLAMA_ARG_UI_CONFIG_FILE",
+      "default": null,
+      "description": "JSON file that provides default UI settings (overrides UI defaults) (env: LLAMA_ARG_UI_CONFIG_FILE)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "The file form of --ui-config. mlxcel's bundled WebUI (--webui) does not consume upstream UI JSON files, so any value fails startup with the UI diagnostic, also when --webui is on.",
+      "divergence": [
+        "b10621 applies the file to its web UI; mlxcel rejects the flag at startup because its bundled WebUI does not read upstream UI settings."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-config-file",
+          "--webui-config-file"
+        ],
+        "env": "LLAMA_ARG_UI_CONFIG_FILE",
+        "env_binding": "clap",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-mcp-proxy",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-mcp-proxy",
+        "--webui-mcp-proxy",
+        "--no-ui-mcp-proxy",
+        "--no-webui-mcp-proxy"
+      ],
+      "long_spellings": [
+        "--ui-mcp-proxy",
+        "--webui-mcp-proxy",
+        "--no-ui-mcp-proxy",
+        "--no-webui-mcp-proxy"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI_MCP_PROXY",
+      "default": "disabled",
+      "description": "experimental: whether to enable MCP CORS proxy, for Llama Chat to reach public MCP servers without CORS headers; local and private addresses are refused unless --ui-mcp-proxy-allow-private-urls is set - do not enable in untrusted environments (default: disabled) note: for security reasons, this will limit --cors-origins to localhost by default (env: LLAMA_ARG_UI_MCP_PROXY)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/cli/ui_compat_args_tests.rs::every_unsupported_enabling_form_is_rejected_with_its_flag_named",
+      "notes": "The generic /cors-proxy URL proxy exists so b10621's browser UI can reach remote MCP servers; it is an SSRF surface by construction and mlxcel does not implement it, so no loopback, link-local, metadata-service, or DNS-rebinding allowlist is needed here. The negative forms are upstream's default and are accepted as inert; the positive forms fail startup, and GET/POST /cors-proxy answer upstream's disabled 403. LLAMA_ARG_UI_MCP_PROXY resolves at runtime with parse_bool_value rules.",
+      "divergence": [
+        "b10621 with the flag proxies arbitrary URLs through /cors-proxy; mlxcel rejects the flag at startup and the route always answers the disabled 403."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-mcp-proxy",
+          "--webui-mcp-proxy",
+          "--no-ui-mcp-proxy",
+          "--no-webui-mcp-proxy"
+        ],
+        "defaults": [
+          "false"
+        ],
+        "env": "LLAMA_ARG_UI_MCP_PROXY",
+        "env_binding": "runtime",
+        "env_test": "src/cli/ui_compat_args_tests.rs",
+        "hidden": true
+      }
+    },
+    {
+      "kind": "option",
+      "id": "--ui-mcp-proxy-allow-private-urls",
+      "section": "example-specific params",
+      "spellings": [
+        "--ui-mcp-proxy-allow-private-urls"
+      ],
+      "long_spellings": [
+        "--ui-mcp-proxy-allow-private-urls"
+      ],
+      "value_hint": null,
+      "env": "LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS",
+      "default": "disabled, only public addresses",
+      "description": "allow the MCP CORS proxy to reach local or private addresses (e.g. MCP servers on localhost or LAN) - anyone who can reach the proxy can then reach your local network (default: disabled, only public addresses) note: only has effect with --ui-mcp-proxy (env: LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS)",
+      "discovery": "help-entry-head",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/cli/ui_compat_args_tests.rs::v1_2_0_ui_flags_are_inert",
+      "notes": "Widens the MCP CORS proxy. Upstream reads it only with `--ui-mcp-proxy`, which mlxcel rejects, so on its own it is inert. Its variable is not read, which has the same effect. Accepted as a hidden compatibility argument and classified at startup, before any weight is read. Added upstream after b10621.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "accepted_spellings": [
+          "--ui-mcp-proxy-allow-private-urls"
+        ],
+        "hidden": true
+      }
+    },
+    {
+      "kind": "route",
+      "id": "DELETE /tools/tasks",
+      "method": "DELETE",
+      "path": "/tools/tasks",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "DELETE /tools/tasks"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET ${AIP_HEALTH_ROUTE}",
+      "method": "GET",
+      "path": "${AIP_HEALTH_ROUTE}",
+      "source": "tools/server/server-http.cpp",
+      "condition": "gcp-compat (AIP_MODE=PREDICTION; registered only when AIP_HEALTH_ROUTE is set)",
+      "discovery": "source-gcp-compat",
+      "state": "supported",
+      "issue": 1456,
+      "test": "src/server/gcp_compat_tests.rs::health_alias_mounts_at_a_custom_path_and_skips_collisions",
+      "notes": "Implemented (#1456): with AIP_MODE=PREDICTION and AIP_HEALTH_ROUTE set, the value (leading slash ensured) is mounted as a GET alias of the health handler. As in b10621 the alias is not in the public endpoint set, so with API keys configured it requires a key. An alias naming an already-registered path is skipped: upstream registers a duplicate httplib handler that never matches, so the observable behavior (the existing route answers) is identical.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET ${AIP_HEALTH_ROUTE}"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET ${api-prefix}/ (Web UI static assets)",
+      "method": "GET",
+      "path": "${api-prefix}/ (Web UI static assets)",
+      "source": "tools/server/server-http.cpp",
+      "condition": "webui enabled (--ui / --path static mount)",
+      "discovery": "source-static-mount",
+      "state": "by_design",
+      "issue": 1838,
+      "test": "src/server/router_server_security_support_tests.rs",
+      "notes": "With --ui/--webui, mlxcel serves the bundled static shell at ${api-prefix}/webui/ and keeps / as the health check. --path, --ui-config and --ui-config-file remain rejected rather than selecting an arbitrary static directory or llama.cpp UI configuration.",
+      "divergence": [
+        "b10621 answers the web UI at /; mlxcel answers the health check there and mounts the WebUI under ${api-prefix}/webui/."
+      ],
+      "rationale": {
+        "kind": "policy",
+        "reason": "mlxcel keeps / as the health handler and mounts the bundled WebUI under ${api-prefix}/webui/ so the shell can coexist with existing llama-compatible routes and API prefixes.",
+        "revisit_if": "the server API surface reserves / for WebUI and moves health checks elsewhere."
+      },
+      "mlxcel": {
+        "route": "GET ${api-prefix}/ (Web UI static assets)"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET /cors-proxy",
+      "method": "GET",
+      "path": "/cors-proxy",
+      "source": "tools/server/server.cpp",
+      "condition": "webui-mcp-proxy (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "Mounted as b10621's own disabled-feature stub: 403 with {\"error\":{\"message\":\"this feature is disabled\",\"type\":\"feature_disabled\"}}, byte-shaped like upstream's res_403 (no code field). The feature can never be enabled here because the enabling flags fail startup (#1435), so the stub is the permanent answer.",
+      "divergence": [
+        "The enabling flags are refused at startup, so the route always answers the disabled 403; a b10621 server started with the feature on serves the real endpoint."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /cors-proxy"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET /tools",
+      "method": "GET",
+      "path": "/tools",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "Mounted as b10621's own disabled-feature stub: 403 with {\"error\":{\"message\":\"this feature is disabled\",\"type\":\"feature_disabled\"}}, byte-shaped like upstream's res_403 (no code field). The feature can never be enabled here because the enabling flags fail startup (#1435), so the stub is the permanent answer.",
+      "divergence": [
+        "The enabling flags are refused at startup, so the route always answers the disabled 403; a b10621 server started with the feature on serves the real endpoint."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /tools"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET /tools/tasks/events",
+      "method": "GET",
+      "path": "/tools/tasks/events",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /tools/tasks/events"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "GET /tools/tasks/output",
+      "method": "GET",
+      "path": "/tools/tasks/output",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "GET /tools/tasks/output"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST ${AIP_PREDICT_ROUTE:-/predict}",
+      "method": "POST",
+      "path": "${AIP_PREDICT_ROUTE:-/predict}",
+      "source": "tools/server/server-http.cpp",
+      "condition": "gcp-compat (AIP_MODE=PREDICTION; path from AIP_PREDICT_ROUTE)",
+      "discovery": "source-gcp-compat",
+      "state": "supported",
+      "issue": 1456,
+      "test": "src/server/gcp_compat_tests.rs::predict_fans_out_and_returns_predictions_in_request_order",
+      "notes": "Implemented (#1456): with AIP_MODE=PREDICTION, the predict route (default /predict, leading slash ensured, startup refused on collision with a registered route) fans the instances array (cap 128, upstream's envelope 400s verbatim) out over the camelCase alias of every registered route, built from the same route inventory the router mounts, with direct registered paths accepted too. @requestFormat is stripped, a client stream field is forced false with a warning, per-instance failures become an error object in that slot, and predictions return in request order. Each instance dispatches through the composed router in-process, so authentication, validation, and queue admission apply exactly as on a direct call; AIP_HTTP_PORT (default 8080) overrides --port with upstream's warning. Two internals differ without changing any response: instance concurrency is bounded to 8 at a time (upstream launches all at once, order is preserved either way), and alias collisions such as completions (/completions vs /v1/completions) resolve deterministically to the /v1 route in registration order, where upstream's iteration over an unordered map leaves its winner unspecified.",
+      "divergence": [],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST ${AIP_PREDICT_ROUTE:-/predict}"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST /cors-proxy",
+      "method": "POST",
+      "path": "/cors-proxy",
+      "source": "tools/server/server.cpp",
+      "condition": "webui-mcp-proxy (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "Mounted as b10621's own disabled-feature stub: 403 with {\"error\":{\"message\":\"this feature is disabled\",\"type\":\"feature_disabled\"}}, byte-shaped like upstream's res_403 (no code field). The feature can never be enabled here because the enabling flags fail startup (#1435), so the stub is the permanent answer.",
+      "divergence": [
+        "The enabling flags are refused at startup, so the route always answers the disabled 403; a b10621 server started with the feature on serves the real endpoint."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /cors-proxy"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST /tools",
+      "method": "POST",
+      "path": "/tools",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 1435,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "Mounted as b10621's own disabled-feature stub: 403 with {\"error\":{\"message\":\"this feature is disabled\",\"type\":\"feature_disabled\"}}, byte-shaped like upstream's res_403 (no code field). The feature can never be enabled here because the enabling flags fail startup (#1435), so the stub is the permanent answer.",
+      "divergence": [
+        "The enabling flags are refused at startup, so the route always answers the disabled 403; a b10621 server started with the feature on serves the real endpoint."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /tools"
+      }
+    },
+    {
+      "kind": "route",
+      "id": "POST /tools/tasks",
+      "method": "POST",
+      "path": "/tools/tasks",
+      "source": "tools/server/server.cpp",
+      "condition": "server tools or MCP configured (403 handler when disabled)",
+      "discovery": "source-route-registration",
+      "state": "not_applicable",
+      "issue": 4562,
+      "test": "src/server/routes/feature_disabled_tests.rs::tools_and_cors_proxy_answer_the_b10621_feature_disabled_envelope",
+      "notes": "A background-task route of the server tools. Mounted as upstream's own disabled stub, 403 `feature_disabled`, because the enabling flags fail startup (#1435).",
+      "divergence": [
+        "Always answers the disabled 403; upstream serves the route when tools or MCP are configured."
+      ],
+      "rationale": null,
+      "mlxcel": {
+        "route": "POST /tools/tasks"
+      }
+    }
+  ]
+}

@@ -255,7 +255,11 @@ const GATE_PLANE: &str = "model.layers.0.feed_forward.switch_mlp.gate_proj";
 /// expert layer, and `attn_layer_period` 1 makes it an attention layer, so the
 /// fixture does not also have to carry a Mamba block.
 fn moe_config(quantization: &str) -> JambaConfig {
-    serde_json::from_str(&format!(
+    serde_json::from_str(&moe_config_json(quantization)).expect("jamba MoE test config")
+}
+
+fn moe_config_json(quantization: &str) -> String {
+    format!(
         r#"{{
             "model_type": "jamba",
             "hidden_size": {HIDDEN},
@@ -273,8 +277,7 @@ fn moe_config(quantization: &str) -> JambaConfig {
             "tie_word_embeddings": true,
             "quantization": {quantization}
         }}"#
-    ))
-    .expect("jamba MoE test config")
+    )
 }
 
 fn quant_block(group_size: i32, bits: i32) -> String {
@@ -354,11 +357,15 @@ fn stacked_quantized_weights() -> WeightMap {
 /// layout `sanitize_weights` used to stack by hand while carrying `.weight`
 /// alone and dropping `.scales` / `.biases`.
 fn per_expert_quantized_weights() -> WeightMap {
+    per_expert_with_width(INTERMEDIATE)
+}
+
+fn per_expert_with_width(width: i32) -> WeightMap {
     let mut weights = backbone_weights();
     for (proj, out, in_features) in [
-        ("gate_proj", INTERMEDIATE, HIDDEN),
-        ("up_proj", INTERMEDIATE, HIDDEN),
-        ("down_proj", HIDDEN, INTERMEDIATE),
+        ("gate_proj", width, HIDDEN),
+        ("up_proj", width, HIDDEN),
+        ("down_proj", HIDDEN, width),
     ] {
         let packed_in = in_features * BITS / 32;
         let num_groups = in_features / GROUP_SIZE;
@@ -385,6 +392,32 @@ fn per_expert_quantized_weights() -> WeightMap {
         }
     }
     weights
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn jamba_releases_stacked_experts_on_build_failure() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let width = 32768;
+    let mut config = moe_config(&quant_block(GROUP_SIZE, 0));
+    config.intermediate_size = width as usize;
+    let weights = per_expert_with_width(width);
+    mlxcel_core::synchronize_default();
+    mlxcel_core::clear_memory_cache();
+    let err = JambaModel::from_weights(config, weights)
+        .err()
+        .expect("invalid bits")
+        .to_string();
+    assert!(err.contains("bits") && err.contains(GATE_PLANE), "{err}");
+    mlxcel_core::synchronize_default();
+    let cached = mlxcel_core::memory::cache_memory();
+    let plane = (EXPERTS * width * HIDDEN * BITS / 8) as u64;
+    assert!(cached < plane, "cached {cached}, plane {plane}");
 }
 
 /// Dense bf16-style experts: one stacked `[experts, out, in]` plane per
@@ -481,6 +514,24 @@ fn jamba_stacks_per_expert_scales_and_biases_rather_than_dropping_them() {
             "(group_size {group_size}, bits {bits}) must be blamed on {field}, got: {err}"
         );
     }
+}
+
+#[test]
+fn jamba_adapter_passes_ownership_of_per_expert_weights_to_the_loader() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = per_expert_quantized_weights();
+    let model = crate::loading::special::try_load_special_model_from_weights(
+        crate::models::ModelType::Jamba,
+        std::path::Path::new("."),
+        &moe_config_json(&quant_block(GROUP_SIZE, BITS)),
+        &mut weights,
+    )
+    .expect("valid per-expert Jamba adapter map");
+    assert!(matches!(model, Some(crate::LoadedModel::Jamba(_))));
+    assert!(
+        weights.is_empty(),
+        "the adapter retained the expert sources"
+    );
 }
 
 /// A dense expert plane carries no packing and no `.scales`, so the declared
@@ -1076,4 +1127,29 @@ fn jamba_f16_model_with_an_overflowing_a_log_keeps_finite_logits() {
             );
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn jamba_rejects_truncated_bank_before_stacking() {
+    use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    if !mlxcel_core::default_device_is_gpu() || gpu_backend_kind() != GpuBackendKind::Cuda {
+        eprintln!("skipping: needs a CUDA GPU");
+        return;
+    }
+    let mut weights = per_expert_quantized_weights();
+    assert!(
+        weights
+            .remove("model.layers.0.feed_forward.experts.1.up_proj.weight")
+            .is_some()
+    );
+    let err = JambaModel::from_weights(moe_config(&quant_block(GROUP_SIZE, BITS)), weights)
+        .err()
+        .expect("truncated up_proj")
+        .to_string();
+    assert!(
+        err.contains("up_proj") && err.contains("only 1 of the 2 experts"),
+        "{err}"
+    );
 }

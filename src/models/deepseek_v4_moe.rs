@@ -49,13 +49,13 @@
 //! activation is a plain SwiGLU. The fused MoE decode kernel
 //! (`MLXCEL_FUSED_MOE`) is deliberately not wired: it has no clamp stage.
 
-use mlxcel_core::layers::UnifiedLinear;
+use mlxcel_core::layers::{QuantizedWeight, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::switch_layers::{
-    SwitchLinear, moe_weighted_sum, prepare_gather_indices, validate_expert_quantization_params,
-    validate_expert_quantization_shapes,
+    SwitchLinear, gather_sort, moe_weighted_sum, prepare_gather_indices, scatter_unsort,
+    validate_expert_quantization_params, validate_expert_quantization_shapes,
 };
 
 use super::{ModelArgs, ScoringFunc, get_weight_copy};
@@ -63,7 +63,7 @@ use super::{ModelArgs, ScoringFunc, get_weight_copy};
 /// `silu(min(gate, limit)) * clip(up, -limit, limit)` (`_limited_swiglu`).
 /// A non-positive limit disables clamping, as in the reference.
 ///
-/// Used by: DeepSeekV4 (`LimitedSwitchGlu` and `LimitedMlp` here),
+/// Used by: DeepSeekV4 (`LimitedSwitchGlu`, `SingleExpert` and `LimitedMlp` here),
 /// DeepSeekV4.1 (`deepseek_v41_moe.rs`) and Glm5Next (`glm5_next.rs` dense
 /// MLP and MoE, `vision/encoders/glm5_next.rs` block MLP and merger).
 /// Ricursive takes the same clamp through [`limited_swiglu_f32_silu`].
@@ -283,10 +283,45 @@ pub(crate) struct LimitedSwitchGlu {
 }
 
 impl LimitedSwitchGlu {
+    /// Check each stack's input width against the config. A group size and bit
+    /// width whose product matches the packed plane can still describe another
+    /// width, and `gather_qmm` would abort on it at the first forward.
+    ///
+    /// Used by: DeepSeekV4, DeepSeekV4.1 (`deepseek_v41_moe.rs`)
+    pub(crate) fn check_input_widths(
+        &self,
+        prefix: &str,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Result<(), String> {
+        for (name, proj, width) in [
+            ("gate_proj", &self.gate_proj, hidden),
+            ("up_proj", &self.up_proj, hidden),
+            ("down_proj", &self.down_proj, intermediate),
+        ] {
+            proj.check_input_width(&format!("{prefix}.{name}"), width)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn forward(&self, x: &MlxArray, indices: &MlxArray) -> UniquePtr<MlxArray> {
         // Share the `uint32` expert ids across all three projections and the
         // broadcast `lhs_indices` across gate/up (issues #1713, #1859).
         let x_exp = mlxcel_core::expand_dims_multi(x, &[-3, -2]);
+        let _rows = mlxcel_core::fp4_runtime::routed_rows(mlxcel_core::array_shape(indices)[0]);
+        if self.gate_proj.uses_grouped_mxfp4_w4a4()
+            || self.up_proj.uses_grouped_mxfp4_w4a4()
+            || self.down_proj.uses_grouped_mxfp4_w4a4()
+        {
+            let indices_shape = mlxcel_core::array_shape(indices);
+            let (sorted_x, sorted_idx, inv_order) = gather_sort(&x_exp, indices);
+            let rhs = mlxcel_core::astype(&sorted_idx, mlxcel_core::dtype::UINT32);
+            let gate = self.gate_proj.forward(&sorted_x, &rhs, true);
+            let up = self.up_proj.forward(&sorted_x, &rhs, true);
+            let h = limited_swiglu(&gate, &up, self.limit);
+            let out = self.down_proj.forward(&h, &rhs, true);
+            return scatter_unsort(&out, &inv_order, &indices_shape);
+        }
         let gi = prepare_gather_indices(&x_exp, indices);
         let lhs = gi.lhs.as_deref();
         let gate = self.gate_proj.forward_indexed(&x_exp, lhs, &gi.rhs, false);
@@ -346,12 +381,122 @@ impl LimitedMlp {
     }
 }
 
+/// One projection of a [`SingleExpert`].
+enum ExpertPlane {
+    /// `[in, out]` transposed view.
+    Dense(UniquePtr<MlxArray>),
+    Quantized(UnifiedLinear),
+}
+
+impl ExpertPlane {
+    /// The only plane of `proj`, or `None` if it has more or uses MLX's own
+    /// NVFP4 tensor scale, which a dense layer cannot carry.
+    fn new(proj: &SwitchLinear) -> Option<Self> {
+        let only = |stack: &MlxArray| {
+            matches!(mlxcel_core::array_shape(stack)[..], [1, _, _])
+                .then(|| mlxcel_core::squeeze_axis(stack, 0))
+        };
+        match proj {
+            SwitchLinear::Regular { weight } => {
+                Some(Self::Dense(mlxcel_core::transpose(&*only(weight)?)))
+            }
+            SwitchLinear::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+                inv_global_scale,
+                native_global_scale: None,
+                ..
+            } => {
+                let biases = match biases {
+                    Some(biases) => Some(only(biases)?),
+                    None => None,
+                };
+                let mut plane = QuantizedWeight::new_with_mode(
+                    only(weight)?,
+                    only(scales)?,
+                    biases,
+                    *group_size,
+                    *bits,
+                    mode.clone(),
+                )
+                .ok()?;
+                plane.global_scale = inv_global_scale.as_ref().map(|s| mlxcel_core::copy(s));
+                Some(Self::Quantized(UnifiedLinear::new(plane, None)))
+            }
+            _ => None,
+        }
+    }
+
+    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Dense(weight) => mlxcel_core::matmul(x, weight),
+            Self::Quantized(linear) => linear.forward(x),
+        }
+    }
+}
+
+/// The routed branch of a checkpoint with exactly one routed expert, as plain
+/// matrix products.
+///
+/// Every token selects expert 0, and a normalised weight over one expert is 1:
+/// exactly so for `softmax`, and `s / (s + 1e-20)` otherwise, which rounds to 1
+/// for any score above about 4e-13. MIR scores with `sqrtsoftplus`, which falls
+/// below that at a gate logit under -57, and the norms of its gate and FFN-norm
+/// weights keep every logit within 29 of zero whatever the input. The gate, the
+/// gather and the weighted sum then only cost time, and a gather runs one
+/// vector product per token where a matrix product serves the whole block.
+///
+/// Used by: MIR-11B (`n_routed_experts: 1`).
+struct SingleExpert {
+    /// The expert's gate, up and down projections.
+    projs: [ExpertPlane; 3],
+    scale: f32,
+    limit: f32,
+}
+
+impl SingleExpert {
+    /// `None` unless there is one expert with a normalised weight.
+    fn new(gate: &MoEGate, experts: &LimitedSwitchGlu) -> Option<Self> {
+        let normalised = gate.scoring == ScoringFunc::Softmax || gate.norm_topk_prob;
+        if !normalised || mlxcel_core::array_shape(&gate.weight)[0] != 1 {
+            return None;
+        }
+        Some(Self {
+            projs: [
+                ExpertPlane::new(&experts.gate_proj)?,
+                ExpertPlane::new(&experts.up_proj)?,
+                ExpertPlane::new(&experts.down_proj)?,
+            ],
+            scale: gate.routed_scaling_factor,
+            limit: experts.limit,
+        })
+    }
+
+    /// The scaled expert output in `x`'s dtype, as [`moe_weighted_sum`]
+    /// returns it.
+    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        let [gate, up, down] = &self.projs;
+        let h = limited_swiglu(&gate.forward(x), &up.forward(x), self.limit);
+        let mut out = down.forward(&h);
+        if self.scale != 1.0 {
+            out = mlxcel_core::multiply_scalar(&out, self.scale);
+        }
+        mlxcel_core::astype(&out, mlxcel_core::array_dtype(x))
+    }
+}
+
 /// One V4 FFN block: hash/biased gate, routed limited-SwiGLU experts, plus
 /// the always-on shared expert.
 pub(crate) struct DeepseekV4MoE {
     gate: MoEGate,
     pub(crate) switch_mlp: LimitedSwitchGlu,
     shared_experts: LimitedMlp,
+    /// Set when the routed branch is one dense expert.
+    single: Option<SingleExpert>,
 }
 
 impl DeepseekV4MoE {
@@ -397,14 +542,21 @@ impl DeepseekV4MoE {
         let up_proj = projs.pop().expect("three projections pushed");
         let gate_proj = projs.pop().expect("three projections pushed");
 
+        let switch_mlp = LimitedSwitchGlu {
+            gate_proj,
+            up_proj,
+            down_proj,
+            limit: args.swiglu_limit,
+        };
+        switch_mlp.check_input_widths(
+            &format!("{prefix}.switch_mlp"),
+            args.hidden_size,
+            args.moe_intermediate_size,
+        )?;
         Ok(Self {
+            single: SingleExpert::new(&gate, &switch_mlp),
             gate,
-            switch_mlp: LimitedSwitchGlu {
-                gate_proj,
-                up_proj,
-                down_proj,
-                limit: args.swiglu_limit,
-            },
+            switch_mlp,
             shared_experts: LimitedMlp::from_weights(
                 weights,
                 args,
@@ -414,10 +566,29 @@ impl DeepseekV4MoE {
     }
 
     pub(crate) fn forward(&self, x: &MlxArray, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let routed = match &self.single {
+            Some(expert) => expert.forward(x),
+            None => self.routed(x, input_ids),
+        };
+        mlxcel_core::add(&routed, &self.shared_experts.forward(x))
+    }
+
+    /// The routed branch through the gate and the expert gather.
+    fn routed(&self, x: &MlxArray, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
         let (inds, scores) = self.gate.forward(x, input_ids);
         let y = self.switch_mlp.forward(x, &inds);
-        let routed = moe_weighted_sum(&y, &scores, mlxcel_core::array_dtype(x));
-        let shared = self.shared_experts.forward(x);
-        mlxcel_core::add(&routed, &shared)
+        moe_weighted_sum(&y, &scores, mlxcel_core::array_dtype(x))
+    }
+
+    /// The routed branch by its shortcut, if this block has one, and by the
+    /// general path.
+    #[cfg(test)]
+    pub(super) fn routed_both_ways(
+        &self,
+        x: &MlxArray,
+        input_ids: &MlxArray,
+    ) -> (Option<UniquePtr<MlxArray>>, UniquePtr<MlxArray>) {
+        let shortcut = self.single.as_ref().map(|e| e.forward(x));
+        (shortcut, self.routed(x, input_ids))
     }
 }

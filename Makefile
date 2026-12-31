@@ -434,9 +434,9 @@ WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--m
 
 # The compiled WebUI bundle is generated into src/webui/assets/ and never
 # committed (issue #3683). Without it, Cargo embeds the placeholder page in
-# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.30.1.
+# src/webui/placeholder/. Needs Node 26.15.1 and pnpm 12.31.0.
 .PHONY: webui
-webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.30.1)
+webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.15.1, pnpm 12.31.0)
 	@echo "$(CYAN)Building the WebUI bundle into src/webui/assets/ ...$(RESET)"
 	@pnpm --dir webui install --frozen-lockfile
 	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py
@@ -1056,9 +1056,9 @@ verify-report-layout: ## Assert every tracked report sits in its <MAJOR>.<MINOR>
 	@python3 scripts/ci/check_technical_reports_layout.py
 	@python3 scripts/ci/check_technical_reports_layout.py --self-test
 
-# Offline structural half of the llama-server b10621 compatibility gate
+# Offline structural half of the llama-server compatibility gate
 # (issue #1443, epic #1431): validates the checked-in manifest under
-# compat/llama-server/b10621/ without network or the b10621 archive. The
+# compat/llama-server/b13368/ without network or the official archive. The
 # `llama-compat manifest` CI job runs the same script with
 # --check-issues-open added (it has a GH token; a local run may not). The
 # binary-facing half runs inside `verify-test` as
@@ -1068,8 +1068,8 @@ verify-report-layout: ## Assert every tracked report sits in its <MAJOR>.<MINOR>
 # rejects it, so the rules keep failing on a bad manifest rather than only
 # passing on a good one.
 .PHONY: verify-llama-compat
-verify-llama-compat: ## Assert the llama-server b10621 compatibility manifest is structurally valid (issue #1443)
-	@echo "$(CYAN)[verify] llama-server b10621 compatibility manifest...$(RESET)"
+verify-llama-compat: ## Assert the llama-server compatibility manifest is structurally valid (issue #1443)
+	@echo "$(CYAN)[verify] llama-server compatibility manifest...$(RESET)"
 	@python3 scripts/ci/check_llama_compat_manifest.py
 	@bash scripts/ci/check_llama_compat_manifest_test.sh
 

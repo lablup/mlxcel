@@ -91,6 +91,16 @@ const B10621_GAUGES: [&str; 5] = [
 ];
 
 #[tokio::test]
+async fn the_tuner_can_read_the_allocator_peak() {
+    let (_, _, body) = scrape(metrics_state(true)).await;
+    assert!(body.contains("# TYPE mlxcel_mlx_peak_bytes gauge"));
+    let sample = body
+        .lines()
+        .find_map(|line| line.strip_prefix("mlxcel_mlx_peak_bytes "));
+    assert!(sample.unwrap().parse::<u64>().is_ok());
+}
+
+#[tokio::test]
 async fn the_b10621_families_are_exported_with_help_and_type_lines() {
     let (status, start_time, body) = scrape(metrics_state(true)).await;
     assert_eq!(status, StatusCode::OK);

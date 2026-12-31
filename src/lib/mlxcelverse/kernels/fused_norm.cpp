@@ -269,7 +269,9 @@ struct FusedNormKernelHolderHip {
     std::once_flag init_flag;
 
     mlx::core::fast::CustomKernelFunction& get() {
-        std::call_once(init_flag, [this] {
+        // `[&]`, not `[this]`: without ROCm the body only throws, and an
+        // unused explicit capture warns.
+        std::call_once(init_flag, [&] {
 #ifdef MLXCEL_BRIDGE_ROCM_BACKEND
             kernel = mlx::core::fast::hip_kernel(
                 "mlxcel_fused_add_rms_norm",

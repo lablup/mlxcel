@@ -670,3 +670,39 @@ fn modelopt_only_config_reports_the_nvfp4_group_size() {
     assert_eq!(args.bits(), 4);
     assert_eq!(args_with(64, 4).group_size(), 64, "mlx-lm block still wins");
 }
+
+/// The lazy stack, which every backend but CUDA uses, stops at the first gap.
+/// The router can still pick the experts after it, and the gather does not range
+/// check them. A surplus expert is never picked, so it is accepted.
+#[test]
+fn qwen3_moe_refuses_a_missing_expert_and_accepts_a_surplus_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = args_with(GROUP_SIZE, BITS);
+    let mut weights = WeightMap::new();
+    insert_tensor(
+        &mut weights,
+        &format!("{BLOCK_PREFIX}.gate.weight"),
+        values((EXPERTS * OUT) as usize, 0.1, 0.01),
+        &[EXPERTS, OUT],
+    );
+    let leaves = ["gate_proj", "up_proj", "down_proj"];
+    for leaf in leaves {
+        for expert in 0..=EXPERTS {
+            let name = format!("{BLOCK_PREFIX}.experts.{expert}.{leaf}.weight");
+            insert_tensor(&mut weights, &name, values(16, 0.1, 0.01), &[OUT, OUT]);
+        }
+    }
+    SparseMoeBlock::from_weights(&weights, &args, BLOCK_PREFIX).expect("a surplus expert loads");
+    for leaf in leaves {
+        let key = format!("{BLOCK_PREFIX}.experts.1.{leaf}.weight");
+        let plane = weights.remove(&key).expect("expert 1");
+        let err = SparseMoeBlock::from_weights(&weights, &args, BLOCK_PREFIX)
+            .err()
+            .expect("a truncated bank");
+        assert!(
+            err.contains(&format!("{leaf}.weight: expected 3 experts, found 1")),
+            "{err}"
+        );
+        weights.insert(key, plane);
+    }
+}

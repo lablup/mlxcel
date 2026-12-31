@@ -68,7 +68,10 @@ pub use forward::NldAttention;
 pub(crate) use forward::eager_attention;
 pub use generate::NldDiffusionSettings;
 pub use lora::NldDraftLora;
-pub use mode_request::{NldModeRequest, validate_mode_request};
+pub use mode_request::{
+    GenerationModeFamily, MODE_REFUSAL_ADVICE, NldModeRequest, refuse_sampled_mir_mode,
+    validate_mode_request,
+};
 pub use options::{
     NldFinishReason, NldGenerateOptions, NldGenerationMode, NldGenerationStats, NldSpecRound,
     NldStepTrace,

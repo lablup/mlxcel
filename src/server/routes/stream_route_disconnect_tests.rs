@@ -240,7 +240,7 @@ async fn listen(app: axum::Router) -> String {
             drain: Duration::ZERO,
         };
         let mut tx = Some(tx);
-        let _ = serve(&target, app, options, |addr| {
+        let _ = serve(std::slice::from_ref(&target), app, options, |addr| {
             let _ = tx.take().expect("announced once").send(addr.to_string());
         })
         .await;

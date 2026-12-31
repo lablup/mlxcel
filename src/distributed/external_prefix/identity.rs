@@ -22,7 +22,9 @@
 //! * tokenizer: SHA-256 over the tokenizer files present;
 //! * template: SHA-256 over the chat-template files present (the per-request
 //!   rendering inputs are bound separately through the prompt key);
-//! * adapter: SHA-256 over the adapter directory, or the fixed `base`;
+//! * adapter: SHA-256 over the adapter directory, or the fixed `base`, or for
+//!   any other set of fused adapters a SHA-256 over their digests and scales
+//!   in load order;
 //! * position regime: supplied by the caller.
 //!
 //! A directory with no weight or tokenizer file has an unknown identity,
@@ -34,11 +36,11 @@
 //! pool. A process whose pool holds the other type derives a different
 //! fingerprint and therefore different keys, so a mismatch is a miss.
 
-use super::codec::{Digest, Identity, Layout};
+use super::codec::{Identity, Layout};
 use anyhow::{Context, Result, bail, ensure};
+use mlxcel_core::autotune::precision::AdapterFiles;
+use mlxcel_core::content_digest;
 use sha2::{Digest as _, Sha256};
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 const WEIGHT_EXTENSIONS: [&str; 3] = ["safetensors", "npz", "gguf"];
@@ -74,53 +76,9 @@ pub struct ModelIdentity {
     pub position_regime: Vec<u8>,
 }
 
-fn hash_file(hash: &mut Sha256, dir: &Path, name: &str) -> Result<()> {
-    let path = dir.join(name);
-    let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let len = file.metadata()?.len();
-    hash.update((name.len() as u64).to_le_bytes());
-    hash.update(name.as_bytes());
-    hash.update(len.to_le_bytes());
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    Ok(())
-}
-
-/// `sha256:<hex>` over `names` (sorted), or `None` when none exist.
-fn digest_files(dir: &Path, domain: &str, mut names: Vec<String>) -> Result<Option<Vec<u8>>> {
-    names.retain(|name| dir.join(name).is_file());
-    if names.is_empty() {
-        return Ok(None);
-    }
-    names.sort();
-    names.dedup();
-    let mut hash = Sha256::new();
-    hash.update(domain.as_bytes());
-    hash.update([0]);
-    for name in &names {
-        hash_file(&mut hash, dir, name)?;
-    }
-    let digest: Digest = hash.finalize().into();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some(format!("sha256:{hex}").into_bytes()))
-}
-
-fn files_with_extensions(dir: &Path, extensions: &[&str]) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        let extension = Path::new(&name).extension().and_then(|e| e.to_str());
-        if extension.is_some_and(|e| extensions.contains(&e)) {
-            names.push(name);
-        }
-    }
-    Ok(names)
+/// The shared digest as key bytes. Its layout is persisted in the cache keys.
+fn digest_files(dir: &Path, domain: &str, names: Vec<String>) -> Result<Option<Vec<u8>>> {
+    Ok(content_digest::digest_files(dir, domain, names)?.map(String::into_bytes))
 }
 
 impl ModelIdentity {
@@ -146,7 +104,8 @@ impl ModelIdentity {
                 format!("rev:{revision}").into_bytes()
             }
             None => {
-                let mut names = files_with_extensions(model_dir, &WEIGHT_EXTENSIONS)?;
+                let mut names =
+                    content_digest::files_with_extensions(model_dir, &WEIGHT_EXTENSIONS)?;
                 ensure!(
                     !names.is_empty(),
                     "no weight file in {}: the weights revision is unknown",
@@ -183,6 +142,24 @@ impl ModelIdentity {
             adapter_revision: adapter,
             position_regime: position_regime.as_bytes().to_vec(),
         })
+    }
+
+    /// The revision of the adapters fused into the weights, in load order. No
+    /// adapter, and one at scale 1.0, keep the revision they always had.
+    pub fn fused_adapters_revision(adapters: &[AdapterFiles]) -> Result<Vec<u8>> {
+        match adapters {
+            [] => return Self::adapter_digest(None),
+            [one] if one.scale == 1.0 => return Self::adapter_digest(Some(&one.path)),
+            _ => {}
+        }
+        let mut hash = Sha256::new();
+        for adapter in adapters {
+            let digest = Self::adapter_digest(Some(&adapter.path))?;
+            hash.update((digest.len() as u64).to_le_bytes());
+            hash.update(&digest);
+            hash.update(adapter.scale.to_le_bytes());
+        }
+        Ok(format!("fused-sha256:{}", content_digest::hex(&hash.finalize())).into_bytes())
     }
 
     pub(crate) fn adapter_digest(adapter_dir: Option<&Path>) -> Result<Vec<u8>> {
@@ -309,6 +286,83 @@ mod tests {
         let explicit =
             ModelIdentity::from_model_dir(a.path(), "ns", Some("abc123"), None, "static").unwrap();
         assert_eq!(explicit.weights_revision, b"rev:abc123");
+    }
+
+    /// These digests are persisted cache keys, so sharing the hashing code
+    /// with another feature must not change a byte of them (issue #4588).
+    #[test]
+    fn persisted_digests_do_not_change() {
+        let dir = model_dir();
+        std::fs::write(
+            dir.path().join("model-00002-of-00002.safetensors"),
+            "weights-b",
+        )
+        .unwrap();
+        let adapter = tempfile::tempdir().unwrap();
+        std::fs::write(adapter.path().join("adapter_config.json"), "{}").unwrap();
+        std::fs::write(adapter.path().join("adapters.safetensors"), "lora").unwrap();
+        let got =
+            ModelIdentity::from_model_dir(dir.path(), "ns", None, Some(adapter.path()), "static")
+                .unwrap();
+        for (digest, golden) in [
+            (
+                got.weights_revision,
+                "sha256:00beeb93524ee535b565a0f242dbb65957b84947b34eda5a7299dc6222b64690",
+            ),
+            (
+                got.tokenizer_revision,
+                "sha256:f3e101749268351c49ccfcc6cd9291877f2b2cff7dfe6c0902d48b55e8219b0d",
+            ),
+            (
+                got.template_revision,
+                "sha256:81e54d101bd6cc8d7cdd67d5d97e767cedc2c78ad0407d1b7cf15eb3ec022520",
+            ),
+            (
+                got.adapter_revision,
+                "sha256:836aa3d7898c453bacc7a99bc651987165972881e22c2c1bd88ca8edc0f87e0d",
+            ),
+        ] {
+            assert_eq!(String::from_utf8(digest).unwrap(), golden);
+        }
+    }
+
+    /// Fused adapters change every KV value, so each set of them has its own
+    /// revision, and the two that had one keep it (issue #4620).
+    #[test]
+    fn fused_adapters_are_named_with_their_scales_and_order() {
+        let adapter = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("adapters.safetensors"), body).unwrap();
+            dir
+        };
+        let (a, b, c) = (adapter("a"), adapter("b"), adapter("c"));
+        let revision = |set: &[(&tempfile::TempDir, f32)]| {
+            let set: Vec<AdapterFiles> = set
+                .iter()
+                .map(|(dir, scale)| AdapterFiles {
+                    path: dir.path().to_path_buf(),
+                    scale: *scale,
+                })
+                .collect();
+            ModelIdentity::fused_adapters_revision(&set).unwrap()
+        };
+        assert_eq!(revision(&[]), b"base");
+        assert_eq!(
+            revision(&[(&a, 1.0)]),
+            ModelIdentity::adapter_digest(Some(a.path())).unwrap()
+        );
+        let all = [
+            revision(&[]),
+            revision(&[(&a, 1.0)]),
+            revision(&[(&a, 0.5)]),
+            revision(&[(&a, 0.25)]),
+            revision(&[(&a, 1.0), (&b, 1.0)]),
+            revision(&[(&b, 1.0), (&a, 1.0)]),
+            revision(&[(&a, 1.0), (&b, 0.5)]),
+            revision(&[(&a, 1.0), (&c, 1.0)]),
+        ];
+        let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
     }
 
     #[test]

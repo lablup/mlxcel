@@ -132,6 +132,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     (_RUSTC_ENV, (
         "MLXCEL_CUDA_ARCHITECTURES",
+        "MLXCEL_KERNEL_SOURCES_SHA256",
         "MLXCEL_MLX_COMMIT",
         "MLXCEL_ROCM_ARCHITECTURES",
     )),
@@ -269,7 +270,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (_TEST_CHILD, (
         "MLXCEL_CLI_ADAPTIVE_PREFILL_TEST_CHILD",
         "MLXCEL_CLI_PREFILL_CHUNK_TEST_CHILD",
+        "MLXCEL_DENSE_FP4_W4A16_CHILD",
         "MLXCEL_EMBEDDING_SNAPSHOT_TEST_CHILD",
+        "MLXCEL_INT8_QMM_DEFAULT_TEST_CHILD",
+        "MLXCEL_MXFP4_W4A4_TEST_CHILD",
         "MLXCEL_PREFILL_CHUNK_TEST_CHILD",
         "MLXCEL_REASONING_EFFORT_PROBE_LOG_TEST_CHILD",
         "MLXCEL_RESTART_TEST_DIR",
@@ -347,6 +351,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_GLM_MTP_PROMPT",
         "MLXCEL_TEST_GLM_MTP_STEPS",
         "MLXCEL_TEST_GLM_MTP_TARGET",
+    )),
+    ("test-only: checkpoint directory of the on-request identity timing in "
+     "mlxcel-core autotune/precision_profile_tests.rs", (
+        "MLXCEL_TEST_PRECISION_MODEL",
     )),
     ("test-only: base-checkpoint directory of the Qwen 3.5 bundled-MTP "
      "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
