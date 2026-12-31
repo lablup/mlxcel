@@ -1825,7 +1825,18 @@ jobs:
       - name: Build release binaries
         run: |
           $env:MLX_CUDA_ARCHITECTURES = $env:CUDA_ARCH_LIST
-          cargo build --release --features cuda -j 4
+          # The x64 archive and linker temporaries can exhaust the system
+          # drive (#4066). Keep paths short for NVCC and use the roomier
+          # of the existing target and runner work volumes.
+          $target = Get-Item ([IO.Path]::GetPathRoot($env:CARGO_TARGET_DIR))
+          $work = Get-Item $env:RUNNER_TEMP
+          if ($work.PSDrive.Free -gt $target.PSDrive.Free) {
+            $env:CARGO_TARGET_DIR = Join-Path $work.PSDrive.Root 'mlx-t'
+            "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" >> $env:GITHUB_ENV
+          }
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name,Free
+          # Only these two binaries are packaged below.
+          cargo build --release --features cuda --bin mlxcel --bin mlxcel-server -j 4
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
       # The CUDA, cuDNN and NVRTC DLLs are not shipped: docs/installation.md
