@@ -242,6 +242,17 @@ struct GroupedGemm {
       std::is_same_v<Arch, cutlass::arch::Sm120>,
       cute::Shape<_128, _128, _128>,
       cute::Shape<_128, _64, _256>>;
+  // CUTLASS 4.4.2's SM100 auto schedules build a dense GEMM even with
+  // pointer layouts. Both sides of this one-SM tile need the per-expert
+  // pointer arrays in GroupTable. SM120 infers them from the layouts.
+  using EpilogueSchedule = std::conditional_t<
+      std::is_same_v<Arch, cutlass::arch::Sm100>,
+      cutlass::epilogue::PtrArrayTmaWarpSpecialized1Sm,
+      cutlass::epilogue::collective::EpilogueScheduleAuto>;
+  using MainloopSchedule = std::conditional_t<
+      std::is_same_v<Arch, cutlass::arch::Sm100>,
+      cutlass::gemm::KernelPtrArrayTmaWarpSpecialized1SmMxf4Sm100,
+      cutlass::gemm::collective::KernelScheduleAuto>;
   static constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
   using Fusion = cutlass::epilogue::fusion::
       LinearCombination<ElementD, ElementCompute, ElementD, ElementCompute>;
@@ -259,7 +270,7 @@ struct GroupedGemm {
       ElementD,
       cutlass::layout::RowMajor*,
       AlignmentD,
-      cutlass::epilogue::collective::EpilogueScheduleAuto,
+      EpilogueSchedule,
       Fusion>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       Arch,
@@ -275,7 +286,7 @@ struct GroupedGemm {
       ClusterShape,
       cutlass::gemm::collective::StageCountAutoCarveout<
           static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
-      cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
+      MainloopSchedule>::CollectiveOp;
   using Kernel = cutlass::gemm::kernel::GemmUniversal<ProblemShape, Mainloop, Epilogue>;
   using StrideA = typename Kernel::InternalStrideA;
   using StrideB = typename Kernel::InternalStrideB;
