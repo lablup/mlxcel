@@ -1451,6 +1451,8 @@ pub(super) fn render_signature(decls: &[ArgDecl]) -> String {
 /// visible so the sibling `moe` module (issue #500) reads the shared scalars
 /// (`zero`, `one`, `neg_inf`) it needs for the router softmax / top-k masking.
 pub(crate) struct Consts {
+    /// Shared Metal expert IDs for reductions in every MoE layer (#4475).
+    pub(super) router_indices: Option<Val>,
     /// Global RoPE tables; `None` for an attention-free config (issue #3338),
     /// which has no rotary width and no attention layer to read them.
     cos_table: Option<Val>,
@@ -1528,7 +1530,17 @@ fn emit_consts(b: &mut Builder, c: &Config) -> Consts {
     let layer_idx: Vec<Val> = (0..c.visit_count())
         .map(|i| b.const_i32(i as i32))
         .collect();
+    let router_indices = c
+        .moe
+        .as_ref()
+        .filter(|m| c.metal_router && m.n_experts >= 64)
+        .map(|m| {
+            let width = i32::try_from(m.n_experts).expect("expert count fits i32");
+            let indices: Vec<_> = (0..width).collect();
+            b.const_tensor_i32(&indices, vec![m.n_experts])
+        });
     Consts {
+        router_indices,
         cos_table,
         sin_table,
         cos_local,

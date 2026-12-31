@@ -878,19 +878,22 @@ GLM-4.5-Air with the default flags decodes at 1.07 tok/s at batch 4 and 1.12 at 
 
 ### Decode fusion on Metal (issue #4452, 2026-12)
 
-`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, because IREE 3.14.0 cannot compile them with aggressive fusion. It also covers some sizes that compile either way, for example 72 experts at one row; its doc comment lists them. The flags on the other devices do not depend on it.
+`Config::metal_decode_needs_default_fusion` keeps three kinds of decode on the IREE default flags on `metal`, to avoid dispatches that IREE 3.14.0 cannot lower with aggressive fusion. It also covers some sizes that compile either way, for example 72 experts at one row; its doc comment lists them. The flags on the other devices do not depend on it.
 
 | Decode | What aggressive fusion does | Affects |
 |---|---|---|
 | A key mask that only one attention layer reads, at any row count | Computes the mask inside the softmax dispatch | Tiny fixtures of Cohere2, LFM2, LFM2-MoE, Nemotron-H, PLaMo 2 and Kimi-Linear. Released checkpoints share each mask between layers |
 | Four or eight rows with a hidden size above 4096, or with an odd part above 32 (2880 = 64 x 45), when the first layer norms its input | Computes the embedding gather inside the first norm's dispatch | Any family, for example Nemotron-Nano-9B-v2 (4480) |
-| An MoE with more than 56 experts, unless the count is an odd multiple of 32 (96, 160) | Computes the expert indices inside the router's reductions | Gemma 4 26B-A4B (128 experts, top-8) |
+| An MoE with more than 56 experts, unless the count is an odd multiple of 32 (96, 160) | Can fuse index generation into reductions. The router now reads constant IDs at 64 experts and above (#4475) | Gemma 4 26B-A4B (128 experts, top-8) |
 
 In each case the dispatch needs a workgroup buffer of `index` values, which the SPIR-V conversion rejects, or more than 32 KiB of workgroup memory. The sizes come from compiling two-layer graphs at 59 widths and 27 expert counts, and every fixture at a width of 5120. After an IREE upgrade, check them with `decode_flags_tests::metal_decodes_compile_with_the_production_flags` on a Mac; no CI job runs it.
 
-The flags do not help these cases, which fail for Metal with either set:
+At 64 or more experts both Metal engines share one constant i32 expert index vector across layers (#4475). An iota inside a reduction can still need an unsupported workgroup buffer of `index` values with the default flags. Softmax routing also uses the existing single-result argmax on Metal at these widths, because the two-result argmax creates its own iota. The extra table has one entry per expert regardless of prefill length. The other targets keep their original graphs.
 
-- A router of 64, 128, 192, 256 or 320 experts at the tested top-k of 1, 2, 4 and 6 (Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite). At top-8 it depends on the precision: OLMoE-1B-7B (64 experts) fails in f16 and compiles in f32, and Gemma 4 26B-A4B the other way round.
+IREE 3.14.0 cross-compiled all 300 combinations of sigmoid and softmax routing, 64/128/192/256/320 experts, top-k 1/2/4/6/8, f16 and f32, and one-row decode, four-row decode and 256-token prefill. The released configs of Nemotron-3-Nano-30B-A3B, GLM-4.7-Flash, DeepSeek-V2-Lite and GigaChat3 also compiled in f16. These are compile results only. Run the `moe_metal_compile_tests` filter with `--include-ignored --test-threads=1` and set `MLXCEL_XLA_IREE_COMPILE` and `MLXCEL_XLA_IREE_RUN_MODULE` for the Metal compile and CPU pick-order checks.
+
+These non-router cases still fail for Metal with either set of flags:
+
 - Gemma 4 E2B, whose prefill does not compile at any tested capacity (16 to 2048) in f16 or f32. Its eight-row decode fails too.
 - PLaMo 2 1B, whose prefill does not compile at 256 tokens in f16 or f32, so the model does not load. Its decodes compile.
 

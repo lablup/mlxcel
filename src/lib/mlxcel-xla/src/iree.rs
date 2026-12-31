@@ -1052,6 +1052,7 @@ impl RuntimeConfig {
                 .map_err(|error| format!("{}: {error}", path.display()));
         }
         let mut config = Config::from_json(model_dir)?;
+        config.metal_router = device == "metal";
         // Both engines load through here, so their decode graphs agree on the
         // MLA form (issue #4251).
         if let Some(mla) = config.mla.as_mut() {
