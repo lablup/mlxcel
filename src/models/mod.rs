@@ -655,9 +655,10 @@ pub(crate) use sanitize::f8_e4m3_to_f32;
 #[cfg(any(test, feature = "xla-diagnostics", feature = "xla-diagnostics-cpu"))]
 pub(crate) use sanitize::load_weights_from_dir_with_filter;
 pub use sanitize::{
-    bf16_to_f16_at_load, convert_bf16_weights, convert_bf16_weights_with_keep, gemma3n_bf16_key,
+    apple_host_keeps_bf16, bf16_to_f16_at_load, convert_bf16_weights,
+    convert_bf16_weights_with_keep, convert_dense_bf16_for_host, gemma3n_bf16_key,
     load_and_sanitize_weights, load_text_weights, sanitize_config_json, sanitize_config_json_bytes,
-    sanitize_tied_embeddings, warn_bf16_precision,
+    sanitize_tied_embeddings, should_convert_bf16_to_f16, warn_bf16_precision,
 };
 pub use seed_oss::SeedOssModel;
 pub use siglip_text::{SigLipTextArgs, SigLipTextModel};

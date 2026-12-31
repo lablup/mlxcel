@@ -46,10 +46,8 @@
 //! [`load_vlm_weights_common`] treat the checkpoint as quantized and skip its
 //! bf16 -> f16 conversion, which is right for the 4-bit text stack (its scales
 //! and biases must stay bf16) but leaves the bf16 MoonViT tower and connector
-//! untouched. On Apple Silicon those would JIT-crash on M5, so this loader
-//! converts every remaining bf16 tensor to f16 except quantization `.scales` /
-//! `.biases`, exactly as the InternVL loader does. On non-Apple hardware the
-//! conversion is skipped and the tower stays bf16.
+//! untouched. On M1 and M2 this loader converts those to f16, keeping the
+//! quantization `.scales` / `.biases`; every other host keeps them bf16.
 
 use anyhow::Result;
 use mlxcel_core::weights::WeightMap;
@@ -312,9 +310,7 @@ pub(crate) fn load_locateanything_vlm(model_path: &Path) -> Result<LoadedModel> 
     // loader used to dequantize the mixed layers' q/k/v planes to dense so the
     // fused projection could concatenate them, at about 190 MB on the released
     // 3B checkpoint; the shared path costs nothing and keeps them packed.
-    let hw = mlxcel_core::hardware::get_hardware();
-    let convert_bf16 = hw.is_apple_silicon();
-    convert_plain_bf16_weights(&mut weights, convert_bf16);
+    convert_plain_bf16_weights(&mut weights, models::should_convert_bf16_to_f16());
 
     // Qwen2 text backbone. Keys arrive as `language_model.model.*`; the Qwen2
     // loader wants `model.*` / `lm_head.*`.
@@ -384,11 +380,10 @@ pub(crate) fn load_locateanything_vlm(model_path: &Path) -> Result<LoadedModel> 
 ///
 /// `.scales` and `.biases` are exempt: they describe a packed `.weight` that
 /// this pass does not touch, and MLX reads them at the dtype the checkpoint
-/// stored. Every other bf16 tensor is converted because the M5 JIT crashes on
-/// bf16 inputs.
+/// stored.
 ///
-/// `convert_bf16` is `hw.is_apple_silicon()` at the real
-/// call site (the pass is an Apple Silicon optimization); it is a parameter,
+/// `convert_bf16` is `should_convert_bf16_to_f16()` at the real call site
+/// (M1 and M2 convert); it is a parameter,
 /// rather than read from the host directly here, so the behavior can be pinned
 /// by a test independent of the hardware the test happens to run on.
 fn convert_plain_bf16_weights(weights: &mut WeightMap, convert_bf16: bool) {

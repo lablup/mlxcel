@@ -189,11 +189,16 @@ fn minicpm_ocr_bf16_norm_and_chunked_prefill() {
     let text = &model.text_model;
     let embedding_dtype = array_dtype(text.embed_tokens.weight());
     if mlxcel_core::hardware::get_hardware().is_apple_silicon() {
-        assert_eq!(embedding_dtype, dtype::FLOAT16);
+        let expected = if crate::models::should_convert_bf16_to_f16() {
+            dtype::FLOAT16
+        } else {
+            dtype::BFLOAT16
+        };
+        assert_eq!(embedding_dtype, expected);
         let weights = load_vlm_weights_common(dir.path(), None).unwrap();
         assert_eq!(
             array_dtype(&weights["model.language_model.layers.1.self_attn.q_proj.weight"]),
-            dtype::FLOAT16
+            expected
         );
     }
     let models::qwen3_5::Qwen35AttentionVariant::FullAttention(full_attention) =

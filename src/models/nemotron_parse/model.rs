@@ -135,14 +135,16 @@ impl NemotronParseModel {
             .map_err(|e| anyhow!("Failed to load Nemotron-Parse weights: {e}"))?;
         let mut weights = canonicalize_keys(weights);
         reject_unsupported_quantized_tensors(&weights).map_err(|e| anyhow!("{e}"))?;
-        // Apple Silicon precision policy (bf16 -> f16) for the dense tensors.
+        // bf16 -> f16, except on M3 and later, for the dense tensors.
         // The quantized decoder's scales and biases keep their stored width:
         // they are dequantization operands, and rounding them perturbs every
         // reconstructed weight.
         let quantized = crate::models::Florence2Quantization::config_is_quantized(&value);
-        let _ = crate::models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            quantized && key.starts_with(TEXT_PREFIX)
-        });
+        if !crate::models::apple_host_keeps_bf16() {
+            let _ = crate::models::convert_bf16_weights_with_keep(&mut weights, |key| {
+                quantized && key.starts_with(TEXT_PREFIX)
+            });
+        }
         Self::from_weights(&weights, config).map_err(|e| anyhow!("{e}"))
     }
 

@@ -167,11 +167,11 @@ impl Florence2TextModel {
         // as it would through the fused loader.
         let mut weights = sanitize(weights);
         reject_unsupported_quantized_tensors(&weights).map_err(|e| anyhow!("{e}"))?;
-        // Apple Silicon precision policy: bf16 -> f16, but only for a dense
+        // bf16 -> f16 except on M3 and later, but only for a dense
         // export. A quantized one keeps its scales and biases at the stored
         // width; they are dequantization operands rather than activations, so
         // rounding them changes every weight the stack reconstructs.
-        if !Florence2Quantization::config_is_quantized(&config) {
+        if !Florence2Quantization::config_is_quantized(&config) && !super::apple_host_keeps_bf16() {
             let _ = super::convert_bf16_weights(&mut weights);
         }
 

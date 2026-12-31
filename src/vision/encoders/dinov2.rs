@@ -70,7 +70,9 @@ impl Dinov2 {
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("load DINOv2 weights from {}", path.display()))?;
         let mut weights = sanitize_weights(weights).context("sanitize DINOv2 weights")?;
-        let _ = crate::models::convert_bf16_weights(&mut weights);
+        if !crate::models::apple_host_keeps_bf16() {
+            let _ = crate::models::convert_bf16_weights(&mut weights);
+        }
         Self::from_weights(&weights, config).map_err(anyhow::Error::msg)
     }
 
@@ -144,7 +146,9 @@ impl Dinov2 {
     ) -> std::result::Result<Self, String> {
         let mut weights =
             sanitize_scoped_weights(weights, prefix).map_err(|error| error.to_string())?;
-        let _ = crate::models::convert_bf16_weights(&mut weights);
+        if !crate::models::apple_host_keeps_bf16() {
+            let _ = crate::models::convert_bf16_weights(&mut weights);
+        }
         Self::from_weights(&weights, config)
     }
 

@@ -94,9 +94,9 @@ pub fn read_embedding_config(model_dir: &Path) -> Result<Value> {
 }
 
 /// Load every safetensors tensor of an embedding checkpoint, including
-/// module subfolders, and apply the text-model precision rule: on Apple
-/// Silicon non-quantized bf16 tensors convert to f16, while quantized
-/// checkpoints (scales and biases included) stay bf16.
+/// module subfolders, and apply the text-model precision rule
+/// ([`bf16_to_f16_at_load`]): non-quantized bf16 tensors convert to f16 on M1
+/// and M2, and quantized checkpoints (scales and biases included) stay bf16.
 ///
 /// Used by: every embedding family loader.
 pub fn load_embedding_weights(model_dir: &Path, config: &Value) -> Result<WeightMap> {

@@ -29,7 +29,7 @@
 //! (`q_proj` 4096, `k_proj` 1024 -> 8 kv heads, 32 layers, intermediate 14336).
 //! Any field the checkpoint does carry wins over the default.
 //!
-//! On Apple Silicon, non-quantized bf16 weights are converted to f16 by
+//! On M1 and M2, non-quantized bf16 weights are converted to f16 by
 //! [`load_vlm_weights_common`]. For quantized checkpoints that conversion is
 //! skipped (to preserve quantization scales/biases), so this loader converts the
 //! remaining plain bf16 tensors (vision tower, connector, norms) to f16 while
@@ -203,14 +203,8 @@ pub(crate) fn load_idefics2_vlm(model_path: &Path) -> Result<LoadedModel> {
     // Load weights; convert leftover plain bf16 tensors to f16 on Apple Silicon
     // for quantized checkpoints (keeping quant scales/biases as bf16).
     let mut weights = load_vlm_weights_common(model_path, None)?;
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() && text_args.quantization.is_some() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
+    if text_args.quantization.is_some() {
+        models::convert_dense_bf16_for_host(&mut weights);
     }
 
     // Mistral text backbone from the remapped `language_model.*` subset.

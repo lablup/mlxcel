@@ -136,6 +136,13 @@ impl AppleSiliconGen {
         self.at_least(3)
     }
 
+    /// Whether this generation computes bf16 at the f16 rate: Apple GPU
+    /// generation 15 and newer, which is M3 and everything after it.
+    #[inline]
+    pub fn native_bf16(self) -> bool {
+        self.at_least(3)
+    }
+
     /// Whether a dense product of a few rows may run each row through the
     /// one-row GEMV here, so its summation order depends on the row count.
     ///
@@ -189,13 +196,9 @@ impl std::fmt::Display for AppleSiliconGen {
 /// Which vendor made the GPU this process will run on.
 ///
 /// Kept separate from [`AppleSiliconGen`] on purpose. That enum answers "which
-/// Apple Silicon generation", and twelve call sites across the VLM loaders,
-/// `models/sanitize.rs` and `drafter/dflash/drafter.rs` read its `Unknown`
-/// variant as "this is not Apple Silicon" in order to gate a bf16 to f16 weight
-/// conversion. Adding a vendor variant there would flip all eleven to true on
-/// that vendor and silently enable the conversion, which is the same shape of
-/// defect issue #1803 removed one layer down, where `!metal::is_available()`
-/// was read as "CUDA" because only two backends existed.
+/// Apple Silicon generation", and its `Unknown` variant reads as "not a known
+/// Apple chip" wherever a load or kernel policy asks; a vendor variant there
+/// would turn those policies on for that vendor (see issue #1803).
 ///
 /// `#[non_exhaustive]` so a future vendor does not break a downstream `match`.
 #[non_exhaustive]
@@ -482,6 +485,30 @@ impl HardwareCapabilities {
 // ── Process-level singleton ───────────────────────────────────────────────────
 
 static HARDWARE_CAPABILITIES: OnceLock<HardwareCapabilities> = OnceLock::new();
+
+/// Whether an Apple host converts unquantized bf16 weights to f16 at load.
+///
+/// M1 and M2 convert. M3 and later keep bf16 unless `force_f16`
+/// (`MLXCEL_BF16_TO_F16`) is set. `keep_bf16` (`MLXCEL_KEEP_BF16`) wins over
+/// both. `Unknown` covers other vendors and unrecognised Apple chips, and keeps
+/// bf16.
+#[must_use]
+pub fn apple_bf16_to_f16_policy(r#gen: AppleSiliconGen, keep_bf16: bool, force_f16: bool) -> bool {
+    r#gen != AppleSiliconGen::Unknown && !keep_bf16 && (force_f16 || !r#gen.native_bf16())
+}
+
+/// [`apple_bf16_to_f16_policy`] for this process.
+///
+/// Used by: `models::sanitize`, the VLM loaders, the drafter loaders
+#[must_use]
+pub fn apple_bf16_to_f16_at_load() -> bool {
+    apple_bf16_to_f16_policy(
+        get_hardware().silicon_gen,
+        std::env::var_os("MLXCEL_KEEP_BF16").is_some(),
+        crate::drafter::dflash::drafter::EnvFlag::read("MLXCEL_BF16_TO_F16")
+            == crate::drafter::dflash::drafter::EnvFlag::Enabled,
+    )
+}
 
 /// Return a reference to the cached `HardwareCapabilities`.
 ///
@@ -2191,15 +2218,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bf16_load_policy_by_generation() {
+        use AppleSiliconGen::{M1, M2, M3, M4, M5, M6, Unknown};
+        for old in [M1, M2] {
+            assert!(apple_bf16_to_f16_policy(old, false, false), "{old:?}");
+        }
+        for native in [M3, M4, M5, M6] {
+            assert!(
+                !apple_bf16_to_f16_policy(native, false, false),
+                "{native:?}"
+            );
+            assert!(apple_bf16_to_f16_policy(native, false, true), "{native:?}");
+        }
+        assert!(!apple_bf16_to_f16_policy(Unknown, false, false));
+        assert!(!apple_bf16_to_f16_policy(Unknown, false, true));
+        for any in [M1, M2, M3, M4, M5, M6] {
+            assert!(!apple_bf16_to_f16_policy(any, true, true), "{any:?}");
+        }
+    }
+
     /// No vendor other than Apple may make `is_apple_silicon()` true.
     ///
-    /// That predicate gates a bf16 to f16 weight conversion at eleven call
-    /// sites (the VLM loaders, `models/sanitize.rs`,
-    /// `drafter/dflash/drafter.rs`). If a vendor ever answers true here, those
-    /// sites start converting weights on hardware where bf16 is native, the
-    /// output changes, and nothing else fails: the code compiles, and the gate
-    /// stays green wherever that vendor's checkpoints are absent. Hence a test
-    /// rather than a comment.
+    /// `silicon_gen` also gates the bf16 to f16 weight conversion
+    /// ([`apple_bf16_to_f16_policy`]), so a vendor that claimed a generation
+    /// would start converting weights on hardware where bf16 is native.
     #[test]
     fn gpu_vendor_does_not_imply_apple_silicon() {
         for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Unknown] {
@@ -2209,9 +2252,9 @@ mod tests {
             };
             assert!(
                 !hw.is_apple_silicon(),
-                "{vendor:?} must not be reported as Apple Silicon; \
-                 is_apple_silicon() gates the bf16 to f16 weight conversion"
+                "{vendor:?} must not be reported as Apple Silicon"
             );
+            assert!(!apple_bf16_to_f16_policy(hw.silicon_gen, false, true));
         }
         // The Apple arm is decided by `silicon_gen`, not by the vendor tag, so
         // an Apple tag with no generation is still not Apple Silicon.
