@@ -13,5 +13,4 @@ Both operand operations now enter equality and hashing. The separate FP8 cache u
 ## Validation and limits
 
 A host probe exercised all four operation pairs with the production key and LRU map. Removing either operation from equality and hashing produced a collision. The ROCm integration test uses one-hot bf16 rows and binary affine weights to check each result against a host reference. At 64 rows and then 96 rows it reverses which layout runs first. Each size requires two misses followed by two hits, even if both selections return the same algorithm.
-
-The gfx1151 host lacks E4M3 GEMM support. The FP8 device path and real-model inference were not tested.
+On gfx1151 the guarded `make verify-rocm` run passed on 50a81ffc3 after restoring the default SIGINT disposition inherited by the guard’s background command. The initial run failed only the child signal test. The Qwen3 0.6B 4-bit smoke generated 32 tokens. The FP8 test explicitly skipped E4M3 because hipBLASLt lacks support on this GPU.
