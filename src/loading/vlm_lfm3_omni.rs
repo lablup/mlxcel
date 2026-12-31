@@ -70,15 +70,7 @@ fn load_lfm3_omni_stack(model_path: &Path, allow_d1: bool) -> Result<LoadedModel
         .map_err(anyhow::Error::msg)?;
 
     let mut weights = load_vlm_weights_common(model_path, None)?;
-    let hardware = mlxcel_core::hardware::get_hardware();
-    if hardware.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
     let model = models::Lfm3OmniModel::from_weights(config, weights, model_path.to_path_buf())
         .map_err(|error| anyhow::anyhow!("Failed to load LFM3-Omni: {error}"))?;
     let processor = build_processor(&model, processor_config.as_ref())?;

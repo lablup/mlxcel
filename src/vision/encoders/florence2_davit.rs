@@ -462,12 +462,14 @@ impl Florence2DaViT {
         // that packed one would reach `conv2d` as `uint32` and abort.
         crate::models::florence2::reject_unsupported_quantized_tensors(&weights)
             .map_err(|e| anyhow!("{e}"))?;
-        // Apple Silicon precision policy: bf16 -> f16, but only for a dense
+        // bf16 -> f16 except on M3 and later, but only for a dense
         // export. A quantized one keeps its scales and biases at the width the
         // checkpoint stored them, because those are dequantization operands
         // rather than activations and rounding them changes every weight the
         // tower reconstructs.
-        if !Florence2Quantization::config_is_quantized(&config) {
+        if !Florence2Quantization::config_is_quantized(&config)
+            && !crate::models::apple_host_keeps_bf16()
+        {
             let _ = crate::models::convert_bf16_weights(&mut weights);
         }
 

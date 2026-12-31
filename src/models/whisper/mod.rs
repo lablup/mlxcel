@@ -235,13 +235,14 @@ impl WhisperModel {
         let mut weights = mlxcel_core::weights::load_weights_from_dir(model_path)
             .map_err(|e| anyhow!("Failed to load Whisper weights: {e}"))?;
         sanitize_whisper_weights(&mut weights);
-        // Apple Silicon precision policy: bf16 -> f16 for non-quantized weights.
+        // bf16 -> f16 except on M3 and later for non-quantized weights.
         // A quantized export keeps its tensors as written, like the reference
         // loader, so its scales and dense tensors stay in one dtype. Only a
         // declared MLX `quantization` block counts: `"quantization": null` (or
         // a Hugging Face `quantization_config`, which this loader does not
         // read) leaves a dense checkpoint on the dense policy, as before.
-        if WhisperQuantization::declared_block(&config).is_none() {
+        if WhisperQuantization::declared_block(&config).is_none() && !super::apple_host_keeps_bf16()
+        {
             let _ = super::convert_bf16_weights(&mut weights);
         }
 

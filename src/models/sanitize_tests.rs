@@ -257,8 +257,8 @@ fn decider2_keeps_its_bf16_weights_at_load() {
     #[cfg(feature = "surgery")]
     let _env_guard = crate::test_support::env_lock::env_lock();
 
-    // Decider-2b's temperatures were fitted on bf16 weights, so the Apple
-    // Silicon bf16 -> f16 cast must not touch it (issue #2359).
+    // Decider-2b's temperatures were fitted on bf16 weights, so the bf16 -> f16
+    // cast must not touch it (issue #2359).
     let dir = temp_model_dir("decider2_bf16");
     write_single_bf16_checkpoint(&dir, "decider2");
     let weights = load_text_weights(&dir, None).unwrap();
@@ -267,9 +267,9 @@ fn decider2_keeps_its_bf16_weights_at_load() {
     drop(weights);
     std::fs::remove_dir_all(dir).unwrap();
 
-    // Control: the same bytes under another model type are cast on Apple
-    // Silicon, so the assertion above is not vacuous there.
-    if mlxcel_core::hardware::get_hardware().is_apple_silicon() {
+    // Control: the same bytes under another model type are cast where the host
+    // converts, so the assertion above is not vacuous there.
+    if crate::models::should_convert_bf16_to_f16() {
         let dir = temp_model_dir("decider2_control");
         write_single_bf16_checkpoint(&dir, "qwen3_5");
         let weights = load_text_weights(&dir, None).unwrap();
@@ -608,7 +608,7 @@ fn load_and_sanitize_weights_selectively_keeps_gemma4_text_tensors() {
     let bf16 = weights
         .get("language_model.model.per_layer_projection_norm.weight")
         .unwrap();
-    let expected_bf16_dtype = if mlxcel_core::hardware::get_hardware().is_apple_silicon() {
+    let expected_bf16_dtype = if crate::models::should_convert_bf16_to_f16() {
         dtype::FLOAT16
     } else {
         dtype::BFLOAT16

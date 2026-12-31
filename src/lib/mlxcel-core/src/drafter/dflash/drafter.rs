@@ -114,7 +114,7 @@ impl DFlashDrafter {
     ///    [`DFlashDraftModel::sanitize`].
     /// 4. Apply the host's load-time dtype policy to the non-quantized
     ///    tensors ([`apply_drafter_load_dtype_policy`]): bf16 → f16 on
-    ///    Apple Silicon and pre-Ampere CUDA, bf16 kept elsewhere.
+    ///    M1, M2 and pre-Ampere CUDA, bf16 kept elsewhere.
     /// 5. Build the model and allocate its per-layer K/V cache slice.
     pub fn load(path: &Path) -> Result<Self, DrafterError> {
         let (config, mut weights) = read_drafter(path)?;
@@ -198,8 +198,8 @@ pub fn read_drafter(
 ///
 /// The target loaders in the binary crate (`bf16_to_f16_at_load` in
 /// `src/models/sanitize.rs`) convert an unquantized bf16 checkpoint to f16 on
-/// Apple Silicon and on pre-Ampere CUDA, and keep it bf16 on Ampere and later
-/// CUDA unless `MLXCEL_CUDA_F16_NORMALIZE` opts in. A drafter has to land in
+/// M1, M2 and pre-Ampere CUDA, and keep it bf16 on M3 and later and on Ampere
+/// and later CUDA unless `MLXCEL_CUDA_F16_NORMALIZE` opts in. A drafter has to land in
 /// the same dtype as the residual stream it reads, because MLX promotes a
 /// bf16 activation times an f16 weight to float32: the whole drafter forward
 /// then runs in f32, and every weight is re-upcast on every round.
@@ -210,7 +210,7 @@ pub fn read_drafter(
 /// width (72 `copy_v<__half, float>` upcasts of the 540M drafter weights plus
 /// f32 cutlass GEMMs), which was the largest fixed term in the round.
 ///
-/// `MLXCEL_KEEP_BF16` and `MLXCEL_CUDA_F16_NORMALIZE` are honored the way the
+/// `MLXCEL_KEEP_BF16`, `MLXCEL_BF16_TO_F16` and `MLXCEL_CUDA_F16_NORMALIZE` are honored the way the
 /// target loaders honor them, so the two sides cannot drift apart under an
 /// operator override.
 ///
@@ -227,10 +227,9 @@ pub(crate) fn apply_drafter_load_dtype_policy(weights: &mut WeightMap) {
 ///
 /// Used by: [`apply_drafter_load_dtype_policy`].
 pub fn drafter_bf16_to_f16_at_load() -> bool {
-    let apple_silicon = crate::hardware::get_hardware().is_apple_silicon();
     drafter_bf16_to_f16_policy(
         std::env::var_os("MLXCEL_KEEP_BF16").is_some(),
-        apple_silicon,
+        crate::hardware::apple_bf16_to_f16_at_load(),
         crate::cuda_arch::cuda_compute_capability(),
         EnvFlag::read("MLXCEL_CUDA_F16_NORMALIZE"),
     )
@@ -246,7 +245,7 @@ pub(crate) enum EnvFlag {
 }
 
 impl EnvFlag {
-    fn read(name: &str) -> Self {
+    pub(crate) fn read(name: &str) -> Self {
         match std::env::var(name) {
             Ok(raw) => Self::parse(&raw),
             Err(_) => Self::Unset,
@@ -277,13 +276,14 @@ impl EnvFlag {
 /// - pre-Ampere CUDA (compute capability below 8): convert, unless
 ///   `MLXCEL_CUDA_F16_NORMALIZE` is explicitly disabled. Those parts have no
 ///   native bf16, so the target converts too.
-/// - Apple Silicon: convert (Metal's bfloat is storage-only).
+/// - Apple Silicon: convert where `apple_converts`, the host rule of
+///   [`crate::hardware::apple_bf16_to_f16_policy`].
 /// - Ampere and later CUDA: keep bf16 unless `MLXCEL_CUDA_F16_NORMALIZE` is
 ///   explicitly enabled.
 /// - anything else (CPU-only builds): keep bf16.
 pub(crate) fn drafter_bf16_to_f16_policy(
     keep_bf16: bool,
-    apple_silicon: bool,
+    apple_converts: bool,
     cuda_compute_capability: Option<(u32, u32)>,
     cuda_f16_normalize: EnvFlag,
 ) -> bool {
@@ -295,7 +295,7 @@ pub(crate) fn drafter_bf16_to_f16_policy(
     {
         return cuda_f16_normalize != EnvFlag::Disabled;
     }
-    if apple_silicon {
+    if apple_converts {
         return true;
     }
     cuda_compute_capability.is_some() && cuda_f16_normalize == EnvFlag::Enabled
@@ -1134,7 +1134,7 @@ mod tests {
         assert!(policy(false, false, Some((7, 0)), EnvFlag::Unset));
         assert!(policy(false, false, Some((7, 5)), EnvFlag::Enabled));
         assert!(!policy(false, false, Some((7, 0)), EnvFlag::Disabled));
-        // Apple Silicon converts.
+        // Apple Silicon follows the host rule.
         assert!(policy(false, true, None, EnvFlag::Unset));
         // CPU-only builds keep bf16.
         assert!(!policy(false, false, None, EnvFlag::Unset));

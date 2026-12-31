@@ -27,11 +27,8 @@
 //! [`load_vlm_weights_common`] treat the checkpoint as quantized and skip its
 //! bf16 -> f16 conversion (so the quantized LLM keeps bf16 scales/biases for
 //! `quantized_matmul`). The InternViT tower and the connector LayerNorm are
-//! plain bf16, which would JIT-crash on M5, so this loader explicitly converts
-//! every remaining bf16 tensor to f16 **except** quantization `.scales` /
-//! `.biases` (which must stay bf16). This mirrors the standard Apple Silicon
-//! bf16 -> f16 policy for non-quantized weights documented in
-//! `docs/apple-silicon-precision.md`.
+//! plain bf16, which `convert_dense_bf16_for_host` converts to f16 on M1 and
+//! M2 only.
 
 use anyhow::Result;
 use serde_json::Value;
@@ -143,26 +140,11 @@ pub(crate) fn load_internvl_vlm(model_path: &Path) -> Result<LoadedModel> {
             .insert("quantization".to_string(), q.clone());
     }
 
-    // Load weights. `load_vlm_weights_common` skips bf16 -> f16 because the
-    // model is quantized, so we convert the plain bf16 tensors ourselves
-    // while keeping quantization scales/biases as bf16.
     let mut weights = load_vlm_weights_common(model_path, None)?;
     if hf {
         weights = remap_hf_weights(weights)?;
     }
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            // Keep quantization parameters as bf16 (the `quantized_matmul`
-            // path consumes them directly); convert everything else (the
-            // InternViT tower, the connector LayerNorm, and the q/k/v linear
-            // `.bias` tensors) to f16.
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
 
     let text_weights = super::strip_language_model_prefix(weights_subset_language(&weights));
     let (text_model, group_size, bits) = if hf {

@@ -31,7 +31,7 @@
 //! [`crate::models::Llama3Model`] expects (see [`remap_smolvlm_text_key`]), and
 //! the vision/connector prefixes are resolved from whichever form is on disk.
 //!
-//! On Apple Silicon, non-quantized bf16 weights are converted to f16 by
+//! On M1 and M2, non-quantized bf16 weights are converted to f16 by
 //! [`load_vlm_weights_common`]. For quantized checkpoints that conversion is
 //! skipped (to preserve quantization scales/biases), so this loader converts
 //! the remaining plain bf16 tensors (vision tower, connector, norms) to f16
@@ -285,18 +285,11 @@ pub(crate) fn load_smolvlm_vlm(model_path: &Path) -> Result<LoadedModel> {
     let group_size = text_args.group_size();
     let bits = text_args.bits();
 
-    // Load weights. `load_vlm_weights_common` converts non-quantized bf16 -> f16
-    // on Apple Silicon; for quantized checkpoints it keeps bf16, so we convert
-    // the remaining plain bf16 tensors ourselves (keeping quant scales/biases).
+    // Load weights. `load_vlm_weights_common` applies the host dtype rule to a
+    // non-quantized checkpoint; a quantized one needs it for its plain tensors.
     let mut weights = load_vlm_weights_common(model_path, None)?;
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() && text_args.quantization.is_some() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
+    if text_args.quantization.is_some() {
+        models::convert_dense_bf16_for_host(&mut weights);
     }
 
     // Build the SmolLM2 (Llama) text backbone from the remapped text subset.
