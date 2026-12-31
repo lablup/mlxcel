@@ -91,6 +91,38 @@ fn verify_block_rows_match_single_token_steps_bit_for_bit() {
     }
 }
 
+/// Every verify width, for grouped query heads (`Hq > Hkv`) and one query head
+/// per KV head, gives each row the bits of the same row decoded alone. The
+/// score product's batch is `Hkv * n_rep * L`, so the widths cross the eight
+/// entries where CUDA used to leave `qmv` for `qmm_naive` (#4394): the width-1
+/// steps run below it and the wider blocks above it.
+#[test]
+fn every_verify_width_matches_single_token_steps_bit_for_bit() {
+    for (hq, hkv) in [(HQ, HKV), (HKV, HKV)] {
+        for l in [1, 2, 4, 8, 16] {
+            let mut block = KVCache::new_with_mode(KVCacheMode::Q4);
+            let mut chain = KVCache::new_with_mode(KVCacheMode::Q4);
+            for cache in [&mut block, &mut chain] {
+                cache.update(varied(&[1, hkv, 50, D], 1.0), varied(&[1, hkv, 50, D], 2.0));
+            }
+            let q = varied(&[1, hq, l, D], 6.0);
+            let k = varied(&[1, hkv, l, D], 7.0);
+            let v = varied(&[1, hkv, l, D], 8.0);
+            let out = block.update_and_q4_attention(&q, ffi::copy(&k), ffi::copy(&v), SCALE);
+            for i in 0..l {
+                let row = |a: &MlxArray, h: i32| ffi::slice(a, &[0, 0, i, 0], &[1, h, i + 1, D]);
+                let step =
+                    chain.update_and_q4_attention(&row(&q, hq), row(&k, hkv), row(&v, hkv), SCALE);
+                assert_eq!(
+                    bytes(&row(&out, hq)),
+                    bytes(&step),
+                    "Hq {hq}, Hkv {hkv}, width {l}, row {i}"
+                );
+            }
+        }
+    }
+}
+
 /// A rollback leaves stale rows past the live window; they stay masked.
 #[test]
 fn in_place_attention_ignores_rows_a_trim_left_behind() {

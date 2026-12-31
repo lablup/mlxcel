@@ -6027,6 +6027,14 @@ mod qmm_fold_batch_tests;
 #[path = "gather_qmm_one_row_tests.rs"]
 mod gather_qmm_one_row_tests;
 
+// One-row affine products over a batched weight on CUDA keep `qmv` from eight
+// batch entries on (#4394): every entry agrees bit for bit with itself computed
+// alone, transposed or not, and stays within a dequantized reference. Needs a
+// GPU default device; skips otherwise.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "qmm_one_row_batched_tests.rs"]
+mod qmm_one_row_batched_tests;
+
 // The pre-first-token phase breakdown (#1545) reported by
 // `MLXCEL_PROFILE_TTFT`. The phases are timed around GPU work, but whether
 // they account for the reported prefill is pure arithmetic, so it is pinned

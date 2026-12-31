@@ -36,7 +36,11 @@
 //! batched one-row form 0.46 ms. It also makes each row's arithmetic
 //! independent of how many rows the step carries, so a verify block and the
 //! same tokens decoded one at a time produce the same values, which the
-//! DFlash exactness probe requires.
+//! DFlash exactness probe requires. That holds as long as the backend runs a
+//! one-row product on one kernel at every batch size: Metal does, and CUDA
+//! keeps the f32 score product on `qmv` from eight batch entries on (#4394,
+//! where it used to switch to `qmm_naive` and move the last bits) and the
+//! non-transposed value product on `qmm_naive` at every size.
 //!
 //! The scores span the whole step-grown buffer, not only the live window:
 //! slicing the packed rows would make MLX copy them, and every slot past a
