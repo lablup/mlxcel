@@ -178,9 +178,9 @@ impl MuseGlimmerTextModel {
             .enumerate()
             .map(|(idx, layer)| {
                 if layer.use_sliding {
-                    MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window))
+                    MuseCache::Rotating(RotatingKVCache::new(self.sliding_cache_window), 0)
                 } else {
-                    MuseCache::Standard(KVCache::new_with_mode(self.layer_kv_mode(idx)))
+                    MuseCache::Standard(KVCache::new_with_mode(self.layer_kv_mode(idx)), 0)
                 }
             })
             .collect()

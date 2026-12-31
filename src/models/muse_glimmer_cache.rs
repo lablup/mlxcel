@@ -37,6 +37,11 @@ pub(crate) trait MuseLayerCache {
         None
     }
 
+    /// Initial and current physical capacities for CUDA row-wise verify.
+    fn decode_capacities(&self) -> Option<(i32, i32)> {
+        None
+    }
+
     /// Whether this layer stores Q4 rows (issue #4134).
     fn stores_q4(&self) -> bool;
 
@@ -64,19 +69,30 @@ impl MuseLayerCache for MuseCache {
 
     fn in_place_kv(&mut self, q_len: i32) -> Option<&mut KVCache> {
         match self {
-            Self::Standard(cache) if cache.q4_attention_available(q_len) => Some(cache),
+            Self::Standard(cache, _) if cache.q4_attention_available(q_len) => Some(cache),
             _ => None,
         }
     }
 
+    fn decode_capacities(&self) -> Option<(i32, i32)> {
+        let (initial, keys) = match self {
+            Self::Standard(cache, initial) if cache.mode == KVCacheMode::Fp16 => {
+                (*initial, &cache.keys)
+            }
+            Self::Rotating(cache, initial) if cache.buffer_size > 0 => (*initial, &cache.keys),
+            _ => return None,
+        };
+        (initial > 0).then(|| (initial, capacity(keys)))
+    }
+
     fn stores_q4(&self) -> bool {
-        matches!(self, Self::Standard(cache) if cache.mode == KVCacheMode::Q4)
+        matches!(self, Self::Standard(cache, _) if cache.mode == KVCacheMode::Q4)
     }
 
     fn speculative_ring_cursor(&self) -> Option<i32> {
         match self {
-            Self::Standard(_) => None,
-            Self::Rotating(cache) => cache.speculative_ring_cursor(),
+            Self::Standard(_, _) => None,
+            Self::Rotating(cache, _) => cache.speculative_ring_cursor(),
         }
     }
 }
@@ -122,30 +138,36 @@ impl MuseLayerCache for LayerState {
 const MUSE_KV_SNAPSHOT_NAMES: KvSnapshotNames =
     KvSnapshotNames::new("Muse Glimmer", "full", "sliding");
 
+/// The second field holds the physical capacity at the end of prefill.
+/// Speculative growth and rollback must not change this reference point.
 pub enum MuseCache {
-    Standard(KVCache),
-    Rotating(RotatingKVCache),
+    Standard(KVCache, i32),
+    Rotating(RotatingKVCache, i32),
+}
+
+fn capacity(keys: &Option<UniquePtr<MlxArray>>) -> i32 {
+    keys.as_ref().map_or(0, |k| mlxcel_core::array_shape(k)[2])
 }
 
 impl MuseCache {
     pub(crate) fn offset(&self) -> i32 {
         match self {
-            Self::Standard(cache) => cache.offset,
-            Self::Rotating(cache) => cache.offset,
+            Self::Standard(cache, _) => cache.offset,
+            Self::Rotating(cache, _) => cache.offset,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn live_len(&self) -> i32 {
         match self {
-            Self::Standard(cache) => cache.live_len(),
-            Self::Rotating(cache) => cache.offset.min(cache.snapshot_state().max_size),
+            Self::Standard(cache, _) => cache.live_len(),
+            Self::Rotating(cache, _) => cache.offset.min(cache.snapshot_state().max_size),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_sliding(&self) -> bool {
-        matches!(self, Self::Rotating(_))
+        matches!(self, Self::Rotating(_, _))
     }
 
     /// Rewind `n` positions after a partial speculative accept (issue
@@ -154,19 +176,27 @@ impl MuseCache {
     /// rows. Returns the positions actually rewound.
     pub(crate) fn trim(&mut self, n: i32) -> i32 {
         match self {
-            Self::Standard(cache) => cache.trim(n),
-            Self::Rotating(cache) => cache.trim(n),
+            Self::Standard(cache, _) => cache.trim(n),
+            Self::Rotating(cache, _) => cache.trim(n),
         }
     }
 
     /// Arm a sliding cache with `buffer_size` rows of speculative slack so
     /// a verify block appended past the ring boundary can be trimmed back
-    /// without overwriting still-visible window entries. A no-op on a full
-    /// layer's growing cache, which can always be trimmed.
+    /// without overwriting still-visible window entries. Record the current
+    /// allocation for both cache kinds before the first speculative append.
     pub(crate) fn enable_speculative_buffer(&mut self, buffer_size: i32) -> Result<(), String> {
         match self {
-            Self::Standard(_) => Ok(()),
-            Self::Rotating(cache) => cache.enable_speculative_buffer(buffer_size),
+            Self::Standard(cache, initial) => {
+                *initial = capacity(&cache.keys);
+                Ok(())
+            }
+            Self::Rotating(cache, initial) => {
+                if cache.buffer_size == 0 {
+                    *initial = capacity(&cache.keys).min(cache.max_size);
+                }
+                cache.enable_speculative_buffer(buffer_size)
+            }
         }
     }
 
@@ -178,7 +208,7 @@ impl MuseCache {
     /// the ring again once the prompt is in it (issue #4308).
     pub(crate) fn take_speculative_buffer(&mut self) -> i32 {
         match self {
-            Self::Rotating(cache) if cache.buffer_size > 0 && cache.keys.is_none() => {
+            Self::Rotating(cache, _) if cache.buffer_size > 0 && cache.keys.is_none() => {
                 let buffer = cache.buffer_size;
                 *cache = RotatingKVCache::new(cache.max_size);
                 buffer
@@ -193,17 +223,21 @@ impl MuseCache {
         v: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         match self {
-            Self::Standard(cache) => cache.update_and_fetch(k, v),
-            Self::Rotating(cache) => cache.update_and_fetch(k, v),
+            Self::Standard(cache, _) => cache.update_and_fetch(k, v),
+            Self::Rotating(cache, _) => cache.update_and_fetch(k, v),
         }
     }
 
     /// After a multi-row prefill, anchor an armed sliding cache's ring
     /// cursor where the unbuffered decode cache's next write lands (issue
-    /// #4172). A no-op on a full layer or an unarmed ring.
+    /// #4172). Record the full layer’s physical capacity as well.
     pub(crate) fn reanchor_speculative_ring_after_prefill(&mut self) {
-        if let Self::Rotating(cache) = self {
-            cache.reanchor_speculative_ring_after_prefill();
+        match self {
+            Self::Standard(cache, initial) => *initial = capacity(&cache.keys),
+            Self::Rotating(cache, initial) => {
+                cache.reanchor_speculative_ring_after_prefill();
+                *initial = cache.offset.min(cache.max_size);
+            }
         }
     }
 
@@ -214,10 +248,10 @@ impl MuseCache {
         prefix: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Standard(cache) => {
+            Self::Standard(cache, _) => {
                 kv_snapshot::snapshot_standard(cache, snapshot, prefix, MUSE_KV_SNAPSHOT_NAMES)
             }
-            Self::Rotating(cache) => {
+            Self::Rotating(cache, _) => {
                 kv_snapshot::snapshot_rotating(cache, snapshot, prefix, MUSE_KV_SNAPSHOT_NAMES)
             }
         }

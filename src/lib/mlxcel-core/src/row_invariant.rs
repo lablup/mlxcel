@@ -393,11 +393,12 @@ pub fn on_cuda() -> bool {
 /// `MLXCEL_SDPA_DETERMINISTIC=1`. By default MLX's CUDA backend sends that
 /// call to cuDNN when its keys are a leading slice of a 256-step cache
 /// buffer and to `sdpa_vector` otherwise, and the cuDNN engine rounds
-/// differently from call to call (issues #2128, #3898). A block-versus-chain
-/// comparison at such a context then measures the kernel choice, not the
-/// verify forward.
+/// differently from call to call (issues #2128, #3898). Matching the
+/// decode layout removes a kernel choice difference but cannot remove
+/// run-to-run variation within the same engine.
 ///
-/// Used by: the Muse Glimmer exactness probe's long draw (issue #4419).
+/// Used by: Muse Glimmer verify attention to decide when to reproduce
+/// the physical decode cache capacity (issue #4471).
 pub fn long_context_decode_reproducible() -> bool {
     !on_cuda() || decode_rows_available()
 }

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "muse_glimmer_decode_layout.rs"]
+mod decode_layout;
+
 use super::muse_glimmer_cache::MuseLayerCache;
 use super::muse_glimmer_config::MuseGlimmerTextConfig;
 use super::muse_glimmer_kv_modes::rotary_groups_contiguous;
@@ -368,19 +371,31 @@ impl MuseGlimmerAttention {
         // loop's budget fallback) must reduce over the decode ring's order
         // once the window has wrapped; `attend_verify_rows` keeps the fused
         // dispatch for a single row everywhere else.
-        if verify
-            && mask.is_none()
-            && (1..=MAX_ROW_WISE_VERIFY).contains(&query_len)
-            && let Some(rows) = attend_verify_rows(
+        if verify && mask.is_none() && (1..=MAX_ROW_WISE_VERIFY).contains(&query_len) {
+            if !mlxcel_core::row_invariant::long_context_decode_reproducible()
+                && let Some(layout) = cache.decode_capacities()
+                && let Some(rows) = decode_layout::attend(
+                    q,
+                    &cache_k,
+                    &cache_v,
+                    self.scale,
+                    self.sliding_window,
+                    ring_cursor,
+                    layout,
+                )
+            {
+                return rows;
+            }
+            if let Some(rows) = attend_verify_rows(
                 q,
                 &cache_k,
                 &cache_v,
                 self.scale,
                 self.sliding_window,
                 ring_cursor,
-            )
-        {
-            return rows;
+            ) {
+                return rows;
+            }
         }
         if mask.is_none() {
             mlxcel_core::causal_attention(

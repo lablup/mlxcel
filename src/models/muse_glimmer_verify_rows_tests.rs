@@ -239,26 +239,17 @@ fn dense_verify_matches_the_decode_chain_on_cuda() {
     }
 }
 
-/// Issue #4419: the gate's past-window draw runs wherever a one-row decode
-/// attention is reproducible at that length, and is left out on CUDA without
-/// `MLXCEL_SDPA_DETERMINISTIC=1`, where the kernel choice differs between the
-/// two arms whatever the verify does.
+/// Issue #4471: CUDA must exercise the long draw with the switch off too.
 #[test]
-fn the_long_draw_follows_the_reproducible_decode_attention() {
+fn the_long_draw_runs_on_every_sliding_target() {
     let _guard = mlx_test_guard();
     let model = gqa16_model();
-    let long = model.probe_long_context();
-    if mlxcel_core::row_invariant::long_context_decode_reproducible() {
-        assert_eq!(
-            long,
-            Some(crate::models::speculative_exactness_draws::past_window(
-                model.sliding_cache_window as usize
-            ))
-        );
-    } else {
-        assert!(mlxcel_core::row_invariant::on_cuda());
-        assert_eq!(long, None);
-    }
+    assert_eq!(
+        model.probe_long_context(),
+        Some(crate::models::speculative_exactness_draws::past_window(
+            model.sliding_cache_window as usize
+        ))
+    );
 }
 
 /// One-row forwards on armed caches (the classic steps the B = 1 round loop
@@ -429,9 +420,8 @@ fn real_checkpoint_survey_of_wide_verify_exactness() {
 /// `MLXCEL_GLIMMER_CHECKPOINT=models/muse-glimmer-30b-4bit cargo test ... -- --ignored --nocapture`
 ///
 /// and the same for `muse-glimmer-30b-optiq-4bit` and `muse-glimmer-30b`.
-/// On CUDA the gate leaves out its past-window draw unless
-/// `MLXCEL_SDPA_DETERMINISTIC=1` (see `probe_long_context`); with the switch
-/// this covers that draw too.
+/// Exercise both the default and deterministic CUDA configurations in
+/// separate processes. Both must include the past-window draw.
 #[test]
 #[ignore = "needs a Muse Glimmer checkpoint and the GPU lock"]
 fn real_checkpoint_probe_passes_at_the_drafter_widths() {
@@ -449,12 +439,24 @@ fn real_checkpoint_probe_passes_at_the_drafter_widths() {
     let (loaded, _) = crate::loading::load_model(std::path::Path::new(&path))
         .expect("load the Glimmer checkpoint");
     let model = glimmer_text(&loaded, &path);
-    eprintln!(
-        "{path}: long draw {:?}",
-        model
-            .probe_long_context()
-            .map(|len| format!("{len} tokens"))
+    let long = crate::models::speculative_exactness_draws::past_window(
+        model.sliding_cache_window as usize,
     );
+    assert_eq!(model.probe_long_context(), Some(long));
+    // The wrapped draw alone misses the first divergence reported on
+    // GB10. At 300, the 30B ring has room to grow and the block has slack.
+    if mlxcel_core::row_invariant::on_cuda() {
+        for width in [4, 8] {
+            for prompt in [300, long] {
+                let verdict = model.probe_block_chain_exactness_at(width, &[prompt]);
+                assert!(
+                    verdict.is_equal(),
+                    "{path}, width {width}, prompt {prompt}: {}",
+                    verdict.reason()
+                );
+            }
+        }
+    }
     let mut inexact = Vec::new();
     for width in [4usize, 16, 8] {
         let verdict = model.probe_block_chain_exactness(width);

@@ -158,8 +158,8 @@ fn eval_with_caches<'a>(
     caches: &'a [MuseCache],
 ) {
     let rings = caches.iter().flat_map(|cache| match cache {
-        MuseCache::Rotating(ring) => [ring.keys.as_ref(), ring.values.as_ref()],
-        MuseCache::Standard(_) => [None, None],
+        MuseCache::Rotating(ring, _) => [ring.keys.as_ref(), ring.values.as_ref()],
+        MuseCache::Standard(_, _) => [None, None],
     });
     let live: Vec<*const MlxArray> = arrays
         .chain(rings.flatten())
@@ -169,7 +169,7 @@ fn eval_with_caches<'a>(
     // borrowed for the duration of this call.
     unsafe { mlxcel_core::eval_all(&live) };
     for cache in caches {
-        if let MuseCache::Standard(kv) = cache {
+        if let MuseCache::Standard(kv, _) = cache {
             kv.eval_state();
         }
     }

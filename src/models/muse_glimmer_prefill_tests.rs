@@ -63,7 +63,7 @@ fn ranges(chunk: usize, splits: &[usize], len: usize) -> Vec<Range<usize>> {
 /// The physical slot classic decode's next one-row write lands on, and its
 /// window in chronological order, read off the ring after that write.
 fn classic_ring(cache: &MuseCache) -> (i32, Vec<Vec<u8>>) {
-    let MuseCache::Rotating(ring) = cache else {
+    let MuseCache::Rotating(ring, _) = cache else {
         panic!("a sliding layer");
     };
     let state = ring.snapshot_state();
@@ -135,7 +135,7 @@ fn planned_prefill_matches_classic(model: &MuseGlimmerTextModel, exact_blocks: b
             "{case}: last row"
         );
 
-        let MuseCache::Rotating(ring) = &burst[0] else {
+        let MuseCache::Rotating(ring, _) = &burst[0] else {
             panic!("a sliding layer");
         };
         assert_eq!(ring.buffer_size, speculative_buffer_size(4), "{case}");
@@ -160,7 +160,7 @@ fn planned_prefill_matches_classic(model: &MuseGlimmerTextModel, exact_blocks: b
                 );
                 let (slot, window) = classic_ring(&classic[0]);
                 assert_eq!(cursor, Some(slot), "{case}: ring cursor");
-                let MuseCache::Rotating(ring) = &burst[0] else {
+                let MuseCache::Rotating(ring, _) = &burst[0] else {
                     panic!("a sliding layer");
                 };
                 let end = ring.snapshot_state().idx;
@@ -172,7 +172,8 @@ fn planned_prefill_matches_classic(model: &MuseGlimmerTextModel, exact_blocks: b
                     }
                     assert_eq!(&bytes, expected, "{case}: ring content");
                 }
-                let (MuseCache::Standard(a), MuseCache::Standard(b)) = (&burst[1], &classic[1])
+                let (MuseCache::Standard(a, _), MuseCache::Standard(b, _)) =
+                    (&burst[1], &classic[1])
                 else {
                     panic!("a full layer");
                 };

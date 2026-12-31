@@ -587,37 +587,13 @@ impl MuseGlimmerTextModel {
     /// a verify block's rows and the decode steps stop seeing the same keys
     /// unless the model accounts for it (issue #3409). `None` without a
     /// sliding layer.
-    ///
-    /// `None` on CUDA too unless `MLXCEL_SDPA_DETERMINISTIC=1` (issue #4419).
-    /// By default a one-row decode attention there goes to cuDNN once its
-    /// keys are a leading slice of a 256-step cache buffer and to
-    /// `sdpa_vector` otherwise, and the cuDNN engine is not bit-reproducible
-    /// (#2128, #3898). The chain's plain sliding caches and the block's
-    /// armed ones are laid out differently, so past 256 positions the two
-    /// arms part at the first sliding layer's attention whatever the verify
-    /// does (881 of 8192 bytes at 300 positions on GB10), and classic decode
-    /// does not repeat itself there either. With the switch every one-row
-    /// attention is `sdpa_vector` and the long draw is byte-identical. The
-    /// ring order past the window is held on CUDA by the tiny-model tests,
-    /// whose window is below 256 positions.
+    /// CUDA verify now reconstructs the decode layout (#4471). The probe
+    /// must still reject a differing draw, including stream-K variation.
     pub(super) fn probe_long_context(&self) -> Option<usize> {
         let sliding = self
             .make_muse_caches()
             .iter()
-            .any(|cache| matches!(cache, MuseCache::Rotating(_)));
-        if sliding && !mlxcel_core::row_invariant::long_context_decode_reproducible() {
-            static NOTICE: std::sync::Once = std::sync::Once::new();
-            NOTICE.call_once(|| {
-                tracing::info!(
-                    "Muse Glimmer: on CUDA the default one-row decode attention is not \
-                     bit-reproducible from 256 cached positions (cuDNN), so the exactness \
-                     probe compares its short draws only. Set MLXCEL_SDPA_DETERMINISTIC=1 \
-                     on every server whose temperature-0 output must match past that \
-                     context; the probe then also runs its past-window draw"
-                );
-            });
-            return None;
-        }
+            .any(|cache| matches!(cache, MuseCache::Rotating(_, _)));
         sliding.then(|| draws::past_window(self.sliding_cache_window as usize))
     }
 
