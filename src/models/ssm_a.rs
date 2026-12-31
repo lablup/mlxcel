@@ -21,7 +21,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 /// The SSM transition `A = -exp(A_log)`, computed once in float32.
 ///
-/// Issue #3046: on Apple Silicon a bf16 checkpoint is cast to f16 at load, and
+/// Issue #3046: on M1 and M2 a bf16 checkpoint is cast to f16 at load, and
 /// `exp` of a trained `A_log` overflows f16, whose largest finite value
 /// (65504) is `exp(11.09)`. `state-spaces/mamba-130m` carries `A_log` up to
 /// 19.5, so 1530 of its 589824 `A` entries (in 23 of 24 layers) became

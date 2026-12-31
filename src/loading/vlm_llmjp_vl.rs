@@ -245,15 +245,7 @@ pub(crate) fn load_llmjp_vl(model_path: &Path) -> Result<LoadedModel> {
     // scales/biases in bf16 for `quantized_matmul` (the InternVL rule).
     let mut weights = load_vlm_weights_common(model_path, None)?;
     weights.retain(|key, _| !key.starts_with(VISION_HEAD_PREFIX));
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
 
     // The backbone loaders expect `model.*` / `lm_head.*`. The decoder tensors
     // are *moved* out of the map rather than copied: the 9B checkpoint's

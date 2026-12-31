@@ -114,12 +114,14 @@ impl Florence2Model {
         // conv stack, none of which upstream's `nn.quantize` walk touches.
         reject_unsupported_quantized_tensors(&weights).map_err(|e| anyhow!("{e}"))?;
 
-        // Apple Silicon precision policy: bf16 to f16 for the dense case
+        // bf16 -> f16 except on M3 and later for the dense case
         // only. A quantized export keeps its scales and biases at the width
         // the checkpoint stored them; they are dequantization operands rather
         // than activations, so rounding them perturbs every reconstructed
         // weight in both halves of the model.
-        if !super::Florence2Quantization::config_is_quantized(&config) {
+        if !super::Florence2Quantization::config_is_quantized(&config)
+            && !crate::models::apple_host_keeps_bf16()
+        {
             let _ = crate::models::convert_bf16_weights(&mut weights);
         }
 

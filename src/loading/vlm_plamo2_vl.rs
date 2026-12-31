@@ -162,8 +162,7 @@ pub(crate) fn load_plamo2_vl(model_path: &Path) -> Result<LoadedModel> {
         .map_or(vision_config.image_token_id, |id| id as i32);
 
     let mut weights = normalize_plamo2_vl_weight_keys(load_vlm_weights_common(model_path, None)?);
-    if text_args.quantization.is_some() && mlxcel_core::hardware::get_hardware().is_apple_silicon()
-    {
+    if text_args.quantization.is_some() && models::should_convert_bf16_to_f16() {
         let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
             let multimodal = key.starts_with("vision_model.") || key.starts_with("image_proj.");
             !multimodal || key.ends_with(".scales") || key.ends_with(".biases")

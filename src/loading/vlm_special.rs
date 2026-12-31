@@ -727,15 +727,7 @@ fn load_minicpmv4_6_vlm_tracked(model_path: &Path, materialized: &mut bool) -> R
 
     // Apply bf16→f16 for non-quantized text model weights on Apple Silicon.
     if bits == 0 {
-        let hw = mlxcel_core::hardware::get_hardware();
-        if hw.is_apple_silicon() {
-            let had_bf16 = models::convert_bf16_weights_with_keep(&mut text_weights, |key| {
-                key.ends_with(".scales") || key.ends_with(".biases")
-            });
-            if had_bf16 {
-                models::warn_bf16_precision();
-            }
-        }
+        models::convert_dense_bf16_for_host(&mut text_weights);
     }
 
     // Qwen3.5 hybrid-backbone sanitization. Applies the GatedDelta
@@ -2213,15 +2205,7 @@ pub(crate) fn load_molmo_vlm(model_path: &Path) -> Result<LoadedModel> {
     // (keeping quantization scales/biases as bf16). `load_vlm_weights_common`
     // skips conversion because the model is quantized.
     let mut weights = remap_molmo_weights(load_vlm_weights_common(model_path, None)?);
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
     models::sanitize_tied_embeddings(&mut weights, &full_config);
 
     let text_model =

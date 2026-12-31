@@ -26,8 +26,7 @@
 //! `.scales`/`.biases`; the loaders below auto-detect this via the shared
 //! `Unified{Linear,Embedding}` primitives.
 //!
-//! Precision follows the standard Apple Silicon policy: bf16 tensors are
-//! widened to f16 (no Apple GPU has a native bf16 ALU), while quantization
+//! On M1 and M2 the dense bf16 tensors are converted to f16, while quantization
 //! `.scales` / `.biases` stay bf16 for the `quantized_matmul` path.
 
 use anyhow::Result;
@@ -108,17 +107,9 @@ pub(crate) fn load_mllama_vlm(model_path: &Path) -> Result<LoadedModel> {
         .map_err(|e| anyhow::anyhow!("Failed to parse mllama config: {}", e))?;
 
     // Load all weights, rewrite `language_model.*` -> `model.*` / `lm_head.*`,
-    // then widen bf16 -> f16 (keeping quantization scales/biases as bf16).
+    // then apply the host's dense bf16 policy.
     let mut weights = strip_language_model_prefix(load_vlm_weights_common(model_path, None)?);
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
 
     let text_model = MllamaTextModel::from_weights(&weights, &config.text_config)
         .map_err(|e| anyhow::anyhow!("Failed to load mllama text backbone: {}", e))?;

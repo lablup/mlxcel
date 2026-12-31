@@ -3204,12 +3204,9 @@ pub fn load_and_sanitize_weights<P: AsRef<std::path::Path>>(
 /// safetensors, parses `config.json`, ensures `lm_head` weights exist,
 /// and applies Apple Silicon precision policy.
 ///
-/// On Apple Silicon, bf16 tensors are automatically converted to f16 for
-/// performance.  No Apple GPU (M1–M5) has native bf16 ALU hardware — bf16
-/// arithmetic is emulated via f32 upcast/truncate, yielding f32 throughput.
-/// f16 is strictly better: on M3/M4 it unlocks ~2x compute throughput via
-/// fp16 co-issue, and on M1/M2 there is no penalty.  Non-Apple backends
-/// keep bf16 as-is since they may support it natively.
+/// On M1 and M2, which have no native bf16, bf16 tensors are converted to f16.
+/// M3 and later compute bf16 natively and keep it (see
+/// [`bf16_to_f16_at_load`]).
 ///
 /// The optional `transform` parameter is the Axis A "weight-load
 /// surgery" hook. It is invoked *after* basic
@@ -3438,8 +3435,8 @@ pub(super) fn load_text_weights_tracked<P: AsRef<std::path::Path>>(
         }
     }
 
-    // Convert bf16 → f16 on all Apple Silicon for performance. No Apple GPU has
-    // native bf16 ALU, so f16 is strictly better for non-quantized weights.
+    // Convert unquantized bf16 weights to f16 where the host has no native
+    // bf16 (see `bf16_to_f16_at_load`).
     //
     // Quantized models are intentionally left bf16. The quantized_matmul /
     // gather_qmm kernels consume bf16 scales/biases natively and the activation
@@ -3507,18 +3504,10 @@ pub(super) fn load_text_weights_tracked<P: AsRef<std::path::Path>>(
 ///
 /// The one predicate underneath all three arms is "does this device execute
 /// bf16 natively", not "which vendor is this". That is worth stating because
-/// the arms do not look alike, and the reason is historical rather than
-/// technical: this conversion was originally written for the Apple Silicon
-/// generations that cannot execute bf16, back when the project targeted Apple
-/// Silicon only. CUDA, VLM, and embedding support each arrived later and each
-/// grew its own copy of the decision. So the Apple arm is the original rule
-/// preserved verbatim, and the CUDA arms are the same question asked of
-/// hardware the original author had no reason to consider. Read the ordering
-/// as sediment, not as a hierarchy.
+/// the arms do not look alike.
 ///
-/// Apple Silicon keeps its long-standing behavior: no Apple GPU has a native
-/// bf16 ALU, Metal's `bfloat` is storage-only, so bf16 is converted unless the
-/// checkpoint is quantized.
+/// M1 and M2 have no native bf16, so bf16 is converted unless the checkpoint is
+/// quantized. M3 and later keep it; `MLXCEL_BF16_TO_F16=1` converts there too.
 ///
 /// Pre-Ampere CUDA (sm_70 Volta, sm_75 Turing) is the same hardware situation
 /// and is converted by default, quantized checkpoints included. Those parts
@@ -3543,7 +3532,7 @@ fn bf16_conversion_reason() -> &'static str {
             }
         }
         Some(_) => "CUDA f16 normalization (MLXCEL_CUDA_F16_NORMALIZE)",
-        None => "Apple Silicon fp16 optimization",
+        None => "this Apple GPU",
     }
 }
 
@@ -3670,7 +3659,6 @@ pub fn bf16_to_f16_at_load(is_quantized: bool, config: Option<&Value>) -> bool {
     // found the Gemma3n mixture cost documented on `gemma3n_bf16_key`, and the
     // control that says the win there is the uniformity rather than the dtype,
     // since on families with no forced-bf16 subset the two land within noise.
-    // f16 stays the default for everything else.
     if std::env::var("MLXCEL_KEEP_BF16").is_ok() {
         return false;
     }
@@ -3935,19 +3923,38 @@ fn is_f16_fragile_family(config: &Value) -> bool {
         .any(|needle| model_type.contains(needle))
 }
 
-/// Returns true when bf16 tensors should be cast to f16 at load time.
+/// Whether this Apple host casts unquantized bf16 tensors to f16 at load.
 ///
-/// All Apple Silicon GPUs (M1–M5) lack native bf16 ALU hardware.  Metal's
-/// `bfloat` type is storage-only — arithmetic is emulated via f32
-/// upcast/truncate, yielding f32 throughput.  f16 is strictly better:
-/// - M3/M4: fp16 co-issue provides ~2x compute throughput over bf16/f32.
-/// - M1/M2: fp16 and fp32 have identical throughput, no penalty from converting.
-/// - M5: already benefits from conversion (crash avoidance + performance).
+/// The host half of [`bf16_to_f16_at_load`], for loaders with no config in
+/// hand. See [`mlxcel_core::hardware::apple_bf16_to_f16_policy`].
+pub fn should_convert_bf16_to_f16() -> bool {
+    mlxcel_core::hardware::apple_bf16_to_f16_at_load()
+}
+
+/// Whether this host runs a dense bf16 checkpoint in bf16 on an Apple GPU.
 ///
-/// Non-Apple backends (Unknown silicon_gen) keep bf16 as-is.
-pub(crate) fn should_convert_bf16_to_f16() -> bool {
-    let hw = mlxcel_core::hardware::get_hardware();
-    hw.is_apple_silicon()
+/// Used by: the Whisper, Florence-2, Nemotron-Parse and DINOv2 loaders, which
+/// convert on every other host.
+pub fn apple_host_keeps_bf16() -> bool {
+    mlxcel_core::hardware::get_hardware().is_apple_silicon() && !should_convert_bf16_to_f16()
+}
+
+/// Cast the dense bf16 tensors of a VLM checkpoint to f16 where this host
+/// does, keeping the quantization scales and biases.
+///
+/// `load_vlm_weights_common` skips a quantized checkpoint, so its loader calls
+/// this for the plain bf16 tower, projector and bias tensors.
+///
+/// Used by: InternVL, LFM2-VL, LFM3-VL, LFM3-Omni, Mllama, Jina VLM, LLM-jp-VL,
+/// SmolVLM, Idefics2, MiniCPM-V 4.6, Molmo
+pub fn convert_dense_bf16_for_host(weights: &mut mlxcel_core::weights::WeightMap) {
+    if should_convert_bf16_to_f16()
+        && convert_bf16_weights_with_keep(weights, |key| {
+            key.ends_with(".scales") || key.ends_with(".biases")
+        })
+    {
+        warn_bf16_precision();
+    }
 }
 
 fn is_gemma3n_model_config(config: &Value) -> bool {
@@ -3979,7 +3986,7 @@ fn is_gemma3n_model_config(config: &Value) -> bool {
 /// control on models with no forced-bf16 subset found the two dtypes within
 /// noise of each other on the same hardware: qwen2.5-0.5b-bf16 401.8 against
 /// 397.3 tok/s, llama-3.1-8b-bf16 33.07 against 33.02. What costs is the
-/// mixture, not the dtype, so every other family keeps converting to f16.
+/// mixture, not the dtype.
 ///
 /// Used by: load_text_weights, load_vlm_weights_common
 #[must_use]

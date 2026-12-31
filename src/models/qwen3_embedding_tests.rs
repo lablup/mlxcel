@@ -368,8 +368,14 @@ fn qwen3_embedding_checkpoint_matches_the_model_card_similarity_matrix() {
         )
         .expect("Qwen3-Embedding embeds a single row");
     let drift = max_abs_diff(&solo.vectors[0].values, &reply.vectors[2].values);
+    // bf16 has three fewer mantissa bits than f16.
+    let limit = if crate::models::should_convert_bf16_to_f16() {
+        1e-3
+    } else {
+        5e-3
+    };
     assert!(
-        drift < 1e-3,
+        drift < limit,
         "the document drifted by {drift} between the solo and the padded run"
     );
 

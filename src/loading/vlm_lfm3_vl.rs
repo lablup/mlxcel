@@ -297,15 +297,7 @@ fn load_lfm3_vl_stack(
         .map_err(|e| anyhow::anyhow!("Failed to parse LFM3-VL text_config: {e}"))?;
 
     let mut weights = load_weights()?;
-    let hw = mlxcel_core::hardware::get_hardware();
-    if hw.is_apple_silicon() {
-        let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {
-            key.ends_with(".scales") || key.ends_with(".biases")
-        });
-        if had_bf16 {
-            models::warn_bf16_precision();
-        }
-    }
+    models::convert_dense_bf16_for_host(&mut weights);
     let weights = sanitize_lfm3_vl_weights(weights, text_args_tied(&config.text_config))
         .map_err(anyhow::Error::msg)?;
 

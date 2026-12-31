@@ -37,10 +37,8 @@
 //! `hidden_states[:, 1:, :]` with `select_layer = -1`.
 //!
 //! Precision: the InternViT tower is non-quantized bf16 in the released
-//! checkpoint. On Apple Silicon the loader converts these tensors to f16
-//! (no Apple GPU has a native bf16 ALU; M5 additionally JIT-crashes on
-//! bf16). The conversion happens at weight-load time, so this module treats
-//! the weights as plain dense `Linear`/`LayerNorm` tensors.
+//! checkpoint. The loader converts these tensors to f16 on M1 and M2, so this
+//! module treats the weights as plain dense `Linear`/`LayerNorm` tensors.
 //!
 //! Used by: InternVL (internvl_chat) VLM.
 
