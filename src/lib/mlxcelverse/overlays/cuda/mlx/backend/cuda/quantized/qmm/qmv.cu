@@ -35,11 +35,12 @@
 // rows on compute capability 10.x, which `QuantizedMatmul::eval_gpu` tries
 // before qmv, multirow qmv and qmm_sm80 (see its comment for the contract).
 // Its block layout reads the in-tree kernel tactic table (`mlxcel tune
-// --kernels`, Step 106) through a weak reference, so libmlx still links alone.
+// --kernels`, Step 106) through an optional callback registered by mlxcel-core.
 
 #include "mlx/backend/cuda/device/cute_dequant.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
+#include "mlx/backend/cuda/quantized/qmm/qmv_tactic.h"
 #include "mlx/dtype_utils.h"
 
 #include <cooperative_groups.h>
@@ -49,14 +50,6 @@
 
 #include <cstdint>
 #include <cstdlib>
-
-// [mlxcel] The in-tree kernel tactic table
-// (`src/lib/mlxcelverse/kernels/kernel_tactics.h`), linked into mlxcel-core.
-// Weak, so a libmlx linked without it reads a null address and keeps the rule.
-namespace mlxcel::tactics {
-enum class Op : int;
-__attribute__((weak)) int kernel_tactic(Op op, int geometry, std::int64_t rows);
-} // namespace mlxcel::tactics
 #include <string>
 
 namespace mlx::core {
@@ -1670,10 +1663,10 @@ int affine_qmv_tc_config(uint32_t N, uint32_t K) {
   }
   // The table is looked up at one row for every row count, so a shape keeps
   // one layout and a row's sum stays independent of the batch.
-  if (&mlxcel::tactics::kernel_tactic != nullptr) {
+  if (mlxcel::tactics::qmv_tactic != nullptr) {
     const int g = affine_qmv_tc_geometry(N, K);
     if (g >= 0) {
-      const int v = mlxcel::tactics::kernel_tactic(
+      const int v = mlxcel::tactics::qmv_tactic(
           static_cast<mlxcel::tactics::Op>(6), g, 1); // Op::AffineQmvLayout
       if (affine_qmv_tc_layout_valid(v)) {
         return v;

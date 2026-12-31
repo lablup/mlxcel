@@ -16,8 +16,20 @@
 
 #include <atomic>
 
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+#include "mlx/backend/cuda/quantized/qmm/qmv_tactic.h"
+#endif
+
 namespace mlxcel::tactics {
 namespace {
+
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+// Register from the same translation unit as kernel_tactic_set so that a
+// static linker pulls in the initializer whenever the tuner uses the table.
+struct RegisterQmvTactic {
+    RegisterQmvTactic() { qmv_tactic = kernel_tactic; }
+} register_qmv_tactic;
+#endif
 
 constexpr int kOps = static_cast<int>(Op::Count);
 

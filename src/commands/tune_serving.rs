@@ -150,15 +150,18 @@ impl Drop for ServerChild {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        // SIGTERM first so the server releases the device cleanly, then make
-        // sure it is gone.
-        // SAFETY: plain signal to a child pid we own.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        for _ in 0..100 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
+        // Give Unix servers a chance to release the device on SIGTERM.
+        // Windows goes straight to Child::kill and wait.
+        #[cfg(unix)]
+        {
+            // SAFETY: plain signal to a child pid we own.
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            for _ in 0..100 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
