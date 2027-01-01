@@ -14,7 +14,10 @@
 
 //! Runtime backends for server-side pipeline execution.
 //!
-//! Used by: `server_runtime`, future remote PP runtime
+//! Used by: `server_runtime` (in-process and remote pipeline models).
+
+#[path = "runtime_window.rs"]
+mod window;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -334,7 +337,11 @@ struct ExchangeMatch<'a> {
     nonce: u64,
     /// For `RunEntry`: the `(request_id, micro_batch_id)` the `RunResult`
     /// must carry; an `Error` must name the same `request_id`.
-    run: Option<(&'a str, u32)>,
+    run: Option<(String, u32)>,
+    /// Original batch position, independent of reply order.
+    row: usize,
+    /// Starts only once the transport finishes sending the command.
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl ExchangeMatch<'_> {
@@ -364,19 +371,19 @@ impl ExchangeMatch<'_> {
         if response.nonce() != self.nonce {
             return Some("nonce does not match this exchange");
         }
-        if let Some((request_id, micro_batch_id)) = self.run {
+        if let Some((request_id, micro_batch_id)) = &self.run {
             match response {
                 RemoteStageResponse::RunResult {
                     request_id: got_request,
                     micro_batch_id: got_mb,
                     ..
-                } if got_request != request_id || *got_mb != micro_batch_id => {
+                } if got_request != request_id || got_mb != micro_batch_id => {
                     return Some("RunResult request_id or micro_batch_id does not match");
                 }
                 RemoteStageResponse::Error {
                     request_id: got_request,
                     ..
-                } if got_request.as_deref() != Some(request_id) => {
+                } if got_request.as_ref() != Some(request_id) => {
                     return Some("Error request_id does not match this exchange");
                 }
                 _ => {}
@@ -541,15 +548,21 @@ impl RemotePipelineRuntime {
     ) -> Result<RemoteStageResponse> {
         let run_entry = matches!(request, RemoteStageCommand::RunEntry { .. });
         let result = self.exchange_within(peer, request, self.stage_timeout);
-        // Only this full-`stage_timeout` path opens the availability gate
+        if let Err(err) = &result {
+            self.record_exchange_failure(peer, run_entry, err);
+        }
+        result
+    }
+
+    fn record_exchange_failure(&self, peer: &StagePeer, run_entry: bool, err: &anyhow::Error) {
+        // Only the full-`stage_timeout` paths open the availability gate
         // (#2782), and only for a failure the stage caused (#2790): a short
         // teardown or probe wait that runs out says nothing new about a
         // stage already known silent, an `Error` reply is an answer, and a
         // coordinator-local error says nothing about any stage.
-        if let Err(err) = &result
-            && let Some(unreachable) = err
-                .chain()
-                .find_map(|e| e.downcast_ref::<StageUnreachable>())
+        if let Some(unreachable) = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<StageUnreachable>())
         {
             // A `RunEntry` reply comes from the last stage after every stage
             // ran, so its timeout cannot tell which stage is silent: the
@@ -561,7 +574,6 @@ impl RemotePipelineRuntime {
             };
             self.mark_unavailable(attributed, &unreachable.cause);
         }
-        result
     }
 
     /// Record that an exchange failed because of a stage (`peer`, or an
@@ -722,102 +734,22 @@ impl RemotePipelineRuntime {
 
     /// [`Self::exchange`] with an explicit wait for the reply. Teardown
     /// commands pass the shorter `teardown_ack_timeout` (#2762); everything
-    /// else waits `stage_timeout`.
+    /// else waits `stage_timeout`. The reply timer starts after the send.
     fn exchange_within(
         &self,
         peer: &StagePeer,
         request: RemoteStageCommand,
         timeout: Duration,
     ) -> Result<RemoteStageResponse> {
-        let transport = Arc::clone(&self.transport);
-        let reply_addr = self.transport.local_addr()?;
-        let nonce = self.auth.random_u64();
-        let run_key = match &request {
-            RemoteStageCommand::RunEntry {
-                request_id,
-                micro_batch_id,
-                ..
-            } => Some((request_id.clone(), *micro_batch_id)),
-            _ => None,
-        };
-        let result_peer = if run_key.is_some() {
-            self.stage_peers
-                .last()
-                .expect("the runtime refuses an empty stage peer set")
-        } else {
-            peer
-        };
-        let error_peers: &[StagePeer] = if run_key.is_some() {
-            &self.stage_peers[..]
-        } else {
-            std::slice::from_ref(peer)
-        };
         self.io_runtime
             .lock()
             .expect("remote pipeline runtime poisoned")
-            .block_on(async move {
-                let payload = serde_json::to_vec(&RemoteStageRequest {
-                    reply_addr,
-                    nonce,
-                    command: request,
-                })?;
-                transport
-                    .send(
-                        &peer.addr,
-                        TransportMessage::Control {
-                            operation: PIPELINE_STAGE_COMMAND_OPERATION.to_string(),
-                            payload: payload.into(),
-                        },
-                    )
+            .block_on(async {
+                let (mut one, frame) = self.prepare_exchange(peer, request, 0)?;
+                one.deadline = Some(self.send_exchange(peer, frame, timeout).await?);
+                self.receive_exchange(&[one], timeout)
                     .await
-                    .map_err(|err| StageUnreachable {
-                        peer: peer.addr.clone(),
-                        cause: StageUnreachableCause::SendFailed(format!("{err:#}")),
-                    })?;
-
-                let matcher = ExchangeMatch {
-                    peer,
-                    result_peer,
-                    error_peers,
-                    nonce,
-                    run: run_key.as_ref().map(|(id, mb)| (id.as_str(), *mb)),
-                };
-                let deadline = tokio::time::Instant::now() + timeout;
-                let timed_out = || StageUnreachable {
-                    peer: peer.addr.clone(),
-                    cause: StageUnreachableCause::Timeout(timeout),
-                };
-                let mut dropped: u32 = 0;
-                loop {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(timed_out().into());
-                    }
-                    // The inner `?` is a closed receive channel: the
-                    // coordinator's own failure, not the stage's.
-                    let (from, msg) = tokio::time::timeout(remaining, transport.recv())
-                        .await
-                        .map_err(|_| timed_out())??;
-                    let TransportMessage::Control { operation, payload } = msg else {
-                        continue;
-                    };
-                    if operation != PIPELINE_STAGE_RESPONSE_OPERATION {
-                        continue;
-                    }
-                    let response = match serde_json::from_slice::<RemoteStageResponse>(&payload) {
-                        Ok(response) => response,
-                        Err(err) => {
-                            let reason = malformed_reply_reason(&err);
-                            Self::note_dropped(&mut dropped, &from, &reason);
-                            continue;
-                        }
-                    };
-                    if let Some(reason) = matcher.reject_reason(&from, &response) {
-                        Self::note_dropped(&mut dropped, &from, reason);
-                        continue;
-                    }
-                    return Ok(response);
-                }
+                    .map(|(_, reply)| reply)
             })
     }
 
@@ -898,9 +830,9 @@ impl RemotePipelineRuntime {
     /// result, the frame is sent either way, and a late ack is dropped by
     /// the nonce matcher of whatever exchange is running then. While the
     /// availability gate is open, the stage it names gets no wait at all
-    /// (#2782): the frame is still written, and a stage known silent would
-    /// only cost the model worker the wait.
-    fn broadcast_best_effort(&self, request: &RemoteStageCommand, what: &str) {
+    /// (#2782): the frame is still written. A failed window shares only
+    /// the ACK wait, never the transport's send or reconnect budget.
+    fn broadcast_best_effort(&self, request: &RemoteStageCommand, what: &str, ack_wait: Duration) {
         let silent_peer = self
             .availability
             .lock()
@@ -911,7 +843,7 @@ impl RemotePipelineRuntime {
             let timeout = if silent_peer.as_deref() == Some(peer.addr.as_str()) {
                 Duration::ZERO
             } else {
-                self.teardown_ack_timeout
+                ack_wait
             };
             match self.exchange_within(peer, request.clone(), timeout) {
                 Ok(RemoteStageResponse::Ack { .. }) => {}
@@ -967,6 +899,16 @@ impl RemotePipelineRuntime {
     /// without calling this: nothing reached a stage, so the mapping stays
     /// and the scheduler's later close releases the sequence exactly once.
     fn fail_sequence(&self, seq_id: SequenceId, request_id: &RequestId) {
+        self.fail_sequence_with_budget(seq_id, request_id, self.teardown_ack_timeout);
+    }
+
+    /// Used by: single forwards and the shared ACK wait of a failed decode window.
+    fn fail_sequence_with_budget(
+        &self,
+        seq_id: SequenceId,
+        request_id: &RequestId,
+        ack_wait: Duration,
+    ) {
         self.request_ids
             .lock()
             .expect("pipeline request map poisoned")
@@ -976,16 +918,18 @@ impl RemotePipelineRuntime {
                 request_id: request_id.as_str().to_string(),
             },
             "cancel",
+            ack_wait,
         );
-        self.release_on_every_stage(request_id);
+        self.release_on_every_stage(request_id, ack_wait);
     }
 
-    fn release_on_every_stage(&self, request_id: &RequestId) {
+    fn release_on_every_stage(&self, request_id: &RequestId, ack_wait: Duration) {
         self.broadcast_best_effort(
             &RemoteStageCommand::ReleaseSequence {
                 request_id: request_id.as_str().to_string(),
             },
             "release",
+            ack_wait,
         );
     }
 }
@@ -1034,46 +978,37 @@ impl RemotePipelineRuntime {
                 return Err(err);
             }
         };
+        self.forward_logits(response, input_seq_len)
+            .inspect_err(|_| self.fail_sequence(seq_id, &request_id))
+    }
+
+    /// Used by: serial and overlapped remote forwards for every pipeline family.
+    fn forward_logits(
+        &self,
+        response: RemoteStageResponse,
+        input_seq_len: i32,
+    ) -> Result<UniquePtr<MlxArray>> {
         match response {
             RemoteStageResponse::RunResult { logits, .. } => {
-                // Bound the frame by the expected logits shape before decoding
-                // it (#2716); `validate_logits_shape` keeps the exact
-                // "input length or 1" rule.
+                // Bound the tensor before decoding it, then check the exact shape (#2716).
                 let limits = StageWireLimits {
                     activation_width: None,
                     vocab_size: self.vocab_size.map(|v| v as u64),
                 }
                 .logits(u64::try_from(input_seq_len.max(1)).unwrap_or(1));
-                let logits = match deserialize_wire_tensor_with_limits(&logits, &limits) {
-                    Ok(logits) => logits,
-                    Err(err) => {
-                        self.fail_sequence(seq_id, &request_id);
-                        return Err(err);
-                    }
-                };
-                if let Err(err) =
-                    validate_logits_shape(logits.as_ref().unwrap(), input_seq_len, self.vocab_size)
-                {
-                    self.fail_sequence(seq_id, &request_id);
-                    return Err(err);
-                }
+                let logits = deserialize_wire_tensor_with_limits(&logits, &limits)?;
+                validate_logits_shape(logits.as_ref().unwrap(), input_seq_len, self.vocab_size)?;
                 Ok(logits)
             }
             RemoteStageResponse::Error {
                 stage_index,
                 message,
                 ..
-            } => {
-                self.fail_sequence(seq_id, &request_id);
-                Err(anyhow!(
-                    "remote stage {stage_index} failed the forward: {}",
-                    loggable_peer_text(&message)
-                ))
-            }
-            other => {
-                self.fail_sequence(seq_id, &request_id);
-                Err(anyhow!("unexpected remote forward response: {:?}", other))
-            }
+            } => bail!(
+                "remote stage {stage_index} failed the forward: {}",
+                loggable_peer_text(&message)
+            ),
+            other => bail!("unexpected remote forward response: {:?}", other),
         }
     }
 }
@@ -1113,7 +1048,7 @@ impl PipelineModelRuntime for RemotePipelineRuntime {
                 .lock()
                 .expect("pipeline request map poisoned")
                 .remove(&seq_id);
-            self.release_on_every_stage(&request_id);
+            self.release_on_every_stage(&request_id, self.teardown_ack_timeout);
             return Err(err.context(format!(
                 "failed to prepare remote pipeline sequence state for {request_id}"
             )));
@@ -1130,7 +1065,7 @@ impl PipelineModelRuntime for RemotePipelineRuntime {
         else {
             return;
         };
-        self.release_on_every_stage(&request_id);
+        self.release_on_every_stage(&request_id, self.teardown_ack_timeout);
     }
 
     fn forward_sequence(
@@ -1152,12 +1087,16 @@ impl PipelineModelRuntime for RemotePipelineRuntime {
         self.forward_sequence_at(seq_id, input_ids, mask, Some(last_pos))
     }
 
+    /// Used by: PipelineServerModel for all remote families, including GPT-OSS and Qwen.
     fn forward_batched(
         &self,
         seq_ids: &[SequenceId],
         input_ids: &MlxArray,
     ) -> Result<UniquePtr<MlxArray>> {
         let shape = mlxcel_core::array_shape(input_ids);
+        if self.can_overlap_decode(seq_ids, &shape) {
+            return self.forward_window(seq_ids, input_ids);
+        }
         let seq_len = shape.get(1).copied().unwrap_or(1);
         let mut ordered = seq_ids.iter().enumerate();
         let Some((first_idx, first_seq_id)) = ordered.next() else {
@@ -1641,6 +1580,10 @@ mod tests {
         assert!(reason.contains("Evil\\nINFO forged"), "{reason}");
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_window_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 #[path = "runtime_correlation_tests.rs"]
