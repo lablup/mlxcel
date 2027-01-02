@@ -18,6 +18,7 @@
 //! engine with the higher-level model loading path. It can estimate model
 //! parameter counts from a `config.json` and emit human-readable advice.
 
+use crate::cli::style;
 use std::path::Path;
 
 use mlxcel_core::cache::KVCacheMode;
@@ -371,7 +372,13 @@ pub fn print_quant_advice(advice: &QuantAdvice, hw: &HardwareCapabilities) {
 
     if advice.model_uses_bfloat16 && hw.has_neural_accelerator {
         println!();
-        println!("  WARNING: This model uses BFloat16 weights.");
+        println!(
+            "{}",
+            style::label(
+                "  WARNING: This model uses BFloat16 weights.",
+                style::stdout_color()
+            )
+        );
         println!("  The M5 Neural Accelerator does not support BFloat16 computation.");
         println!("  For best performance, use an INT8 or FP16 quantized variant of this model.");
     }

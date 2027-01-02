@@ -215,9 +215,9 @@ pub fn render_muse_channels_for_display(
     let mut rendered = String::new();
     if show_reasoning && let Some(reasoning) = reasoning {
         if dim_reasoning {
-            rendered.push_str("\x1b[2m");
+            rendered.push_str(crate::cli::style::DIM);
             rendered.push_str(&reasoning);
-            rendered.push_str("\x1b[0m");
+            rendered.push_str(crate::cli::style::RESET);
         } else {
             rendered.push_str(&reasoning);
         }

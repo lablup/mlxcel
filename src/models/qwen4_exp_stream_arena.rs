@@ -305,7 +305,7 @@ impl LayerStream {
         {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!(
+                crate::cli_notice!(
                     "Warning: a prefill window could not be divided to keep the resident sorted \
                      kernel on the expert arena; its low bits may differ from a resident run. \
                      A larger arena or a different prefill chunk avoids this."

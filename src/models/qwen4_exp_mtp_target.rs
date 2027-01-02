@@ -366,7 +366,7 @@ fn warn_if_streaming_makes_mtp_slower() {
         .is_some_and(|total| crate::models::qwen4_exp::stream::mtp_discouraged(total, streaming))
     {
         WARNED.call_once(|| {
-            eprintln!(
+            crate::cli_notice!(
                 "Warning: expert streaming is on below 96 GB of memory; the MTP drafter's memory \
                  usually does more as expert cache. Drop the drafter if decode is slower with it."
             );

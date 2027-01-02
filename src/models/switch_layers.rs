@@ -3660,7 +3660,7 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!(
+    crate::cli_notice!(
         "warning: grouped MoE expert routing is disabled because {}. config n_group={n_group}, \
          topk_group={topk_group}; router scores {shape:?}. Every token now routes as if the \
          model declared no expert groups, which changes which experts it selects. Correct \

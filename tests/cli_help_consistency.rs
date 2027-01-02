@@ -1653,7 +1653,20 @@ fn every_flag_named_in_command_source_exists_in_some_help() {
 /// Every help page of both binaries, as `(command line, text)`.
 fn all_help_pages() -> Vec<(String, String)> {
     let mut commands = vec![("mlxcel", String::new()), ("mlxcel-server", String::new())];
-    commands.push(("mlxcel-server", "download".to_string()));
+    // `flatten_help` lists the server's subcommands as usage lines.
+    let server = help_output("mlxcel-server", &["--help"]);
+    let server: BTreeSet<&str> = server
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("mlxcel-server "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|word| word.bytes().all(|b| b.is_ascii_lowercase()) && *word != "help")
+        .collect();
+    assert!(server.contains("download"), "{server:?}");
+    commands.extend(
+        server
+            .iter()
+            .map(|name| ("mlxcel-server", name.to_string())),
+    );
     commands.extend(
         mlxcel_subcommands()
             .into_iter()
@@ -1750,4 +1763,84 @@ fn color_needs_a_terminal_or_a_request_and_never_changes_the_text() {
     }
     let json = piped("mlxcel", &["arch", "--json"], &[force]);
     assert!(json.status.success() && !json.stdout.contains(&ESC));
+}
+
+/// Run `mlxcel` with one stream on a terminal and the other on a pipe, and
+/// return what arrived on the terminal and on the pipe.
+#[cfg(unix)]
+fn on_a_terminal(args: &[&str], term: &str, stdout: bool) -> (Vec<u8>, Vec<u8>) {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::Stdio;
+
+    let (mut main, mut side) = (-1, -1);
+    let null = std::ptr::null_mut();
+    // SAFETY: both descriptors are written by a successful call, which the
+    // assertion checks, and each is owned exactly once below.
+    let (mut main, side) = unsafe {
+        let status = libc::openpty(&mut main, &mut side, null, null.cast(), null.cast());
+        assert_eq!(status, 0, "openpty: {}", std::io::Error::last_os_error());
+        (std::fs::File::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let (path, resolution) = resolve_repo_binary("mlxcel");
+    let mut cmd = Command::new(&path);
+    cmd.args(args).env("TERM", term).stdin(Stdio::null());
+    for key in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "CI", "RUST_LOG"] {
+        cmd.env_remove(key);
+    }
+    if stdout {
+        cmd.stdout(side).stderr(Stdio::piped());
+    } else {
+        cmd.stderr(side).stdout(Stdio::piped());
+    }
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn mlxcel from {path:?}: {e}\n{resolution}"));
+    // The command holds the terminal side; drop it so the read below ends.
+    drop(cmd);
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        // Linux reports the closed terminal as an error after the last byte.
+        let _ = main.read_to_end(&mut seen);
+        seen
+    });
+    let output = child.wait_with_output().expect("mlxcel should exit");
+    let piped = if stdout { output.stderr } else { output.stdout };
+    (reader.join().expect("the reader should not panic"), piped)
+}
+
+/// Each stream decides for itself: a listing is colored when stdout is the
+/// terminal, an error only when stderr is.
+#[cfg(unix)]
+#[test]
+fn each_stream_decides_on_color_by_its_own_terminal() {
+    const ESC: u8 = 0x1b;
+    let error = ["inspect", "-m", "/nonexistent/color-test"];
+    let (listing, _) = on_a_terminal(&["arch"], "xterm", true);
+    assert!(listing.contains(&ESC), "a listing on a terminal is colored");
+    let (_, piped_error) = on_a_terminal(&error, "xterm", true);
+    assert!(!piped_error.is_empty() && !piped_error.contains(&ESC));
+    let (shown_error, _) = on_a_terminal(&error, "xterm", false);
+    assert!(
+        shown_error.contains(&ESC),
+        "an error on a terminal is colored"
+    );
+    let (_, piped_listing) = on_a_terminal(&["arch"], "xterm", false);
+    assert!(!piped_listing.is_empty() && !piped_listing.contains(&ESC));
+    let (dumb, _) = on_a_terminal(&["arch"], "dumb", true);
+    assert!(!dumb.is_empty() && !dumb.contains(&ESC));
+}
+
+/// Returning the error from `main` ignored a failed write, and so does this.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritable_stderr_keeps_the_exit_status() {
+    let (path, _) = resolve_repo_binary("mlxcel");
+    let full = std::fs::File::create("/dev/full").expect("/dev/full should open");
+    let status = Command::new(path)
+        .args(["inspect", "-m", "/nonexistent/color-test"])
+        .stderr(full)
+        .status()
+        .expect("mlxcel should run");
+    assert_eq!(status.code(), Some(1));
 }

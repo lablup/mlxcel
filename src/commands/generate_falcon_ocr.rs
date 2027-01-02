@@ -172,7 +172,7 @@ pub(crate) fn run_falcon_ocr_layout_generation(
             &crop,
         )?;
         total_generated += generated;
-        mlxcel::cli_status!(
+        println!(
             "[{}] {} (score {:.3}) bbox=[{:.1}, {:.1}, {:.1}, {:.1}]",
             position + 1,
             plan.category,

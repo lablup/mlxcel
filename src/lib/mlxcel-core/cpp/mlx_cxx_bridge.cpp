@@ -7611,7 +7611,7 @@ static std::unique_ptr<MlxArray> fused_sample_impl(
             sampling_dispatch_record(
                 SAMPLING_DISPATCH_REFERENCE_ARM,
                 "argpartition chain: fused_sample_categorical, the explicit "
-                "pre-#900/#901 reference arm");
+                "reference arm");
         }
         return std::make_unique<MlxArray>(fused_sample_argpartition_chain(
             x, temperature, top_k, top_p, min_p, false, nullptr));
@@ -7626,7 +7626,7 @@ static std::unique_ptr<MlxArray> fused_sample_impl(
         if (sampling_dispatch_is_new(SAMPLING_DISPATCH_NO_FILTER)) {
             sampling_dispatch_record(
                 SAMPLING_DISPATCH_NO_FILTER,
-                "Gumbel-max kernel (#900): no filter active, so the rejection "
+                "Gumbel-max kernel: no filter active, so the rejection "
                 "kernel is not involved");
         }
         return std::make_unique<MlxArray>(

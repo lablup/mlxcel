@@ -16,9 +16,10 @@
 
 A tracker number means nothing to someone reading ``--help``, an error, a log
 line or the ``/metrics`` descriptions, so that text has to say it in words.
-Comments keep their references. Checked under ``src/**/*.rs``, outside tests:
+Comments keep their references. Checked outside tests:
 
-- every string literal;
+- every string literal under ``src/**/*.rs``, and every one in the C++, CUDA,
+  HIP and Metal sources except raw strings, which hold kernel source;
 - every doc comment inside a clap ``Parser``/``Args``/``Subcommand``/
   ``ValueEnum`` type, because clap prints it as help.
 
@@ -36,77 +37,110 @@ from pathlib import Path
 ALLOWLIST = {
     "src/lib/mlxcel-core/build.rs": "build-script output",
     "src/lib/mlxcel-core/src/cache/delegated_parity_diag.rs": "test diagnostics",
-    "src/lib/mlxcel-core/src/sampling.rs": "assertion in a #[cfg(test)] helper",
     "src/lib/mlxcel-xla/src/emitter/phi4_audio.rs": "comment in generated MLIR",
     "src/multimodal/host_preprocessor_molmo_diagnostics_support.rs": "test diagnostics",
 }
 
-# Two digits or more: `#1` is ordinary numbering. Not an HTML entity, a color
-# or part of a URL fragment.
-REFERENCE = re.compile(r"(?<![&\w{:])#\d{2,}\b")
-TOKEN = re.compile(
+# `#1` is ordinary numbering, `#111111` a color, `&#8217;` an HTML entity,
+# `{:<#10}` a format spec and `page.md#12` a fragment.
+REFERENCE = re.compile(
+    r"(?<![&\w{:<>^/])#[1-9]\d{1,4}\b"
+    r"|(?<![\w/&])[A-Za-z][\w.-]+(?:/[\w.-]+)?#[1-9]\d{2,4}\b"
+    r"|\b(?:[Ii]ssue|[Ee]pic|PR) [1-9]\d{1,4}\b"
+    r"|/(?:issues|pull)/\d+"
+)
+RUST_TOKEN = re.compile(
     r"//[^\n]*|/\*.*?\*/"
     r'|b?r(#*)".*?"\1'
     r'|b?"(?:\\.|[^"\\])*"'
     r"|'(?:\\.|[^'\\])'",
     re.S,
 )
+NATIVE_TOKEN = re.compile(
+    r"//[^\n]*|/\*.*?\*/"
+    r'|R"(\w*)\(.*?\)\1"'
+    r'|"(?:\\.|[^"\\\n])*"'
+    r"|'(?:\\.|[^'\\\n])'",
+    re.S,
+)
+NATIVE_SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".h", ".hip", ".hpp", ".metal", ".mm"}
 CLAP_TYPE = re.compile(
-    r"derive\([^)]*\b\w*(?:Parser|Args|Subcommand|ValueEnum)\b[^)]*\)\]"
+    r"#\[derive\([^)]*\b\w*(?:Parser|Args|Subcommand|ValueEnum)\b[^)]*\)\]"
 )
-TEST_MODULE = re.compile(
-    r"#\[cfg\((?:all\()?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*"
-    r"(?:pub(?:\([^)]*\))? )?mod \w+ \{"
-)
+# Not `any(test, ...)`: that code can be in a release.
+TEST_ITEM = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*)\)\]")
 TEST_PATH = re.compile(
-    r"(^|/)(tests?|examples|benches|\w+_tests)(/|\.rs$)|_tests?\.rs$|(^|/)test_"
+    r"(^|/)(tests?|examples|benches|\w+_tests)(/|\.\w+$)|_tests?\.\w+$|(^|/)test_"
 )
+PAIRS = {"(": ")", "[": "]", "{": "}"}
 
 
-def blank_code(text: str) -> tuple[str, list[tuple[int, str]]]:
-    """Return `text` with literals and comments blanked, and the literals."""
-    literals = []
+def tokenize(text: str, pattern: re.Pattern[str]) -> tuple[str, list[tuple[int, str]]]:
+    """Return `text` with literals and comments blanked, and those tokens."""
+    tokens = []
 
     def blank(match: re.Match[str]) -> str:
-        token = match.group(0)
-        if not token.startswith(("//", "/*")):
-            literals.append((match.start(), token))
-        return re.sub(r"[^\n]", " ", token)
+        tokens.append((match.start(), match.group(0)))
+        return re.sub(r"[^\n]", " ", match.group(0))
 
-    return TOKEN.sub(blank, text), literals
+    return pattern.sub(blank, text), tokens
 
 
-def findings(text: str) -> list[tuple[int, str]]:
-    """Line number and text of every reference a user would see in `text`."""
-    module = TEST_MODULE.search(text)
-    text = text[: module.start()] if module else text
-    code, literals = blank_code(text)
-    found = []
-    for start, literal in literals:
-        for match in REFERENCE.finditer(literal):
-            found.append((text.count("\n", 0, start + match.start()) + 1))
-    lines = text.split("\n")
-    for derive in CLAP_TYPE.finditer(code):
-        depth = 0
-        for brace in re.finditer(r"[{};]", code[derive.end() :]):
-            if brace.group(0) == "{":
-                depth += 1
-            elif brace.group(0) == "}":
-                depth -= 1
+def item_end(code: str, start: int) -> int:
+    """End of the item whose text starts at `start`: its block or its `;`."""
+    depth = 0
+    for mark in re.finditer(r"[()\[\]{};]", code[start:]):
+        char = mark.group(0)
+        if char in PAIRS:
+            depth += 1
+        elif char != ";":
+            depth -= 1
+        if depth == 0 and char in "};":
+            return start + mark.end()
+    return len(code)
+
+
+def attributes_start(code: str, start: int) -> int:
+    """Start of the attributes and doc comments directly above `start`."""
+    while True:
+        above = code[:start].rstrip()
+        if not above.endswith("]"):
+            return len(above)
+        depth, at = 0, len(above)
+        while at:
+            at -= 1
+            depth += {"]": 1, "[": -1}.get(above[at], 0)
             if depth == 0:
                 break
-        else:
+        if above[at - 1 : at] != "#":
+            return len(above)
+        start = at - 1
+
+
+def findings(text: str, native: bool = False) -> list[tuple[int, str]]:
+    """Line number and text of every reference a user would see in `text`."""
+    code, tokens = tokenize(text, NATIVE_TOKEN if native else RUST_TOKEN)
+    skipped, clap = [], []
+    if not native:
+        for test in TEST_ITEM.finditer(code):
+            skipped.append((test.start(), item_end(code, test.end())))
+        for derive in CLAP_TYPE.finditer(code):
+            clap.append(
+                (attributes_start(code, derive.start()), item_end(code, derive.end()))
+            )
+    lines = text.split("\n")
+    found = set()
+    for start, token in tokens:
+        if any(first <= start < last for first, last in skipped):
             continue
-        # The type's own doc comment is help too; it can precede the derive.
-        first = code.count("\n", 0, derive.start())
-        while first and lines[first - 1].lstrip().startswith(("///", "#[")):
-            first -= 1
-        last = code.count("\n", 0, derive.end() + brace.end())
-        for number in range(first, last + 1):
-            line = lines[number].strip()
-            if line.startswith("///") and REFERENCE.search(line):
-                found.append(number + 1)
-    return [(number, lines[number - 1].strip()) for number in sorted(set(found))]
+        if token.startswith(("///", "/**")):
+            if not any(first <= start < last for first, last in clap):
+                continue
+        elif token.startswith(("//", "/*", 'R"')):
+            continue
+        for match in REFERENCE.finditer(token):
+            found.add(text.count("\n", 0, start + match.start()) + 1)
+    return [(number, lines[number - 1].strip()) for number in sorted(found)]
 
 
 def main() -> int:
@@ -114,12 +148,13 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path(__file__).parents[2])
     root = parser.parse_args().root
     errors, used, files = [], set(), 0
-    for path in sorted((root / "src").rglob("*.rs")):
+    for path in sorted((root / "src").rglob("*.*")):
         name = path.relative_to(root).as_posix()
-        if TEST_PATH.search(name):
+        native = path.suffix in NATIVE_SUFFIXES
+        if not (native or path.suffix == ".rs") or TEST_PATH.search(name):
             continue
         files += 1
-        found = findings(path.read_text(encoding="utf-8"))
+        found = findings(path.read_text(encoding="utf-8", errors="replace"), native)
         if found and name in ALLOWLIST:
             used.add(name)
             continue
@@ -130,7 +165,7 @@ def main() -> int:
         if name not in used and (root / name).exists()
     ]
     if not files:
-        errors.append(f"no Rust files under {root / 'src'}")
+        errors.append(f"no source files under {root / 'src'}")
     if errors:
         print("Issue or PR numbers in user-facing text:", *errors, sep="\n  ")
         print("Say what the number stood for, or move it to a code comment.")

@@ -20,7 +20,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 #[cfg(feature = "xla-backend")]
 use std::io::Read;
-use std::io::{self, IsTerminal, Write as IoWrite};
+use std::io::{self, Write as IoWrite};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -1738,7 +1738,7 @@ fn filter_reasoning_for_display(
         generated_text,
         primed,
         show_reasoning,
-        io::stdout().is_terminal(),
+        mlxcel::cli::style::dims_reasoning(),
     )
 }
 

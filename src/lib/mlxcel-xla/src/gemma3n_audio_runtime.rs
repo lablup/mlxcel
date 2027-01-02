@@ -1129,7 +1129,7 @@ mod tests {
         )
         .err()
         .expect("zero identity must fail");
-        assert!(error.contains("verified #876 language bundle"));
+        assert!(error.contains("verified language bundle"));
     }
 
     #[test]

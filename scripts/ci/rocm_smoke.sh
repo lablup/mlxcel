@@ -46,6 +46,9 @@
 #                            builds and unsets LD_LIBRARY_PATH as before.
 set -euo pipefail
 
+# The checks below match at the start of a line, where color would sit.
+export NO_COLOR=1
+
 MODEL="${MLXCEL_ROCM_SMOKE_MODEL:-models/qwen3-0.6b-4bit}"
 JOBS="${ROCM_JOBS:--j 6}"
 PROMPT="Write one sentence about the ocean."

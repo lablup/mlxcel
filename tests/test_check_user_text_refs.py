@@ -61,16 +61,44 @@ class UserTextRefs(unittest.TestCase):
             5,
         )
 
+        self.rejects("/// Tune (#1234).\n#[command(\n    a = [1],\n)]\n#[derive(Args)]\nstruct A {}\n", 1)
+        self.rejects("#[derive(Args)]\nstruct A {\n    /** Speed (#1234). */\n    a: u8,\n}\n", 3)
+
     def test_code_comments_and_plain_types_keep_references(self):
         self.accepts("// See #1234.\n/// Plain (#1234).\nstruct A { a: u8 }\n")
         self.accepts("#[derive(Args)]\nstruct A { a: u8 }\n/// After (#1234).\nfn f() {}\n")
 
-    def test_numbers_that_are_not_references(self):
-        self.accepts('const A: &str = "image #1, &#8217;, #ffffff, a#123";\n')
+    def test_other_spellings(self):
+        for text in (
+            "see org/repo#1234",
+            "see repo-name#1234",
+            "tracked by issue 1234",
+            "https://github.com/a/b/issues/7",
+            "https://github.com/a/b/pull/7",
+        ):
+            self.rejects(f'const A: &str = "{text}";\n', 1)
 
-    def test_tests_are_skipped(self):
-        self.accepts('#[cfg(test)]\nmod tests {\n    const A: &str = "#1234";\n}\n')
+    def test_numbers_that_are_not_references(self):
+        self.accepts(
+            'const A: &str = "image #1, &#8217;, #ffffff, #111111, #000, {:<#10}, a.md#12";\n'
+        )
+
+    def test_only_test_code_is_skipped(self):
+        module = '#[cfg(test)]\nmod tests {\n    const A: &str = "#1234 }";\n}\n'
+        self.accepts(module)
+        self.accepts('#[cfg(all(test, unix))]\n#[allow(x)]\nfn f(a: [u8; 2]) { g("#1234"); }\n')
         self.accepts('const A: &str = "#1234";\n', "src/a_tests.rs")
+        self.rejects(module + 'const B: &str = "#1234";\n', 5)
+        self.rejects('#[cfg(test)]\nmod tests;\nconst B: &str = "#1234";\n', 3)
+        self.rejects('#[cfg(any(test, unix))]\nconst B: &str = "#1234";\n', 2)
+        self.rejects('// #[cfg(test)] mod a {\nconst B: &str = "#1234";\n', 2)
+
+    def test_native_sources(self):
+        text = '// See #1234.\nauto k = R"(// #1234 "x")";\n'
+        self.accepts(text, "src/a.cpp")
+        result = check(text + 'warn("bad (#1234)");\n', "src/a.hip")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("src/a.hip:3:", result.stdout)
 
 
 if __name__ == "__main__":

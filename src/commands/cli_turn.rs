@@ -23,7 +23,7 @@
 //! after loading a checkpoint without a chat template. Ctrl-C during a turn sets the request's cancellation flag, so
 //! the worker stops that request and the process keeps running.
 
-use std::io::{self, IsTerminal, Write as IoWrite};
+use std::io::{self, Write as IoWrite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,8 +55,7 @@ impl TurnPrinter {
         let stdout = io::stdout();
         Self {
             show_reasoning: display.show_reasoning,
-            // Not for a pipe, even when color is forced: this is model output.
-            dim: stdout.is_terminal() && style::stdout_color(),
+            dim: style::dims_reasoning(),
             saw_visible_text: false,
             stdout,
         }

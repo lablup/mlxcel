@@ -25,9 +25,11 @@
 //! Used by: `src/main.rs`, `src/bin/mlx_server.rs`, `src/commands`,
 //! `src/downloader`, `src/cli`
 
+use anstream::stream::RawStream;
 use anstream::{AutoStream, ColorChoice};
 use clap::builder::styling::{AnsiColor, Style, Styles};
 use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
 
 /// Starts dimmed text, for what surrounds the answer rather than being it.
@@ -54,13 +56,26 @@ pub const HELP: Styles = Styles::styled()
 /// Whether text on stdout may carry color.
 #[must_use]
 pub fn stdout_color() -> bool {
-    AutoStream::choice(&std::io::stdout()) != ColorChoice::Never
+    takes_escapes(std::io::stdout())
 }
 
 /// Whether text on stderr may carry color.
 #[must_use]
 pub fn stderr_color() -> bool {
-    AutoStream::choice(&std::io::stderr()) != ColorChoice::Never
+    takes_escapes(std::io::stderr())
+}
+
+/// Whether reasoning on stdout is dimmed. It is model output, so forcing color
+/// does not put escapes into a pipe.
+#[must_use]
+pub fn dims_reasoning() -> bool {
+    std::io::stdout().is_terminal() && stdout_color()
+}
+
+/// Opening the stream, rather than asking for the choice alone, also switches a
+/// Windows console to escape codes, and reports one that cannot take them.
+fn takes_escapes<S: RawStream>(stream: S) -> bool {
+    AutoStream::auto(stream).current_choice() == ColorChoice::AlwaysAnsi
 }
 
 /// Print a diagnostic on stderr, coloring its `error:`, `warning:` or `note:`
@@ -206,7 +221,9 @@ pub fn exit_code(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            crate::cli_notice!("Error: {err:?}");
+            // A stderr that cannot be written must not change the exit status.
+            let message = label(&format!("Error: {err:?}"), stderr_color());
+            let _ = writeln!(std::io::stderr(), "{message}");
             ExitCode::FAILURE
         }
     }
