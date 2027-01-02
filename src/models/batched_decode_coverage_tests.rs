@@ -100,6 +100,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "MiniMaxModel@src/models/minimax.rs",
     "Ministral3Wrapper@src/models/ministral3.rs",
     "Mistral4Model@src/models/mistral4.rs",
+    "Mistral5Model@src/models/mistral5/lm.rs",
     "MixtralModel@src/models/mixtral.rs",
     "MllamaVLModel@src/vision/mllama_vl.rs",
     "Molmo2Model@src/models/molmo2.rs",

@@ -43,7 +43,8 @@
 //! Used by: `VoiceChatPerception::from_weights` (FastConformer encoder and
 //! `proj`), `RvqEarTtsModel::from_weights` (backbone and MoG projections,
 //! `bos_emb`, `audio_prompt_projection_W`), Flint's `output_head` (the dense
-//! `lm_head` weight, or its affine scales and biases).
+//! `lm_head` weight, or its affine scales and biases), and the same head of
+//! NemoChonk (`Mistral5Model::from_weights`).
 
 use mlxcel_core::dtype;
 use mlxcel_core::weights::WeightMap;

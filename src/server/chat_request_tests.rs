@@ -3689,6 +3689,7 @@ fn frames_fallback_support() -> ModelMediaSupport {
         video_with_audio: false,
         single_page_required: false,
         audio_refusal: None,
+        image_refusal: None,
     }
 }
 
@@ -3702,6 +3703,7 @@ fn native_video_support() -> ModelMediaSupport {
         video_with_audio: false,
         single_page_required: false,
         audio_refusal: None,
+        image_refusal: None,
     }
 }
 

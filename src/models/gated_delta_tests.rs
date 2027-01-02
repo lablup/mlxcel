@@ -1080,3 +1080,29 @@ fn precise_chain_parity_edges_on_ops_path() {
     );
     assert!(drift < 1e-2, "T = {}: rms_rel = {drift}", wide.t);
 }
+
+/// One write per token is the plain recurrence, bit for bit; the values of
+/// three writes are checked against scalar arithmetic in `mistral5/tests.rs`.
+#[test]
+fn delta_product_with_one_write_is_the_plain_recurrence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (b, t, h, dk, dv) = (2, 6, 2, 32, 4);
+    let q = synth(&[b, t, h, dk], 0.3, 0.1);
+    let k = synth(&[b, t, h, dk], 0.3, 0.7);
+    let v = synth(&[b, t, h, dv], 0.9, 1.3);
+    let g = mlxcel_core::sigmoid(&synth(&[b, t, h], 2.0, 0.4));
+    let beta = mlxcel_core::sigmoid(&synth(&[b, t, h], 1.0, 2.1));
+    let state = synth(&[b, h, dv, dk], 0.2, 0.9);
+    let (want_y, want_s) =
+        super::gated_delta_ops_precise(&q, &k, &v, &g, &beta, Some(&state), None);
+    let (y, s) = super::gated_delta_product(
+        &q,
+        &mlxcel_core::expand_dims(&k, 3),
+        &mlxcel_core::expand_dims(&v, 3),
+        &g,
+        &mlxcel_core::expand_dims(&beta, 3),
+        Some(&state),
+    );
+    assert_bit_equal(&y, &want_y, "output");
+    assert_bit_equal(&s, &want_s, "state");
+}

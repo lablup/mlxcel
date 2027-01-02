@@ -3164,3 +3164,23 @@ fn media_support_refuses_audio_for_inkling2_with_its_reason() {
     assert!(gemma.audio, "{gemma:?}");
     assert_eq!(gemma.audio_refusal, None);
 }
+
+#[test]
+fn media_support_names_the_unsupported_nemochonk_image_tower() {
+    let support = media_support_for_config(
+        "media-nemochonk",
+        serde_json::json!({
+            "model_type": "mistral_large5",
+            "text_config": { "model_type": "mistral_large5" },
+            "vision_config": { "model_type": "pixtral" }
+        }),
+    );
+    assert!(
+        !support.image && !support.video() && !support.audio,
+        "{support:?}"
+    );
+    assert_eq!(
+        support.image_refusal,
+        Some(crate::models::mistral5::IMAGE_REFUSAL)
+    );
+}

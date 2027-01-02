@@ -90,3 +90,39 @@ fn raon1_nano_sizes_six_mla_layers_and_its_rda_state() {
         assert!(e.detail.contains("RDA recurrent state"), "{}", e.detail);
     }
 }
+
+/// NemoChonk (#4663): eight attention blocks keep K, V and the indexer key
+/// per token, and 32 GDP blocks a fixed state per sequence.
+#[test]
+fn nemochonk_sizes_its_attention_blocks_and_its_gdp_state() {
+    let types: Vec<&str> = (0..40)
+        .map(|i| {
+            if i % 5 == 0 {
+                "full_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
+    let cfg = serde_json::json!({
+        "model_type": "mistral_large5",
+        "text_config": {
+            "model_type": "mistral_large5", "num_hidden_layers": 40, "hidden_size": 3072,
+            "layer_types": types, "num_attention_heads": 16, "num_key_value_heads": 1,
+            "head_dim": 256, "v_head_dim": 256, "index_head_dim": 128,
+            "linear_num_householder": 3, "linear_num_key_heads": 24, "linear_num_value_heads": 24,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4
+        }
+    });
+    const STATE: u64 = 32 * (24 * 64 * 128 * 4 + 3 * 16_896 * 2);
+    // Fp16 whatever mode is configured.
+    for mode in [KVCacheMode::Fp16, KVCacheMode::Int8] {
+        for batch in [1, 4] {
+            let e = estimate_kv_arch_from_config(&cfg, 4096, mode, batch).expect("estimate");
+            assert_eq!(e.kind, KvArchKind::Hybrid);
+            assert_eq!(e.marginal_bytes_per_token, 8 * 640 * 2 * batch);
+            assert_eq!(e.total_bytes, (8 * 640 * 2 * 4096 + STATE) * batch);
+            assert!(e.detail.contains("GDP recurrent state"), "{}", e.detail);
+        }
+    }
+}

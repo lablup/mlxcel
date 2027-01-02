@@ -1424,6 +1424,7 @@ fn media_capability_rejection_admits_what_the_checkpoint_supports() {
         video_with_audio: false,
         single_page_required: false,
         audio_refusal: None,
+        image_refusal: None,
     };
     let image_request = build_chat_request(vec![ContentPart::ImageUrl {
         image_url: ImageUrl::new("data:image/png;base64,aGVsbG8=".to_string()),
@@ -1492,6 +1493,7 @@ fn media_capability_rejection_refuses_video_plus_audio_unless_the_model_merges_b
         video_with_audio: false,
         single_page_required: false,
         audio_refusal: None,
+        image_refusal: None,
     };
     let rejection =
         super::media_capability_rejection(&build_chat_request(combined.clone()), each_alone, "m")
@@ -1534,6 +1536,7 @@ fn media_capability_rejection_leaves_single_modality_requests_alone() {
         video_with_audio: false,
         single_page_required: false,
         audio_refusal: None,
+        image_refusal: None,
     };
     let audio_only = build_chat_request(vec![ContentPart::InputAudio {
         input_audio: InputAudio {
@@ -1769,4 +1772,31 @@ async fn a_certificate_task_panic_message_stays_out_of_the_error_chain() {
         format!("{:#}", super::extra_certs_task_failure(&err)),
         "extra CA cert loader task panicked: the extra CA certificate load failed"
     );
+}
+
+// ── NemoChonk's image tower is not run yet (issue #4663) ────────────────────
+
+#[test]
+fn nemochonk_refuses_images_and_videos_with_its_own_reason() {
+    let support = crate::server::state::ModelMediaSupport {
+        image_refusal: Some(crate::models::mistral5::IMAGE_REFUSAL),
+        ..Default::default()
+    };
+    let image = build_chat_request(vec![ContentPart::ImageUrl {
+        image_url: ImageUrl::new("data:image/png;base64,aGVsbG8=".to_string()),
+    }]);
+    let rejection = super::media_capability_rejection(&image, support, "m").expect("refused");
+    assert_eq!(
+        rejection.error.message,
+        crate::models::mistral5::IMAGE_REFUSAL
+    );
+    // Audio has no tower at all, so the generic wording is the true one.
+    let audio = build_chat_request(vec![ContentPart::InputAudio {
+        input_audio: InputAudio {
+            data: "aGVsbG8=".to_string(),
+            format: "wav".to_string(),
+        },
+    }]);
+    let rejection = super::media_capability_rejection(&audio, support, "m").expect("refused");
+    assert!(rejection.error.message.contains("has no audio tower"));
 }

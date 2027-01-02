@@ -1316,6 +1316,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // The MLX export (`raon_weight_format: mlx`) shares this model_type
         // and loads as an affine-quantized checkpoint (#3438).
         "raon1_nano" => Ok(ModelType::Raon1Nano),
+        // None of the three identifies a tensor layout; `mistral5/layout.rs`
+        // refuses the ones that do not load, by name.
+        "mistral_large5" | "mistral5" | "nemochonk" => Ok(ModelType::Mistral5),
         "kimi_vl" => Ok(ModelType::KimiVL),
         "kimi_k25" => Ok(ModelType::KimiK25),
         // LocateAnything: MoonViT tower + MLP connector + Qwen2 text decoder.

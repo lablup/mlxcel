@@ -167,7 +167,8 @@ pub const STATE_TAIL_EAGER_MIN_ROWS: i32 = 256;
 /// Mamba2, FalconH1, GraniteMoeHybrid, Plamo2, NemotronH, Jamba, Lfm2 (and its
 /// speculative path), KimiLinear, KimiK3 and RaonRda (short conv), RecurrentGemma,
 /// Inkling (short conv), Z1T (AFT-conv window), OlmoHybrid's per-conv q/k/v
-/// tails, OmoikaneAttention's fused conv, and Gear's conv mixer (two depthwise conv tails per conv_mixer layer).
+/// tails, OmoikaneAttention's fused conv, and Gear's conv mixer (two depthwise conv tails per conv_mixer layer),
+/// and NemoChonk (`mistral5/gdp.rs`).
 pub fn materialized_state_tail(x: &MlxArray, n_keep: i32) -> UniquePtr<MlxArray> {
     materialized_axis_tail(x, 1, n_keep)
 }
@@ -1682,7 +1683,7 @@ pub fn relu_squared(x: &MlxArray) -> UniquePtr<MlxArray> {
 /// Uses logaddexp(x, 0) internally to match Python's mx.logaddexp(x, 0).
 /// This avoids float16 overflow for values >= ~11.09 (exp(x) > float16 max).
 /// Used by: this wrapper is called directly by GatedDelta, Laguna, RaonRda,
-/// DeepSeekV4MoE and DeepSeekV41. Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
+/// DeepSeekV4MoE, DeepSeekV41 and NemoChonk (`mistral5/gdp.rs`). Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
 /// GraniteMoeHybrid, NemotronH, Plamo2, and the shared audio attention tower
 /// (`audio/attention.rs`, `audio/gemma3n/attention.rs`) instead call the raw
 /// `ffi::softplus` this wraps directly (re-exported as

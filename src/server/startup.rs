@@ -1467,6 +1467,8 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
         video_frames_fallback,
         video_with_audio,
         audio_refusal: no_audio_encoder.then_some(crate::server::media::INKLING2_AUDIO_REFUSAL),
+        image_refusal: (model_type == ModelType::Mistral5)
+            .then_some(crate::models::mistral5::IMAGE_REFUSAL),
     }
 }
 
