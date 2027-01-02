@@ -108,7 +108,11 @@ const FORBIDDEN_SUBSTRINGS: &[&str] = &["issue #", "epic #", "B-step #", "Issue 
 /// Only the env vars consumed by `TurboKvCacheArgs` itself need to be
 /// cleared, the broader llama-server compatibility env vars are scoped to
 /// other flag groups whose help isn't asserted here.
-const ENV_TO_CLEAR_FOR_HELP: &[&str] = &["LLAMA_ARG_CACHE_TYPE_K", "LLAMA_ARG_CACHE_TYPE_V"];
+const ENV_TO_CLEAR_FOR_HELP: &[&str] = &[
+    "LLAMA_ARG_CACHE_TYPE_K",
+    "LLAMA_ARG_CACHE_TYPE_V",
+    "CLICOLOR_FORCE",
+];
 
 /// Run `--help` on a binary and return the resulting stdout. Panics with a
 /// descriptive message when the binary fails to execute.

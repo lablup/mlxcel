@@ -23,7 +23,8 @@
 //! Generated text and JSON never go through this module.
 //!
 //! Used by: `src/main.rs`, `src/bin/mlx_server.rs`, `src/commands`,
-//! `src/downloader`, `src/cli`
+//! `src/downloader`, `src/cli`, `src/execution`, `src/models`,
+//! `src/reasoning_display.rs`, `src/server/tool_calls`
 
 use anstream::stream::RawStream;
 use anstream::{AutoStream, ColorChoice};
@@ -74,6 +75,7 @@ pub fn dims_reasoning() -> bool {
 
 /// Opening the stream, rather than asking for the choice alone, also switches a
 /// Windows console to escape codes, and reports one that cannot take them.
+/// On Windows that can also turn color off while the other stream is redirected.
 fn takes_escapes<S: RawStream>(stream: S) -> bool {
     AutoStream::auto(stream).current_choice() == ColorChoice::AlwaysAnsi
 }
@@ -91,13 +93,14 @@ macro_rules! cli_notice {
 }
 
 /// Print a progress or summary line on stdout, dimmed so that the model's
-/// answer stands out. Takes the arguments of `println!`.
+/// answer stands out. A line that starts with a label has the label colored
+/// instead. Takes the arguments of `println!`.
 #[macro_export]
 macro_rules! cli_status {
     ($($arg:tt)*) => {
         println!(
             "{}",
-            $crate::cli::style::dim(&format!($($arg)*), $crate::cli::style::stdout_color())
+            $crate::cli::style::status(&format!($($arg)*), $crate::cli::style::stdout_color())
         )
     };
 }
@@ -146,6 +149,30 @@ pub fn label(text: &str, color: bool) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// [`label`] for each line of `text`.
+#[must_use]
+pub fn labels(text: &str, color: bool) -> String {
+    each_line(text, |line| label(line, color))
+}
+
+/// Each line of `text` dimmed, except that one starting with a label keeps its
+/// brightness and has the label colored.
+#[must_use]
+pub fn status(text: &str, color: bool) -> String {
+    each_line(text, |line| {
+        let labeled = label(line, color);
+        if labeled == line && !line.is_empty() {
+            dim(line, color)
+        } else {
+            labeled
+        }
+    })
+}
+
+fn each_line(text: &str, paint: impl Fn(&str) -> String) -> String {
+    text.split('\n').map(paint).collect::<Vec<_>>().join("\n")
 }
 
 /// Color the headings of a plain-text outline: lines that start at the margin

@@ -21,7 +21,9 @@ Comments keep their references. Checked outside tests:
 - every string literal under ``src/**/*.rs``, and every one in the C++, CUDA,
   HIP and Metal sources except raw strings, which hold kernel source;
 - every doc comment inside a clap ``Parser``/``Args``/``Subcommand``/
-  ``ValueEnum`` type, because clap prints it as help.
+  ``ValueEnum`` type, because clap prints it as help;
+- the WebUI string catalog, which ``verify-webui-contract`` keeps equal to the
+  text in ``webui/src``.
 
 Usage: scripts/ci/check_user_text_refs.py [--root DIR]
 """
@@ -41,12 +43,14 @@ ALLOWLIST = {
     "src/multimodal/host_preprocessor_molmo_diagnostics_support.rs": "test diagnostics",
 }
 
+WEBUI_STRINGS = "tests/fixtures/webui/strings.json"
+
 # `#1` is ordinary numbering, `#111111` a color, `&#8217;` an HTML entity,
 # `{:<#10}` a format spec and `page.md#12` a fragment.
 REFERENCE = re.compile(
-    r"(?<![&\w{:<>^/])#[1-9]\d{1,4}\b"
+    r"(?<![&\w{:<>^/])(?<!color: )#[1-9]\d{1,4}\b"
     r"|(?<![\w/&])[A-Za-z][\w.-]+(?:/[\w.-]+)?#[1-9]\d{2,4}\b"
-    r"|\b(?:[Ii]ssue|[Ee]pic|PR) [1-9]\d{1,4}\b"
+    r"|\b(?:[Ii]ssues?|[Ee]pics?|PRs?|[Pp]ull requests?)[\s\\]+[1-9]\d{1,4}\b"
     r"|/(?:issues|pull)/\d+"
 )
 RUST_TOKEN = re.compile(
@@ -70,7 +74,15 @@ CLAP_TYPE = re.compile(
 # Not `any(test, ...)`: that code can be in a release.
 TEST_ITEM = re.compile(r"#\[cfg\((?:test|all\(\s*test\b[^\]]*)\)\]")
 TEST_PATH = re.compile(
-    r"(^|/)(tests?|examples|benches|\w+_tests)(/|\.\w+$)|_tests?\.\w+$|(^|/)test_"
+    r"(^|/)(tests?|examples|benches|testing|\w+_tests)(/|\.\w+$)|(^|/)tests?_"
+    r"|_(tests?|test_support|harness)\.\w+$"
+)
+# These end at their block or `;`. Anything else, such as a field, an enum
+# variant or a match arm, can also end at a comma.
+ITEM = re.compile(
+    r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:async|const|enum|extern|fn|impl|let|macro_rules|mod|static|struct|trait|type"
+    r"|union|unsafe|use)\b"
 )
 PAIRS = {"(": ")", "[": "]", "{": "}"}
 
@@ -87,16 +99,19 @@ def tokenize(text: str, pattern: re.Pattern[str]) -> tuple[str, list[tuple[int, 
 
 
 def item_end(code: str, start: int) -> int:
-    """End of the item whose text starts at `start`: its block or its `;`."""
+    """End of the item, field or match arm whose text starts at `start`."""
+    ends = "};" if ITEM.match(code, start) else "},;"
     depth = 0
-    for mark in re.finditer(r"[()\[\]{};]", code[start:]):
+    for mark in re.compile(r"[()\[\]{},;]").finditer(code, start):
         char = mark.group(0)
         if char in PAIRS:
             depth += 1
-        elif char != ";":
+        elif char in PAIRS.values():
             depth -= 1
-        if depth == 0 and char in "};":
-            return start + mark.end()
+        if depth < 0:
+            return mark.start()
+        if depth == 0 and char in ends:
+            return mark.end()
     return len(code)
 
 
@@ -159,6 +174,11 @@ def main() -> int:
             used.add(name)
             continue
         errors += [f"{name}:{number}: {line}" for number, line in found]
+    catalog = root / WEBUI_STRINGS
+    if catalog.exists():
+        for number, line in enumerate(catalog.read_text("utf-8").splitlines(), 1):
+            if REFERENCE.search(line):
+                errors.append(f"{WEBUI_STRINGS}:{number}: {line.strip()}")
     errors += [
         f"{name}: allowlisted, but it has no reference left; drop the entry"
         for name in ALLOWLIST

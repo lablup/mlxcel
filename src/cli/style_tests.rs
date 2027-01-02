@@ -43,6 +43,17 @@ fn a_tool_prefix_is_dimmed_before_the_label() {
 }
 
 #[test]
+fn a_warning_inside_a_report_is_colored_and_not_dimmed() {
+    let text = "Total: 3\n\nWARNING: low\n";
+    let warning = format!("{WARNING}WARNING:{WARNING:#} low");
+    assert_eq!(
+        status(text, true),
+        format!("{DIM}Total: 3{RESET}\n\n{warning}\n")
+    );
+    assert_eq!(labels(text, true), format!("Total: 3\n\n{warning}\n"));
+}
+
+#[test]
 fn headings_and_entry_names_are_colored_and_prose_is_not() {
     let text = "Variables:\n  A_LONG_NAME What it does\n  /bye   Leave\n  Plain prose: here\n      deep  indent\n";
     let out = entries(text, true);
@@ -58,7 +69,9 @@ fn the_text_is_the_same_with_and_without_color() {
     let text = "Error: a\n\nCaused by:\n    0: b";
     for (paint, name) in [
         (label as fn(&str, bool) -> String, "label"),
+        (labels, "labels"),
         (dim, "dim"),
+        (status, "status"),
         (headings, "headings"),
         (entries, "entries"),
     ] {

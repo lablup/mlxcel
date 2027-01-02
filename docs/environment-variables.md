@@ -240,7 +240,7 @@ When `mlxcel inspect --json` is used, the same availability figure is exposed as
 | `CLICOLOR_FORCE` | any non-empty value, `0` included | unset | Turns color on, also when the output is not a terminal. |
 | `CLICOLOR` | `0` | unset | Turns color off. |
 
-With none of them set, a stream is colored when it is a terminal and `TERM` is set to something other than `dumb`. Windows does not need `TERM`, and on a terminal a set `CI` turns color on whatever `TERM` says.
+With none of them set, a stream is colored when it is a terminal and `TERM` is set to something other than `dumb`. Windows does not need `TERM`, and on a terminal a set `CI` turns color on whatever `TERM` says. On an older Windows console, redirecting one stream can leave messages on the other one plain.
 
 ## Server context sizing
 

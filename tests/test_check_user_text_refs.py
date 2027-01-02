@@ -73,6 +73,8 @@ class UserTextRefs(unittest.TestCase):
             "see org/repo#1234",
             "see repo-name#1234",
             "tracked by issue 1234",
+            "see PRs 1234",
+            "see issue \\\n  1234",
             "https://github.com/a/b/issues/7",
             "https://github.com/a/b/pull/7",
         ):
@@ -80,7 +82,7 @@ class UserTextRefs(unittest.TestCase):
 
     def test_numbers_that_are_not_references(self):
         self.accepts(
-            'const A: &str = "image #1, &#8217;, #ffffff, #111111, #000, {:<#10}, a.md#12";\n'
+            'const A: &str = "image #1, &#8217;, #ffffff, #111111, #000, color: #333, {:<#10}, a.md#12";\n'
         )
 
     def test_only_test_code_is_skipped(self):
@@ -92,6 +94,23 @@ class UserTextRefs(unittest.TestCase):
         self.rejects('#[cfg(test)]\nmod tests;\nconst B: &str = "#1234";\n', 3)
         self.rejects('#[cfg(any(test, unix))]\nconst B: &str = "#1234";\n', 2)
         self.rejects('// #[cfg(test)] mod a {\nconst B: &str = "#1234";\n', 2)
+
+    def test_a_test_only_field_or_arm_ends_at_its_comma(self):
+        for text in (
+            "struct A {\n#[cfg(test)]\na: u8,\n}\n",
+            "fn f() -> A { A {\n#[cfg(test)]\na: 1\n} }\n",
+            "fn f(a: u8) { match a {\n#[cfg(test)]\n1 => g(1, 2),\n_ => {} } }\n",
+        ):
+            self.rejects(text + 'const B: &str = "#1234";\n', text.count("\n") + 1)
+        self.accepts('#[cfg(test)]\nfn f<A, B>(a: A, b: B) { g("#1234"); }\n')
+
+    def test_files_compiled_only_for_tests(self):
+        for name in ("a_test_support.rs", "a_harness.rs", "tests_mixed.rs", "testing.rs"):
+            self.accepts('const A: &str = "#1234";\n', f"src/{name}")
+
+    def test_webui_catalog(self):
+        result = check('"en": "Later (#1234)."\n', "tests/fixtures/webui/strings.json")
+        self.assertIn("strings.json:1:", result.stdout)
 
     def test_native_sources(self):
         text = '// See #1234.\nauto k = R"(// #1234 "x")";\n'

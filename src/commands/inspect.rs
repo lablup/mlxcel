@@ -122,7 +122,7 @@ pub(crate) fn run_inspect(mut args: InspectArgs) -> Result<()> {
     }
 
     let banner = format_estimate(&args.model, &estimate);
-    println!("{banner}");
+    println!("{}", style::labels(&banner, style::stdout_color()));
     if let Some(external) =
         mlxcel::models::qwen4_exp::ple_footprint::external_ple_footprint(&args.model)
     {

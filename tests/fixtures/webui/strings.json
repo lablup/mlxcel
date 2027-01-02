@@ -2768,8 +2768,8 @@
     },
     {
       "key": "settings.server.context.n_ctx_hint",
-      "en": "Zero/missing is unknown; do not multiply this value into a shared-pool capacity. Unified KV remains separate work (#1815).",
-      "ko": "0 또는 누락은 알 수 없음입니다. 이 값에 슬롯 수를 곱해 공유 풀 용량으로 간주하지 않습니다. 통합 KV는 별도 작업입니다 (#1815).",
+      "en": "Zero/missing is unknown; do not multiply this value into a shared-pool capacity.",
+      "ko": "0 또는 누락은 알 수 없음입니다. 이 값에 슬롯 수를 곱해 공유 풀 용량으로 간주하지 않습니다.",
       "test_id": "settings-server-context-n-ctx-hint"
     },
     {
