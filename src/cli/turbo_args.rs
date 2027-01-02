@@ -635,7 +635,7 @@ pub fn resolve_and_announce_kv_cache_mode(
     let (effective, warning) = resolve_effective_kv_cache_mode(requested, model_path);
     crate::cli::mla_latent_option::announce_mla_latent_option(requested, model_path);
     if let Some(warning) = warning {
-        eprintln!("{warning}");
+        crate::cli_notice!("{warning}");
         tracing::warn!(
             requested = %requested,
             effective = %effective,

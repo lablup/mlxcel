@@ -265,7 +265,7 @@ pub fn cuda_graph_budget_startup_summary() -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ");
     Some(format!(
-        "CUDA graph budget: {set} applied for model_type {} on sm_121 (#1798); an operator-set value wins per variable",
+        "CUDA graph budget: {set} applied for model_type {} on sm_121; an operator-set value wins per variable",
         applied.model_type
     ))
 }

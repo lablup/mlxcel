@@ -98,8 +98,8 @@ enum BenchKind {
     /// reachable today via `LanguageModel::forward`.
     None,
     /// MTP speculative path. Active for the Gemma 4 family +
-    /// `gemma4*_assistant` drafter (issue #154) and the Qwen 3.5 family +
-    /// `qwen3_5_mtp` head (issue #1165): records real decode tok/s + speedup
+    /// `gemma4*_assistant` drafter and the Qwen 3.5 family +
+    /// `qwen3_5_mtp` head: records real decode tok/s + speedup
     /// vs the no-drafter baseline.
     Mtp,
     /// DFlash speculative path (Qwen 3.5 DFlash). DEFERRED: requires
@@ -160,8 +160,9 @@ struct Args {
     /// mirrors the upstream constants: 4 for MTP, 16 for DFlash. This bench
     /// binary deliberately does NOT go through
     /// `mlxcel::cli::speculative_args::resolve_draft_block_size_for_target`,
-    /// so the per-device policy of issue #1797 does not apply here and a
+    /// so the per-device policy does not apply here and a
     /// sweep row is comparable across hosts.
+    // See #1797.
     #[arg(long)]
     block_size: Option<u32>,
 

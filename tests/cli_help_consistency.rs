@@ -31,9 +31,8 @@
 //! and assert that every required flag, value-name, and accepted token
 //! appears in all three. Inside the same block they also forbid
 //! closed-repo issue/epic numbers from leaking back into operator-facing
-//! help text. The forbidden-substring check is intentionally scoped to
-//! each block, pre-existing references on unrelated flags elsewhere in
-//! the help output are out of scope for this invariant.
+//! help text; [`no_help_page_shows_an_issue_or_pr_number`] holds that for every
+//! help page of both binaries.
 //!
 //! When a future flag or mode is added to either shared group, all three
 //! binaries fail the test together, no drift is possible.
@@ -95,10 +94,8 @@ const EXPECTED_MODES: &[&str] = &[
 ];
 
 /// Substrings that MUST NOT appear within the TurboQuant KV-cache help block.
-/// Closed-repo issue/epic numbers leak internal tracking IDs into the public
-/// help text and have no value for end users. The check is scoped to the
-/// block introduced by this PR (the four shared TurboQuant flags); pre-existing
-/// references on unrelated server flags are out of scope for this invariant.
+/// Issue and epic numbers have no value for end users.
+/// [`no_help_page_shows_an_issue_or_pr_number`] covers every other help page.
 const FORBIDDEN_SUBSTRINGS: &[&str] = &["issue #", "epic #", "B-step #", "Issue #", "Epic #"];
 
 /// Env vars that any of the binaries' clap definitions consult via
@@ -1651,4 +1648,106 @@ fn every_flag_named_in_command_source_exists_in_some_help() {
          server flag-surface dump knows (a user told to pass one of these gets a clap error):\n{}",
         unknown.join("\n")
     );
+}
+
+/// Every help page of both binaries, as `(command line, text)`.
+fn all_help_pages() -> Vec<(String, String)> {
+    let mut commands = vec![("mlxcel", String::new()), ("mlxcel-server", String::new())];
+    commands.push(("mlxcel-server", "download".to_string()));
+    commands.extend(
+        mlxcel_subcommands()
+            .into_iter()
+            .map(|name| ("mlxcel", name)),
+    );
+    let mut pages = Vec::new();
+    for (bin, subcommand) in commands {
+        for flag in ["--help", "-h"] {
+            let mut args = vec![subcommand.as_str(), flag];
+            args.retain(|arg| !arg.is_empty());
+            pages.push((format!("{bin} {}", args.join(" ")), help_output(bin, &args)));
+        }
+    }
+    pages
+}
+
+/// A tracker number means nothing to someone reading `--help` (issue #4671).
+#[test]
+fn no_help_page_shows_an_issue_or_pr_number() {
+    let pages = all_help_pages();
+    assert!(pages.len() > 30, "only {} help pages found", pages.len());
+    for (command, help) in pages {
+        for line in help.lines() {
+            let numbered = line
+                .split('#')
+                .skip(1)
+                .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+            assert!(!numbered, "`{command}` shows an issue number: {line}");
+        }
+    }
+}
+
+/// Run a binary with its streams piped and only `color_env` deciding on color.
+fn piped(bin: &str, args: &[&str], color_env: &[(&str, &str)]) -> std::process::Output {
+    let (path, resolution) = resolve_repo_binary(bin);
+    let mut cmd = Command::new(&path);
+    cmd.args(args);
+    for key in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "RUST_LOG"] {
+        cmd.env_remove(key);
+    }
+    cmd.envs(color_env.iter().copied());
+    cmd.output()
+        .unwrap_or_else(|e| panic!("failed to spawn {bin} from {path:?}: {e}\n{resolution}"))
+}
+
+/// Help and a listing on stdout and an error on stderr follow one rule in both
+/// binaries, and color never changes the text.
+#[test]
+fn color_needs_a_terminal_or_a_request_and_never_changes_the_text() {
+    const ESC: u8 = 0x1b;
+    let force = ("CLICOLOR_FORCE", "1");
+    let cases: [(&str, &[&str], bool); 6] = [
+        ("mlxcel", &["--help"], true),
+        ("mlxcel", &["serve", "--help"], true),
+        ("mlxcel", &["arch"], true),
+        (
+            "mlxcel",
+            &["inspect", "-m", "/nonexistent/color-test"],
+            false,
+        ),
+        ("mlxcel-server", &["--help"], true),
+        ("mlxcel-server", &["--mmproj", "color-test.gguf"], false),
+    ];
+    for (bin, args, succeeds) in cases {
+        let plain = piped(bin, args, &[]);
+        let forced = piped(bin, args, &[force]);
+        let forced_empty = piped(bin, args, &[force, ("NO_COLOR", "")]);
+        let refused = piped(bin, args, &[force, ("NO_COLOR", "1")]);
+        assert_eq!(
+            plain.status.code(),
+            Some(i32::from(!succeeds)),
+            "{bin} {args:?}"
+        );
+        assert_eq!(forced.status, plain.status, "{bin} {args:?}");
+        for (colored, bare, other) in [
+            (&forced.stdout, &plain.stdout, &refused.stdout),
+            (&forced.stderr, &plain.stderr, &refused.stderr),
+        ] {
+            assert!(!bare.contains(&ESC), "{bin} {args:?} colored a pipe");
+            assert_eq!(bare, other, "{bin} {args:?} ignored NO_COLOR");
+            assert_eq!(&anstream::adapter::strip_bytes(colored).into_vec(), bare);
+        }
+        for output in [&forced, &forced_empty] {
+            let written = if succeeds {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            assert!(
+                written.contains(&ESC),
+                "{bin} {args:?} ignored CLICOLOR_FORCE"
+            );
+        }
+    }
+    let json = piped("mlxcel", &["arch", "--json"], &[force]);
+    assert!(json.status.success() && !json.stdout.contains(&ESC));
 }

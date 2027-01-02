@@ -172,7 +172,7 @@ pub(crate) fn run_falcon_ocr_layout_generation(
             &crop,
         )?;
         total_generated += generated;
-        println!(
+        mlxcel::cli_status!(
             "[{}] {} (score {:.3}) bbox=[{:.1}, {:.1}, {:.1}, {:.1}]",
             position + 1,
             plan.category,
@@ -192,7 +192,7 @@ pub(crate) fn run_falcon_ocr_layout_generation(
     } else {
         0.0
     };
-    println!(
+    mlxcel::cli_status!(
         "[Layout OCR: {} region(s), {} tokens in {:.2}s = {:.2} tok/s]",
         plans.len(),
         total_generated,

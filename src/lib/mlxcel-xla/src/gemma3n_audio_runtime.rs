@@ -646,7 +646,7 @@ impl Gemma3nAudioIreeRuntime {
     ) -> Result<Self, String> {
         let load_started = std::time::Instant::now();
         if language_fingerprint == 0 {
-            return Err("Gemma3n audio requires a verified #876 language bundle".to_string());
+            return Err("Gemma3n audio requires a verified language bundle".to_string());
         }
         let text = Gemma3nConfig::from_json(model_dir)?.with_context_capacity(context_capacity)?;
         let audio = Gemma3nXlaAudioConfig::from_model_dir(model_dir)?

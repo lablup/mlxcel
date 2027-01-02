@@ -112,6 +112,12 @@ What it does not catch, so that nobody reads a green check as more than it is:
 
 [`scripts/ci/check_used_by_test.sh`](../scripts/ci/check_used_by_test.sh), run by the same target and CI job, builds a small synthetic workspace and asserts the checker's verdict on each case: an absent annotation above the threshold, the pre-#1121 roster verbatim, a correct roster that then loses a caller, a drifted count, a contradicted "not used by", and the `softcap` look-alikes. The script's module docstring records why this design was chosen over the alternatives issue #1141 listed. Read the script rather than trusting this section.
 
+## Text Users See
+
+Help, errors, warnings, log lines and `/metrics` descriptions never carry an issue or PR number: say what the number stood for, and keep the reference in a code comment. clap prints the doc comments of its argument types as help, so the rule covers those too. `make verify-user-text-refs` checks it.
+
+In the command line tools, print a diagnostic with `cli_notice!` and a progress or summary line with `cli_status!` (`src/cli/style.rs`) instead of `eprintln!` and `println!`. They color the label or dim the line when the stream takes color, and leave the text alone otherwise. Do not route generated text or JSON through them.
+
 ## Bridge Helpers Return the Input Dtype
 
 A helper in `src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp` must return the dtype it was given. It may compute in something wider, and several deliberately do, but it casts back before it returns.

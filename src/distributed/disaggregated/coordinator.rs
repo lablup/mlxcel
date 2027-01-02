@@ -463,7 +463,7 @@ impl ServingCoordinator {
         if !handoff_supported {
             tracing::warn!(
                 "prefill role: this model uses a model-owned paged sequence-state backend, \
-                 which the disaggregated pool-block KV handoff does not support (#708). Every \
+                 which the disaggregated pool-block KV handoff does not support. Every \
                  prefill request to this node is rejected with a clean per-request error and \
                  the node keeps serving; deploy a pool-backed dense Fp16 family (qwen3 / \
                  llama3) for disaggregated prefill."

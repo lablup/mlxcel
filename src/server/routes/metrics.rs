@@ -149,6 +149,9 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     let pc_reject_state_offset_mismatch = obs.prompt_cache_reject_state_offset_mismatch;
 
     let pp_snapshot = state.pp_observability.snapshot();
+    // Sources of the decode-path counters below: mixed steps #908, prefill
+    // grants #1011, step inputs #3667, captured graphs #3668, pipelined replay
+    // #3669, token budget #3670.
     let body = format!(
         "# HELP mlxcel_requests_total Total number of completed generation requests; chat completion streams cancelled by the client are excluded\n\
          # TYPE mlxcel_requests_total counter\n\
@@ -189,28 +192,28 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_decode_lookahead_steps_total Decode steps served by the lookahead async_eval pipeline\n\
          # TYPE mlxcel_batch_decode_lookahead_steps_total counter\n\
          mlxcel_batch_decode_lookahead_steps_total {decode_lookahead_steps}\n\
-         # HELP mlxcel_batch_decode_padded_steps_total Decode forwards padded to a bucket size on the pooled CUDA path (issue #3667)\n\
+         # HELP mlxcel_batch_decode_padded_steps_total Decode forwards padded to a bucket size on the pooled CUDA path\n\
          # TYPE mlxcel_batch_decode_padded_steps_total counter\n\
          mlxcel_batch_decode_padded_steps_total {decode_padded_steps}\n\
-         # HELP mlxcel_batch_decode_graph_replays_total Decode steps answered by launching a captured CUDA graph (issue #3668); 0 off CUDA\n\
+         # HELP mlxcel_batch_decode_graph_replays_total Decode steps answered by launching a captured CUDA graph; 0 off CUDA\n\
          # TYPE mlxcel_batch_decode_graph_replays_total counter\n\
          mlxcel_batch_decode_graph_replays_total {decode_graph_replays}\n\
-         # HELP mlxcel_batch_decode_graph_captures_total Decode steps captured as a CUDA graph (issue #3668)\n\
+         # HELP mlxcel_batch_decode_graph_captures_total Decode steps captured as a CUDA graph\n\
          # TYPE mlxcel_batch_decode_graph_captures_total counter\n\
          mlxcel_batch_decode_graph_captures_total {decode_graph_captures}\n\
-         # HELP mlxcel_batch_decode_graphs Captured decode graphs held now (issue #3668)\n\
+         # HELP mlxcel_batch_decode_graphs Captured decode graphs held now\n\
          # TYPE mlxcel_batch_decode_graphs gauge\n\
          mlxcel_batch_decode_graphs {decode_graphs}\n\
-         # HELP mlxcel_batch_decode_graph_bytes Bytes of the buffers the captured decode graphs keep alive (issue #3668)\n\
+         # HELP mlxcel_batch_decode_graph_bytes Bytes of the buffers the captured decode graphs keep alive\n\
          # TYPE mlxcel_batch_decode_graph_bytes gauge\n\
          mlxcel_batch_decode_graph_bytes {decode_graph_bytes}\n\
-         # HELP mlxcel_batch_decode_graph_pipelined_replays_total Replayed decode steps launched before the previous step's tokens were read (issue #3669); 0 off CUDA\n\
+         # HELP mlxcel_batch_decode_graph_pipelined_replays_total Replayed decode steps launched before the previous step's tokens were read; 0 off CUDA\n\
          # TYPE mlxcel_batch_decode_graph_pipelined_replays_total counter\n\
          mlxcel_batch_decode_graph_pipelined_replays_total {decode_graph_pipelined_replays}\n\
-         # HELP mlxcel_batch_decode_lookahead_admission_joins_total Admissions joined to the pipelined decode loop without a teardown (issue #3669); 0 off CUDA\n\
+         # HELP mlxcel_batch_decode_lookahead_admission_joins_total Admissions joined to the pipelined decode loop without a teardown; 0 off CUDA\n\
          # TYPE mlxcel_batch_decode_lookahead_admission_joins_total counter\n\
          mlxcel_batch_decode_lookahead_admission_joins_total {decode_lookahead_admission_joins}\n\
-         # HELP mlxcel_batch_decode_lookahead_admission_teardowns_total Admissions that discarded a stored graph lookahead because the join was disabled or preemption was pending (issue #3669)\n\
+         # HELP mlxcel_batch_decode_lookahead_admission_teardowns_total Admissions that discarded a stored graph lookahead because the join was disabled or preemption was pending\n\
          # TYPE mlxcel_batch_decode_lookahead_admission_teardowns_total counter\n\
          mlxcel_batch_decode_lookahead_admission_teardowns_total {decode_lookahead_admission_teardowns}\n\
          # HELP mlxcel_batch_output_thread_detach_timeouts_total Routed requests whose output thread detach reply timed out\n\
@@ -219,25 +222,25 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_mlx_peak_bytes Peak bytes allocated by MLX since the last allocator peak reset\n\
          # TYPE mlxcel_mlx_peak_bytes gauge\n\
          mlxcel_mlx_peak_bytes {mlx_peak}\n\
-         # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
+         # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read; 0 off CUDA\n\
          # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
          mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
          # HELP mlxcel_batch_prefill_chunks_total Total prefill chunks processed\n\
          # TYPE mlxcel_batch_prefill_chunks_total counter\n\
          mlxcel_batch_prefill_chunks_total {prefill_chunks}\n\
-         # HELP mlxcel_batch_mixed_steps_total Mixed prefill/decode ticks (issue #908 prototype; zero unless MLXCEL_MIXED_STEP is set)\n\
+         # HELP mlxcel_batch_mixed_steps_total Mixed prefill/decode ticks (prototype; zero unless MLXCEL_MIXED_STEP is set)\n\
          # TYPE mlxcel_batch_mixed_steps_total counter\n\
          mlxcel_batch_mixed_steps_total {mixed_steps}\n\
-         # HELP mlxcel_batch_prefill_grants_total Fairness grants handed to a parked chunked prefill (issue #1011; zero when --prefill-grant-interval is 0)\n\
+         # HELP mlxcel_batch_prefill_grants_total Fairness grants handed to a parked chunked prefill (zero when --prefill-grant-interval is 0)\n\
          # TYPE mlxcel_batch_prefill_grants_total counter\n\
          mlxcel_batch_prefill_grants_total {prefill_grants}\n\
-         # HELP mlxcel_batch_budgeted_steps_total Scheduler ticks run by the per-step token budget planner (issue #3670; zero unless --max-num-batched-tokens is set)\n\
+         # HELP mlxcel_batch_budgeted_steps_total Scheduler ticks run by the per-step token budget planner (zero unless --max-num-batched-tokens is set)\n\
          # TYPE mlxcel_batch_budgeted_steps_total counter\n\
          mlxcel_batch_budgeted_steps_total {budgeted_steps}\n\
-         # HELP mlxcel_batch_budgeted_mixed_steps_total Budgeted steps that decoded and ran a prefill piece in the same tick (issue #3670)\n\
+         # HELP mlxcel_batch_budgeted_mixed_steps_total Budgeted steps that decoded and ran a prefill piece in the same tick\n\
          # TYPE mlxcel_batch_budgeted_mixed_steps_total counter\n\
          mlxcel_batch_budgeted_mixed_steps_total {budgeted_mixed_steps}\n\
-         # HELP mlxcel_batch_budgeted_prefill_tokens_total Prompt tokens the budgeted steps forwarded (issue #3670)\n\
+         # HELP mlxcel_batch_budgeted_prefill_tokens_total Prompt tokens the budgeted steps forwarded\n\
          # TYPE mlxcel_batch_budgeted_prefill_tokens_total counter\n\
          mlxcel_batch_budgeted_prefill_tokens_total {budgeted_prefill_tokens}\n\
          # HELP mlxcel_batch_current_size Current active batch size\n\

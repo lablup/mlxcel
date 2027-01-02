@@ -105,23 +105,23 @@ pub(super) fn print_runtime_setup(runtime: &RuntimeSetup) {
             invalid
         );
     }
-    println!("Runtime device: {}", runtime.device);
+    mlxcel::cli_status!("Runtime device: {}", runtime.device);
     if runtime.cpu_override {
         // Say why the CPU is in use, so a CPU line on a GPU host is not read
         // as a missing backend (issue #1421).
-        println!(
+        mlxcel::cli_status!(
             "Running on the CPU because MLXCEL_DEVICE=cpu asked for it (GPU backend available: {}).",
             mlxcel_core::gpu_backend_available()
         );
     }
     if let Some(max_memory) = runtime.wired_limit_bytes {
-        println!(
+        mlxcel::cli_status!(
             "Wired memory limit: {:.1} GB",
             max_memory as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     } else if runtime.device == mlxcel::RuntimeDevice::Gpu {
         let max_memory = mlxcel_core::gpu_max_memory_size();
-        println!(
+        mlxcel::cli_status!(
             "GPU memory: {:.1} GB (no wired limit)",
             max_memory as f64 / (1024.0 * 1024.0 * 1024.0)
         );
@@ -129,7 +129,7 @@ pub(super) fn print_runtime_setup(runtime: &RuntimeSetup) {
     // Issue #55: surface the soft allocator cap when the operator set one
     // via MLXCEL_MEMORY_LIMIT, so the preflight intent is visible at boot.
     if let Some(memory_limit) = runtime.memory_limit_bytes {
-        println!(
+        mlxcel::cli_status!(
             "MLX allocator memory limit: {:.1} GB (MLXCEL_MEMORY_LIMIT)",
             memory_limit as f64 / (1024.0 * 1024.0 * 1024.0)
         );
@@ -147,25 +147,25 @@ fn load_generation_model(
     mlxcel::LoadedModel,
     mlxcel::tokenizer::MlxcelTokenizer,
 )> {
-    println!("Loading model from {:?}...", args.model.model);
+    mlxcel::cli_status!("Loading model from {:?}...", args.model.model);
     // Surface the backend's GPU count (epic #486, sub-issue #487). Always 1 on
     // Metal; reports the real adapter count on a CUDA multi-GPU host, which is
     // what `--tp-size` shards across.
-    println!("Detected {} GPU(s).", mlxcel_core::gpu_device_count());
+    mlxcel::cli_status!("Detected {} GPU(s).", mlxcel_core::gpu_device_count());
     // Alongside the count, say what architecture that GPU is and which
     // architectures this binary carries code for (#1537). On a CUDA host this
     // is the line that makes "why is the first launch slow" (PTX JIT) and "why
     // does this archive not run here" answerable from a log alone; it prints
     // nothing on Metal and CPU-only builds, where there is no capability.
     if let Some(summary) = mlxcel_core::hardware::cuda_arch_startup_summary() {
-        println!("{summary}");
+        mlxcel::cli_status!("{summary}");
     }
     // The ROCm counterpart (#1805). Prints the running `gfx` target and the
     // compiled HIP list; silent on every other backend. Before this, an AMD
     // device reported nothing here except a CUDA compute capability derived
     // from its `gfx` number, which named the wrong vendor entirely.
     if let Some(summary) = mlxcel_core::rocm_arch::rocm_arch_startup_summary() {
-        println!("{summary}");
+        mlxcel::cli_status!("{summary}");
     }
     // Name the device itself, which no backend reported before: on ROCm the
     // `device_info()` name and the carve-out size are the only way a log says
@@ -180,12 +180,12 @@ fn load_generation_model(
         } else {
             String::new()
         };
-        println!("GPU: {} ({:?}){memory}.", hw.device_name, hw.vendor);
+        mlxcel::cli_status!("GPU: {} ({:?}){memory}.", hw.device_name, hw.vendor);
     }
     // And whether this process raised MLX's CUDA graph capture budgets for
     // this checkpoint's family (#1798); silent when it applied nothing.
     if let Some(summary) = mlxcel_core::hardware::cuda_graph_budget_startup_summary() {
-        println!("{summary}");
+        mlxcel::cli_status!("{summary}");
     }
     let load_start = Instant::now();
     let shard_config = shard_config_from_cli(
@@ -206,7 +206,7 @@ fn load_generation_model(
                 &shard_config,
             )
         } else if let Some(ref adapter_path) = args.model.adapter {
-            println!("Loading LoRA adapter from {:?}...", adapter_path);
+            mlxcel::cli_status!("Loading LoRA adapter from {:?}...", adapter_path);
             backend.load_model_with_adapter(&args.model.model, adapter_path)
         } else {
             backend.load_model(&args.model.model)
@@ -214,7 +214,7 @@ fn load_generation_model(
     };
     let (precision, result) = mlxcel::precision_startup::load_with_precision(
         &precision_start(args, kv_cache_mode),
-        |notice| println!("{notice}"),
+        |notice| mlxcel::cli_status!("{notice}"),
         load,
         |(model, _)| {
             let mode = args.generation.diffusion.generation_mode.as_deref();
@@ -243,7 +243,7 @@ fn load_generation_model(
     } else {
         String::new()
     };
-    println!(
+    mlxcel::cli_status!(
         "Model loaded in {:.3}s (resident: {:.2} GB, peak: {:.2} GB{host_shadows}).",
         load_elapsed.as_secs_f64(),
         snap.active_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -322,7 +322,7 @@ fn log_estimate_vs_actual_delta(est: &MemoryEstimate, snap: &mlxcel_core::memory
         // backend). Surface the no-op so operators reading the log
         // know the preflight estimate is structurally wired but
         // can't be validated numerically on this host.
-        println!(
+        mlxcel::cli_status!(
             "Memory estimate vs actual: skipped (MLX active_memory() is 0, \
              non-Metal/CUDA backend; estimate was {} and is structurally valid \
              but cannot be verified without a populated allocator counter)",
@@ -346,7 +346,7 @@ fn log_estimate_vs_actual_delta(est: &MemoryEstimate, snap: &mlxcel_core::memory
     } else {
         0.0
     };
-    println!(
+    mlxcel::cli_status!(
         "Memory estimate vs actual: estimate {} | actual {} | {} {} (ratio {:.3})",
         format_bytes(est_bytes),
         format_bytes(actual),
@@ -399,7 +399,7 @@ fn resolve_cli_max_tokens(requested: usize, model_dir: &Path, prompt_len: usize)
     let window =
         mlxcel::read_model_context_window(model_dir).unwrap_or(DEFAULT_CONTEXT_WINDOW_FALLBACK);
     let resolved = resolve_unlimited_max_tokens(requested, window, prompt_len);
-    println!(
+    mlxcel::cli_status!(
         "Max tokens: unlimited (-1) -> {resolved} (model context window {window}, prompt {prompt_len})"
     );
     resolved
@@ -452,7 +452,7 @@ fn run_memory_preflight(
     );
 
     let banner = format_estimate(&args.model.model, &estimate);
-    println!("{banner}");
+    mlxcel::cli_status!("{banner}");
 
     enforce_preflight(
         &estimate,
@@ -579,15 +579,15 @@ fn print_kv_cache_mode_banner(
                 Some(bits) => mlxcel::cli::mla_latent_option::latent_codec_label(bits),
                 None => "per-token absmax quantization".to_string(),
             };
-            println!("KV cache mode: int8 ({codec}){kv_cache_mode_suffix}");
+            mlxcel::cli_status!("KV cache mode: int8 ({codec}){kv_cache_mode_suffix}");
         }
         KVCacheMode::Q4 => {
-            println!(
+            mlxcel::cli_status!(
                 "KV cache mode: q4 (4-bit K/V, group 32, global layers only){kv_cache_mode_suffix}"
             );
         }
         KVCacheMode::Turbo4Asym => {
-            println!(
+            mlxcel::cli_status!(
                 "KV cache mode: fp16+turbo4 (asymmetric Fp16-K + Turbo4-V, ~26% KV savings){kv_cache_mode_suffix}"
             );
         }
@@ -596,19 +596,19 @@ fn print_kv_cache_mode_banner(
             // `ALLOWED_SYMMETRIC_TURBO_FAMILIES`: a non-allowlisted request was
             // already resolved to Turbo4Asym above, which is why this line no
             // longer describes a fallback that had never been performed.
-            println!(
+            mlxcel::cli_status!(
                 "KV cache mode: turbo4 (symmetric Turbo4-K + Turbo4-V, ~73% KV savings; \
                  this family is on the symmetric-Turbo4 allowlist){kv_cache_mode_suffix}"
             );
         }
         KVCacheMode::Turbo4Delegated => {
-            println!(
+            mlxcel::cli_status!(
                 "KV cache mode: turbo4-delegated (Fp16-K + Turbo4-V with hot/cold split, \
                  ~26% KV savings + 97-100% FP16 decode speed at long context){kv_cache_mode_suffix}"
             );
         }
         KVCacheMode::Turbo3Asym => {
-            println!(
+            mlxcel::cli_status!(
                 "KV cache mode: fp16+turbo3 (asymmetric Fp16-K + Turbo3-V, \
                  ~5.1x total KV savings){kv_cache_mode_suffix}"
             );
@@ -619,7 +619,7 @@ fn print_kv_cache_mode_banner(
             // else, so name the mode actually in force (issue #1350). The
             // reason was printed to stderr by
             // `resolve_and_announce_kv_cache_mode`.
-            println!("KV cache mode: fp16{kv_cache_mode_suffix}");
+            mlxcel::cli_status!("KV cache mode: fp16{kv_cache_mode_suffix}");
         }
     }
 }
@@ -702,7 +702,7 @@ fn generate_pipeline_text(
     );
 
     if let Some(ref adapter_path) = args.model.adapter {
-        println!(
+        mlxcel::cli_status!(
             "Loading LoRA adapter from {:?} across {} pipeline stages...",
             adapter_path,
             assignments.len(),
@@ -797,7 +797,7 @@ fn validate_tensor_parallel_args(args: &GenerateArgs) -> Result<()> {
     )?;
     let summary = resolve_model_shard_plan(&args.model.model, shard_config)?;
     if summary.shard_config.tp_size > 1 {
-        println!("Tensor parallel request: {}", summary.summary_line());
+        mlxcel::cli_status!("Tensor parallel request: {}", summary.summary_line());
     }
     validate_supported_runtime(
         &args.model.model,
@@ -1458,7 +1458,7 @@ pub(crate) fn expand_cli_videos_to_frames(
         let kept = mlxcel::video::subsample_evenly(frames, max_frames);
         let encoded = mlxcel::video::frames_to_png(&kept)
             .map_err(|err| anyhow!("Failed to encode frames of {}: {err}", path.display()))?;
-        println!(
+        mlxcel::cli_status!(
             "model_type={:?} has no native video path; sending {} of {} sampled frames from {} \
              as ordered images",
             model_type,
@@ -1667,7 +1667,7 @@ pub(super) fn print_generation_preamble(
     reply_is_new_turn: bool,
 ) -> Result<String> {
     let echo = generation_preamble_echo(user_prompt, reply_is_new_turn);
-    println!("Generating...");
+    mlxcel::cli_status!("Generating...");
     print!("{echo}");
     io::stdout().flush()?;
     Ok(echo)
@@ -1781,27 +1781,29 @@ fn print_generation_result(
     println!();
 
     if reasoning_only {
-        println!(
+        mlxcel::cli_status!(
             "[All {} generated tokens went to the reasoning channel; the content channel is empty. Re-run with --show-reasoning to see them.]",
             stats.generated_tokens
         );
     }
 
     if profile {
-        println!("[Profile Results]");
+        mlxcel::cli_status!("[Profile Results]");
         stats.print();
     } else {
         let total_time_sec = stats.decode_time_ms / 1000.0;
-        println!(
+        mlxcel::cli_status!(
             "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
-            stats.generated_tokens, total_time_sec, stats.decode_tok_per_sec
+            stats.generated_tokens,
+            total_time_sec,
+            stats.decode_tok_per_sec
         );
     }
     if let Some(line) = mlxcel::models::qwen4_exp::ple_stats::ple_stats_line() {
-        println!("{line}");
+        mlxcel::cli_status!("{line}");
     }
     if let Some(line) = mlxcel::models::qwen4_exp::stream::expert_stream_stats_line() {
-        println!("{line}");
+        mlxcel::cli_status!("{line}");
     }
 
     Ok(())
@@ -2148,7 +2150,7 @@ fn generate_xla(
             // EOS.
             let admitted = requested_budget.min(capacity.saturating_sub(effective_prompt_len));
             if std::env::var_os(mlxcel_xla::CONTEXT_CAPACITY_ENV).is_none() {
-                println!(
+                mlxcel::cli_status!(
                     "OpenXLA context capacity: {capacity} for {effective_prompt_len} prompt + up to \
                      {admitted} generated tokens (request-sized; MLXCEL_XLA_CONTEXT_CAPACITY pins \
                      one shape)"
@@ -2260,7 +2262,9 @@ pub(super) fn run_generation_mode(
     let max_tokens = match model.position_limit() {
         Some(limit) if max_tokens > limit - prompt_tokens.len() => {
             let room = limit - prompt_tokens.len();
-            println!("Max tokens: {max_tokens} -> {room} (this model runs at most {limit} tokens)");
+            mlxcel::cli_status!(
+                "Max tokens: {max_tokens} -> {room} (this model runs at most {limit} tokens)"
+            );
             room
         }
         _ => max_tokens,
@@ -2780,7 +2784,7 @@ where
     // needs (rounds, proposed and accepted draft tokens, the realized tokens
     // per round including the bonus) are printed here.
     if let Some(acceptance) = generator.last_acceptance() {
-        println!("{}", mtp_acceptance_line(&acceptance));
+        mlxcel::cli_status!("{}", mtp_acceptance_line(&acceptance));
     }
     (tokens, stats)
 }
@@ -2937,7 +2941,7 @@ fn run_offline_mtp(
         && let Some(warning) =
             mlxcel::models::qwen4_exp::mtp_slower_than_decode_warning(&vlm.text_model)
     {
-        eprintln!("{warning}");
+        mlxcel::cli_notice!("{warning}");
     }
 
     // Gemma 4 exactness gate: same call as the server's `mtp_capable_target`,
@@ -3082,7 +3086,7 @@ fn run_offline_mtp(
         }
     };
 
-    println!("Loading MTP drafter from {:?}...", draft_model_path);
+    mlxcel::cli_status!("Loading MTP drafter from {:?}...", draft_model_path);
     let (mut drafter, kind) = load_drafter(draft_model_path, Some(DrafterKind::Mtp))
         .map_err(|e| anyhow!("MTP drafter load failed: {e}"))?;
     if kind != DrafterKind::Mtp {
@@ -3100,7 +3104,7 @@ fn run_offline_mtp(
     drafter
         .bind(target_lm)
         .map_err(|e| anyhow!("MTP drafter bind failed: {e}"))?;
-    println!("MTP drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!("MTP drafter loaded and bound (block_size = {block_size}).");
 
     // Inject the resolved token bias (CLI `--lang-bias` plus the model's
     // reserved multimodal placeholder suppression from issue #350) into the
@@ -3329,7 +3333,7 @@ fn install_surgery_pipeline_from_cli(args: &GenerateArgs) -> Result<()> {
     }
     let pipeline = mlxcel::surgery::load_pipeline_from_file(path)
         .map_err(|e| anyhow::anyhow!("--surgery: {e}"))?;
-    println!(
+    mlxcel::cli_status!(
         "Surgery: loaded {} operation(s) from {}",
         pipeline.len(),
         path.display()
@@ -3638,7 +3642,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     if hw.has_neural_accelerator {
         let advice = advise_quantization(&args.model.model, hw, None, kv_cache_mode);
         if advice.model_uses_bfloat16 {
-            eprintln!(
+            mlxcel::cli_notice!(
                 "WARNING: This model uses BFloat16 weights, which are not supported by \
                  the M5 Neural Accelerator. For best performance, use an INT8 or FP16 \
                  quantized variant of this model (--recommend-quant for guidance)."
@@ -3708,7 +3712,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
                 .as_deref()
                 .is_some_and(|p| !p.is_empty())
             {
-                eprintln!(
+                mlxcel::cli_notice!(
                     "NOTE: --layout-detections derives each region's instruction from its \
                      layout class, so -p/--prompt is not used."
                 );
@@ -3803,7 +3807,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     let token_bias =
         resolve_cli_token_bias(lang_bias_config.as_ref(), &tokenizer, &args.model.model)?;
     if !token_bias.is_empty() {
-        println!(
+        mlxcel::cli_status!(
             "Language bias active: {} token entr{} biased",
             token_bias.len(),
             if token_bias.len() == 1 { "y" } else { "ies" }
@@ -3863,7 +3867,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
                 | KVCacheMode::Turbo3Asym
         )
     {
-        println!("Boundary-V: protecting {boundary} layer(s) on each end at Fp16");
+        mlxcel::cli_status!("Boundary-V: protecting {boundary} layer(s) on each end at Fp16");
     }
     // An attention-free model on the OpenXLA backend has no KV cache, so the
     // banner would claim a mode for layers that do not exist (issue #3339).
@@ -4150,7 +4154,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             && let mlxcel::LoadedModel::NemotronParseV35VLM(parse) = &model
         {
             args.generation.max_tokens = parse.remaining_generation_budget(prompt_tokens.len());
-            println!(
+            mlxcel::cli_status!(
                 "Max tokens with page prefix: {}",
                 args.generation.max_tokens
             );

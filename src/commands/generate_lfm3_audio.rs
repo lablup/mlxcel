@@ -170,12 +170,12 @@ where
 
     let (samples, sample_rate) = decode_frames(&frames).map_err(anyhow::Error::msg)?;
     if samples.is_empty() {
-        println!(
+        mlxcel::cli_status!(
             "[Speech] the answer produced no speech frames; writing an empty {} Hz WAV",
             sample_rate
         );
     } else {
-        println!(
+        mlxcel::cli_status!(
             "[Speech] {} frames = {:.2}s at {} Hz",
             frames.len(),
             samples.len() as f64 / f64::from(sample_rate),

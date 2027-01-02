@@ -1197,7 +1197,7 @@ fn reject_unsupported_native_fields(request: &NativeCompletionRequest) -> Option
         && !native_samplers_is_the_default_order(samplers)
     {
         return refuse(format!(
-            "samplers {samplers} is not supported: mlxcel's sampler chain order is fixed to the b10621 default (penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature, character form edskypmxt), optionally extended with adaptive_p / a (#1485); send that order or omit the field"
+            "samplers {samplers} is not supported: mlxcel's sampler chain order is fixed to the b10621 default (penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature, character form edskypmxt), optionally extended with adaptive_p / a; send that order or omit the field"
         ));
     }
 

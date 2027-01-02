@@ -132,7 +132,7 @@ pub struct SpeculativeArgs {
     ///
     /// Parity note (offline `mlxcel generate` with `--draft-kind mtp`):
     /// at temperature 0 with no sampling penalties the output matches the
-    /// non-speculative path (within the f16 / #203 jitter class). When any
+    /// non-speculative path (within f16 rounding jitter). When any
     /// repetition, frequency, presence, or DRY penalty is active, only the
     /// first bonus token is penalized; subsequent tokens in each verify
     /// window are greedy, so penalized requests are not byte-identical to
@@ -140,6 +140,7 @@ pub struct SpeculativeArgs {
     ///
     /// Also read from `LLAMA_ARG_DRAFT_KIND` (and the mlxcel-native
     /// alias `MLXCEL_DRAFT_KIND`).
+    // See #203.
     #[arg(long = "draft-kind", env = "LLAMA_ARG_DRAFT_KIND", value_name = "KIND")]
     pub draft_kind: Option<String>,
 

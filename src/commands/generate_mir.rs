@@ -105,15 +105,15 @@ fn print_stats(
 ) {
     println!();
     println!();
-    println!(
+    mlxcel::cli_status!(
         "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
         stats.generated_tokens,
         stats.generation_time_s,
         stats.generation_tps()
     );
     if profile {
-        println!("[MIR Profile]");
-        println!(
+        mlxcel::cli_status!("[MIR Profile]");
+        mlxcel::cli_status!(
             "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
             stats.prompt_tokens,
             stats.prompt_time_s,
@@ -124,13 +124,18 @@ fn print_stats(
         } else {
             ["Blocks", "denoising passes", "commit passes"]
         };
-        println!(
+        mlxcel::cli_status!(
             "  {}: {}, {}: {}, {}: {}",
-            names[0], stats.blocks, names[1], stats.canvas_passes, names[2], stats.causal_passes
+            names[0],
+            stats.blocks,
+            names[1],
+            stats.canvas_passes,
+            names[2],
+            stats.causal_passes
         );
-        println!("  Block length: {block_length}");
-        println!("  Tokens per pass: {:.2}", stats.tokens_per_pass());
-        println!("  Finish reason: {:?}", stats.finish_reason);
+        mlxcel::cli_status!("  Block length: {block_length}");
+        mlxcel::cli_status!("  Tokens per pass: {:.2}", stats.tokens_per_pass());
+        mlxcel::cli_status!("  Finish reason: {:?}", stats.finish_reason);
     }
 }
 
@@ -181,7 +186,7 @@ pub(crate) fn run_mir_generation(
     output.finish();
     print_stats(&stats, mode, options.block_length, args.generation.profile);
     if let Some(note) = repetition_note(stats.finish_reason, mode, &generated) {
-        eprintln!("{note}");
+        mlxcel::cli_notice!("{note}");
     }
     print_token_ids_if_requested(prompt_tokens, &generated);
     mlxcel_core::clear_memory_cache();

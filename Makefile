@@ -893,7 +893,7 @@ verify-rocm-smoke: ## ROCm smoke: build, link and generate on the GPU, asserting
 # "does a real forward pass still run on this device" answer even while the
 # suite is red.
 .PHONY: verify-rocm
-verify-rocm: verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-python-tooling verify-fmt verify-clippy-rocm verify-rocm-smoke verify-test-rocm ## Run the ROCm gate locally on an AMD host (issue #1811)
+verify-rocm: verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-user-text-refs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-python-tooling verify-fmt verify-clippy-rocm verify-rocm-smoke verify-test-rocm ## Run the ROCm gate locally on an AMD host (issue #1811)
 	@echo "$(GREEN)[verify-rocm] OK$(RESET)"
 
 # The gate for a shared gfx1151 host (issue #2244). Build everything the gate
@@ -953,6 +953,14 @@ verify-env-var-docs: ## Assert every MLXCEL_* name in src is documented in docs/
 	@echo "$(CYAN)[verify] MLXCEL_* environment variable docs...$(RESET)"
 	@python3 scripts/ci/check_env_var_docs.py
 	@python3 -m unittest tests/test_check_env_var_docs.py
+
+# Help, errors, log lines and /metrics descriptions reach people who have no use
+# for a tracker number. The suite is the negative coverage.
+.PHONY: verify-user-text-refs
+verify-user-text-refs: ## Assert no issue or PR number appears in text users see (issue #4671)
+	@echo "$(CYAN)[verify] issue numbers in user-facing text...$(RESET)"
+	@python3 scripts/ci/check_user_text_refs.py
+	@python3 -m unittest tests/test_check_user_text_refs.py
 
 # check_kernel_port_dispatch_test.sh is the negative coverage for the ROCm
 # wavefront rules (#2147): it marks a shuffle-based table any-wave, adds a
@@ -1203,7 +1211,7 @@ bump-version: ## Release: set every version-tracking crate and the Helm chart to
 	@python3 scripts/ci/gen_reports_index.py
 
 .PHONY: verify
-verify: verify-versions verify-makefile-env verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
+verify: verify-versions verify-makefile-env verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-user-text-refs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
 	@echo "$(GREEN)[verify] OK: matches the nightly-verify GitHub Actions job$(RESET)"
 
 .PHONY: verify-clean

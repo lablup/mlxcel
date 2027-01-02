@@ -467,7 +467,7 @@ impl MuseGlimmerTextModel {
         tracing::info!(
             "Muse Glimmer: speculative forwards now run the row-invariant quantized \
              kernel where it takes the weights, so their verify blocks need no qmv_wide \
-             switch (issue #4185)"
+             switch"
         );
     }
 

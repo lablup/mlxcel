@@ -355,8 +355,8 @@ fn apply_key(
             section.dedup_cache_models = parse_truthy(&key, section_name, value)?;
         }
         other => anyhow::bail!(
-            "option '{other}' in preset '[{section_name}]' is not translated by mlxcel presets \
-             (#1438). Remove it from the preset, or configure it through the router's own \
+            "option '{other}' in preset '[{section_name}]' is not translated by mlxcel \
+             presets. Remove it from the preset, or configure it through the router's own \
              command line, which applies to every model."
         ),
     }

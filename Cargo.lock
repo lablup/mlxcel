@@ -2236,6 +2236,7 @@ dependencies = [
 name = "mlxcel"
 version = "0.10.0-rc.1"
 dependencies = [
+ "anstream",
  "anyhow",
  "async-stream",
  "axum",

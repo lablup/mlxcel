@@ -87,7 +87,7 @@ pub(crate) const DEFAULT_MODEL: &str = "mlx-community/gemma-4-e2b-it-4bit";
 /// [`DEFAULT_MODEL`]. The generation and sampling groups are the clap groups
 /// [`GenerateArgs`] flattens ([`GenerationOptions`] / [`SamplingOptions`]), so
 /// the shared flags read the same on both verbs; on `run` every sampling flag
-/// becomes an option of the in-process server (issue #2173), and
+/// becomes an option of the in-process server, and
 /// [`ServerSamplingOptions`] adds the server sampling flags `generate` lacks.
 #[derive(Args, Debug)]
 #[command(next_help_heading = "Run Options")]
@@ -361,10 +361,10 @@ fn run_once(args: RunArgs) -> Result<()> {
         &model_path,
     );
 
-    println!("Loading model from {model_path:?}...");
+    mlxcel::cli_status!("Loading model from {model_path:?}...");
     let load_start = Instant::now();
     let server = InProcessServer::start(&settings.startup(&model_path))?;
-    println!(
+    mlxcel::cli_status!(
         "Model loaded in {:.2}s.",
         load_start.elapsed().as_secs_f64()
     );
@@ -377,7 +377,7 @@ fn run_once(args: RunArgs) -> Result<()> {
         show_reasoning: args.generation.show_reasoning,
     };
     let mut printer = TurnPrinter::new(display);
-    println!("Generating...");
+    mlxcel::cli_status!("Generating...");
     let outcome = run_cancellable(|cancel| {
         if args.generation.no_chat_template {
             let request = mlxcel::server::in_process::chat::completion_request_from_json(
@@ -420,7 +420,7 @@ fn run_once(args: RunArgs) -> Result<()> {
                 window_tokens,
                 turn.result.generation_only_ms as f64,
             );
-            println!(
+            mlxcel::cli_status!(
                 "[Generated {} tokens; decoded {window_tokens} in {seconds:.2}s = {rate:.2} tok/s]",
                 turn.result.completion_tokens
             );
@@ -431,16 +431,19 @@ fn run_once(args: RunArgs) -> Result<()> {
             } else {
                 0.0
             };
-            println!(
+            mlxcel::cli_status!(
                 "[Generated {} tokens in {seconds:.2}s = {rate:.2} tok/s]",
                 turn.result.completion_tokens
             );
         }
     }
     if let Some(spec) = turn.result.speculative.as_ref() {
-        println!(
+        mlxcel::cli_status!(
             "[Speculative {:?}: {} rounds, {}/{} drafted tokens accepted]",
-            spec.draft_kind, spec.draft_rounds, spec.draft_n_accepted, spec.draft_n
+            spec.draft_kind,
+            spec.draft_rounds,
+            spec.draft_n_accepted,
+            spec.draft_n
         );
     }
     server.shutdown()

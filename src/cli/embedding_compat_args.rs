@@ -200,7 +200,7 @@ fn parse_pooling(raw: &str) -> Result<PoolingChoice, String> {
              produce: every embedding family pools to one vector per input inside its own \
              forward pass, before the engine sees the output, so there is no unpooled hidden \
              state left to return. Pass mean, cls or last, or drop the flag to use the \
-             checkpoint's 1_Pooling/config.json. Tracked by #1452."
+             checkpoint's 1_Pooling/config.json."
                 .to_string(),
         ),
         other => Err(format!(

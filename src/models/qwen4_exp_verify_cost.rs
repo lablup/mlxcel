@@ -101,7 +101,7 @@ impl Qwen4ExpModel {
         .then_some(
             "off Apple Silicon a Qwen4-Exp verify block with dense non-expert projections and \
              4-bit routed experts (the ModelOpt NVFP4 pack) costs more than the tokens it adds \
-             over classic decode (measured on GB10, issue #4336)",
+             over classic decode (measured on GB10)",
         )
     }
 }

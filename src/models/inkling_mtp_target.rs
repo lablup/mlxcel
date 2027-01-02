@@ -29,8 +29,9 @@ pub struct InklingMtpTargetAdapter<'a> {
 impl<'a> InklingMtpTargetAdapter<'a> {
     pub fn new(model: &'a InklingModel, seq_id: Option<SequenceId>) -> Self {
         if let Some(id) = seq_id {
+            // See #3328.
             panic!(
-                "Inkling sequence {id} is scheduler-owned (issue #3328): pass its pool layer \
+                "Inkling sequence {id} is scheduler-owned: pass its pool layer \
                  state through InklingMtpTargetAdapter::for_sequence"
             );
         }

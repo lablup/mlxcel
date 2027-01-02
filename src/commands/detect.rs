@@ -53,7 +53,7 @@ pub(crate) fn run_detect(args: DetectArgs) -> Result<()> {
             return Err(anyhow!("--size must be a positive pixel count"));
         }
         if !yolo11 {
-            eprintln!(
+            mlxcel::cli_notice!(
                 "NOTE: --size is ignored by model_type {:?}; it resizes to a fixed input size.",
                 info.model_type
             );
@@ -65,7 +65,7 @@ pub(crate) fn run_detect(args: DetectArgs) -> Result<()> {
         return Err(anyhow!("--iou must be in [0, 1], got {iou}"));
     }
     if args.iou.is_some() && !yolo11 {
-        eprintln!(
+        mlxcel::cli_notice!(
             "NOTE: --iou is YOLO11-only and is ignored by model_type {:?}.",
             info.model_type
         );

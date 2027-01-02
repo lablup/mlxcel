@@ -293,7 +293,7 @@ impl BlockThroughputController {
                 challenger_rate = format!("{rate:.5}"),
                 held_rate = held_rate.map(|h| format!("{h:.5}")).unwrap_or_default(),
                 adopted,
-                "MTP block-width challenge closed (tokens per ms, issue #1207)"
+                "MTP block-width challenge closed (tokens per ms)"
             );
             if adopted {
                 self.held = arm;

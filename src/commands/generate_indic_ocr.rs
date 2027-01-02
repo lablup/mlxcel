@@ -134,7 +134,7 @@ pub(crate) fn run_indic_ocr_pipeline(args: &GenerateArgs) -> Result<()> {
         .as_deref()
         .is_some_and(|prompt| !prompt.is_empty())
     {
-        eprintln!(
+        mlxcel::cli_notice!(
             "NOTE: IndicOCR derives each region's instruction from its layout class, so \
              -p/--prompt is not used."
         );
@@ -248,7 +248,7 @@ pub(crate) fn run_indic_ocr_pipeline(args: &GenerateArgs) -> Result<()> {
             ),
             blocker: Some(mlxcel::precision_startup::PAGE_MODEL),
         },
-        |notice| println!("{notice}"),
+        |notice| mlxcel::cli_status!("{notice}"),
         || backend.load_model(&ocr_dir),
         |_| None,
     );

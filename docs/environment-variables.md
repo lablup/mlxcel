@@ -230,6 +230,18 @@ actually apply (issue #1317).
 
 When `mlxcel inspect --json` is used, the same availability figure is exposed as raw bytes in `budget_bytes`; `weights_bytes`, `kv_bytes_total`, `activation_bytes`, `backend_inflight_bytes` (non-zero only on ROCm builds; part of `headroom_bytes`), `headroom_bytes`, and `total_bytes` are also raw byte counts so downstream recipe tooling can compare model and hardware fits without scraping the text banner.
 
+### Terminal colors
+
+`mlxcel` and `mlxcel-server` color help, error and warning labels, and dim progress and summary lines. Generated text and JSON are never colored, apart from reasoning shown with `--show-reasoning`, which is dimmed, and the live view of `--diffusing`. The server log has its own `--log-colors`.
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `NO_COLOR` | any non-empty value | unset | Turns color off. Wins over the variables below. |
+| `CLICOLOR_FORCE` | any value but `0` | unset | Turns color on, also when the output is not a terminal. |
+| `CLICOLOR` | `0` | unset | Turns color off. |
+
+With none of them set, a stream is colored when it is a terminal and `TERM` is not `dumb`.
+
 ## Server context sizing
 
 `mlxcel serve` and `mlxcel-server` follow llama.cpp server semantics for the

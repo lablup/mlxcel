@@ -103,7 +103,7 @@ fn first_announcement(line: &str) -> bool {
 pub fn announce_mla_latent_option(requested: KVCacheMode, model_path: &Path) {
     for line in mla_latent_option_notices(requested, model_path) {
         if first_announcement(&line) {
-            eprintln!("{line}");
+            crate::cli_notice!("{line}");
         }
     }
 }

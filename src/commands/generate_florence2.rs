@@ -96,9 +96,11 @@ pub(crate) fn run_florence2_generation(
     } else {
         0.0
     };
-    println!(
+    mlxcel::cli_status!(
         "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
-        run.generated_tokens, elapsed, tps
+        run.generated_tokens,
+        elapsed,
+        tps
     );
     if args.generation.profile {
         println!("[Raw answer] {}", run.output.raw_text);

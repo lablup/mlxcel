@@ -112,7 +112,7 @@ pub(crate) fn run_split_mtp(args: SplitMtpArgs) -> Result<()> {
         println!("Copied: {}", report.copied_files.join(", "));
     }
     for name in &report.missing_files {
-        eprintln!(
+        mlxcel::cli_notice!(
             "warning: {name} not found in {}; copy the tokenizer beside the drafter by hand",
             args.model.display()
         );

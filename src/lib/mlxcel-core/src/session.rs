@@ -417,7 +417,7 @@ const RESERVED_STEP_CONTRACT: &str = "MlxInferenceSession drives generation thro
      points (generate, generate_streaming, generate_with_stats, and the \
      embedding-prefill variants); the token-level prefill / decode_step \
      primitives are the engine-neutral contract reserved for the StableHLO/MLIR \
-     compiler-family backend (ADR 0004, issue #449) and are not the MLX path";
+     compiler-family backend (ADR 0004) and are not the MLX path";
 
 #[cfg(test)]
 #[path = "session_tests.rs"]

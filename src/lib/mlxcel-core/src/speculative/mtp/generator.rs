@@ -1079,7 +1079,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                 classic_build_ms = fallback.classic_build_ms,
                 classic_wait_ms = fallback.classic_wait_ms,
                 policy = %fallback.summary(),
-                "MTP classic-decode fallback (issue #3425)"
+                "MTP classic-decode fallback"
             );
         }
         let summary = state.diagnostics.summary();
@@ -1212,7 +1212,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                 );
             } else if draws_keyed(sampling) {
                 tracing::info!(
-                    "MLXCEL_MTP_TREE is set but this request takes the keyed draw (#4154), \
+                    "MLXCEL_MTP_TREE is set but this request takes the keyed draw, \
                      which the tree verify does not carry; staying on the chain path"
                 );
             } else {
@@ -1295,8 +1295,7 @@ impl<T: MtpTarget> MtpGenerator<T> {
                         configured = self.configured_block_size,
                         "MTP drafted at a narrower block than requested: the throughput \
                          comparator holds the configured depth until the requested width \
-                         measures more emitted tokens per millisecond over a recent window \
-                         (issue #1207)"
+                         measures more emitted tokens per millisecond over a recent window"
                     );
                 }
             }

@@ -99,7 +99,7 @@ impl<C: LayerStateCodec> Drop for LentStates<'_, C> {
 /// `SequenceId` on a scheduler-owned family (ADR 0010).
 pub(crate) fn refuse_sequence_id(family: &str, seq_id: SequenceId) -> ! {
     panic!(
-        "{family} sequence state is scheduler-owned (issue #3328): sequence {seq_id} must run \
+        "{family} sequence state is scheduler-owned: sequence {seq_id} must run \
          through forward_layer_state, not the KVCache-slice entry points"
     )
 }

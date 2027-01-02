@@ -259,7 +259,7 @@ pub(super) fn load_paired_drafter(
     family_ok: fn(&dyn Drafter) -> bool,
     family_error: impl FnOnce() -> String,
 ) -> Result<(Box<dyn Drafter>, Vec<usize>)> {
-    println!("Loading DFlash drafter from {draft_model_path:?}...");
+    mlxcel::cli_status!("Loading DFlash drafter from {draft_model_path:?}...");
     let (mut drafter, kind) = load_drafter(draft_model_path, Some(DrafterKind::Dflash))
         .map_err(|e| anyhow!("DFlash drafter load failed: {e}"))?;
     if kind != DrafterKind::Dflash {
@@ -338,7 +338,7 @@ fn run_laguna(
         },
     )?;
     refuse_sampling(sampling_config)?;
-    println!("DFlash drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!("DFlash drafter loaded and bound (block_size = {block_size}).");
     // The round loop's per-position verify argmax applies no token bias
     // (only the first bonus goes through `sample_token_optimized`), so a
     // bias would be honoured for one token and dropped for the rest.
@@ -418,7 +418,7 @@ where
              decode classically with the bias."
         ));
     }
-    println!("DFlash drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!("DFlash drafter loaded and bound (block_size = {block_size}).");
     let prefill_start = Instant::now();
     let mut caches = LanguageModel::make_caches(target);
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
@@ -487,7 +487,7 @@ fn run_raon1_mini(
     if !model.dflash_exactness_allows(block_size) {
         return Err(inexact_error("Raon-1 mini", block_size));
     }
-    println!("Raon DFlash2 drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!("Raon DFlash2 drafter loaded and bound (block_size = {block_size}).");
     let prefill_start = Instant::now();
     let mut caches = model.make_speculative_caches(None);
     // The drafter keeps a window of the newest positions; older prompt rows
@@ -567,7 +567,7 @@ fn run_inkling2(
     if !vlm.text.dflash_exactness_allows(block_size) {
         return Err(inexact_error("Inkling 2", block_size));
     }
-    println!("Inkling 2 DSpark drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!("Inkling 2 DSpark drafter loaded and bound (block_size = {block_size}).");
 
     let prefill_start = Instant::now();
     let mut caches = vlm.text.make_speculative_caches();
@@ -648,7 +648,9 @@ fn run_deepseek_v41(
              decode classically with the bias."
         ));
     }
-    println!("DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!(
+        "DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size})."
+    );
     let prefill_start = Instant::now();
     let mut caches = model.make_speculative_caches();
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
@@ -708,7 +710,9 @@ fn run_deepseek_v41_vlm(
              decode classically with the bias."
         ));
     }
-    println!("DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!(
+        "DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size})."
+    );
     let prefill_start = Instant::now();
     let mut caches = vlm.text_model.make_speculative_caches();
     let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
@@ -815,7 +819,7 @@ where
     // `draft_ms` and `verify_graph_ms` are host-side graph construction
     // (MLX evaluates lazily); the device work of a round is synchronized in
     // `verify_sync_ms`, so the three together are where a round's time goes.
-    println!(
+    mlxcel::cli_status!(
         "DFlash: rounds={} classic_steps={} proposed={} accepted={} mean_accepted_length={mean_accepted:.2} \
          acceptance_rate={:.3} emitted_per_verify={:.2} draft_ms={:.1} verify_ms={:.1} \
          verify_graph_ms={:.1} verify_sync_ms={:.1} hidden_concat_ms={:.1} walk_ms={:.1} \

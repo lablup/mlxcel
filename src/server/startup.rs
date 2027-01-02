@@ -1190,7 +1190,7 @@ pub(super) fn check_sampler_order(
         match validate_sampler_names(&names) {
             Ok(named) => adaptive |= named,
             Err(()) => anyhow::bail!(
-                "--samplers {order:?} is not supported: mlxcel's sampler chain order is fixed to the b10621 default {B10621_DEFAULT_SAMPLERS:?}, optionally extended with adaptive_p (#1485); pass that order (or omit the flag) to proceed"
+                "--samplers {order:?} is not supported: mlxcel's sampler chain order is fixed to the b10621 default {B10621_DEFAULT_SAMPLERS:?}, optionally extended with adaptive_p; pass that order (or omit the flag) to proceed"
             ),
         }
     }
@@ -1198,7 +1198,7 @@ pub(super) fn check_sampler_order(
         match validate_sampler_seq(seq) {
             Ok(named) => adaptive |= named,
             Err(()) => anyhow::bail!(
-                "--sampler-seq {seq:?} is not supported: mlxcel's sampler chain order is fixed to the b10621 default {B10621_DEFAULT_SAMPLER_SEQ:?}, optionally extended with the a (adaptive_p) stage (#1485); pass that sequence (or omit the flag) to proceed"
+                "--sampler-seq {seq:?} is not supported: mlxcel's sampler chain order is fixed to the b10621 default {B10621_DEFAULT_SAMPLER_SEQ:?}, optionally extended with the a (adaptive_p) stage; pass that sequence (or omit the flag) to proceed"
             ),
         }
     }
@@ -1957,8 +1957,7 @@ pub(crate) fn load_chat_front(
                 .map(Vec::len)
                 .unwrap_or(0),
             "Tokenizer recognizes a think marker pair; defaulting \
-             chat_template kwarg `enable_thinking=true` (\
-             upstream PR #1114)"
+             chat_template kwarg `enable_thinking=true`"
         );
     }
     Ok((tokenizer, chat_template))
@@ -4337,7 +4336,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
         let cache_size =
             std::env::var("MLX_CUDA_GRAPH_CACHE_SIZE").unwrap_or_else(|_| "unset".to_string());
         tracing::info!(
-            "CUDA graph-cache LRU capacity: MLX_CUDA_GRAPH_CACHE_SIZE={cache_size} (mlxcel raises MLX's default of 400 to 2000 so long-lived, shape-diverse decode does not hit the cache-thrashing abort from issue #818, unless an operator override is set)"
+            "CUDA graph-cache LRU capacity: MLX_CUDA_GRAPH_CACHE_SIZE={cache_size} (mlxcel raises MLX's default of 400 to 2000 so long-lived, shape-diverse decode does not hit the cache-thrashing abort, unless an operator override is set)"
         );
     }
     if let Some(max_memory) = runtime.wired_limit_bytes {
@@ -4925,9 +4924,10 @@ async fn serve_with_side_model_workers(
     // as deferred with a linked issue, and an operator who passed one needs to
     // know the request path does not honour it yet.
     if config.no_prefill_assistant {
+        // Prefill became the default in #1470.
         tracing::info!(
             "--no-prefill-assistant: a trailing assistant message is answered with a fresh turn \
-             rather than continued. Assistant prefill is on by default since #1470, matching \
+             rather than continued. Assistant prefill is on by default, matching \
              llama-server"
         );
     }
@@ -4944,7 +4944,7 @@ async fn serve_with_side_model_workers(
     if config.model_aliases.len() > 1 {
         tracing::info!(
             "serving model id '{served_chat_id}'; the additional --alias entries [{}] are \
-             reported in the /v1/models model object's aliases array (#1438)",
+             reported in the /v1/models model object's aliases array",
             config.model_aliases[1..].join(", ")
         );
     }

@@ -909,7 +909,7 @@ impl BatchScheduler {
         tracing::debug!(
             cached_bytes,
             elapsed_us = started.elapsed().as_micros() as u64,
-            "cleared the allocator cache before serving (startup exactness probes, issue #4420)"
+            "cleared the allocator cache before serving (startup exactness probes)"
         );
     }
 

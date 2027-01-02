@@ -120,33 +120,41 @@ pub(crate) fn nld_options_from_args(args: &GenerateArgs) -> Result<NldGenerateOp
 fn print_stats(stats: &NldGenerationStats, mode: NldGenerationMode, profile: bool) {
     println!();
     println!();
-    println!(
+    mlxcel::cli_status!(
         "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
-        stats.generated_tokens, stats.generation_time_s, stats.generation_tps
+        stats.generated_tokens,
+        stats.generation_time_s,
+        stats.generation_tps
     );
     if profile {
-        println!("[Nemotron-Labs-Diffusion Profile]");
-        println!(
+        mlxcel::cli_status!("[Nemotron-Labs-Diffusion Profile]");
+        mlxcel::cli_status!(
             "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
-            stats.prompt_tokens, stats.prompt_time_s, stats.prompt_tps
+            stats.prompt_tokens,
+            stats.prompt_time_s,
+            stats.prompt_tps
         );
         if mode == NldGenerationMode::LinearSpeculative {
-            println!(
+            mlxcel::cli_status!(
                 "  Rounds: {}, draft forwards: {}, verify forwards: {}",
-                stats.spec_rounds, stats.draft_forwards, stats.verify_forwards
+                stats.spec_rounds,
+                stats.draft_forwards,
+                stats.verify_forwards
             );
-            println!(
+            mlxcel::cli_status!(
                 "  Accepted tokens: {}, mean accepted per round: {:.2}",
                 stats.accepted_tokens,
                 stats.mean_accepted_per_round()
             );
         } else {
-            println!(
+            mlxcel::cli_status!(
                 "  Blocks: {}, denoising steps: {}, mixed AR forwards: {}",
-                stats.blocks, stats.denoising_steps, stats.mixed_ar_forwards
+                stats.blocks,
+                stats.denoising_steps,
+                stats.mixed_ar_forwards
             );
         }
-        println!("  Finish reason: {:?}", stats.finish_reason);
+        mlxcel::cli_status!("  Finish reason: {:?}", stats.finish_reason);
     }
 }
 

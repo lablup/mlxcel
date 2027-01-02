@@ -36,6 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
+use mlxcel::cli::style::{DIM, RESET, stdout_color};
 use mlxcel::downloader::{
     RemoveOutcome, StoredModel, dir_size, ensure_single_model_with_override,
     list_models_with_override, models_root, remove_model_with_override,
@@ -47,11 +48,6 @@ use mlxcel::downloader::{
 /// id (e.g. a very long fine-tune name) cannot blow out column alignment for
 /// every other row. Chosen to comfortably fit common `<owner>/<name>` ids.
 const NAME_COL_MAX: usize = 40;
-
-/// ANSI "dim" SGR prefix and reset, applied only to secondary cells (MODIFIED
-/// column, header store root) and only when color is enabled.
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
 
 /// Sort order for `mlxcel list` (`--sort`).
 ///
@@ -102,7 +98,7 @@ pub(crate) fn run_list_local(models_dir: Option<&Path>, opts: &crate::ListArgs) 
 
     // Styling is irrelevant to machine/quiet output and must never be emitted
     // there; only the human table consults `use_color`.
-    let use_color = !opts.json && !opts.quiet && should_color_stdout();
+    let use_color = !opts.json && !opts.quiet && stdout_color();
     let options = ListOptions {
         json: opts.json,
         quiet: opts.quiet,
@@ -191,22 +187,6 @@ fn contract_home(path: &str) -> String {
         }
     }
     path.to_string()
-}
-
-/// Mirror of [`mlxcel::downloader::should_show_progress`] but gated on
-/// **stdout** (the listing's output stream) rather than stderr.
-///
-/// Color is suppressed when ANY of the following holds (checked in order):
-/// 1. `NO_COLOR` is set to a non-empty value (de-facto color-suppression std).
-/// 2. `stdout` is not a TTY (piped, redirected).
-///
-/// Unlike the progress gate this intentionally omits the `MLXCEL_NO_PROGRESS`
-/// and `CI` checks: those concern progress bars on stderr, not list styling.
-fn should_color_stdout() -> bool {
-    if matches!(std::env::var("NO_COLOR"), Ok(val) if !val.trim().is_empty()) {
-        return false;
-    }
-    std::io::stdout().is_terminal()
 }
 
 /// Map an elapsed [`Duration`] to a compact, human-friendly relative label

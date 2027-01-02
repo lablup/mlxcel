@@ -89,7 +89,9 @@ pub(super) fn run_muse_glimmer(
     // The gate's memoized probe chains serve only further probes (issue
     // #4185); drop them before generation.
     target.release_probe_chains();
-    println!("Muse Glimmer DFlash2 drafter loaded and bound (block_size = {block_size}).");
+    mlxcel::cli_status!(
+        "Muse Glimmer DFlash2 drafter loaded and bound (block_size = {block_size})."
+    );
     let prefill_start = Instant::now();
     let mut caches = target.make_speculative_caches();
     target.enable_speculative_buffers(&mut caches, speculative_buffer_size(block_size));

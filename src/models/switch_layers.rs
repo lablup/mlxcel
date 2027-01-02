@@ -1253,7 +1253,7 @@ impl SwitchLinear {
         debug_assert!(
             !(sorted && lhs.is_some()),
             "an explicit lhs_indices clears right_sorted and loses the sorted MoE prefill \
-             kernel on every backend (issue #2241); pass None with sorted = true"
+             kernel on every backend; pass None with sorted = true"
         );
         // Null selects MLX's default. Otherwise it borrows `lhs`, which lives
         // for the whole call, so the FFI calls below never see a dangling

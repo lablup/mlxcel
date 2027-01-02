@@ -67,7 +67,7 @@ pub(crate) fn run_nemotron_parse_generation(
 
     let (prompt, substituted) = resolve_task_prompt(user_prompt);
     if substituted {
-        eprintln!(
+        mlxcel::cli_notice!(
             "Warning: Nemotron-Parse needs a task prompt (an empty one makes the decoder loop); \
              using the default {DEFAULT_TASK_PROMPT}"
         );
@@ -105,9 +105,12 @@ pub(crate) fn run_nemotron_parse_generation(
     } else {
         0.0
     };
-    println!(
+    mlxcel::cli_status!(
         "[Prompt: {} tokens, Generated {} tokens in {:.2}s = {:.2} tok/s]",
-        run.prompt_tokens, run.generated_tokens, elapsed, tps
+        run.prompt_tokens,
+        run.generated_tokens,
+        elapsed,
+        tps
     );
 
     mlxcel_core::clear_memory_cache();
