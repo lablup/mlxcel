@@ -42,6 +42,19 @@ pub fn gpu_backend_enabled(metal_backend: bool, cuda: bool, rocm: bool) -> bool 
     metal_backend || cuda || rocm
 }
 
+/// Used by: mlxcel-core's CMake configuration.
+/// Whether a configured build directory was set up for another macOS version.
+/// CMake reads `MACOSX_DEPLOYMENT_TARGET` only on its first run and then keeps
+/// the cached value, which also selects the Metal language version. `requested`
+/// is the variable now, `None` when unset; `cmake_cache` is `CMakeCache.txt`.
+pub fn deployment_target_changed(requested: Option<&str>, cmake_cache: &str) -> bool {
+    cmake_cache
+        .lines()
+        .filter_map(|line| line.strip_prefix("CMAKE_OSX_DEPLOYMENT_TARGET:"))
+        .filter_map(|entry| entry.split_once('='))
+        .any(|(_, cached)| cached.trim() != requested.unwrap_or_default().trim())
+}
+
 #[cfg(test)]
 #[path = "metal_backend_tests.rs"]
 mod tests;

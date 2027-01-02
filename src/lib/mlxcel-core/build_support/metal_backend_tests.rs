@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{gpu_backend_enabled, resolve_metal_backend};
+use super::{deployment_target_changed, gpu_backend_enabled, resolve_metal_backend};
 
 #[test]
 fn macos_default_enables_metal_without_a_cargo_feature() {
@@ -61,4 +61,17 @@ fn any_single_gpu_backend_enables_the_gpu_bridge_paths() {
 fn macos_with_metal_disabled_and_no_other_backend_is_cpu_only() {
     let metal = resolve_metal_backend(true, Some("OFF")).unwrap();
     assert!(!gpu_backend_enabled(metal, false, false));
+}
+
+#[test]
+fn a_new_deployment_target_invalidates_the_configured_build() {
+    let cache = "A:BOOL=ON\nCMAKE_OSX_DEPLOYMENT_TARGET:STRING=14.0\nB:STRING=15.0\n";
+    assert!(deployment_target_changed(Some("15.0"), cache));
+    assert!(deployment_target_changed(None, cache));
+    assert!(!deployment_target_changed(Some("14.0"), cache));
+
+    let unset = "CMAKE_OSX_DEPLOYMENT_TARGET:STRING=\n";
+    assert!(deployment_target_changed(Some("15.0"), unset));
+    assert!(!deployment_target_changed(None, unset));
+    assert!(!deployment_target_changed(Some("15.0"), "A:BOOL=ON\n"));
 }

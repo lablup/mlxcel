@@ -672,6 +672,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_ROCM_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=MLXCEL_BUILD_METAL");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=MLXCEL_BUILD_ACCELERATE");
     println!("cargo:rerun-if-env-changed=MLXCEL_CXX_MARCH");
 }
@@ -764,6 +765,25 @@ fn purge_stale_mlx_cache(out_dir: &std::path::Path, expected_commit: &str) {
     }
 }
 
+/// Start the CMake build over when `MACOSX_DEPLOYMENT_TARGET` changed, so that
+/// no kernel compiled for the old version stays in the metallib.
+fn purge_on_deployment_target_change(out_dir: &std::path::Path) {
+    let build_dir = out_dir.join("build");
+    let Ok(cache) = std::fs::read_to_string(build_dir.join("CMakeCache.txt")) else {
+        return;
+    };
+    let requested = env::var("MACOSX_DEPLOYMENT_TARGET").ok();
+    if metal_backend::deployment_target_changed(requested.as_deref(), &cache) {
+        eprintln!("mlxcel-core: MACOSX_DEPLOYMENT_TARGET changed, purging the CMake build");
+        if let Err(error) = std::fs::remove_dir_all(&build_dir) {
+            panic!(
+                "mlxcel-core: cannot remove {}: {error}",
+                build_dir.display()
+            );
+        }
+    }
+}
+
 /// Fail the build when the MLX checkout CMake used is not the pinned commit.
 ///
 /// Runs after the CMake build returns and before the cache marker is written,
@@ -809,6 +829,9 @@ fn build_mlx(
 ) -> PathBuf {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     purge_stale_mlx_cache(&out_dir, expected_commit);
+    if cfg!(target_os = "macos") {
+        purge_on_deployment_target_change(&out_dir);
+    }
 
     let mut config = Config::new("../mlxcelverse");
     config.very_verbose(true);
