@@ -794,3 +794,185 @@ fn cpu_only() {
         .collect();
     assert_eq!(hits, ["gpu"]);
 }
+
+// A test may hold both process-wide test locks: `mlx_test_guard()` and
+// `env_lock()`. They are non-reentrant mutexes, so taking them in opposite
+// orders in two tests deadlocks a multithreaded lib test run (issue #4670).
+// The order is `mlx_test_guard()` first everywhere, with `ScopedEnv` after
+// `env_lock()` so the environment is restored while the lock is held.
+
+/// Names by which a source acquires the crate-wide env lock: `env_lock`
+/// itself plus any `use ... env_lock as ALIAS` alias in the same file.
+fn env_lock_names(src: &str) -> Vec<String> {
+    let mut names = vec!["env_lock".to_string()];
+    for (pos, _) in src.match_indices("env_lock as ") {
+        let rest = &src[pos + "env_lock as ".len()..];
+        let alias: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !alias.is_empty() && !names.contains(&alias) {
+            names.push(alias);
+        }
+    }
+    names
+}
+
+/// [`env_lock_names`] plus the non-test helpers defined once in the crate that
+/// acquire the env lock for their caller, found by iterating to a fixed point.
+/// A helper hidden behind a qualified call (`Type::helper()`) is not resolved
+/// by name and must be checked at its own definition instead.
+fn env_lock_helpers(sources: &[(String, String)]) -> Vec<String> {
+    let once = defined_once(sources);
+    let mut names: Vec<String> = Vec::new();
+    for (_, src) in sources {
+        for name in env_lock_names(src) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let parsed: Vec<_> = sources.iter().map(|(_, src)| parse_fns(src)).collect();
+    loop {
+        let before = names.len();
+        for ((_, src), fns) in sources.iter().zip(&parsed) {
+            for f in fns.iter().filter(|f| !f.is_test && once.contains(&f.name)) {
+                if !names.contains(&f.name) && calls_any(&src[f.start..f.end], &names) {
+                    names.push(f.name.clone());
+                }
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
+/// `(function name, 1-based line)` for each function that calls an env-lock
+/// name before calling a `mlx_test_guard` name. Both lists include the
+/// helpers that acquire the lock for their caller, so a lock taken through a
+/// helper counts too.
+fn reversed_lock_order(
+    src: &str,
+    guard_names: &[String],
+    env_names: &[String],
+) -> Vec<(String, usize)> {
+    let mut envs: Vec<String> = env_names.to_vec();
+    for name in env_lock_names(src) {
+        if !envs.contains(&name) {
+            envs.push(name);
+        }
+    }
+    let mut hits = Vec::new();
+    for f in parse_fns(src) {
+        let calls = called_names(&src[f.start..f.end]);
+        let first_guard = calls
+            .iter()
+            .find(|(_, c)| guard_names.iter().any(|g| g == c))
+            .map(|&(at, _)| at);
+        let first_env = calls
+            .iter()
+            .find(|(_, c)| envs.iter().any(|e| e == c))
+            .map(|&(at, _)| at);
+        if let (Some(guard), Some(env)) = (first_guard, first_env)
+            && env < guard
+        {
+            let line = src[..f.start].bytes().filter(|&c| c == b'\n').count() + 1;
+            hits.push((f.name.clone(), line));
+        }
+    }
+    hits
+}
+
+#[test]
+fn env_lock_is_taken_after_mlx_test_guard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+    files.sort();
+    let sources: Vec<(String, String)> = files
+        .iter()
+        .filter_map(|file| {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if OUTSIDE_LIB_CRATE.iter().any(|p| rel.starts_with(p)) {
+                return None;
+            }
+            let src = fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            Some((rel, src))
+        })
+        .collect();
+    let guards = guard_helpers(&sources);
+    let envs = env_lock_helpers(&sources);
+
+    let mut missing = Vec::new();
+    for (rel, src) in &sources {
+        if !src.contains("env_lock") {
+            continue;
+        }
+        for (name, line) in reversed_lock_order(src, &guards, &envs) {
+            missing.push(format!("src/{rel}:{line} {name}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} function(s) take `env_lock()` before `mlx_test_guard()`; \
+         take `let _guard = crate::models::embedding_test_support::mlx_test_guard();` \
+         first, then `env_lock()`, then `ScopedEnv` (issue #4670):\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn lock_order_scanner_flags_a_reversed_pair_and_accepts_the_documented_order() {
+    let src = r#"
+#[test]
+fn reversed() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+}
+
+#[test]
+fn ordered() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _env = crate::test_support::env_lock::env_lock();
+}
+
+#[test]
+fn reversed_through_a_helper() {
+    let _env = env_lock();
+    let _guard = guard();
+}
+
+fn guard() -> MlxTestGuard {
+    crate::models::embedding_test_support::mlx_test_guard()
+}
+
+#[test]
+fn only_one_lock() {
+    let _env = env_lock();
+}
+"#;
+    let sources = vec![("models/x_tests.rs".to_string(), src.to_string())];
+    let guards = guard_helpers(&sources);
+    let envs = env_lock_helpers(&sources);
+    assert!(guards.contains(&"guard".to_string()));
+    let hits: Vec<String> = reversed_lock_order(src, &guards, &envs)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(hits, ["reversed", "reversed_through_a_helper"]);
+
+    // A `use ... env_lock as ALIAS` alias is followed too.
+    let aliased = "use crate::test_support::env_lock::env_lock as lock_env;\n#[test]\nfn alias_reversed() {\n    let _env = lock_env();\n    let _guard = mlx_test_guard();\n}\n";
+    let hits: Vec<String> = reversed_lock_order(aliased, &guards, &envs)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(hits, ["alias_reversed"]);
+}

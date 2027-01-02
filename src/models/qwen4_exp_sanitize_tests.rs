@@ -404,9 +404,9 @@ fn modelopt_config() -> ResolvedQwen4ExpConfig {
 fn modelopt_triplets_and_the_fp8_table_reach_the_loaded_layout() {
     use mlxcel_core::dtype;
 
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sanitized = sanitize_weights_with(
         modelopt_checkpoint(),
         &modelopt_config(),
@@ -483,9 +483,9 @@ fn modelopt_triplets_and_the_fp8_table_reach_the_loaded_layout() {
 /// refused. With the plan, the diagnostic switch drops only the row scale.
 #[test]
 fn modelopt_checkpoint_without_the_plan_is_refused_and_the_switch_drops_the_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = crate::test_support::env_lock::ScopedEnv::cleared(&MODELOPT_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let error = sanitize_weights(modelopt_checkpoint(), &modelopt_config())
         .err()
         .expect("a ModelOpt pack must not load without its plan");

@@ -557,9 +557,9 @@ fn the_released_pack_is_detected_and_its_mtp_head_loads() {
 /// matches the block built from a host dequantize of the same triplets.
 #[test]
 fn nvfp4_experts_match_the_host_dequantized_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed_weights, reference_weights) = moe_checkpoint();
     let (packed_config, plan) = resolved(&full_config(Some(quantization_config(1))));
     let (dense_config, _) = resolved(&full_config(None));
@@ -621,8 +621,8 @@ fn nvfp4_experts_match_the_host_dequantized_reference() {
 /// per-expert keys and the raw codes are refused by name.
 #[test]
 fn triplets_without_the_plan_are_refused() {
-    let _env = crate::test_support::env_lock::env_lock();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _env = crate::test_support::env_lock::env_lock();
     let (packed_weights, _) = moe_checkpoint();
     let (config, _) = resolved(&full_config(None));
     let error = sanitize_weights_with(packed_weights, &config, options(None))
@@ -645,9 +645,9 @@ fn plan() -> Option<ModelOptPlan> {
 /// Tensor layouts the route cannot run are load errors naming the tensor.
 #[test]
 fn malformed_expert_tensors_are_refused_by_name() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, _) = resolved(&full_config(Some(quantization_config(1))));
     let sanitize_error = |weights: WeightMap| {
         sanitize_weights_with(weights, &config, options(plan()))
@@ -789,9 +789,9 @@ fn malformed_expert_tensors_are_refused_by_name() {
 /// from the repacked experts' (the stack would promote them silently).
 #[test]
 fn expert_scales_are_checked_before_stacking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, _) = resolved(&full_config(Some(quantization_config(1))));
     let sanitize_error = |weights: WeightMap| {
         sanitize_weights_with(weights, &config, options(plan()))
@@ -952,9 +952,9 @@ fn moe_forward_error(
 /// dequantized reference at the released pack's scale magnitudes.
 #[test]
 fn the_dense_repack_route_is_native_on_cuda_and_refused_elsewhere() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = ScopedEnv::set(&NVFP4_ROUTE_ENV, "MLXCEL_NVFP4_DENSE_REPACK", "1");
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, _) = resolved(&full_config(Some(quantization_config(1))));
     let targets_affine =
         crate::models::sanitize::nvfp4_repack_targets_affine().expect("an NVFP4 route");
@@ -1007,9 +1007,9 @@ fn the_dense_repack_route_is_native_on_cuda_and_refused_elsewhere() {
 /// checkpoint's bits, so it stays within bf16 tolerance there too.
 #[test]
 fn released_scale_experts_match_the_reference_on_the_default_route() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _env = crate::test_support::env_lock::env_lock();
     let _route = ScopedEnv::cleared(&NVFP4_ROUTE_ENV);
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed_weights, reference_weights) = released_scale_moe_checkpoint();
     let (scale, error) = moe_forward_error(packed_weights, reference_weights)
         .unwrap_or_else(|error| panic!("ModelOpt MoE block: {error}"));
