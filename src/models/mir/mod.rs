@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! MIR (`lablup/MIR-11B-preview`): one set of DeepSeek-V4 weights that
-//! decodes autoregressively, by block diffusion, and by self-speculation.
+//! MIR: a model trained from scratch whose one set of weights decodes
+//! autoregressively, by block diffusion, and by self-speculation. The supported
+//! checkpoint, `lablup/MIR-11B-preview`, uses the DeepSeek-V4 architecture.
 //!
 //! The checkpoint declares `model_type: deepseek_v4` and loads as
 //! [`DeepSeekV4Model`](crate::models::DeepSeekV4Model); nothing in its config

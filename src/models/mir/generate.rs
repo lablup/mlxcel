@@ -528,7 +528,7 @@ impl DeepSeekV4Model {
         options: &MirGenerateOptions,
     ) -> Result<usize, String> {
         let (_, vocab) = self.mir_vocabulary().ok_or(
-            "block diffusion and self-speculation need a MIR checkpoint; this DeepSeek-V4 \
+            "block diffusion and self-speculation need a MIR checkpoint; this \
              checkpoint decodes autoregressively only",
         )?;
         if prompt_tokens.is_empty() {

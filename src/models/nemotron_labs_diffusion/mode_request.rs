@@ -94,7 +94,7 @@ pub fn validate_mode_request(
         return Err(format!(
             "--generation-mode {} is only supported for Nemotron-Labs-Diffusion and MIR \
              checkpoints; DiffusionGemma and LLaDA-2 MoE always decode by diffusion and other \
-             models, ordinary DeepSeek-V4 checkpoints included, decode autoregressively",
+             models, other `deepseek_v4` checkpoints included, decode autoregressively",
             mode.name()
         ));
     }

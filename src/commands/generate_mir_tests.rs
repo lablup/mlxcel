@@ -25,7 +25,7 @@ use super::super::generate_nld::tests::parse;
 use super::super::generate_nld::validate_generation_mode;
 use super::{NOTED_RUN, mir_options_from_args, repetition_note, requested_mode};
 
-/// A DeepSeek-V4 checkpoint directory with no weights, which is a MIR one
+/// A `deepseek_v4` checkpoint directory with no weights, which is a MIR one
 /// when its tokenizer has `[MASK]`.
 fn checkpoint(mask: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("temp dir");

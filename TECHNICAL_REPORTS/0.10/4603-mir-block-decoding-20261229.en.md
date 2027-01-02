@@ -7,11 +7,11 @@
 
 ## Executive Summary
 
-MIR-11B is one set of DeepSeek-V4 weights that decodes in three ways. mlxcel could only run the autoregressive one. `--generation-mode diffusion` and `linear_speculative` now run the other two in `mlxcel generate`, `mlxcel serve` and `mlxcel-server`, and `diffusing: true` streams their intermediate text. The work also found and fixed two defects of the DeepSeek-V4 path itself: compressed rows that depended on how tokens were batched, and a cache barrier that halved decode speed.
+MIR-11B is a model trained from scratch, and its one set of weights decodes in three ways. The preview checkpoint uses the DeepSeek-V4 architecture. mlxcel could only run the autoregressive one. `--generation-mode diffusion` and `linear_speculative` now run the other two in `mlxcel generate`, `mlxcel serve` and `mlxcel-server`, and `diffusing: true` streams their intermediate text. The work also found and fixed two defects of the DeepSeek-V4 path itself: compressed rows that depended on how tokens were batched, and a cache barrier that halved decode speed.
 
 ## 1. Problem Statement
 
-Self-speculation promises the same output as greedy decoding. That only holds when reading 16 tokens at once and reading them one by one give the same logits, and in mlxcel they did not. DeepSeek-V4's overlapping compressor joins each window with the one before it. mlxcel filled that previous window with zeros at the start of every forward call, so in single-token decoding it was always missing. Ordinary DeepSeek-V4 checkpoints had the same error.
+Self-speculation promises the same output as greedy decoding. That only holds when reading 16 tokens at once and reading them one by one give the same logits, and in mlxcel they did not. DeepSeek-V4's overlapping compressor joins each window with the one before it. mlxcel filled that previous window with zeros at the start of every forward call, so in single-token decoding it was always missing. DeepSeek-V4 itself had the same error.
 
 The checkpoint also gives no sign that it is a diffusion model. Its config is a plain `deepseek_v4` config, and the server applied the DeepSeek-V4 prompt encoder, whose role tokens are ordinary text to MIR's vocabulary.
 

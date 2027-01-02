@@ -14,7 +14,7 @@
 
 //! `mlxcel generate --generation-mode diffusion | linear_speculative` for MIR.
 //!
-//! MIR is a DeepSeek-V4 checkpoint and decodes autoregressively through the
+//! MIR-11B-preview loads as DeepSeek-V4 and decodes autoregressively through the
 //! ordinary engine by default. The two other modes route the prompt to
 //! [`DeepSeekV4Model::generate_mir`].
 

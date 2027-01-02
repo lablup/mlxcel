@@ -457,11 +457,14 @@ mlxcel serve -m nvidia/Nemotron-Labs-Diffusion-3B --generation-mode diffusion
 
 ## MIR
 
-[`lablup/MIR-11B-preview`](https://huggingface.co/lablup/MIR-11B-preview) is
-one set of DeepSeek-V4 weights that decodes three ways. Its config says
-`model_type: deepseek_v4` and nothing about diffusion, so mlxcel recognizes it
-by its vocabulary: `vocab_size` 151936 and `[MASK]` at id 151669 in the
-tokenizer. Ordinary DeepSeek-V4 checkpoints refuse the two extra modes.
+MIR is a model trained from scratch whose one set of weights decodes three ways.
+The checkpoint mlxcel supports,
+[`lablup/MIR-11B-preview`](https://huggingface.co/lablup/MIR-11B-preview), uses
+the DeepSeek-V4 architecture but is not derived from DeepSeek's weights. Its
+config says `model_type: deepseek_v4`, which names that architecture, and nothing
+about diffusion, so mlxcel recognizes the checkpoint by its vocabulary:
+`vocab_size` 151936 and `[MASK]` at id 151669 in the tokenizer. Other checkpoints
+with that `model_type` refuse the two extra modes.
 
 | Mode | What runs |
 |------|-----------|

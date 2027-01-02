@@ -167,7 +167,7 @@ impl Drop for SingleStreamQueueReservation {
 /// Whether the model at `model_path` is served one request at a time, so the
 /// provider admits requests against the single-stream queue.
 ///
-/// Nemotron-Labs-Diffusion and MIR (a DeepSeek-V4 checkpoint) are
+/// Nemotron-Labs-Diffusion and MIR (loaded as DeepSeek-V4) are
 /// single-stream only in a model-owned decode mode: `nld_generation_mode` is
 /// the server's `--generation-mode`, and without it the checkpoint's default
 /// decides. `ar` keeps the batched scheduler. The argument does not affect

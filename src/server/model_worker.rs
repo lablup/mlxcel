@@ -747,7 +747,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         );
                         return;
                     }
-                    // MIR (#4601): a DeepSeek-V4 checkpoint that also decodes by
+                    // MIR (#4601): loaded as DeepSeek-V4, it also decodes by
                     // block diffusion and self-speculation. Without
                     // `--generation-mode` it falls through to the batched
                     // scheduler like every other DeepSeek-V4.

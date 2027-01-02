@@ -4064,7 +4064,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
                 );
             }
         }
-        // MIR (a DeepSeek-V4 checkpoint) likewise runs its own driver for the
+        // MIR (loaded as DeepSeek-V4) likewise runs its own driver for the
         // two modes the flag selects.
         if let mlxcel::LoadedModel::DeepSeekV4(mir_model) = &model
             && let Some(mode) = super::generate_mir::requested_mode(&args)?

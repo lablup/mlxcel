@@ -293,7 +293,7 @@ fn mir_modes_refuse_what_they_cannot_serve() {
     std::fs::write(ordinary.path().join("config.json"), config).unwrap();
     for mode in ["diffusion", "linear_speculative"] {
         let err = refusal(&startup(ordinary.path(), Some(mode), &none));
-        assert!(err.contains("ordinary DeepSeek-V4"), "{err}");
+        assert!(err.contains("other `deepseek_v4` checkpoints"), "{err}");
     }
     validate_startup(&startup(ordinary.path(), None, &none)).unwrap();
 }
