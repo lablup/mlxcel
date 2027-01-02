@@ -54,21 +54,26 @@ fn llada2_options_from_args(args: &GenerateArgs) -> Llada2GenerateOptions {
 fn print_llada2_stats(stats: &Llada2GenerationStats, profile: bool) {
     println!();
     println!();
-    println!(
+    mlxcel::cli_status!(
         "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
-        stats.generated_tokens, stats.generation_time_s, stats.generation_tps
+        stats.generated_tokens,
+        stats.generation_time_s,
+        stats.generation_tps
     );
     if profile {
-        println!("[LLaDA-2 Profile]");
-        println!(
+        mlxcel::cli_status!("[LLaDA-2 Profile]");
+        mlxcel::cli_status!(
             "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
-            stats.prompt_tokens, stats.prompt_time_s, stats.prompt_tps
+            stats.prompt_tokens,
+            stats.prompt_time_s,
+            stats.prompt_tps
         );
-        println!(
+        mlxcel::cli_status!(
             "  Blocks: {}, denoising steps: {}",
-            stats.blocks, stats.denoising_steps
+            stats.blocks,
+            stats.denoising_steps
         );
-        println!("  Finish reason: {:?}", stats.finish_reason);
+        mlxcel::cli_status!("  Finish reason: {:?}", stats.finish_reason);
     }
 }
 

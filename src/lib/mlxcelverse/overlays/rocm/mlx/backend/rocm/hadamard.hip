@@ -151,7 +151,7 @@ void Hadamard::eval_gpu(const std::vector<array>& inputs, array& out) {
     std::ostringstream msg;
     msg << "[hadamard] ROCm supports a power-of-two last axis up to "
         << rocm::MAX_HADAMARD_N << "; got " << in.shape().back()
-        << " (m=" << m << ", n=" << n << "). See lablup/mlxcel#1825.";
+        << " (m=" << m << ", n=" << n << ").";
     throw std::invalid_argument(msg.str());
   }
 

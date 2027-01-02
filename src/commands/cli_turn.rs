@@ -23,15 +23,14 @@
 //! after loading a checkpoint without a chat template. Ctrl-C during a turn sets the request's cancellation flag, so
 //! the worker stops that request and the process keeps running.
 
-use std::io::{self, IsTerminal, Write as IoWrite};
+use std::io::{self, Write as IoWrite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
+use mlxcel::cli::style::{self, DIM, RESET};
 use mlxcel::server::in_process::{ChatDelta, ChatTurn, InProcessServer};
 
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
 /// The number on every supported platform.
 pub(super) const SIGINT: i32 = 2;
 
@@ -56,7 +55,7 @@ impl TurnPrinter {
         let stdout = io::stdout();
         Self {
             show_reasoning: display.show_reasoning,
-            dim: stdout.is_terminal(),
+            dim: style::dims_reasoning(),
             saw_visible_text: false,
             stdout,
         }
@@ -86,7 +85,7 @@ impl TurnPrinter {
     pub(crate) fn finish(&self, turn: &ChatTurn, restart_hint: &str) {
         println!();
         if turn.cancelled {
-            println!("[interrupted]");
+            mlxcel::cli_status!("[interrupted]");
         }
         if !turn.cancelled
             && !self.show_reasoning
@@ -97,7 +96,7 @@ impl TurnPrinter {
                 .is_some_and(|r| !r.trim().is_empty())
         {
             println!();
-            println!(
+            mlxcel::cli_status!(
                 "[All {} generated tokens went to the reasoning channel; the content channel is empty. {restart_hint} with --show-reasoning to see them.]",
                 turn.result.completion_tokens
             );
@@ -128,7 +127,7 @@ pub(crate) fn warn_if_base_model(server: &InProcessServer, no_chat_template: boo
     if !base_model_notice_due(no_chat_template, || server.uses_generic_chat_template()) {
         return;
     }
-    eprintln!(
+    mlxcel::cli_notice!(
         "Note: this model ships no chat template and is likely a base (non-instruction-tuned) model."
     );
     eprintln!(
@@ -160,7 +159,7 @@ fn base_model_notice_due(
 /// reported on stderr and does not replace the original error.
 pub(crate) fn shutdown_then_fail<T>(server: InProcessServer, err: anyhow::Error) -> Result<T> {
     if let Err(shutdown_err) = server.shutdown() {
-        eprintln!("warning: {shutdown_err:#}");
+        mlxcel::cli_notice!("warning: {shutdown_err:#}");
     }
     Err(err)
 }
@@ -251,7 +250,7 @@ fn install_interrupt_handler() {
                 });
             });
         if let Err(err) = spawned {
-            eprintln!("warning: Ctrl-C will end the process, not the turn ({err})");
+            mlxcel::cli_notice!("warning: Ctrl-C will end the process, not the turn ({err})");
         }
     });
 }

@@ -79,6 +79,7 @@ use mlxcel::server::{
 #[derive(Parser, Debug)]
 #[command(
     name = "mlxcel-server",
+    styles = mlxcel::cli::style::HELP,
     author = "Lablup Inc.",
     version,
     about = "llama-server compatible HTTP server for MLX inference on Apple Silicon and CUDA GPUs",
@@ -104,7 +105,7 @@ use mlxcel::server::{
     // their own value parser, which is asserted in this file's test module.
     allow_negative_numbers = true,
     verbatim_doc_comment,
-    after_help = "\
+    after_help = mlxcel::cli::style::help_footer("\
 Model and Runtime Support:
   Checkpoint-specific capabilities and limitations:
     https://github.com/lablup/mlxcel/blob/main/docs/supported-models.md
@@ -179,7 +180,7 @@ Subcommands:
                         (${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>);
                         reuses an existing HuggingFace cache copy. --local-dir opts out.
 
-See also: docs/distributed.md"
+See also: docs/distributed.md")
 )]
 struct Cli {
     /// Print usage and exit.
@@ -188,7 +189,7 @@ struct Cli {
     /// generated help argument: b10621 spells this option `-h`, `--help` and
     /// `--usage`, and clap's built-in help argument cannot carry an alias
     /// through the derive. Declared first so it lands before any
-    /// `next_help_heading` group (#1448).
+    /// `next_help_heading` group.
     //
     // `disable_help_flag` propagates to subcommands in clap 4.6, but this
     // hand-declared arg does not automatically follow, so without
@@ -371,8 +372,7 @@ struct ServerArgs {
     /// to / downloads at `<PATH>/<owner>/<name>` (no extra `models/` subdir).
     /// Overrides the `MLXCEL_MODELS_DIR` environment variable. No effect when
     /// `-m/--model` is already an existing local path. This used to be
-    /// spelled `--models-dir`, which now carries b10621's router semantics
-    /// (#1438).
+    /// spelled `--models-dir`, which now carries b10621's router semantics.
     #[arg(long = "model-store-root", value_name = "PATH")]
     model_store_root: Option<PathBuf>,
 
@@ -499,12 +499,13 @@ struct ServerArgs {
     /// batched decode amortizes the per-step weight reads across the batch,
     /// raising aggregate throughput and keeping time-to-first-token low under
     /// concurrent load. On CUDA the amortizing kernel covers decode batches
-    /// of up to 7 rows (issue #725); keep this at 7 or below there (see
+    /// of up to 7 rows; keep this at 7 or below there (see
     /// docs/CONTINUOUS_BATCHING.md). The scheduler clamps this to 1 for model
     /// families that cannot batch (SSM / hybrid / mixed-cache). Use `--parallel
     /// 1` (or `--no-batch`) to restore single-slot sequential serving. Both
     /// `--parallel` and `--n-parallel` are accepted on `mlxcel serve` and on
     /// `mlxcel-server`, so this flag parses on either binary.
+    // See #725.
     #[arg(
         long = "parallel",
         visible_alias = "n-parallel",
@@ -543,8 +544,8 @@ struct ServerArgs {
     /// llama-server b10621 and its 3600-second default. It does NOT cancel a
     /// slow generation: that is `--decode-timeout`.
     ///
-    /// BREAKING (#1432): before this, `--timeout` / `LLAMA_ARG_TIMEOUT` was
-    /// the decode watchdog with a 600-second default. A command line that
+    /// BREAKING: `--timeout` / `LLAMA_ARG_TIMEOUT` used to be the decode
+    /// watchdog, with a 600-second default. A command line that
     /// relied on the old meaning should now pass `--decode-timeout`.
     #[arg(
         long,
@@ -557,7 +558,7 @@ struct ServerArgs {
     /// Per-request decode watchdog in seconds (mlxcel-native)
     ///
     /// Cancels a request whose generation stops producing tokens. This is the
-    /// control `--timeout` carried before #1432; the default is unchanged.
+    /// control `--timeout` used to carry; the default is unchanged.
     /// Also reads `MLXCEL_DECODE_TIMEOUT`.
     #[arg(
         long = "decode-timeout",
@@ -576,7 +577,7 @@ struct ServerArgs {
     )]
     stall_timeout: u64,
 
-    /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
+    /// Seconds live connections get to finish after SIGTERM or SIGINT
     ///
     /// On the first signal the server stops accepting, lets in-flight
     /// responses (streams included) complete, aborts what is still open at
@@ -587,6 +588,7 @@ struct ServerArgs {
     /// With `--node-role decode` it also bounds, up to 90 seconds, the streams
     /// decoded for the router, and with `--node-role prefill`, up to 30
     /// seconds, the prompt being computed.
+    // See #3483.
     #[arg(
         long = "shutdown-timeout",
         env = "MLXCEL_SHUTDOWN_TIMEOUT",
@@ -674,7 +676,7 @@ struct ServerArgs {
     /// cross-origin requests are refused with 403. The mlxcel-native
     /// `--allowed-origins` only sets the response header; the two are
     /// mutually exclusive on the command line. Also reads
-    /// `LLAMA_ARG_CORS_ORIGINS` after parsing (#2664): `--allowed-origins` on
+    /// `LLAMA_ARG_CORS_ORIGINS` after parsing: `--allowed-origins` on
     /// the command line makes it ignored, and setting it together with
     /// `MLXCEL_ALLOWED_ORIGINS` is a startup error.
     #[arg(
@@ -738,7 +740,7 @@ struct ServerArgs {
     /// Super VL `nemotron_h_omni` checkpoint, a
     /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
     /// with `mtp.*` tensors, a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
-    /// issue #2400, or a Mellum checkpoint with `mtp.*` tensors) is
+    /// or a Mellum checkpoint with `mtp.*` tensors) is
     /// passed again here, as the same directory as `--model`.
     ///
     /// Whether the singleton (B=1) speculative burst runs is decided by an
@@ -748,6 +750,7 @@ struct ServerArgs {
     /// speedup. `MLXCEL_ENABLE_MTP_B1` pins the decision, and
     /// `MLXCEL_MTP_ADAPTIVE=0` restores the static per-hardware gates. See
     /// docs/CONTINUOUS_BATCHING.md and docs/environment-variables.md.
+    // See #2400.
     #[arg(
         long = "model-draft",
         visible_alias = "draft-model",
@@ -990,8 +993,7 @@ struct ServerArgs {
     #[arg(long = "prefill-chunk-size")]
     prefill_chunk_size: Option<usize>,
 
-    /// Decode ticks a parked chunked prefill yields before it is granted one
-    /// (#1011).
+    /// Decode ticks a parked chunked prefill yields before it is granted one.
     ///
     /// A prompt longer than `--prefill-chunk-size` admitted next to a busy
     /// decode batch runs one chunk and is then parked. This bounds how long it
@@ -1001,14 +1003,15 @@ struct ServerArgs {
     /// paid by the decoding streams, whose mean inter-token latency during that
     /// window rises by roughly one chunk forward per N decode steps, so this is
     /// the TTFT-versus-ITL dial: lower is faster to first token and noisier for
-    /// everyone else. `0` disables the grant and restores the pre-#1011
+    /// everyone else. `0` disables the grant and restores the earlier
     /// behaviour, in which a parked prefill waits for the batch to drain and
     /// its time to first token has no bound. Env:
     /// `MLXCEL_PREFILL_GRANT_INTERVAL` (the flag wins).
+    // See #1011.
     #[arg(long = "prefill-grant-interval", value_name = "N")]
     prefill_grant_interval: Option<usize>,
 
-    /// Per-step token budget (#3670), vLLM's `max_num_batched_tokens`.
+    /// Per-step token budget, vLLM's `max_num_batched_tokens`.
     ///
     /// When set, every scheduler step decodes each running sequence one token
     /// and spends the rest of the N tokens on prefill in the same step: first
@@ -1019,6 +1022,7 @@ struct ServerArgs {
     /// backend) keeps the decode/prefill tick alternation. Not applied with
     /// `--parallel 1`, speculative decoding, or the request-memory admission
     /// policy. Env: `MLXCEL_MAX_NUM_BATCHED_TOKENS` (the flag wins).
+    // See #3670.
     #[arg(
         long = "max-num-batched-tokens",
         env = "MLXCEL_MAX_NUM_BATCHED_TOKENS",
@@ -1054,7 +1058,7 @@ struct ServerArgs {
     )]
     enable_vlm_prefix_cache: bool,
 
-    /// External prefix KV tier flags (`--external-prefix-*`, issue #3699).
+    /// External prefix KV tier flags (`--external-prefix-*`).
     #[command(flatten)]
     external_prefix: mlxcel::distributed::external_prefix::config::ExternalPrefixArgs,
 
@@ -1064,7 +1068,7 @@ struct ServerArgs {
     /// instead of the default permissive policy that reflects any origin.
     /// Unset (default) keeps the permissive behavior. Only affects the
     /// browser-reachable TCP HTTP listener. Also reads
-    /// `MLXCEL_ALLOWED_ORIGINS` after parsing (#2664): `--cors-origins` on the
+    /// `MLXCEL_ALLOWED_ORIGINS` after parsing: `--cors-origins` on the
     /// command line makes it ignored, and setting it together with
     /// `LLAMA_ARG_CORS_ORIGINS` is a startup error.
     #[arg(
@@ -1217,7 +1221,7 @@ struct ServerArgs {
     #[arg(long = "max-batch-prefill", default_value_t = 4)]
     max_batch_prefill: usize,
 
-    /// Cap on the transient memory of a single batched prefill (#715).
+    /// Cap on the transient memory of a single batched prefill.
     ///
     /// The batched-prefill path pads every prompt in a window to the longest
     /// prompt L, and some model families also build a stacked `[B, L, L]` FP32
@@ -1228,6 +1232,7 @@ struct ServerArgs {
     /// 512)` (2 * 4 * 512 = 4096), or 16384 for a model that raises the
     /// `--max-batch-prefill` default. `0` disables the cap.
     /// `MLXCEL_MAX_BATCH_PREFILL_TOKENS` applies when this flag is not given.
+    // See #715.
     #[arg(long = "max-batch-prefill-tokens")]
     max_batch_prefill_tokens: Option<usize>,
 
@@ -1256,7 +1261,7 @@ struct ServerArgs {
 
     /// Paged KV-cache pool block budget: `auto` (default), a byte count, or `none`.
     ///
-    /// Bounds the unified paged KV cache (epic #116): `auto` derives the cap
+    /// Bounds the unified paged KV cache: `auto` derives the cap
     /// from the memory estimate, a raw byte count sets it explicitly, and
     /// `none` / `0` leaves the pool unbounded. Only affects pool-backed (Fp16)
     /// models under the paged decode backend (the `--parallel > 1` default);
@@ -1264,7 +1269,8 @@ struct ServerArgs {
     /// default cannot run concurrent full-context sequences into an OOM abort;
     /// admission returns clean backpressure instead. On CUDA with the
     /// startup memory plan, a byte count caps the planned KV budget and keeps
-    /// the plan (#4313). Also reads `MLXCEL_KV_CACHE_BUDGET`.
+    /// the plan. Also reads `MLXCEL_KV_CACHE_BUDGET`.
+    // See #4313.
     #[arg(
         long = "kv-cache-budget",
         env = "MLXCEL_KV_CACHE_BUDGET",
@@ -1275,7 +1281,7 @@ struct ServerArgs {
     kv_cache_budget: Option<mlxcel::memory_estimate::PagedBudgetDirective>,
 
     /// Fraction of the paged KV block budget a prefill admission keeps free
-    /// for running rows to keep decoding (issue #2088), in `0.0..=0.5`.
+    /// for running rows to keep decoding, in `0.0..=0.5`.
     ///
     /// Under a tight `--kv-cache-budget`, admitting a request into exactly the
     /// free blocks leaves the decoding rows no room to grow, so the next decode
@@ -1295,15 +1301,16 @@ struct ServerArgs {
     )]
     kv_admission_watermark: Option<f64>,
 
-    /// Share of device memory the CUDA server plans for at startup (issue
-    /// #3664), in `(0, 1]`, named after vLLM's option. After the weights
+    /// Share of device memory the CUDA server plans for at startup,
+    /// in `(0, 1]`, named after vLLM's option. After the weights
     /// load, the server profiles one prefill and sizes the paged KV pool from
     /// `utilization * total - (weights + activation peak + cache limit)`,
     /// bounded by free memory, and refuses to start when `--parallel`
     /// sequences at the per-slot context do not fit. Read with
     /// `--kv-cache-budget auto` or a byte count, which caps the planned KV
-    /// budget (#4313); not read with `none`. CUDA only: Metal and ROCm ignore
+    /// budget; not read with `none`. CUDA only: Metal and ROCm ignore
     /// it. Defaults to 0.90. Also reads `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    // See #4313.
     #[arg(
         long = "gpu-memory-utilization",
         env = "MLXCEL_GPU_MEMORY_UTILIZATION",
@@ -1618,7 +1625,7 @@ struct ServerArgs {
     /// overrides it. When the flag is absent, b10621's default breaker set
     /// (`\n`, `:`, `"`, `*`) applies; giving the flag replaces that default
     /// with exactly the given values, and the sentinel value `none` runs DRY
-    /// with no breakers at all, both matching b10621 (#1485).
+    /// with no breakers at all, both matching b10621.
     ///
     /// A breaker no longer has to encode to one token: breaker token data is
     /// derived by scanning the vocabulary for tokens whose decoded text
@@ -1699,8 +1706,8 @@ struct ServerArgs {
     /// Enable verbose logging: every mlxcel message.
     ///
     /// Equivalent to the top `--verbosity` tier, and unconditional: a
-    /// command-line `--verbose` beats `RUST_LOG`, matching b10621's `-v`
-    /// (#1448). `--log-verbose` is the b10621 twin spelling.
+    /// command-line `--verbose` beats `RUST_LOG`, matching b10621's `-v`.
+    /// `--log-verbose` is the b10621 twin spelling.
     #[arg(short = 'v', long = "verbose", visible_alias = "log-verbose")]
     verbose: bool,
 
@@ -1755,10 +1762,11 @@ struct ServerArgs {
     decode_peers: Vec<std::net::SocketAddr>,
 
     /// This node's own bind address (host:port) for the disaggregated
-    /// serving-role transport (#126). Required for `--node-role prefill`,
+    /// serving-role transport. Required for `--node-role prefill`,
     /// `--node-role decode`, and `--node-role router`: prefill nodes receive
     /// prompt frames, decode nodes receive KV handoffs, and routers receive
     /// role-result frames.
+    // See #126.
     #[arg(long, value_name = "ADDR")]
     serving_bind: Option<std::net::SocketAddr>,
 
@@ -1978,7 +1986,7 @@ struct ServerArgs {
     video_fps: f64,
 
     /// Exact number of frames to sample from a video, overriding `--video-fps`
-    /// sampling (issue #2399).
+    /// sampling.
     ///
     /// Read by the no-native-video-path fallback and by the native-video
     /// decode, so the frames handed to the model are the requested count
@@ -1987,6 +1995,7 @@ struct ServerArgs {
     /// processor samples at most its own 32-frame cap regardless (a larger
     /// request is clamped and logged with a warning). Inkling pairs adjacent
     /// frames, so it ignores this flag. Also reads `MLXCEL_VIDEO_NUM_FRAMES`.
+    // See #2399.
     #[arg(
         long = "video-num-frames",
         env = "MLXCEL_VIDEO_NUM_FRAMES",
@@ -1994,12 +2003,13 @@ struct ServerArgs {
     )]
     video_num_frames: Option<usize>,
 
-    /// Lower bound on the number of frames sampled from a video (issue #2399).
+    /// Lower bound on the number of frames sampled from a video.
     ///
     /// Applied before the frame cap on the fallback and before each
     /// native-video family's own sampling. `--video-num-frames` wins when both
     /// are set, and Inkling ignores both. Also reads
     /// `MLXCEL_VIDEO_MIN_FRAMES`.
+    // See #2399.
     #[arg(
         long = "video-min-frames",
         env = "MLXCEL_VIDEO_MIN_FRAMES",
@@ -2056,7 +2066,7 @@ struct ServerArgs {
     )]
     max_image_decode_alloc_bytes: u64,
 
-    /// Per-request budget for decoded video frames, in bytes (issue #3879).
+    /// Per-request budget for decoded video frames, in bytes.
     ///
     /// Summed over every clip in one request at the decoded size, after each
     /// native-video family downscales frames larger than its processor uses.
@@ -2143,11 +2153,11 @@ struct ServerArgs {
     /// classified at startup: inert values are accepted, values whose b10621
     /// meaning mlxcel cannot reproduce are rejected with a diagnostic. Defined
     /// once in `mlxcel::cli::ggml_compat_args` so both server binaries accept
-    /// exactly the same set (issue #1445).
+    /// exactly the same set.
     #[command(flatten)]
     ggml_compat: GgmlCompatArgs,
 
-    /// b10621 speculative compatibility surface (#1433), defined once in
+    /// b10621 speculative compatibility surface, defined once in
     /// `mlxcel::cli::spec_compat_args` so both server binaries accept the
     /// same spellings and classify the same values.
     #[command(flatten)]
@@ -2158,7 +2168,7 @@ struct ServerArgs {
     /// `--prefill-assistant`, ...). Hidden compatibility surfaces, classified
     /// at startup like the GGML group. Defined once in
     /// `mlxcel::cli::chat_compat_args` so both server binaries accept exactly
-    /// the same set (issue #1447).
+    /// the same set.
     #[command(flatten)]
     chat_compat: ChatCompatArgs,
 
@@ -2169,14 +2179,14 @@ struct ServerArgs {
     /// hidden compatibility surface classified at startup like the GGML group;
     /// `--media-path` is a real mlxcel feature and is visible. Defined once in
     /// `mlxcel::cli::multimodal_compat_args` so both server binaries accept
-    /// exactly the same set (issue #1451).
+    /// exactly the same set.
     #[command(flatten)]
     multimodal_compat: MultimodalCompatArgs,
 
     /// b10621 Web UI / tools / MCP / CORS-proxy / agent compatibility
     /// surface, shared with `mlxcel serve` through
     /// `mlxcel::cli::ui_compat_args`: inert forms accepted, enabling forms
-    /// refused at startup (issue #1435).
+    /// refused at startup.
     #[command(flatten)]
     ui_compat: UiCompatArgs,
 
@@ -2251,7 +2261,7 @@ struct ServerArgs {
     /// `--verbosity`, `--cache-list`, `--completion-bash`, `--log-prompts-dir`
     /// and the twelve GGUF model presets). Defined once in
     /// `mlxcel::cli::logging_compat_args` so both server binaries accept
-    /// exactly the same set (issue #1448).
+    /// exactly the same set.
     #[command(flatten)]
     logging_compat: LoggingCompatArgs,
 
@@ -2504,7 +2514,11 @@ struct ServerArgs {
 #[unsafe(link_section = ".preinit_array")]
 static BLOCK_STOP_SIGNALS: extern "C" fn() = mlxcel::server::stop_signals::block_before_main;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    mlxcel::cli::style::exit_code(run())
+}
+
+fn run() -> anyhow::Result<()> {
     // reqwest is built without a bundled rustls provider; install ring before
     // any client exists (the client builders also do this, so it is belt only).
     mlxcel::http_tls::install_default_crypto_provider();

@@ -2485,7 +2485,7 @@ pub fn enforce_preflight(
         return Ok(());
     }
     if force_memory {
-        eprintln!("{}", preflight_over_budget_warning(est));
+        crate::cli_notice!("{}", preflight_over_budget_warning(est));
         return Ok(());
     }
     Err(anyhow::Error::msg(preflight_over_budget_error(

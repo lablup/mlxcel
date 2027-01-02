@@ -42,7 +42,7 @@ impl BatchScheduler {
             Ok(worker) => {
                 tracing::info!(
                     "decode output thread: detokenization and streaming of requests without \
-                     stop strings run off the scheduler thread (#3669)"
+                     stop strings run off the scheduler thread"
                 );
                 self.output_worker = Some(worker);
             }

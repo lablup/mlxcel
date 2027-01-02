@@ -192,15 +192,6 @@ fn a_preview_leaves_out_an_incomplete_character() {
 }
 
 #[test]
-fn no_color_counts_only_when_it_is_not_empty() {
-    assert!(wants_color(None));
-    assert!(wants_color(Some(OsStr::new(""))));
-    for value in ["1", "0"] {
-        assert!(!wants_color(Some(OsStr::new(value))), "{value}");
-    }
-}
-
-#[test]
 fn frames_are_drawn_at_most_once_per_interval() {
     let captured = Captured::default();
     let display = display(Box::new(captured.clone()));

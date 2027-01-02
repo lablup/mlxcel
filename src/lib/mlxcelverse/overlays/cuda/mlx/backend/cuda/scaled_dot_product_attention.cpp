@@ -707,7 +707,7 @@ void warn_stream_k_kept(const char* why) {
         stderr,
         "[mlxcel-sdpa] warning: MLXCEL_SDPA_DETERMINISTIC=1 but a cuDNN SDPA "
         "graph keeps a stream-K engine (%s); its output may not be bitwise "
-        "reproducible (issue #2128).\n",
+        "reproducible.\n",
         why);
   });
 }
@@ -1151,7 +1151,7 @@ static void sdpa_cudnn_impl(
           stderr,
           "[mlxcel-sdpa] warning: a %d-row masked SDPA over %d keys is "
           "shape-eligible for plan-cache bucketing but its layout declined it, "
-          "so this call rebuilds a cuDNN plan every round (issue #1820). Raise "
+          "so this call rebuilds a cuDNN plan every round. Raise "
           "MLXCEL_SDPA_PLAN_BUCKET_MAX_MB, or set "
           "MLXCEL_SDPA_PLAN_BUCKET_MAX_QUERIES=0 to hand these calls back to "
           "the MLXCEL_SDPA_FALLBACK_MAX_QUERIES ops fallback.\n",

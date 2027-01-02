@@ -27,6 +27,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 
+use mlxcel::cli::style;
 use mlxcel::cli::turbo_args::resolve_kv_cache_mode;
 use mlxcel::downloader::{
     ModelSourceOptions, resolve_model_source_quietly_with_options,
@@ -121,7 +122,7 @@ pub(crate) fn run_inspect(mut args: InspectArgs) -> Result<()> {
     }
 
     let banner = format_estimate(&args.model, &estimate);
-    println!("{banner}");
+    println!("{}", style::labels(&banner, style::stdout_color()));
     if let Some(external) =
         mlxcel::models::qwen4_exp::ple_footprint::external_ple_footprint(&args.model)
     {
@@ -139,8 +140,12 @@ pub(crate) fn run_inspect(mut args: InspectArgs) -> Result<()> {
         // "inspect ran successfully and reported over-capacity" with
         // "inspect itself failed".
         println!(
-            "Note: this configuration is expected to fail the `--estimate-memory` \
-             preflight on `mlxcel generate` / `mlxcel serve` unless `--force` is set."
+            "{}",
+            style::label(
+                "Note: this configuration is expected to fail the `--estimate-memory` \
+                 preflight on `mlxcel generate` / `mlxcel serve` unless `--force` is set.",
+                style::stdout_color()
+            )
         );
     }
 

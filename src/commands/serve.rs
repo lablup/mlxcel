@@ -481,7 +481,7 @@ fn run_serve_memory_preflight(
     );
 
     let banner = format_estimate(model_path, &estimate);
-    println!("{banner}");
+    mlxcel::cli_status!("{banner}");
 
     enforce_preflight(&estimate, args.force_memory, SERVE_PREFLIGHT_REMEDIATION)?;
     Ok(estimate.total_bytes)

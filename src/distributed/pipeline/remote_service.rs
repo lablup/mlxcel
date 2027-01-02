@@ -866,7 +866,7 @@ impl RemoteStageService {
                 let Some(nonce) = activation.reply_nonce else {
                     log_stage_drop(&format!(
                         "remote stage {}: forward activation for {}:{} carries no reply nonce; \
-                         dropping its logits (an entry stage older than #2694?)",
+                         dropping its logits (is the entry stage running an older mlxcel version?)",
                         self.stage_index, request_key, activation.micro_batch_id
                     ));
                     return Ok(());
@@ -1021,7 +1021,7 @@ impl RemoteStageService {
             (None, _) => {
                 log_stage_drop(&format!(
                     "remote stage {}: forward activation for {}:{} failed and carries no reply \
-                     nonce; dropping the error ({message}) (an entry stage older than #2694?)",
+                     nonce; dropping the error ({message}) (is the entry stage running an older mlxcel version?)",
                     self.stage_index,
                     loggable_peer_text(&request_key),
                     activation.micro_batch_id

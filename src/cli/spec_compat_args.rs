@@ -55,7 +55,7 @@ use super::ggml_compat_args::{
     reject_owned,
 };
 
-/// llama-server b10621 speculative compatibility options (#1433).
+/// llama-server b10621 speculative compatibility options.
 ///
 /// Flattened into both server binaries so the two surfaces cannot drift.
 #[derive(Args, Debug, Clone, Default)]

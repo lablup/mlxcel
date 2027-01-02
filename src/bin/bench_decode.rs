@@ -73,7 +73,7 @@ struct Args {
 
     /// Suppress every end-of-generation token so the measured pass always runs
     /// the full `--max-tokens` budget (b10621 `--ignore-eos`, the same
-    /// mechanism the server uses for #1436: a `-inf` token bias rather than a
+    /// mechanism the server uses: a `-inf` token bias rather than a
     /// cleared stop set, because the generator merges the model's own
     /// `eos_token_ids()` with `SamplingConfig::stop_token_ids` and emptying the
     /// latter would not reach the former).
@@ -82,6 +82,7 @@ struct Args {
     /// number of tokens: on the 2026-09-04 M1 Ultra sweep only 25% of models
     /// reached a 100-token budget and 16% stopped under 20 tokens, which makes
     /// per-model decode tok/s incomparable across the table.
+    // See #1436.
     #[arg(long)]
     ignore_eos: bool,
 
@@ -96,7 +97,8 @@ struct Args {
     /// Sampling temperature for both passes. The default 0 is greedy argmax,
     /// which is what the published sweeps measure; a positive value routes
     /// the draw through the categorical sampler (and its fused kernel where
-    /// the backend has one), so a profile can see what sampling costs (#2061).
+    /// the backend has one), so a profile can see what sampling costs.
+    // See #2061.
     #[arg(long, default_value_t = 0.0)]
     temperature: f32,
 
@@ -107,7 +109,8 @@ struct Args {
 
     /// Top-k cutoff for both passes. 0 disables it. Only has an effect with a
     /// positive `--temperature`; with `--top-p` it measures the joint filter,
-    /// whose rejection-kernel routing is capped by vocabulary (#2157).
+    /// whose rejection-kernel routing is capped by vocabulary.
+    // See #2157.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i32).range(0..))]
     top_k: i32,
 
@@ -116,13 +119,14 @@ struct Args {
     warmup_tokens: usize,
 
     /// Synthesize a deterministic prompt of exactly N tokens instead of using
-    /// `--prompt`, for long-prompt prefill benchmarking (epic #623 #624). The
+    /// `--prompt`, for long-prompt prefill benchmarking. The
     /// prompt is built by repeating a fixed corpus paragraph, tokenizing with
     /// the model's tokenizer, and truncating to N tokens, so it reproduces
     /// across models. Capped at the model's context window (leaving room for
     /// `--max-tokens` generation); the actual length used is reported in the
     /// `Prompt tokens` profile field. When unset, the short-prompt `--prompt`
     /// path is used unchanged.
+    // See #623, #624.
     #[arg(long, value_name = "N")]
     prompt_tokens: Option<usize>,
 

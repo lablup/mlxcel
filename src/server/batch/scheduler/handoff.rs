@@ -420,7 +420,7 @@ impl BatchScheduler {
                 "prefill-role handoff: the disaggregated handoff does not support this model's \
                  {:?} sequence-state backend; only pool-backed dense Fp16 families (qwen3 / \
                  llama3) can be handed off. Model-owned paged families (gemma3 / gemma4 / llama4 \
-                 / qwen3_5 / qwen3_next) keep their KV model-internal (issue #708).",
+                 / qwen3_5 / qwen3_next) keep their KV model-internal.",
                 self.engine.model().sequence_state_layout().backend
             );
         }

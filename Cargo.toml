@@ -221,6 +221,9 @@ blake3 = "1.8"
 
 # CLI
 clap = { version = "4.6.1", features = ["derive", "env"] }
+# Decides whether a stream takes color; clap uses it for `--help`, so one rule
+# covers help and the messages in `src/cli/style.rs`.
+anstream = "1"
 
 # Interactive chat REPL line editing (epic #92, issue #96). `rustyline`
 # provides the readline-style line editor (history, cursor movement,

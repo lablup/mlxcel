@@ -433,7 +433,7 @@ fn resolve_repo_id(repo_id: &str, opts: ModelSourceOptions<'_>, quiet: bool) -> 
     // The resume did not yield a loadable snapshot (e.g. a present-but-corrupt,
     // non-zero file the resume skipped). Fall back to the "clean re-download"
     // recovery from issue #465: force a full re-fetch of every file, then load.
-    eprintln!(
+    crate::cli_notice!(
         "[mlxcel] snapshot for '{repo_id}' still incomplete after resume; \
          re-fetching every file..."
     );

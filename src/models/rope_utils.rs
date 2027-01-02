@@ -831,7 +831,7 @@ fn report_unusable_rope_scaling_once(model_label: &str, rope_type: &str, reason:
         return false;
     }
 
-    eprintln!(
+    crate::cli_notice!(
         "warning: {model_label} declares rope_scaling type \"{rope_type}\", but {reason}. \
          The model is loaded with unscaled RoPE frequencies, which is the behavior it had \
          before this block was read at all. Short prompts are unaffected; long-context \

@@ -31,9 +31,8 @@
 //! and assert that every required flag, value-name, and accepted token
 //! appears in all three. Inside the same block they also forbid
 //! closed-repo issue/epic numbers from leaking back into operator-facing
-//! help text. The forbidden-substring check is intentionally scoped to
-//! each block, pre-existing references on unrelated flags elsewhere in
-//! the help output are out of scope for this invariant.
+//! help text; [`no_help_page_shows_an_issue_or_pr_number`] holds that for every
+//! help page of both binaries.
 //!
 //! When a future flag or mode is added to either shared group, all three
 //! binaries fail the test together, no drift is possible.
@@ -95,10 +94,8 @@ const EXPECTED_MODES: &[&str] = &[
 ];
 
 /// Substrings that MUST NOT appear within the TurboQuant KV-cache help block.
-/// Closed-repo issue/epic numbers leak internal tracking IDs into the public
-/// help text and have no value for end users. The check is scoped to the
-/// block introduced by this PR (the four shared TurboQuant flags); pre-existing
-/// references on unrelated server flags are out of scope for this invariant.
+/// Issue and epic numbers have no value for end users.
+/// [`no_help_page_shows_an_issue_or_pr_number`] covers every other help page.
 const FORBIDDEN_SUBSTRINGS: &[&str] = &["issue #", "epic #", "B-step #", "Issue #", "Epic #"];
 
 /// Env vars that any of the binaries' clap definitions consult via
@@ -111,7 +108,11 @@ const FORBIDDEN_SUBSTRINGS: &[&str] = &["issue #", "epic #", "B-step #", "Issue 
 /// Only the env vars consumed by `TurboKvCacheArgs` itself need to be
 /// cleared, the broader llama-server compatibility env vars are scoped to
 /// other flag groups whose help isn't asserted here.
-const ENV_TO_CLEAR_FOR_HELP: &[&str] = &["LLAMA_ARG_CACHE_TYPE_K", "LLAMA_ARG_CACHE_TYPE_V"];
+const ENV_TO_CLEAR_FOR_HELP: &[&str] = &[
+    "LLAMA_ARG_CACHE_TYPE_K",
+    "LLAMA_ARG_CACHE_TYPE_V",
+    "CLICOLOR_FORCE",
+];
 
 /// Run `--help` on a binary and return the resulting stdout. Panics with a
 /// descriptive message when the binary fails to execute.
@@ -1651,4 +1652,199 @@ fn every_flag_named_in_command_source_exists_in_some_help() {
          server flag-surface dump knows (a user told to pass one of these gets a clap error):\n{}",
         unknown.join("\n")
     );
+}
+
+/// Every help page of both binaries, as `(command line, text)`.
+fn all_help_pages() -> Vec<(String, String)> {
+    let mut commands = vec![("mlxcel", String::new()), ("mlxcel-server", String::new())];
+    // `flatten_help` lists the server's subcommands as usage lines.
+    let server = help_output("mlxcel-server", &["--help"]);
+    let server: BTreeSet<&str> = server
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("mlxcel-server "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|word| word.bytes().all(|b| b.is_ascii_lowercase()) && *word != "help")
+        .collect();
+    assert!(server.contains("download"), "{server:?}");
+    commands.extend(
+        server
+            .iter()
+            .map(|name| ("mlxcel-server", name.to_string())),
+    );
+    commands.extend(
+        mlxcel_subcommands()
+            .into_iter()
+            .map(|name| ("mlxcel", name)),
+    );
+    let mut pages = Vec::new();
+    for (bin, subcommand) in commands {
+        for flag in ["--help", "-h"] {
+            let mut args = vec![subcommand.as_str(), flag];
+            args.retain(|arg| !arg.is_empty());
+            pages.push((format!("{bin} {}", args.join(" ")), help_output(bin, &args)));
+        }
+    }
+    pages
+}
+
+/// A tracker number means nothing to someone reading `--help` (issue #4671).
+#[test]
+fn no_help_page_shows_an_issue_or_pr_number() {
+    let pages = all_help_pages();
+    assert!(pages.len() > 30, "only {} help pages found", pages.len());
+    for (command, help) in pages {
+        for line in help.lines() {
+            let numbered = line
+                .split('#')
+                .skip(1)
+                .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+            assert!(!numbered, "`{command}` shows an issue number: {line}");
+        }
+    }
+}
+
+/// Run a binary with its streams piped and only `color_env` deciding on color.
+fn piped(bin: &str, args: &[&str], color_env: &[(&str, &str)]) -> std::process::Output {
+    let (path, resolution) = resolve_repo_binary(bin);
+    let mut cmd = Command::new(&path);
+    cmd.args(args);
+    for key in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "RUST_LOG"] {
+        cmd.env_remove(key);
+    }
+    cmd.envs(color_env.iter().copied());
+    cmd.output()
+        .unwrap_or_else(|e| panic!("failed to spawn {bin} from {path:?}: {e}\n{resolution}"))
+}
+
+/// Help and a listing on stdout and an error on stderr follow one rule in both
+/// binaries, and color never changes the text.
+#[test]
+fn color_needs_a_terminal_or_a_request_and_never_changes_the_text() {
+    const ESC: u8 = 0x1b;
+    let force = ("CLICOLOR_FORCE", "1");
+    let cases: [(&str, &[&str], bool); 6] = [
+        ("mlxcel", &["--help"], true),
+        ("mlxcel", &["serve", "--help"], true),
+        ("mlxcel", &["arch"], true),
+        (
+            "mlxcel",
+            &["inspect", "-m", "/nonexistent/color-test"],
+            false,
+        ),
+        ("mlxcel-server", &["--help"], true),
+        ("mlxcel-server", &["--mmproj", "color-test.gguf"], false),
+    ];
+    for (bin, args, succeeds) in cases {
+        let plain = piped(bin, args, &[]);
+        let forced = piped(bin, args, &[force]);
+        let forced_empty = piped(bin, args, &[force, ("NO_COLOR", "")]);
+        let refused = piped(bin, args, &[force, ("NO_COLOR", "1")]);
+        assert_eq!(
+            plain.status.code(),
+            Some(i32::from(!succeeds)),
+            "{bin} {args:?}"
+        );
+        assert_eq!(forced.status, plain.status, "{bin} {args:?}");
+        for (colored, bare, other) in [
+            (&forced.stdout, &plain.stdout, &refused.stdout),
+            (&forced.stderr, &plain.stderr, &refused.stderr),
+        ] {
+            assert!(!bare.contains(&ESC), "{bin} {args:?} colored a pipe");
+            assert_eq!(bare, other, "{bin} {args:?} ignored NO_COLOR");
+            assert_eq!(&anstream::adapter::strip_bytes(colored).into_vec(), bare);
+        }
+        for output in [&forced, &forced_empty] {
+            let written = if succeeds {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            assert!(
+                written.contains(&ESC),
+                "{bin} {args:?} ignored CLICOLOR_FORCE"
+            );
+        }
+    }
+    let json = piped("mlxcel", &["arch", "--json"], &[force]);
+    assert!(json.status.success() && !json.stdout.contains(&ESC));
+}
+
+/// Run `mlxcel` with one stream on a terminal and the other on a pipe, and
+/// return what arrived on the terminal and on the pipe.
+#[cfg(unix)]
+fn on_a_terminal(args: &[&str], term: &str, stdout: bool) -> (Vec<u8>, Vec<u8>) {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::Stdio;
+
+    let (mut main, mut side) = (-1, -1);
+    let null = std::ptr::null_mut();
+    // SAFETY: both descriptors are written by a successful call, which the
+    // assertion checks, and each is owned exactly once below.
+    let (mut main, side) = unsafe {
+        let status = libc::openpty(&mut main, &mut side, null, null.cast(), null.cast());
+        assert_eq!(status, 0, "openpty: {}", std::io::Error::last_os_error());
+        (std::fs::File::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let (path, resolution) = resolve_repo_binary("mlxcel");
+    let mut cmd = Command::new(&path);
+    cmd.args(args).env("TERM", term).stdin(Stdio::null());
+    for key in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "CI", "RUST_LOG"] {
+        cmd.env_remove(key);
+    }
+    if stdout {
+        cmd.stdout(side).stderr(Stdio::piped());
+    } else {
+        cmd.stderr(side).stdout(Stdio::piped());
+    }
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn mlxcel from {path:?}: {e}\n{resolution}"));
+    // The command holds the terminal side; drop it so the read below ends.
+    drop(cmd);
+    let reader = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        // Linux reports the closed terminal as an error after the last byte.
+        let _ = main.read_to_end(&mut seen);
+        seen
+    });
+    let output = child.wait_with_output().expect("mlxcel should exit");
+    let piped = if stdout { output.stderr } else { output.stdout };
+    (reader.join().expect("the reader should not panic"), piped)
+}
+
+/// Each stream decides for itself: a listing is colored when stdout is the
+/// terminal, an error only when stderr is.
+#[cfg(unix)]
+#[test]
+fn each_stream_decides_on_color_by_its_own_terminal() {
+    const ESC: u8 = 0x1b;
+    let error = ["inspect", "-m", "/nonexistent/color-test"];
+    let (listing, _) = on_a_terminal(&["arch"], "xterm", true);
+    assert!(listing.contains(&ESC), "a listing on a terminal is colored");
+    let (_, piped_error) = on_a_terminal(&error, "xterm", true);
+    assert!(!piped_error.is_empty() && !piped_error.contains(&ESC));
+    let (shown_error, _) = on_a_terminal(&error, "xterm", false);
+    assert!(
+        shown_error.contains(&ESC),
+        "an error on a terminal is colored"
+    );
+    let (_, piped_listing) = on_a_terminal(&["arch"], "xterm", false);
+    assert!(!piped_listing.is_empty() && !piped_listing.contains(&ESC));
+    let (dumb, _) = on_a_terminal(&["arch"], "dumb", true);
+    assert!(!dumb.is_empty() && !dumb.contains(&ESC));
+}
+
+/// Returning the error from `main` ignored a failed write, and so does this.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritable_stderr_keeps_the_exit_status() {
+    let (path, _) = resolve_repo_binary("mlxcel");
+    let full = std::fs::File::create("/dev/full").expect("/dev/full should open");
+    let status = Command::new(path)
+        .args(["inspect", "-m", "/nonexistent/color-test"])
+        .stderr(full)
+        .status()
+        .expect("mlxcel should run");
+    assert_eq!(status.code(), Some(1));
 }

@@ -67,7 +67,7 @@ impl ExperimentalBackend {
 fn not_implemented<T>() -> Result<T> {
     anyhow::bail!(
         "the experimental non-MLX compute backend is a seam scaffold only \
-         (issue #338 landed the backend boundary, not any engine); no \
+         (only the backend boundary exists, not any engine); no \
          forward-execution engine is wired in yet"
     )
 }

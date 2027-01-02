@@ -11,7 +11,7 @@ const settingsBaseStrings = [
   { key: 'settings.server.model.none', en: 'No model selected', ko: '선택한 모델 없음', test_id: 'settings-server-model-none' },
   { key: 'settings.server.context.title', en: 'Effective context · observed, not estimated', ko: '실제 컨텍스트 · 추정이 아닌 관측값', test_id: 'settings-server-context-title' },
   { key: 'settings.server.context.n_ctx', en: 'Per-slot context tokens', ko: '슬롯별 컨텍스트 토큰', test_id: 'settings-server-context-n-ctx' },
-  { key: 'settings.server.context.n_ctx_hint', en: 'Zero/missing is unknown; do not multiply this value into a shared-pool capacity. Unified KV remains separate work (#1815).', ko: '0 또는 누락은 알 수 없음입니다. 이 값에 슬롯 수를 곱해 공유 풀 용량으로 간주하지 않습니다. 통합 KV는 별도 작업입니다 (#1815).', test_id: 'settings-server-context-n-ctx-hint' },
+  { key: 'settings.server.context.n_ctx_hint', en: 'Zero/missing is unknown; do not multiply this value into a shared-pool capacity.', ko: '0 또는 누락은 알 수 없음입니다. 이 값에 슬롯 수를 곱해 공유 풀 용량으로 간주하지 않습니다.', test_id: 'settings-server-context-n-ctx-hint' },
   { key: 'settings.server.context.slots', en: 'Configured slots', ko: '설정된 슬롯', test_id: 'settings-server-context-slots' },
   { key: 'settings.server.context.kv_mode', en: 'Active KV cache mode', ko: '현재 KV 캐시 모드', test_id: 'settings-server-context-kv-mode' },
   { key: 'settings.server.context.source', en: 'Read from /props: n_ctx, total_slots and kv_cache_mode.', ko: '/props의 n_ctx, total_slots, kv_cache_mode 값입니다.', test_id: 'settings-server-context-source' },

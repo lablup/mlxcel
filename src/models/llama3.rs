@@ -403,7 +403,7 @@ fn report_fused_rope_bypass_once(reasons: &[&str], bypasses_rope_append: bool) {
     }
 
     NOTICE.call_once(|| {
-        eprintln!(
+        crate::cli_notice!(
             "note: this checkpoint sets {}, so the fused RoPE fast path(s) requested by {} are \
              bypassed. Those launchers build their rotary frequencies from a plain `rope_theta` \
              inside C++ and have no parameter for a precomputed frequency table; the two \

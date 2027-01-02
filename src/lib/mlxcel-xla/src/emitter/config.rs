@@ -2788,7 +2788,7 @@ impl Config {
                 return Err(format!(
                     "the OpenXLA backend cannot run this model on Metal: its {what} {shape:?} \
                      takes {:.2} GiB in f32, and IREE handles at most {} GiB of it correctly \
-                     there (issue #4452); {remedy}",
+                     there; {remedy}",
                     bytes as f64 / (1u64 << 30) as f64,
                     limit >> 30
                 ));
@@ -2812,7 +2812,7 @@ impl Config {
             return Err(format!(
                 "the OpenXLA backend cannot run this model on Metal at a context capacity of \
                  {capacity}: with {} attention heads IREE computes a prefill of that size wrong \
-                 there (issue #4452); set MLXCEL_XLA_CONTEXT_CAPACITY to a multiple of \
+                 there; set MLXCEL_XLA_CONTEXT_CAPACITY to a multiple of \
                  {METAL_CAPACITY_MULTIPLE}",
                 self.n_q
             ));

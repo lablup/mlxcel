@@ -63,6 +63,7 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use serde_json::json;
 
+use mlxcel::cli::style;
 use mlxcel::initialize_runtime_checked;
 use mlxcel::server::chat_template::ChatMessage;
 use mlxcel::server::in_process::InProcessServer;
@@ -191,7 +192,7 @@ pub fn run_chat(mut opts: ChatOptions) -> Result<()> {
     // fails fast and the transcript holds the encoded bytes from then on.
     let initial_images = if opts.no_chat_template {
         if !opts.images.is_empty() {
-            eprintln!(
+            mlxcel::cli_notice!(
                 "Note: --image is ignored with --no-chat-template; raw turns carry no media."
             );
         }
@@ -215,15 +216,17 @@ pub fn run_chat(mut opts: ChatOptions) -> Result<()> {
     opts.server.prompt_cache = true;
     opts.server.warmup = false;
 
-    println!("Loading model from {model_path:?}...");
+    mlxcel::cli_status!("Loading model from {model_path:?}...");
     let load_start = Instant::now();
     let server = InProcessServer::start(&opts.server.startup(&model_path))?;
-    println!(
+    mlxcel::cli_status!(
         "Model loaded in {:.2}s.",
         load_start.elapsed().as_secs_f64()
     );
     if opts.server.max_tokens.is_none() {
-        println!("Per-turn output: unlimited (-1) -> until EOS or the model context window.");
+        mlxcel::cli_status!(
+            "Per-turn output: unlimited (-1) -> until EOS or the model context window."
+        );
     }
     warn_if_base_model(&server, opts.no_chat_template);
 
@@ -261,7 +264,9 @@ pub fn run_chat(mut opts: ChatOptions) -> Result<()> {
                 continue;
             }
             SlashOutcome::Image(_) if opts.no_chat_template => {
-                eprintln!("error: /image needs the chat template; raw turns carry no media.");
+                mlxcel::cli_notice!(
+                    "error: /image needs the chat template; raw turns carry no media."
+                );
                 continue;
             }
             SlashOutcome::Image(path) => {
@@ -273,17 +278,20 @@ pub fn run_chat(mut opts: ChatOptions) -> Result<()> {
                     1,
                     server_image_cap(),
                 ) {
-                    eprintln!("error: cannot attach {}: {reason}", path.display());
+                    mlxcel::cli_notice!("error: cannot attach {}: {reason}", path.display());
                     continue;
                 }
                 // Read now, once: the transcript keeps the encoded image, so
                 // later turns never depend on the file still being there.
                 match image_data_uri(&path) {
                     Ok(uri) => {
-                        println!("Image {} attached to the next message.", path.display());
+                        mlxcel::cli_status!(
+                            "Image {} attached to the next message.",
+                            path.display()
+                        );
                         pending_images.push(uri);
                     }
-                    Err(err) => eprintln!("error: {err:#}"),
+                    Err(err) => mlxcel::cli_notice!("error: {err:#}"),
                 }
                 continue;
             }
@@ -340,23 +348,27 @@ pub fn run_chat(mut opts: ChatOptions) -> Result<()> {
             }
             Err(err) => {
                 println!();
-                eprintln!("error: {err:#}");
+                mlxcel::cli_notice!("error: {err:#}");
                 transcript.pop();
             }
         }
     }
 
-    println!("Bye!");
+    mlxcel::cli_status!("Bye!");
     server.shutdown()
 }
 
 /// Print the one-time greeting / help hint.
 fn print_banner(interactive: bool) {
     println!();
-    println!("mlxcel interactive chat. Type a message and press Enter.");
-    println!("Commands: /bye (exit), /clear (reset conversation), /image <path>, /? or /help.");
-    println!("Multiline: open and close a block with {MULTILINE_FENCE} on their own lines.");
-    println!("Ctrl-C while a reply streams stops that reply; a second Ctrl-C quits.");
+    mlxcel::cli_status!("mlxcel interactive chat. Type a message and press Enter.");
+    mlxcel::cli_status!(
+        "Commands: /bye (exit), /clear (reset conversation), /image <path>, /? or /help."
+    );
+    mlxcel::cli_status!(
+        "Multiline: open and close a block with {MULTILINE_FENCE} on their own lines."
+    );
+    mlxcel::cli_status!("Ctrl-C while a reply streams stops that reply; a second Ctrl-C quits.");
     if !interactive {
         // Piped / redirected stdin: say so instead of looking hung.
         eprintln!("(non-interactive stdin detected: reading messages until EOF)");
@@ -375,7 +387,7 @@ fn read_input(editor: &mut DefaultEditor, interactive: bool) -> Action {
         Err(ReadlineError::Eof) => return Action::Exit,
         // Ctrl-C cancels the current line without exiting the REPL.
         Err(ReadlineError::Interrupted) => {
-            println!("(^C — type /bye to exit)");
+            mlxcel::cli_status!("(^C — type /bye to exit)");
             return Action::Empty;
         }
         Err(_) => return Action::Exit,
@@ -432,7 +444,7 @@ fn read_multiline_block(editor: &mut DefaultEditor, first_rest: &str) -> Action 
             // EOF mid-block: send whatever was accumulated so we never hang.
             Err(ReadlineError::Eof) => return finalize_multiline(&buf),
             Err(ReadlineError::Interrupted) => {
-                println!("(^C — multiline input discarded)");
+                mlxcel::cli_status!("(^C — multiline input discarded)");
                 return Action::Empty;
             }
             Err(_) => return Action::Exit,
@@ -464,7 +476,7 @@ fn handle_slash_command(input: &str, transcript: &mut Vec<Turn>) -> SlashOutcome
         "/bye" => SlashOutcome::Exit,
         "/clear" => {
             transcript.clear();
-            println!("Conversation cleared.");
+            mlxcel::cli_status!("Conversation cleared.");
             SlashOutcome::Cleared
         }
         "/image" => {
@@ -489,12 +501,15 @@ fn handle_slash_command(input: &str, transcript: &mut Vec<Turn>) -> SlashOutcome
 
 /// Print the slash-command help block (`/?`).
 fn print_help() {
-    println!("Available commands:");
-    println!("  /bye           Exit the chat.");
-    println!("  /clear         Reset the conversation (clears all prior turns).");
-    println!("  /image <path>  Attach an image to the next message (vision models).");
-    println!("  /?, /help      Show this help.");
-    println!("  {MULTILINE_FENCE} ... {MULTILINE_FENCE}   Wrap multiline input as one message.");
+    let help = format!(
+        "Available commands:\n\
+         \x20 /bye           Exit the chat.\n\
+         \x20 /clear         Reset the conversation (clears all prior turns).\n\
+         \x20 /image <path>  Attach an image to the next message (vision models).\n\
+         \x20 /?, /help      Show this help.\n\
+         \x20 {MULTILINE_FENCE} ... {MULTILINE_FENCE}   Wrap multiline input as one message."
+    );
+    println!("{}", style::entries(&help, style::stdout_color()));
 }
 
 /// Raw, role-less concatenation for the explicit `--no-chat-template` path

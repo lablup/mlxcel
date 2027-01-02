@@ -74,7 +74,7 @@ Precedence is explicit startup CLI/environment pins, then the operation profile,
 
 ## Server: observed context
 
-Read active `/props` after a successful reload. `n_ctx` is an effective per-slot context; zero/missing means unknown. `total_slots`, actual KV mode and geometry are separate facts, not a calculated shared-pool capacity: do not multiply the per-slot value into a shared-pool capacity. Unified KV work remains tracked separately in #1815. When `/props` does not answer, the tab says so and asks for a restart with `--props`.
+Read active `/props` after a successful reload. `n_ctx` is an effective per-slot context; zero/missing means unknown. `total_slots`, actual KV mode and geometry are separate facts, not a calculated shared-pool capacity: do not multiply the per-slot value into a shared-pool capacity. When `/props` does not answer, the tab says so and asks for a restart with `--props`.
 
 Optional raw tokenization checks are sent only when Check is pressed and never persisted. Raw tokens exclude chat templates, conversation history and media, so the count is a lower bound; it never certifies that a complete chat request fits, and server validation is final.
 

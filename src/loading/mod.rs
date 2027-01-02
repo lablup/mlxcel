@@ -918,12 +918,10 @@ fn maybe_disable_cuda_graphs_for_model(model_type: ModelType) {
     // captured decode is deterministic and coherent. Other families (Gemma 3,
     // Qwen 3.5, etc.) are unaffected and keep capture on.
     let hazard = match model_type {
-        ModelType::Gemma4 | ModelType::Gemma4VLM | ModelType::Gemma4Unified => {
-            Some(("Gemma 4", "#688"))
-        }
+        ModelType::Gemma4 | ModelType::Gemma4VLM | ModelType::Gemma4Unified => Some("Gemma 4"),
         _ => None,
     };
-    let Some((family, issue)) = hazard else {
+    let Some(family) = hazard else {
         return;
     };
     // Respect an explicit operator override (either direction).
@@ -934,7 +932,7 @@ fn maybe_disable_cuda_graphs_for_model(model_type: ModelType) {
     if cuda_graph_hazard_cleared_on(capability) {
         tracing::info!(
             "{family} detected on compute capability {}.{}: keeping CUDA graph capture \
-             on; the decode collapse from issue {issue} does not reproduce there.",
+             on; the decode collapse seen on other devices does not reproduce there.",
             capability.map_or(0, |c| c.0),
             capability.map_or(0, |c| c.1)
         );
@@ -960,7 +958,7 @@ fn maybe_disable_cuda_graphs_for_model(model_type: ModelType) {
     mlxcel_core::native_env::log_effective_native_env();
     tracing::info!(
         "{family} detected: disabling CUDA graph capture (MLX_USE_CUDA_GRAPHS=0) to \
-         avoid the decode-path graph hazard from issue {issue}. Set MLX_USE_CUDA_GRAPHS \
+         avoid the decode-path graph hazard. Set MLX_USE_CUDA_GRAPHS \
          explicitly to override."
     );
 }

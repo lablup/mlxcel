@@ -55,13 +55,13 @@ pub(crate) struct EmbedArgs {
 
     /// Pooling override: `mean`, `cls` or `last`, the b10621 `--pooling`
     /// spellings mlxcel implements. Unset uses the checkpoint's
-    /// `1_Pooling/config.json`, then the family default (#1452).
+    /// `1_Pooling/config.json`, then the family default.
     #[arg(long = "pooling", value_name = "{mean,cls,last}")]
     pub(crate) pooling: Option<String>,
 
     /// Embedding normalization, b10621's `--embd-normalize` domain: `-1` none,
     /// `0` max absolute int16, `1` taxicab, `2` euclidean, above 2 that p-norm.
-    /// Unset uses the checkpoint's own `normalize` flag (#1452).
+    /// Unset uses the checkpoint's own `normalize` flag.
     #[arg(
         long = "embd-normalize",
         value_name = "N",

@@ -23,6 +23,7 @@ use anyhow::{Context, Result, bail};
 
 use mlxcel::audio::encode_wav_pcm16;
 use mlxcel::audio::loudness::ABSOLUTE_GATE_LUFS;
+use mlxcel::cli::style;
 use mlxcel::downloader::resolve_model_source;
 use mlxcel::execution::memory_estimate::{enforce_preflight, format_pipeline_estimate};
 use mlxcel::imagegen::run::{prepare_output_dir, random_seed};
@@ -220,7 +221,7 @@ fn run_generate_music_with(args: GenerateMusicArgs, families: &[MusicFamily]) ->
     let song = &music.output;
     let wav = encode_wav_pcm16(&song.samples, song.sample_rate, song.channels);
     std::fs::write(&output, wav).with_context(|| format!("cannot write {}", output.display()))?;
-    print!("{}", report(&music));
+    print!("{}", report(&music, style::stdout_color()));
     println!(
         "peak memory: {:.2} GiB",
         mlxcel_core::memory::peak_memory() as f64 / f64::from(1u32 << 30)
@@ -229,8 +230,9 @@ fn run_generate_music_with(args: GenerateMusicArgs, families: &[MusicFamily]) ->
     Ok(())
 }
 
-/// What the run made, as text.
-fn report(music: &GeneratedMusic) -> String {
+/// What the run made, as text. The plan and the score are generated, so only
+/// the warnings take color.
+fn report(music: &GeneratedMusic, color: bool) -> String {
     use std::fmt::Write as _;
     let song = &music.output;
     let mut text = format!("plan:\n{}\n", song.plan);
@@ -238,7 +240,11 @@ fn report(music: &GeneratedMusic) -> String {
         let _ = writeln!(text, "score:\n{score}");
     }
     for warning in &song.warnings {
-        let _ = writeln!(text, "warning: {warning}");
+        let _ = writeln!(
+            text,
+            "{}",
+            style::label(&format!("warning: {warning}"), color)
+        );
     }
     let _ = writeln!(text, "music tokens: {}", song.tokens.len());
     for stage in &song.stages {

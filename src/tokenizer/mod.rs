@@ -2427,7 +2427,7 @@ fn ensure_bos_post_processor(tokenizer: &mut tokenizers::Tokenizer, model_path: 
                 bos_token,
                 bos_id,
                 "tokenizer.json lacks the Gemma BOS post-processor; installed \
-                 the standard `<bos> $A` TemplateProcessing (issue #686)"
+                 the standard `<bos> $A` TemplateProcessing"
             );
         }
         Err(err) => {
@@ -2530,7 +2530,7 @@ fn build_diffusion_gemma_tokenizer(tokenizer_json_path: &Path) -> Result<tokeniz
             tokenizer_json = %tokenizer_json_path.display(),
             markers = ?demoted,
             "demoted DiffusionGemma tool-parser markers from special to non-special \
-             added tokens so skip-special decode retains them (issue #778)"
+             added tokens so skip-special decode retains them"
         );
     }
 

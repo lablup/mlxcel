@@ -29,7 +29,7 @@ use std::path::PathBuf;
 /// [`crate::downloader::DownloadOptions`], and the binary entry points are
 /// thin shims that call [`crate::downloader::download_repo`].
 #[derive(Args, Debug, Clone)]
-#[command(after_help = "\
+#[command(after_help = crate::cli::style::help_footer("\
 Examples:
   # Default destination is the global store at
   # ${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models/<owner>/<name>:
@@ -57,7 +57,7 @@ Examples:
   mlxcel download mlx-community/Qwen3-4B-4bit --force
 
   # Fetch selected allow-listed files only (repeatable glob patterns):
-  mlxcel download thinkingmachines/Inkling-Small --include config.json mtp.safetensors")]
+  mlxcel download thinkingmachines/Inkling-Small --include config.json mtp.safetensors"))]
 pub struct DownloadArgs {
     /// HuggingFace repository id, e.g. `mlx-community/Qwen3-4B-4bit`.
     #[arg(value_name = "REPO_ID")]

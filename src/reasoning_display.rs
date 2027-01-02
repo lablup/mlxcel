@@ -22,11 +22,9 @@
 //! display runs its decoded reply through the same `StreamFilter`
 //! ([`render_full`]), so one splitter decides what is reasoning everywhere.
 
+use crate::cli::style::{DIM, RESET};
 use crate::server::tool_calls::stream_filter::{FilterOutput, StreamFilter};
 use crate::tokenizer::ThinkingMarkers;
-
-const DIM: &str = "\x1b[2m";
-const RESET: &str = "\x1b[0m";
 
 /// Whether a rendered prompt primed an open reasoning channel that the model
 /// is expected to close in its generation: the tokenizer exposes a marker

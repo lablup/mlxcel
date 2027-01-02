@@ -122,7 +122,7 @@ pub fn load_embedding_weights(model_dir: &Path, config: &Value) -> Result<Weight
 pub fn embedding_family_not_yet_supported(model_type: ModelType) -> anyhow::Error {
     anyhow::anyhow!(
         "{} ({model_type:?}) is detected as an embedding checkpoint, but this embedding \
-         family is not yet supported by /v1/embeddings (epic #1348 tracks the port)",
+         family is not yet supported by /v1/embeddings",
         model_type.display_name()
     )
 }

@@ -447,7 +447,7 @@ fn require_secure_endpoint_for_token(endpoint: &str, token: Option<&str>) -> Res
         return Ok(());
     }
     if is_insecure_endpoint_opt_out() {
-        eprintln!(
+        crate::cli_notice!(
             "[mlxcel download] warning: {INSECURE_ENDPOINT_OPT_OUT} is set; sending HF token over \
              plaintext endpoint '{endpoint}'. The token can be intercepted on the network path."
         );
@@ -471,7 +471,7 @@ fn cleanup_stale_partials(local_dir: &Path) {
     let read_dir = match fs::read_dir(local_dir) {
         Ok(d) => d,
         Err(err) => {
-            eprintln!(
+            crate::cli_notice!(
                 "[mlxcel download] warning: could not scan {} for stale partials: {err}",
                 local_dir.display()
             );
@@ -510,7 +510,7 @@ fn cleanup_stale_partials(local_dir: &Path) {
             continue;
         }
         if let Err(err) = fs::remove_file(&path) {
-            eprintln!(
+            crate::cli_notice!(
                 "[mlxcel download] warning: failed to remove stale partial {}: {err}",
                 path.display()
             );

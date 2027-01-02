@@ -4000,7 +4000,7 @@ pub fn gemma3n_bf16_key(_key: &str) -> bool {
 /// Used by: load_text_weights, load_vlm_weights_common
 pub fn warn_bf16_precision() {
     if std::env::var("MLXCEL_NO_PRECISION_WARNING").is_err() {
-        eprintln!(
+        crate::cli_notice!(
             "Note: This model uses bf16 weights. On Apple Silicon, quantized models (4bit/8bit) are significantly faster. Consider using a quantized variant from mlx-community."
         );
     }

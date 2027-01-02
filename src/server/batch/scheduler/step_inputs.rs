@@ -101,7 +101,7 @@ impl BatchScheduler {
             Ok(buffers) => {
                 tracing::info!(
                     capacity_bytes = buffers.capacity_bytes(),
-                    "decode step inputs: persistent device buffer with pinned staging (#3667)"
+                    "decode step inputs: persistent device buffer with pinned staging"
                 );
                 StepInputsSlot::On(buffers)
             }

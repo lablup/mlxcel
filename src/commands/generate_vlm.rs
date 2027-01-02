@@ -51,10 +51,10 @@ pub(crate) fn run_speech_synthesis(
         );
     };
 
-    println!("Loading Qwen3-Omni speech stack (talker + code2wav)...");
+    mlxcel::cli_status!("Loading Qwen3-Omni speech stack (talker + code2wav)...");
     let load_start = std::time::Instant::now();
     let speech = mlxcel::load_qwen3_omni_speech(Path::new(&args.model.model))?;
-    println!(
+    mlxcel::cli_status!(
         "Speech stack loaded in {:.2}s. Synthesizing speech (speaker: {})...",
         load_start.elapsed().as_secs_f64(),
         args.generation.speaker
@@ -75,7 +75,7 @@ pub(crate) fn run_speech_synthesis(
     std::fs::write(wav_path, wav)
         .map_err(|e| anyhow::anyhow!("Failed to write WAV file {}: {e}", wav_path.display()))?;
 
-    println!(
+    mlxcel::cli_status!(
         "[Speech] {} codec frames = {:.2}s of audio (synthesized in {:.2}s) -> {}",
         output.frames,
         output.samples.len() as f64 / f64::from(output.sample_rate),

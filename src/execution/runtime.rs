@@ -531,7 +531,7 @@ fn should_warn_cpu_only_on_nvidia_host(
 
 /// Loud one-time startup warning for the CPU-only-build-on-NVIDIA-host footgun.
 fn warn_cpu_only_on_nvidia_host() {
-    eprintln!(
+    crate::cli_notice!(
         "warning: an NVIDIA GPU is present but this mlxcel binary was built \
          without CUDA support, so it is running on the CPU (orders of magnitude \
          slower).\n         \

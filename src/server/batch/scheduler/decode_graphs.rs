@@ -48,7 +48,7 @@ impl BatchScheduler {
         tracing::info!(
             ?mode,
             max_bucket = ?cap,
-            "decode graphs: eligible CUDA decode steps are captured once and replayed (#3668)"
+            "decode graphs: eligible CUDA decode steps are captured once and replayed"
         );
     }
 

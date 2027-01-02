@@ -245,7 +245,7 @@ fn warn_once(key: &Path, message: impl FnOnce() -> String) {
         .map(|mut seen| seen.insert(key.to_path_buf()))
         .unwrap_or(true);
     if first {
-        eprintln!("[mlxcel] warning: {}", message());
+        crate::cli_notice!("[mlxcel] warning: {}", message());
     }
 }
 

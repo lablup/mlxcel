@@ -51,13 +51,13 @@ fn prepare_diffusion_vision(
         .iter()
         .map(|path| super::generate_vlm::open_image(path))
         .collect::<Result<Vec<_>>>()?;
-    println!("Loaded {} image(s).", images.len());
+    mlxcel::cli_status!("Loaded {} image(s).", images.len());
 
     let prepared = model
         .prepare_image_prompt(model_dir, &images, prompt_tokens)
         .map_err(|e| anyhow!("{e}"))?;
 
-    println!(
+    mlxcel::cli_status!(
         "DiffusionGemma: expanded {} image(s) into {} soft token(s) ({} total prompt tokens)",
         images.len(),
         prepared.num_soft_tokens.iter().sum::<usize>(),
@@ -96,25 +96,33 @@ pub(crate) fn diffusion_options_from_args(args: &GenerateArgs) -> Result<Diffusi
 fn print_diffusion_stats(stats: &DiffusionGenerationStats, profile: bool) {
     println!();
     println!();
-    println!(
+    mlxcel::cli_status!(
         "[Generated {} tokens in {:.2}s = {:.2} tok/s]",
-        stats.generated_tokens, stats.generation_time_s, stats.generation_tps
+        stats.generated_tokens,
+        stats.generation_time_s,
+        stats.generation_tps
     );
     if profile {
-        println!("[Diffusion Profile]");
-        println!(
+        mlxcel::cli_status!("[Diffusion Profile]");
+        mlxcel::cli_status!(
             "  Prompt: {} tokens in {:.3}s = {:.2} tok/s",
-            stats.prompt_tokens, stats.prompt_time_s, stats.prompt_tps
+            stats.prompt_tokens,
+            stats.prompt_time_s,
+            stats.prompt_tps
         );
-        println!(
+        mlxcel::cli_status!(
             "  Canvas: {} tokens across {} blocks = {:.2} tok/s",
-            stats.canvas_tokens, stats.blocks, stats.canvas_tps
+            stats.canvas_tokens,
+            stats.blocks,
+            stats.canvas_tps
         );
-        println!(
+        mlxcel::cli_status!(
             "  Denoising: {} steps, work {} tokens = {:.2} work tok/s",
-            stats.denoising_steps, stats.work_tokens, stats.work_tps
+            stats.denoising_steps,
+            stats.work_tokens,
+            stats.work_tps
         );
-        println!("  Finish reason: {:?}", stats.finish_reason);
+        mlxcel::cli_status!("  Finish reason: {:?}", stats.finish_reason);
     }
 }
 

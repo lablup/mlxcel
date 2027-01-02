@@ -44,6 +44,7 @@ pub mod rope_args;
 pub mod slot_args;
 pub mod spec_compat_args;
 pub mod speculative_args;
+pub mod style;
 pub mod turbo_args;
 pub mod ui_compat_args;
 

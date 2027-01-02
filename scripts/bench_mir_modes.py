@@ -98,7 +98,8 @@ def run(args, model, prompt, mode, block):
     command.extend(["-m", model, "-p", prompt, "-n", str(args.tokens), "--generation-mode", mode])
     if block is not None:
         command.extend(["--diffusion-block-length", str(block)])
-    env = {**os.environ, "MLXCEL_PRINT_TOKEN_IDS": "1"}
+    # NO_COLOR: the patterns above match at the start of a line.
+    env = {**os.environ, "MLXCEL_PRINT_TOKEN_IDS": "1", "NO_COLOR": "1"}
     time.sleep(args.cooldown)
     done = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
                           check=False, env=env)

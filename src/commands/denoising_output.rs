@@ -23,7 +23,6 @@
 //! frames and not generation time.
 
 use std::cell::RefCell;
-use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 #[cfg(unix)]
@@ -67,7 +66,7 @@ pub(super) fn note_without_denoising(model_path: &Path, diffusion: &DiffusionCli
 
 /// The notice for a run that does not get as far as choosing a decode mode.
 pub(super) fn note_diffusing_ignored() {
-    eprintln!(
+    mlxcel::cli_notice!(
         "Note: --diffusing has no effect on this run. It shows the denoising of one-shot prompts on DiffusionGemma, and on MIR with --generation-mode diffusion or linear_speculative."
     );
 }
@@ -187,14 +186,9 @@ fn choose_sink(
     let Some(size) = redraws.then(size_now).flatten() else {
         return Sink::Append(RefCell::new(out));
     };
-    let color = wants_color(std::env::var_os("NO_COLOR").as_deref());
+    let color = mlxcel::cli::style::stdout_color();
     let view = DenoisingView::new(color, size, echoed);
     Sink::Redraw(Display::start(view, size_now, out))
-}
-
-/// Changes are colored unless `NO_COLOR` is set to something.
-fn wants_color(no_color: Option<&OsStr>) -> bool {
-    no_color.is_none_or(OsStr::is_empty)
 }
 
 /// Whether stdout is a terminal that understands cursor movement.

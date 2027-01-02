@@ -1253,7 +1253,7 @@ impl SwitchLinear {
         debug_assert!(
             !(sorted && lhs.is_some()),
             "an explicit lhs_indices clears right_sorted and loses the sorted MoE prefill \
-             kernel on every backend (issue #2241); pass None with sorted = true"
+             kernel on every backend; pass None with sorted = true"
         );
         // Null selects MLX's default. Otherwise it borrows `lhs`, which lives
         // for the whole call, so the FFI calls below never see a dangling
@@ -3660,7 +3660,7 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!(
+    crate::cli_notice!(
         "warning: grouped MoE expert routing is disabled because {}. config n_group={n_group}, \
          topk_group={topk_group}; router scores {shape:?}. Every token now routes as if the \
          model declared no expert groups, which changes which experts it selects. Correct \

@@ -81,11 +81,11 @@ pub const MCP_HELP_HEADING: &str = "MCP Tool Options";
 ///
 /// The `--webui` / `--no-webui` pair is mlxcel's own product flag for the
 /// bundled WebUI, so it is visible here under its own
-/// [`WEBUI_HELP_HEADING`] (#1900); `--ui` / `--no-ui` stay hidden aliases of
+/// [`WEBUI_HELP_HEADING`]; `--ui` / `--no-ui` stay hidden aliases of
 /// it for b10621 compatibility. The MCP flags are visible under
 /// [`MCP_HELP_HEADING`]: `--mcp-tools` and its bounds are mlxcel product
 /// flags, and the two b10621 server-set spellings are accepted only together
-/// with that opt-in ([`crate::server::mcp::resolve_mcp_startup`], #1457).
+/// with that opt-in ([`crate::server::mcp::resolve_mcp_startup`]).
 /// Every other argument is a hidden llama-server compatibility surface that
 /// fails startup in [`Self::ensure_supported`].
 #[derive(Debug, Clone, Default, Args)]

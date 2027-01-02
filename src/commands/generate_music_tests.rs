@@ -270,7 +270,7 @@ fn the_report_holds_what_was_made() {
             gain: 0.825_6,
         },
     };
-    let text = report(&music);
+    let text = report(&music, false);
     assert_eq!(
         text,
         "plan:\nthe plan\nscore:\nK:C\nwarning: repeated\nmusic tokens: 3\n\
@@ -280,7 +280,7 @@ fn the_report_holds_what_was_made() {
     );
     music.level.loudness = None;
     music.level.gain = 1.0;
-    let silent = report(&music);
+    let silent = report(&music, false);
     assert_eq!(
         silent.lines().last(),
         Some("measured loudness: below -70 LUFS, gain: 1.0000")
