@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "mlxcel"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "anstream",
  "anyhow",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "mlxcel-core"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "cmake",
  "ctor",
@@ -2332,21 +2332,21 @@ dependencies = [
 
 [[package]]
 name = "mlxcel-mlx-pin"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "mlxcel-model-spec"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "mlxcel-surgery"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "anyhow",
  "globset",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "mlxcel-xla"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "cc",
  "libc",

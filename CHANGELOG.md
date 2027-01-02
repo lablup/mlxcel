@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Current main highlights
 
-The current `main` branch tracks v0.10.0-rc.1. This release candidate added ACE-Music song generation, Muse Glimmer 1.5 with image and video input, Qwen4 speculative decoding on CUDA, per-tenant prompt-cache isolation, and a wider OpenXLA model range.
+The current `main` branch tracks v0.10.0-rc.2. This release candidate added block diffusion and self-speculative decoding for MIR-11B, a visible denoising process in the WebUI and the terminal, FP4 precision tuning on Blackwell GPUs, a Linux one-line installer, and llama-server v1.2.0 compatibility.
 
 - **Seeded sampling no longer depends on the batch.** A request that sets `seed` and samples without a truncation filter (the server's default `top_k`, `top_p` and `min_p` count, so set them off) draws Gumbel noise keyed by (seed, token position, token id), so with identical logits its continuation is the same alone, inside a batch, across prefill chunkings and for any prompt-lookup or DFlash draft count. MTP speculative decoding is keyed too (#4154): a seeded unfiltered MTP request samples every verify position with its keyed draw instead of following the argmax after its first token, so given the same logits it emits plain keyed decode's tokens for any draft count and batch (its acceptance rate is lower than a greedy request's). Keying holds the draw fixed, not the logits: an MTP verify forward's logits can differ from single-token decode's (by up to 0.44 nats on Gemma 4 12B), so on a real model a seeded MTP request can still diverge from classic decode of the same request and from its own run next to other requests. Unseeded and filtered MTP requests still follow the argmax after their first token, as before. Seeded unfiltered output therefore differs from previous releases for the same seed. See [Seeded sampling does not depend on the batch](docs/CONTINUOUS_BATCHING.md#seeded-sampling-does-not-depend-on-the-batch).
 - **AMD GPU (ROCm) support, official since 0.8.** `--features rocm` builds mlxcel on Linux and on Windows x86_64 against an MLX ROCm backend vendored into the source tree as the ROCm part of mlxcelverse, applied on the same pinned MLX commit as the Metal and CUDA builds. Affine, mxfp8, and mxfp4 checkpoints, including gpt-oss MoE experts, run on RDNA 3.5 (`gfx1151`); the fused kernels with a HIP port (BitLinear, the samplers, the SSM update step, the Mamba1 scan, the decode-MoE kernels, xIELU, the add3 LayerNorm, and the fused add-RMSNorm and RoPE + append, which are on by default on ROCm) run natively and the rest fall back to MLX graphs. See [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) and [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the validated configurations and the open gaps.
@@ -42,50 +42,131 @@ The current `main` branch tracks v0.10.0-rc.1. This release candidate added ACE-
 - **Muse Glimmer 1.5.** `meta-models/Muse-Glimmer-1.5-30B-INT4` loads directly from its packed INT4 release and decodes with the ExecuTorch reference numerics. It takes image and video input, drafts with its published DFlash2 drafter, and can store the K/V of its global layers in 4 bits with `--kv-cache-mode q4`. See [supported models](docs/supported-models.md). (#4129, #4177, #4178, #4179)
 - **Song generation.** `mlxcel generate-music` and `POST /v1/audio/music` turn a description and optional lyrics into a 48 kHz stereo song with ACE-Music-V1-Flash, and the server can stream the audio while the song is still being written (#3965, #3970).
 - **Few-row dense GEMV default lowered to 2 rows on M1 and M2.** The Metal overlay's dense-GEMV branch took up to 6 rows on GPU generations 13 and 14 while the MLX pin now gives the steel GEMM tile a 32x32 shape for few rows. Re-measured on M1 Pro (#3774), the batched GEMV wins only at two rows and the steel tile wins from three: `B = 2` serving stays at 53 to 54 tok/s either way and `B = 4` on Llama 3.2 1B bf16 rises from 53.5 to 136.7 tok/s at cap 2. `MLXCEL_DENSE_GEMV_ROWS` keeps its name and `0` still restores upstream dispatch ([record](docs/benchmark_results/few-row-dense-gemv-rows-m1pro-2026-12-21.md)).
+- **Block diffusion and self-speculation for MIR-11B.** `--generation-mode diffusion` and `linear_speculative` run the two extra decode modes of `lablup/MIR-11B-preview`, from its bf16 weights, its NVFP4 export or an mlx-vlm conversion. The WebUI and `--diffusing` in the terminal show the draft while it is refined. See [Block-diffusion generation](docs/block-diffusion.md#mir). (#4603, #4604, #4609, #4648)
+- **FP4 precision tuning.** On Blackwell GPUs, `mlxcel tune --precision` looks for the phases and layers of an NVFP4 or MXFP4 checkpoint that can run with 4-bit activations within a perplexity budget, and a later start follows the measured entry. Defaults are unchanged. See [Tuning profiles](docs/tuning-profiles.md). (#4614, #4615, #4635)
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact boundary.
 
-## [Unreleased]
-
-### Breaking Changes
-
-- The native `/embedding` and `/embeddings` routes return one row per token for multi-vector models, as b10621 does, instead of joining every token into one row. A client that splits `embedding[0]` itself must read the rows instead, or it sees only the first token. Pooled models and `/v1/embeddings` are unchanged. See [the migration note](docs/llama-server-compat.md#multi-vector-models-return-one-row-per-token-4529) (#4529).
-- `--cors-origins localhost` allows same-origin requests only, and `--cors-origins` with any value but `*` refuses other cross-origin requests with 403, as llama-server v1.2.0 does. List a development server's origin explicitly. The default `*` and `--allowed-origins` are unchanged (#4562).
-- Reasoning from earlier turns is kept in the prompt by default, and `--reasoning-preserve` now reaches the names templates read, such as `preserve_thinking` and `clear_thinking`. Pass `--no-reasoning-preserve` for shorter multi-turn prompts (#4562).
+## [v0.10.0-rc.2] - 2027-01-02
 
 ### New Features
 
-- Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4601).
-- WebUI Chat shows the denoising process of diffusion models (DiffusionGemma, and MIR in its two diffusion modes): the draft is refined in place with the changed characters highlighted, and the committed answer replaces it. **Show denoising** in Conversation parameters turns it off. The catalog reports support as the new `denoising_preview` capability (#4602).
-- `mlxcel generate --diffusing`, and one-shot `mlxcel run --diffusing`, show the denoising in the terminal: the open block of DiffusionGemma, or of MIR in its two diffusion modes, is redrawn in place with the changed characters underlined. `--diffusing-interval N` updates it every N steps (#4606).
-- DeepSeek-V4 and MIR checkpoints saved by mlx-vlm, which names every tensor `language_model.*`, now load, for example `kwonhan/MIR-11B-preview-MLX-BF16` (#4632).
-- The FP8 and NVFP4 export in the `nvfp4/` directory of `lablup/MIR-11B-preview` loads directly, in all three generation modes. Only its weights are quantized.
-- MIR's `diffusion` and `linear_speculative` modes honor `MLXCEL_LOOP_DETECTION` and the `max_pattern_size`, `min_pattern_size` and `min_count` request fields, which they used to ignore. Nothing stops by default. `mlxcel generate` prints a note after a `diffusion` answer that repeats one token 32 or more times in a row (#4639).
+- Added block diffusion and self-speculative decoding for [MIR-11B](docs/block-diffusion.md#mir) through `--generation-mode diffusion` and `linear_speculative` on `mlxcel generate` and both servers, with `diffusing: true` previews. `ar` stays the default (#4603).
+- Added direct loading of the FP8 and NVFP4 export in the `nvfp4/` directory of `lablup/MIR-11B-preview`, in all three generation modes. Only its weights are quantized (#4648).
+- Added loading of DeepSeek-V4 and MIR checkpoints saved by mlx-vlm, which names every tensor `language_model.*`, for example `kwonhan/MIR-11B-preview-MLX-BF16` (#4632).
+- Added loop detection to MIR's `diffusion` and `linear_speculative` modes through `MLXCEL_LOOP_DETECTION` and the `max_pattern_size`, `min_pattern_size` and `min_count` request fields. Nothing stops by default. `mlxcel generate` prints a note after a `diffusion` answer that repeats one token 32 or more times in a row (#4641).
+- Added the denoising process of diffusion models (DiffusionGemma, and MIR in its two diffusion modes) to WebUI Chat: the draft is refined in place with the changed characters highlighted. **Show denoising** in Conversation parameters turns it off, and the catalog reports support as the `denoising_preview` capability (#4604).
+- Added `--diffusing` and `--diffusing-interval N` to `mlxcel generate` and one-shot `mlxcel run`, which redraw the open block in the terminal with the changed characters underlined (#4609).
+- Added `mlxcel tune --precision`, which searches FP4 activation precision (W4A4 against W4A16) per phase and layer on CUDA within a perplexity budget and checks the winner on held-out text, and `mlxcel tune --all`, which validates it together with kernel and serving choices. A later start follows a matching entry, and `MLXCEL_FP4_MODE=w4a16` rolls it back. Without an entry nothing changes. See [Tuning profiles](docs/tuning-profiles.md) (#4596, #4600, #4608, #4612, #4613, #4614, #4615, #4623, #4635).
+- Added `MLXCEL_FP4_MODE` (`auto`, `w4a4`, `w4a16`) and native W4A4 kernels for dense and routed NVFP4 and MXFP4 layers on Blackwell GPUs, including the GPT-OSS experts. `auto` keeps the previous behavior. Only GB10 was measured (#4559, #4565, #4567, #4569, #4570, #4572, #4573, #4576, #4581).
+- Added an opt-in fused NVFP4 MoE path for Gemma 4 26B-A4B on GB10 (`MLXCEL_FUSED_MOE_NVFP4=w4a4`). It doubled the throughput at 32 clients from 142.8 to 284.8 tok/s in its first measurement. It changes replies and did not pass the accuracy gate, so it stays off by default (#4443, #4444, #4445, #4457, #4479, #4493).
+- Added a one-line installer for the prebuilt Linux CUDA and ROCm archives. It detects the GPU stack, verifies checksums and is attached to each release as `install.sh` (#4448, #4489, #4510).
+- Moved the llama-server compatibility pin from b10621 to v1.2.0 (binaries `b13368`). `--host` takes a comma-separated list, and the native completion routes accept `repetition_penalty`. See [what changes](docs/llama-server-compat.md#moving-from-b10621-to-v120) and #4563 for the v1.2.0 features not served yet (#4566).
+- Added color to help and messages on a terminal: headings and flags in `--help`, the `error:`, `warning:` and `note:` labels, and dimmed progress and summary lines. Piped output stays plain. `NO_COLOR` turns color off and `CLICOLOR_FORCE` turns it on, see [terminal colors](docs/environment-variables.md#terminal-colors) (#4672).
 
-### Changed
+### Improvements
 
-- Unquantized bf16 checkpoints (embedding models included), drafters and vision towers run in bf16 on M3 and later instead of being converted to f16 at load. M1 and M2 still convert. `MLXCEL_BF16_TO_F16=1` restores f16 (#4649).
-- WebUI controls now come from the shared `@lablup/ui-common` 0.3.2 components: the session key field can reveal what you type, the command palette is a searchable list driven by the arrow keys and Enter, answers in Chat also render tables, numbered lists and block quotes, and a history file can be dropped on the import field. Number settings no longer step with the arrow keys. A malformed answer, such as a table row of 512 cells, is cut with the "Display truncated" note instead of stalling or closing the tab (Copy still takes the full text), and a part of the page that fails to load no longer takes the conversations with it (#4622).
-- **WebUI look.** The WebUI takes the look of Backend.AI GO, with bundled fonts, conversations in the sidebar and one column in Chat. With one model running you can type and press Enter, and the sign-in screen says when a session ended. The API, routes and stored data do not change (#4607).
-- WebUI Chat no longer shows an empty Reasoning section when a model sends only line breaks as its reasoning (#4602).
-- WebUI Chat keeps the end of a conversation in view when the message field or the status line below it grows (#4602).
-- In the WebUI, Stop works while a server sends faster than the page can process, and a stream no longer fails when a busy browser hands over many events at once, as WebKit does (#4602).
-- A `diffusing: true` stream queues two previews, not up to 100, for a client that reads slowly, and a newer preview replaces one that waits. The committed answer, tool calls, usage and errors are all still sent (#4602).
-- `--host` takes a comma-separated list and listens on every address in it (#4562).
-- The llama-server compatibility manifest is pinned to v1.2.0 (binaries `b13368`) instead of b10621. See [what changes](docs/llama-server-compat.md#moving-from-b10621-to-v120) and #4563 for the v1.2.0 features not served yet (#4562).
-- `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` now set their options on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4562).
-- The native completion routes accept `repetition_penalty` as an alias of `repeat_penalty` (#4562).
-- DeepSeek-V4 output changes: tokens decoded one at a time, and prompts prefilled in chunks, now see the same compressed context as one full forward. On DeepSeek-V4-Flash 4-bit, single-token decode raised perplexity by 41.7% over one full forward and now stays within 0.4% (#4601).
-- DeepSeek-V4 decodes about twice as fast, because its caches are evaluated together once per token instead of one tensor at a time. On an M3 Ultra, DeepSeek-V4-Flash 4-bit went from 8.5 to 18.9 tok/s and MIR-11B from 8.4 to 14.3 tok/s (#4601).
-- DeepSeek-V4, DeepSeek-V4.1 and MIR checkpoints that hold two tensors for one name, two different quantization settings for one module, or an expert quantization of another input width are refused at load. Before, a hash map's order chose the tensor, and the wrong width aborted the process at the first token (#4632).
-- MIR-11B never predicts a mask id and scores logits in f32, in `ar` too (#4601).
-- MIR-11B chat requests now render through the checkpoint's own chat template instead of the DeepSeek-V4 prompt encoder, whose role tokens are plain text to its vocabulary (#4601).
-- Requests to DiffusionGemma, LLaDA-2 MoE and Nemotron-Labs-Diffusion in its diffusion modes now honor `stop` strings, which they ignored before. DiffusionGemma previews end before a stop string or an incomplete last character, and a client that reads slowly receives the newest preview instead of every one (#4601).
-- MIR-11B decodes faster on Apple GPUs, with the same tokens: on an M3 Ultra `ar` went from 14.1 to 23.6 tok/s, and `linear_speculative` on a code prompt from 18.9 to 42.5 tok/s. The hyper-connections, shared with DeepSeek-V4 and GLM5-Next, run as two Metal kernels (one forward pass of GLM-5.3-Flash 4-bit went from about 230 to 188 ms), and a layer with a single routed expert multiplies its weights directly on every backend (#4616).
-- `linear_speculative` for MIR drafts blocks of 8 tokens by default on Apple GPUs instead of 16, and of 6 when the checkpoint is quantized. This changes the speed only. `--diffusion-block-length 16` restores the old length; block diffusion, CUDA and ROCm keep 16, and block diffusion does not accept 6 (#4616, #4633).
-- MIR-11B and DeepSeek-V4 read long prompts faster, and with less memory: a prompt chunk longer than 192 tokens is scored in runs of 128, each against only the local keys its sliding window can see, instead of scoring every token against every local key of the chunk and masking most of them. On an M3 Ultra a 3,643-token prompt went from 6.3 to 4.6 s for MIR-11B, and a 3,640-token one from 14.4 to 12.2 s for DeepSeek-V4-Flash 4-bit (#4628).
-- On Apple GPUs, MIR scores its logits from the half-precision head instead of an f32 copy. On an M3 Ultra self-speculation at block 8 is about 10% faster and `ar` about 4%, with 1.16 GB less memory. The first pass over more than 16 tokens (a block of 32, or more than 16 `ar` requests in one batch) still makes the copy and keeps it, which adds 2.3 GB (#4629).
-- Unquantized Mellum 2 checkpoints generate text again on Apple GPUs. They now run in bf16, because converting them to f16 made every logit NaN.
+- Kept unquantized bf16 checkpoints, embedding models, drafters and vision towers in bf16 on M3 and later instead of converting them to f16 at load. M1 and M2 still convert, and `MLXCEL_BF16_TO_F16=1` restores f16. Embedding vectors differ slightly from stored ones (#4660).
+- Limited int8 activations on M5 and later to 4-bit affine weights, after MLX turned them off for every width. 6-bit and 8-bit layers now use the input precision. `MLX_ENABLE_INT8_QMM=0` or `1` applies to every width (#4473, #4480).
+- Doubled the decode speed of DeepSeek-V4: on an M3 Ultra, DeepSeek-V4-Flash 4-bit went from 8.5 to 18.9 tok/s (#4603).
+- Sped up MIR-11B decoding on Apple GPUs with fused hyper-connection kernels, which DeepSeek-V4 and GLM5-Next share, and direct products for a single routed expert. On an M3 Ultra, `ar` went from 14.1 to 23.6 tok/s and `linear_speculative` on a code prompt from 18.9 to 42.5 tok/s (#4617).
+- Changed the default draft block of MIR's `linear_speculative` on Apple GPUs from 16 to 8 tokens, or 6 for a quantized checkpoint. The verification decides every token, so this changes the speed only (#4617, #4634).
+- Scored MIR logits from the half-precision head on Apple GPUs, which made self-speculation about 10% faster on an M3 Ultra and saved 1.16 GB for passes of up to 16 tokens (#4631).
+- Shortened long-prompt prefill of MIR-11B and DeepSeek-V4. On an M3 Ultra, a prompt of about 3,640 tokens went from 6.3 to 4.6 s on MIR-11B and from 14.4 to 12.2 s on DeepSeek-V4-Flash 4-bit (#4630).
+- Raised two row limits in the dense Metal matmul dispatch, which took MIR block diffusion from 18.5 to 20.5 tok/s on an M5 Max (#4646).
+- Projected only the sampled row in every batched prefill and in LFM3-Audio prefill. On an M3 Ultra, four 4,060-token prompts on Llama 3.2 1B peaked at 5.10 GiB instead of 10.95 GiB, with the slowest first token at 1.64 s instead of 2.00 s (#4482, #4491).
+- Built the Gemma 4 image-prompt sliding mask per query chunk, so that its memory no longer grows with the square of the prompt length (#4568).
+- Enabled DFlash-family drafting for Muse Glimmer 1.0 and Inkling 2 Mini on CUDA. On GB10, Glimmer 4-bit ran 20 to 46% faster than classic decode on code and 7 to 29% on prose, while Inkling 2 Mini was not faster (#4450).
+- Ran Qwen4 DFlash drafting over the scheduler's own state on every backend but Metal, so that a second chat turn reuses the prompt cache. On GB10 it ran 12.5 to 30.8% faster than classic decode on a code prompt and between 4.5% slower and 2.5% faster on prose (#4462).
+- Used grouped decode for 16 query heads per KV head on CUDA. Gemma 4 12B 4-bit decoded 6.6% faster on GB10, and greedy text can change (#4500).
+- Kept a prompt whole under `--max-num-batched-tokens` when it fits a step of its own, which raised Gemma 4 26B-A4B throughput at 32 clients by 4.2% on GB10 (#4550).
+- Compiled the OpenXLA CUDA prefill for the GPU that runs it. On GB10, a 512-token prefill of Gemma 4 31B went from 21.1 to 2.1 s. The Qwen2-VL and Qwen2.5-VL vision graphs follow the same rule (#4439, #4513).
+- Processed the OpenXLA prefill in chunks of 1,024 tokens, so that its time and memory follow the prompt instead of the context capacity. A prompt that fills its capacity can be slower. CUDA scratch memory stays mapped between the chunks (#4449, #4571).
+- Kept NVFP4 and MXFP8 expert banks packed until routing on the OpenXLA backend, for readers that opt in (#4497).
+- Gave the WebUI the look of Backend.AI GO, with bundled fonts, conversations in the sidebar and one column in Chat. With one model running you can type and press Enter, and the sign-in screen says when a session ended. The API, routes and stored data did not change (#4611).
+- Moved the WebUI controls to the shared `@lablup/ui-common` 0.3.2 components: the session key can be revealed, the command palette is a searchable list, answers render tables, numbered lists and block quotes, and a history file can be dropped on the import field. Number settings no longer step with the arrow keys (#4624).
+- Removed issue and PR numbers from help, errors, log lines, `/metrics` descriptions and the WebUI. Flags, metric names and exit codes did not change, but a script that matches message text may need an update (#4672).
+
+### Bug Fixes
+
+- Carried the compression window of DeepSeek-V4 between forward calls. On DeepSeek-V4-Flash 4-bit, single-token decode had raised perplexity by 41.7% over one full forward and now stays within 0.4%, so output changes (#4603).
+- Rendered MIR-11B chat through the checkpoint's own template instead of the DeepSeek-V4 prompt encoder, scored its logits in f32, and never predicted a mask id, in `ar` too (#4603).
+- Honored `stop` strings in DiffusionGemma, LLaDA-2 MoE and the diffusion modes of Nemotron-Labs-Diffusion, which ignored them (#4603).
+- Queued two `diffusing: true` previews instead of up to 100 for a client that reads slowly. The committed answer, tool calls, usage and errors are all still sent (#4604).
+- Hid the empty Reasoning section in WebUI Chat, kept the end of a conversation in view when the message field grows, and made Stop work while a server sends faster than the page can process (#4604).
+- Cut malformed WebUI answers, such as a table row of 512 cells, with a "Display truncated" note instead of stalling the tab (#4624).
+- Kept the bf16 weights of Mellum 2 on every Apple GPU, because converting them to f16 made every logit NaN and no text was generated (#4650).
+- Refused checkpoints whose tensors disagree with `config.json` in the Llama, Qwen3, Gemma 3, Mixtral, Granite and GraniteMoE loaders, where they used to abort the process or print garbage (#4460, #4502).
+- Refused DeepSeek-V4, DeepSeek-V4.1 and MIR checkpoints that hold two tensors for one name, two quantization settings for one module, or an expert quantization of another input width (#4632).
+- Detected the original DeepSeek-OCR checkpoint, which was sent to the DeepSeek-VL2 loader (#4495).
+- Materialized expert stacks at load on CUDA. Mellum with a 2,496-token prompt used 24.5 GB of GPU memory until its first token instead of 45.2 GB (#4501).
+- Answered requests on servers started with `--no-batch`, which returned HTTP 500 for dense models (#4625).
+- Drained requests on SIGTERM and SIGINT while a CUDA kernel compiles on Linux, where the server could exit with code 4 or hang (#4553).
+- Stopped a CUDA worker thread that exits before any GPU work from crashing the process (#4560).
+- Kept one row's prompt-lookup verification from taking the KV block another row was counted for, which aborted the server under a tight `--kv-cache-budget` (#4478).
+- Declined `--draft-kind full-model` drafting on Qwen4 targets that fail the exactness probe, and limited its `--draft-block-size` to 64 (#4433).
+- Released the buffers of startup probes before serving, so that a CUDA server with a declined Muse Glimmer drafter returns the same text at temperature 0 as one without a drafter (#4447).
+- Corrected prompt-cache keys, counters and final events of speculative requests (#4458).
+- Bound fused adapters and the settings that select the arithmetic into external prefix keys, so that servers with different KV values no longer share them (#4626).
+- Rechecked cancellation and the deadline before attaching an external prefix (#4518).
+- Isolated cached FP4 weight scales by tensor view on CUDA (#4582).
+- Bound handoff results to the router that asked, answered a router bound to every interface, and gave each peer its turn when frames are received (#4430, #4431, #4435).
+- Chose hipBLASLt kernels for the exact matrix size on ROCm, where a reused kernel could read unmapped memory and abort the process, and keyed FP8 kernels by their transpose flags. The FP8 path was not run, because the test GPU does not support it (#4524, #4656).
+- Scaled embedding rows before high-order norms, where `--embd-normalize` above 2 could return zeros (#4503).
+- Reported a cached model with an unreadable shard index as incomplete (#4511).
+- Refused active `top_n_sigma`, `typical_p`, `p_less` and XTC settings on the OpenXLA backend instead of ignoring them (#4521).
+- Compiled more OpenXLA decode graphs for Metal, and refused the sizes that IREE computes wrong there (#4461).
+- Released an OpenXLA CUDA device once when it fails late while opening (#4597).
+- Fixed the Python client: port 0, explicit timeouts, proxies for servers it starts, replaced Unix sockets, undecodable log bytes, and one shared model lookup for concurrent `AsyncLLM` calls (#4512, #4515, #4516, #4523, #4526, #4532).
+- Fixed the offline quantization scripts: nested output directories, single-shard checkpoints, in-place requantization, `text_config` and non-affine MTP targets (#4507, #4508, #4514, #4519, #4528).
+- Forwarded four `LanguageModel` methods from the loaded-model wrapper, so that `speculative_bench` rejects a mismatched Qwen4 drafter (#4425).
+- Logged the message of a caught tool-call panic and corrected the help of `--max-batch-prefill` and `--max-batch-prefill-tokens` (#4455).
+- Fixed the log of the offline commands, which wrote color escape codes into redirected output (#4672).
+
+### CI/CD Improvements
+
+- Built the Linux `x86_64` CUDA archives in an Ubuntu 24.04 container, so that they need glibc 2.39 instead of 2.43, and checked the glibc baseline of every Linux release archive (#4557).
+- Updated the Homebrew formula with a short-lived GitHub App token that is limited to the tap repository (#4599).
+- Required the HIP loader name in IREE ROCm bundles (#4506).
+- Walked file parents once in the native environment guard, which took its test from 68 to 9 s (#4484).
+- Kept a caller's prefill chunk setting out of the OpenXLA golden check, and failed the shard audit when an index cannot be read (#4498, #4533).
+- Made the DFlash handoff tests independent of wall time, guarded the remaining MLX tests, and required a checkpoint for the CUDA `quantized_matmul` model test (#4463, #4467, #4654).
+- Added `make verify-user-text-refs`, which rejects issue and PR numbers in text that users see (#4672).
+
+### Technical Details
+
+- Published the FP4 qualification on GB10 for GPT-OSS, Gemma 4, Qwen3 and the tuning profiles. It gave no reason to change a default (#4564, #4583, #4584, #4585, #4638).
+- Added the OpenXLA building blocks for Qwen4 and looped decoders: hyper-connections, grouped normalization, recurrent state by name and repeated layer ranges. No model uses them yet (#4485, #4486, #4496).
+- Tightened the benchmark tools, which now refuse comparisons across hosts or BOS prefixes, malformed or incomplete traces and truncated streams, and report nearest-rank p95 (#4487, #4488, #4499, #4504, #4505, #4517, #4520, #4522, #4527, #4530, #4643).
+- Added MIR decode benchmarks with results for GB10 and M5 Max, and a writer for f32 reference checkpoints (#4644, #4645, #4647, #4651, #4652, #4661).
+- Removed compiler warnings from the MLX bridge on AArch64 GCC and in builds without ROCm (#4640, #4642).
+
+### Dependencies
+
+- Moved the MLX pin to `de54280a` (2026-12-25), 143 commits ahead of the previous one (#4473).
+- Updated Node to 26.15.1 and pnpm to 12.31.0 for the WebUI build, pinned a patched `domutils`, and updated `lucide-react` on the website (#4580).
+
+### Breaking Changes
+
+- Returned one row per token from the native `/embedding` and `/embeddings` routes for multi-vector models, as llama-server does, instead of joining every token into one row. A client that splits `embedding[0]` itself must read the rows instead, or it sees only the first token. Pooled models and `/v1/embeddings` are unchanged. See [the migration note](docs/llama-server-compat.md#multi-vector-models-return-one-row-per-token-4529) (#4529).
+- Limited `--cors-origins localhost` to same-origin requests, and refused other cross-origin requests with 403 for any `--cors-origins` value but `*`, as llama-server v1.2.0 does. List a development server's origin explicitly. The default `*` and `--allowed-origins` are unchanged (#4566).
+- Kept reasoning from earlier turns in the prompt by default. `--reasoning-preserve` now reaches the names templates read, such as `preserve_thinking` and `clear_thinking`. Pass `--no-reasoning-preserve` for shorter multi-turn prompts (#4566).
+- Read `LLAMA_ARG_TEMPERATURE`, `LLAMA_ARG_TOP_P`, `LLAMA_ARG_MIN_P`, `LLAMA_ARG_REPEAT_PENALTY`, `LLAMA_ARG_PRESENCE_PENALTY`, `LLAMA_ARG_FREQUENCY_PENALTY` and `LLAMA_ARG_SLOT_SAVE_PATH` on both server binaries. If a deployment already exports one, it takes effect on upgrade (#4566).
+- Routers, prefill nodes and decode nodes must be upgraded together: results without the router's epoch are dropped (#4431).
+- Refused OpenXLA models on Metal whose token embedding or KV cache is over 4 GiB, such as Gemma 4 31B, because they answered with wrong tokens (#4461).
+- Rejected `model`, input and `stream` keys inside `extra_body` in the Python client (#4509).
+- Removed `MLX_HIPBLASLT_EXACT_CACHE`, which has nothing left to switch (#4524).
+
+### Known Issues
+
+- MTP requests with a temperature that are unseeded or use a truncation filter choose the most likely token at every verified position (#4169).
+- Without `MLXCEL_SDPA_DETERMINISTIC=1`, Muse Glimmer replies drafted on CUDA can differ from classic decode once the cache passes 256 positions (#4471).
+- `q4_attention_tests::verify_block_rows_match_single_token_steps_bit_for_bit` fails on CUDA GB10 (#4394).
+- CUDA source builds fail on Windows (#4066).
+- One DFlash sampling test of `mlxcel-core` still aborts in the macOS nightly run on an M1-class host. The cause is unknown, and it is open whether generation on M1 can be affected (#4446).
+- Single-sequence OpenXLA decode of Gemma 4 31B emitted a token far below the most likely one in a CUDA test. The new prefill hides that case, and the cause is not known (#4440).
+- OpenXLA MoE models with 64 or more experts can fail to compile for Metal (#4475).
+- Batched DFlash2 drafting for concurrent Raon-1 mini requests remains disabled (#3469).
 
 ## [v0.10.0-rc.1] - 2026-12-25
 
@@ -2308,6 +2389,7 @@ Initial public release of mlxcel.
 - GitHub Actions release workflow for macOS ARM64
 - Profile mode for prefill/decode timing analysis
 
+[v0.10.0-rc.2]: https://github.com/lablup/mlxcel/compare/v0.10.0-rc.1...v0.10.0-rc.2
 [v0.10.0-rc.1]: https://github.com/lablup/mlxcel/compare/v0.10.0-beta.2...v0.10.0-rc.1
 [v0.10.0-beta.2]: https://github.com/lablup/mlxcel/compare/v0.10.0-beta.1...v0.10.0-beta.2
 [v0.10.0-beta.1]: https://github.com/lablup/mlxcel/compare/v0.9.0...v0.10.0-beta.1
