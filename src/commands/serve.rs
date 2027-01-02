@@ -276,7 +276,8 @@ async fn run_serve_async(mut args: crate::ServeArgs) -> anyhow::Result<()> {
         args.multimodal_compat.media_admission().is_disabled(),
     );
     mlxcel::server::configure_private_media_urls(
-        mlxcel::server::private_media_urls_allowed_from_env(),
+        args.multimodal_compat.allows_private_media_urls()
+            || mlxcel::server::private_media_urls_allowed_from_env(),
     );
     mlxcel::server::configure_media_nat64_prefixes_from_env()
         .map_err(|message| anyhow::anyhow!("{message}"))?;
