@@ -93,6 +93,21 @@ use safetensors::tensor::{Dtype as SafeTensorDtype, View};
 /// for a guard taken without that lock; it costs the gates nothing, since
 /// they all pass `--test-threads=1`, where no guard can be alive while this
 /// test runs and a real leak still fails here.
+///
+/// Lock order: take this guard FIRST, before
+/// [`env_lock`](crate::test_support::env_lock::env_lock). Both are
+/// process-wide non-reentrant mutexes and this one is the majority order
+/// (and the order the guard scan asks for, as the first statement of the
+/// test), so a test that needs both does:
+///
+/// ```ignore
+/// let _guard = crate::models::embedding_test_support::mlx_test_guard();
+/// let _env = crate::test_support::env_lock::env_lock();
+/// let _route = ScopedEnv::cleared(&KEYS);
+/// ```
+///
+/// The opposite order deadlocks a multithreaded lib test run (issue #4670);
+/// `tests/mlx_test_guard_coverage.rs` rejects it.
 pub(crate) fn mlx_test_guard() -> MlxTestGuard {
     static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
     let serial = GUARD
@@ -119,6 +134,8 @@ pub(crate) fn mlx_test_guard() -> MlxTestGuard {
 /// and the default-device lock, both released when the test's binding drops.
 /// Fields drop in declaration order, which is immaterial here because neither
 /// lock is taken while the other is being released anywhere in this crate.
+/// A test may also hold [`env_lock`](crate::test_support::env_lock::env_lock)
+/// after this guard; see [`mlx_test_guard`] for the required order.
 #[must_use = "the locks are released when the guard drops; bind it to a named local, not `_`"]
 pub(crate) struct MlxTestGuard {
     _device: mlxcel_core::streams::DefaultDeviceLock,

@@ -57,6 +57,23 @@ static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// Hold the guard for the full window in which env mutations are visible.
 /// Acquire it BEFORE any RAII guard whose `Drop` calls `remove_var` so the
 /// outer env_lock guard outlives the env mutation.
+///
+/// Lock order: a test that also needs [`mlx_test_guard`] takes
+/// `mlx_test_guard()` FIRST and this lock second. Both are process-wide
+/// non-reentrant mutexes, so taking them in opposite orders in two tests
+/// deadlocks a multithreaded lib test run (issue #4670). Declare `ScopedEnv`
+/// after the `env_lock` guard, which is after the `mlx_test_guard` guard:
+///
+/// ```ignore
+/// let _guard = crate::models::embedding_test_support::mlx_test_guard();
+/// let _env = crate::test_support::env_lock::env_lock();
+/// let _route = ScopedEnv::cleared(&KEYS);
+/// ```
+///
+/// `tests/mlx_test_guard_coverage.rs` fails the build on any function that
+/// takes this lock before the guard.
+///
+/// [`mlx_test_guard`]: crate::models::embedding_test_support::mlx_test_guard
 pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
     ENV_LOCK
         .get_or_init(|| Mutex::new(()))
