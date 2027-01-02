@@ -18,7 +18,7 @@
 //! that employ hybrid transformer + linear attention architectures.
 //!
 //! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Glm5Next (through KimiK3's
-//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid, Omoikane
+//! KDA layer), BailingMoeV3, Raon1Mini, Raon1Nano, OlmoHybrid, Omoikane, Mistral5
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/kernels/gated_delta.py
 
@@ -430,7 +430,7 @@ pub fn gated_delta_ops(
 /// heads. This variant skips those casts, as a reference that keeps the log
 /// decay and the state in float32 requires.
 ///
-/// Used by: Raon1Mini, Raon1Nano (`raon_rda.rs`)
+/// Used by: Raon1Mini, Raon1Nano (`raon_rda.rs`), [`gated_delta_product`]
 pub fn gated_delta_ops_precise(
     q: &MlxArray,
     k: &MlxArray,
@@ -441,6 +441,61 @@ pub fn gated_delta_ops_precise(
     mask: Option<&MlxArray>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     gated_delta_ops_with_parity(q, k, v, g, beta, state, mask, false, true)
+}
+
+/// The gated delta rule with `R` rank-1 writes per token (DeltaProduct):
+///
+/// ```text
+/// S = g_t * S;  for r in 0..R: S += beta_tr * (v_tr - S k_tr) k_tr^T;  y_t = S q_t
+/// ```
+///
+/// Each token becomes `R` steps of [`gated_delta_ops_precise`], the decay on
+/// the first and `g = 1` on the rest, and only the last step's output is kept.
+/// `R = 1` is that function exactly. The caller normalizes `q` and `k`.
+///
+/// - `q`: `[B, T, H, Dk]`
+/// - `k`: `[B, T, H, R, Dk]`, `v`: `[B, T, H, R, Dv]`, `beta`: `[B, T, H, R]`
+/// - `g`: `[B, T, H]` float32
+///
+/// Returns `y` (`[B, T, H, Dv]`) and the float32 state (`[B, H, Dv, Dk]`).
+///
+/// Used by: Mistral5
+pub fn gated_delta_product(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    g: &MlxArray,
+    beta: &MlxArray,
+    state: Option<&MlxArray>,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let s = mlxcel_core::array_shape(k);
+    let (b, t, h, r, dk) = (s[0], s[1], s[2], s[3], s[4]);
+    let dv = mlxcel_core::array_shape(v)[4];
+    let steps = t * r;
+    // [B, T, H, R, D] -> [B, T * R, H, D]
+    let flat = |x: &MlxArray, d: i32| {
+        mlxcel_core::reshape(
+            &mlxcel_core::transpose_axes(x, &[0, 1, 3, 2, 4]),
+            &[b, steps, h, d],
+        )
+    };
+    let q = mlxcel_core::broadcast_to(&mlxcel_core::expand_dims(q, 2), &[b, t, r, h, dk]);
+    let q = mlxcel_core::reshape(&q, &[b, steps, h, dk]);
+    let beta = mlxcel_core::transpose_axes(beta, &[0, 1, 3, 2]);
+    let beta = mlxcel_core::reshape(&beta, &[b, steps, h]);
+    let g = mlxcel_core::astype(&mlxcel_core::expand_dims(g, 2), dtype::FLOAT32);
+    let g = if r > 1 {
+        let ones = mlxcel_core::full_f32(&[b, t, r - 1, h], 1.0, dtype::FLOAT32);
+        mlxcel_core::concatenate(&g, &ones, 2)
+    } else {
+        g
+    };
+    let g = mlxcel_core::reshape(&g, &[b, steps, h]);
+    let (y, state) =
+        gated_delta_ops_precise(&q, &flat(k, dk), &flat(v, dv), &g, &beta, state, None);
+    let y = mlxcel_core::reshape(&y, &[b, t, r, h, dv]);
+    let y = mlxcel_core::slice(&y, &[0, 0, r - 1, 0, 0], &[b, t, r, h, dv]);
+    (mlxcel_core::reshape(&y, &[b, t, h, dv]), state)
 }
 
 /// Body of [`gated_delta_ops`] with the chain-parity switch.

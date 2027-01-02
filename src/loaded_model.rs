@@ -299,6 +299,7 @@ pub enum LoadedModel {
     /// Raon-1 nano runs on the Raon-1 mini model with its config's nano
     /// parts (dense SiLU MLP, per-layer embeddings, tied head; #3438).
     Raon1Nano(models::Raon1MiniModel),
+    Mistral5(models::mistral5::Mistral5Model),
     /// Kimi K3 with its MoonViT3D tower (#1342).
     KimiK3VLM(vision::KimiK3VLModel),
     LongcatFlash(models::LongcatFlashNgramModel),
@@ -521,6 +522,7 @@ macro_rules! delegate_language_model {
             LoadedModel::KimiK3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Raon1Mini(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Raon1Nano(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Mistral5(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::KimiK3VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LongcatFlash(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::LongcatFlashNgram(inner) => LanguageModel::$method(inner, $($arg),*),

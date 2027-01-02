@@ -980,6 +980,7 @@ impl ModelType {
             ModelType::KimiK3 => "kimi_k3",
             ModelType::Raon1Mini => "raon1_mini",
             ModelType::Raon1Nano => "raon1_nano",
+            ModelType::Mistral5 => "mistral5",
             ModelType::KimiK3VLM => "kimi_k3_vlm",
             ModelType::KimiVL => "kimi_vl",
             ModelType::KimiK25 => "kimi_k25",
@@ -1149,6 +1150,7 @@ impl ModelType {
             | ModelType::KimiK3VLM
             | ModelType::Raon1Mini
             | ModelType::Raon1Nano
+            | ModelType::Mistral5
             | ModelType::LongcatFlash
             | ModelType::LongcatFlashNgram
             | ModelType::LongcatFlashSparse
@@ -1453,6 +1455,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::KimiK3 | ModelType::KimiK3VLM => &["kimi_k3"],
         ModelType::Raon1Mini => &["raon1_mini"],
         ModelType::Raon1Nano => &["raon1_nano"],
+        ModelType::Mistral5 => &["mistral_large5", "mistral5", "nemochonk"],
         ModelType::KimiVL => &["kimi_vl"],
         ModelType::KimiK25 => &["kimi_k25"],
         ModelType::LocateAnythingVLM => &["locateanything"],

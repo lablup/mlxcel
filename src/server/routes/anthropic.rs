@@ -1470,6 +1470,7 @@ mod tests {
             video_with_audio: false,
             single_page_required: false,
             audio_refusal: None,
+            image_refusal: None,
         };
         let request = chat_request_with_media_parts(serde_json::json!([
             {"type": "video_url", "video_url": {"url": "file:///clip.mp4"}},
@@ -1501,6 +1502,7 @@ mod tests {
             video_with_audio: false,
             single_page_required: false,
             audio_refusal: None,
+            image_refusal: None,
         };
         let request = chat_request_with_media_parts(serde_json::json!([
             {"type": "input_audio", "input_audio": {"data": "aGVsbG8=", "format": "wav"}},

@@ -1148,7 +1148,7 @@ impl SwitchLinear {
     /// MLX's default `lhs_indices`.
     ///
     /// Used by: DeepSeek, Ernie4_5Moe, ExaOneMoe, Gemma4, GLM4Moe, GLM4MoeLite,
-    ///          GptOss, HunyuanMoe, Llama4, MiniMaxM3Moe, Moondream3,
+    ///          GptOss, HunyuanMoe, Llama4, MiniMaxM3Moe, Mistral5, Moondream3,
     ///          NemotronH, Phixtral, Qwen3Next (each drives its own
     ///          projections)
     pub fn forward(&self, x: &MlxArray, indices: &MlxArray, sorted: bool) -> UniquePtr<MlxArray> {
@@ -3498,7 +3498,7 @@ fn broadcast_shape(a: &[i32], b: &[i32]) -> Option<Vec<i32>> {
 }
 
 /// Sort tokens by expert index for efficient gather_qmm/gather_mm
-/// Used by: SwitchGLU, GptOss
+/// Used by: SwitchGLU, GptOss, Mistral5
 pub fn gather_sort(
     x: &MlxArray,
     indices: &MlxArray,
@@ -3523,7 +3523,7 @@ pub fn gather_sort(
 }
 
 /// Unsort tokens back to original order
-/// Used by: SwitchGLU, Phixtral
+/// Used by: SwitchGLU, Phixtral, Mistral5
 pub(crate) fn scatter_unsort(
     x: &MlxArray,
     inv_order: &MlxArray,
@@ -3541,7 +3541,7 @@ pub(crate) fn scatter_unsort(
 ///
 /// Used by: BailingMoe, DeepSeek, DeepSeekV2, DeepSeekV3, DeepSeekV32,
 ///          ExaOneMoe, Ernie4_5Moe, GLM4Moe, GLM4MoeLite, GptOss, HunyuanMoe, Jamba,
-///          KimiK3, KimiLinear, Laguna, MiniMax, Mistral4, Mixtral, Moondream3,
+///          KimiK3, KimiLinear, Laguna, MiniMax, Mistral4, Mistral5, Mixtral, Moondream3,
 ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, Qwen3Next, Qwen3VLMoe, Qwen4Exp,
 ///          SolarOpen, Step3p5
 ///

@@ -459,6 +459,42 @@ fn rda_recurrent_state_bytes(text: &Value, num_layers: u64) -> Option<u64> {
     Some((layers.len() as u64).saturating_mul(state.saturating_add(conv)))
 }
 
+/// The blocks of a NemoChonk (Mistral 5) stack as `(attention, gdp)`, or
+/// `None` for another family. Its `layer_types` lists mixers only.
+fn nemochonk_mixers(text: &Value) -> Option<(u64, u64)> {
+    get_u64(text, &["linear_num_householder"])?;
+    let types = text.get("layer_types")?.as_array()?;
+    let gdp = types
+        .iter()
+        .filter(|t| t.as_str() == Some("linear_attention"))
+        .count() as u64;
+    Some(((types.len() as u64).saturating_sub(gdp), gdp))
+}
+
+/// Per-sequence bytes of a NemoChonk stack's GDP state, or `None` for another
+/// family: a float32 `[H, Dv, Dk]` state and the last `K - 1` bf16 conv
+/// inputs, `H * (Dk + R * (Dk + Dv))` wide, per GDP block. About 28 MB on the
+/// released geometry, whatever the context.
+fn nemochonk_recurrent_state_bytes(text: &Value) -> Option<u64> {
+    let (_, gdp) = nemochonk_mixers(text)?;
+    let steps = get_u64(text, &["linear_num_householder"])?;
+    let heads = get_u64(text, &["linear_num_key_heads"])?;
+    let dk = get_u64(text, &["linear_key_head_dim"])?;
+    let dv = get_u64(text, &["linear_value_head_dim"])?;
+    let kernel = get_u64(text, &["linear_conv_kernel_dim"])?;
+    let state = heads
+        .saturating_mul(dk)
+        .saturating_mul(dv)
+        .saturating_mul(4);
+    let channels =
+        heads.saturating_mul(dk.saturating_add(steps.saturating_mul(dk.saturating_add(dv))));
+    let conv = kernel
+        .saturating_sub(1)
+        .saturating_mul(channels)
+        .saturating_mul(2);
+    Some(gdp.saturating_mul(state.saturating_add(conv)))
+}
+
 /// HF `Gemma3TextConfig` defaults for the fields a real `text_config` often
 /// omits (gemma-3-4b-it-4bit carries only `hidden_size`, `intermediate_size`,
 /// `num_hidden_layers`, `sliding_window`). Without these, [`attn_dims`] falls
@@ -786,6 +822,24 @@ fn classify(
     // Full-attention dimensions (and a derivable `head_dim`) are required for
     // every remaining class. Bail to "unavailable" if they cannot be parsed.
     let dims = attn_dims(text)?;
+
+    // NemoChonk: attention blocks only, each keeping the indexer key beside
+    // K and V (`models::mistral5::attention`), always fp16.
+    if let Some((layers, _)) = nemochonk_mixers(text) {
+        let key = get_u64(text, HEAD_DIM_KEYS)?;
+        let elems = key
+            .saturating_add(get_u64(text, &["v_head_dim"]).unwrap_or(key))
+            .saturating_add(get_u64(text, &["index_head_dim"]).unwrap_or(0));
+        return Some((
+            vec![KvGroup {
+                layers,
+                elems_per_token: elems,
+                window: None,
+                fixed_bytes_per_token: Some(elems.saturating_mul(2)),
+            }],
+            KvArchKind::Hybrid,
+        ));
+    }
 
     // LFM3 interleaves two attention cache lifetimes with a fixed conv tail.
     if mt == "lfm3" {
@@ -1247,6 +1301,14 @@ fn estimate_kv_arch_inner(
         total_bytes = total_bytes.saturating_add(state.saturating_mul(batch));
         detail.push_str(&format!(
             "; plus {:.1} MB RDA recurrent state per sequence",
+            state as f64 / 1e6
+        ));
+    }
+    // NemoChonk's GDP blocks do too (issue #4663).
+    if let Some(state) = nemochonk_recurrent_state_bytes(&text).filter(|s| *s > 0) {
+        total_bytes = total_bytes.saturating_add(state.saturating_mul(batch));
+        detail.push_str(&format!(
+            "; plus {:.1} MB GDP recurrent state per sequence",
             state as f64 / 1e6
         ));
     }

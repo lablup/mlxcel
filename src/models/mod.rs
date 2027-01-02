@@ -337,6 +337,7 @@ pub mod ministral3;
 pub mod ministral3_embedding;
 pub mod mir;
 pub mod mistral4;
+pub mod mistral5;
 pub mod mistral_contrastive;
 pub mod mixtral;
 pub mod mllama;
@@ -1010,10 +1011,11 @@ pub enum ModelType {
     /// MLP in every layer, per-layer embeddings, tied head; runs on
     /// `Raon1MiniModel`, issue #3438).
     Raon1Nano,
-    KimiK3, // Kimi K3 text backbone (fused-QKV KDA + gated NoPE-MLA + latent SiTU MoE + AttnRes)
+    Mistral5,  // NemoChonk / Mistral 5 Nano (GDP + sparse MQA, wide residual, latent MoE)
+    KimiK3,    // Kimi K3 text backbone (fused-QKV KDA + gated NoPE-MLA + latent SiTU MoE + AttnRes)
     KimiK3VLM, // Kimi K3 VLM (MoonViT3D tower + patchmergerv2 projector + the K3 backbone)
-    KimiVL, // Kimi-VL (MoonViT vision encoder + DeepSeek-V3-style MoE text)
-    KimiK25, // Kimi-VL 2.5 (MoonViT + DeepSeek-V3-style MoE, image path)
+    KimiVL,    // Kimi-VL (MoonViT vision encoder + DeepSeek-V3-style MoE text)
+    KimiK25,   // Kimi-VL 2.5 (MoonViT + DeepSeek-V3-style MoE, image path)
 
     // Longcat models
     LongcatFlash,
@@ -1303,6 +1305,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::KimiK3,
     ModelType::Raon1Mini,
     ModelType::Raon1Nano,
+    ModelType::Mistral5,
     ModelType::KimiK3VLM,
     ModelType::KimiVL,
     ModelType::KimiK25,
@@ -1589,6 +1592,10 @@ impl ModelType {
             ),
             ModelType::Raon1Nano => (
                 "Raon-1 nano (mHC streams, RDA + NoPE MLA, dense SiLU MLP, per-layer embeddings)",
+                "Hybrid",
+            ),
+            ModelType::Mistral5 => (
+                "Mistral 5 (NemoChonk, GDP + sparse MQA, 512-expert latent MoE)",
                 "Hybrid",
             ),
             ModelType::KimiK3VLM => ("Kimi K3 VLM (MoonViT3D + K3 latent MoE)", "Kimi VLM"),
@@ -2128,6 +2135,7 @@ mod metadata_tests {
             KimiK3,
             Raon1Mini,
             Raon1Nano,
+            Mistral5,
             KimiK3VLM,
             KimiVL,
             KimiK25,

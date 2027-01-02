@@ -523,6 +523,11 @@ pub struct ModelMediaSupport {
     /// Carried here, rather than recovered from the model id string, so each
     /// route that reads `ModelMediaSupport` answers with the same sentence.
     pub audio_refusal: Option<&'static str>,
+    /// The refusal text for an image or video part when the checkpoint ships
+    /// an image tower that mlxcel cannot run yet (NemoChonk, issue #4663), for
+    /// which the generic "has no image tower" would be false. Always paired
+    /// with `image: false`.
+    pub image_refusal: Option<&'static str>,
 }
 
 impl ModelMediaSupport {
@@ -543,6 +548,7 @@ impl ModelMediaSupport {
             video_with_audio: false,
             single_page_required: false,
             audio_refusal: None,
+            image_refusal: None,
         }
     }
 

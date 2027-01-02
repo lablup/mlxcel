@@ -4,7 +4,7 @@
 //! Stack recurrent state along the sequence-row axis without changing its recurrence.
 //! Used by: Mamba1/2, Jamba, LFM2, RecurrentGemma, RWKV7, Z1T, Nemotron-H,
 //! GraniteMoeHybrid, Falcon-H1, PLaMo2, Qwen3-Next, Qwen 3.5, Kimi Linear,
-//! Kimi K3, and Bailing MoE Linear.
+//! Kimi K3, Bailing MoE Linear, and NemoChonk (`mistral5`).
 
 use super::gated_delta::{GATED_DELTA_SLOTS, GatedDeltaCache};
 use super::mamba2::Mamba2Cache;

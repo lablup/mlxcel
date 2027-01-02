@@ -134,6 +134,31 @@ of this repository; the published checkpoint is licensed separately by its
 authors.
 
 
+NemoChonk / Mistral 5 Nano (oMLX, mlx-vlm)
+------------------------------------------
+
+The NemoChonk text decoder in src/models/mistral5.rs and src/models/mistral5/
+is translated from oMLX's omlx/patches/mistral_large5
+(https://github.com/jundot/omlx), Copyright 2025 oMLX contributors, licensed
+under the Apache License, Version 2.0, and from mlx-vlm's
+mlx_vlm/models/mistral5 (Neywa-Labs/mlx-vlm#3013), covered by the MIT notice in
+the mlx-lm, mlx-vlm, and mlx-audio section above. The code has been rewritten
+in Rust and modified. No model weights are part of this repository; the
+published checkpoints are licensed separately by their authors. The
+attribution below reproduces the oMLX NOTICE file, as required by Apache
+License 2.0 Section 4(d):
+
+    oMLX
+    Copyright 2025 oMLX contributors
+
+    This product includes code adapted from FITQ (https://github.com/Morrowmake/fitq),
+    Copyright 2026 Morrowmake, licensed under the Apache License, Version 2.0:
+    omlx/custom_kernels/trellis/encode.py (trellis tile search) and
+    omlx/oqh/quantize.py (rounding recipe). Both files are modified for oMLX.
+    The oQh format version 2 decoders follow the FITQ format specification
+    (FORMAT.md), licensed under CC BY 4.0.
+
+
 ACE-Music language model (ACE-Music)
 ------------------------------------
 

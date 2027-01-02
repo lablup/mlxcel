@@ -2615,6 +2615,9 @@ pub(crate) fn prepare_request_vlm_embeddings(
     // defence-in-depth copy that covers any path that reaches the worker
     // without passing the route gate.
     if (!images.is_empty() || !videos.is_empty()) && !model.is_vlm() {
+        if matches!(model, LoadedModel::Mistral5(_)) {
+            anyhow::bail!(crate::models::mistral5::IMAGE_REFUSAL);
+        }
         return Err(anyhow!(
             "Image and video input are not supported by the loaded non-VLM model"
         ));

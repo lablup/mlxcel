@@ -1381,6 +1381,9 @@ where
             crate::vision::deepseek_v41_vl::missing_vision_tower_message()
         ));
     }
+    if !images.is_empty() && matches!(model, LoadedModel::Mistral5(_)) {
+        return Err(anyhow::anyhow!(crate::models::mistral5::IMAGE_REFUSAL));
+    }
     if !should_prepare_vlm_embeddings(images.len(), model.is_vlm())? {
         model.validate_image_placeholders(prompt, images.len())?;
         return Ok(None);

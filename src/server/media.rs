@@ -403,10 +403,13 @@ pub(crate) fn media_capability_rejection(
         // (issue #3376). `--no-mmproj` never reaches here with a reason set:
         // `ModelMediaSupport::none()` carries `audio_refusal: None`, so its own
         // hint keeps priority.
-        let message = match support.audio_refusal {
-            Some(reason) if kind == "audio" => reason.to_string(),
-            _ => media_kind_refusal(kind, model_id),
+        // A checkpoint whose image tower mlxcel cannot run yet says so for an
+        // image, and for a video, which would be served as images.
+        let reason = match kind {
+            "audio" => support.audio_refusal,
+            _ => support.image_refusal,
         };
+        let message = reason.map_or_else(|| media_kind_refusal(kind, model_id), str::to_string);
         Some(crate::server::types::ErrorResponse::not_supported(message))
     };
     let images = || {

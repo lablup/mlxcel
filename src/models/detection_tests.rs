@@ -641,6 +641,25 @@ fn raon1_nano_model_type_is_detected() {
 }
 
 #[test]
+fn nemochonk_model_types_are_detected_as_text() {
+    // The image tower in the config must not route it to a Mistral VLM, and a
+    // layout that does not load is refused by the loader, by name (#4663).
+    for name in ["mistral_large5", "mistral5", "nemochonk"] {
+        let model_dir = temp_path(&format!("detect_{name}"));
+        fs::create_dir_all(&model_dir).unwrap();
+        let config = json!({
+            "model_type": name,
+            "text_config": {"model_type": name},
+            "vision_config": {"model_type": "pixtral"},
+        });
+        fs::write(model_dir.join("config.json"), config.to_string()).unwrap();
+        let detected = super::detection::get_model_type(&model_dir).unwrap();
+        assert_eq!(detected, ModelType::Mistral5, "{name}");
+        fs::remove_dir_all(model_dir).unwrap();
+    }
+}
+
+#[test]
 fn gpt_bigcode_model_type_is_detected() {
     // GPT-BigCode reuses GPT-2's config field names and its `architectures`
     // entry starts with the same `GPT` prefix, so detection must key off
