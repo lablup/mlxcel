@@ -81,15 +81,21 @@
       "default": "disabled, only public addresses",
       "description": "allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses) (env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS)",
       "discovery": "help-entry-head",
-      "state": "deferred",
+      "state": "supported",
       "issue": 4563,
-      "test": null,
-      "notes": "Allows http(s) media URLs on local and private addresses, which both servers refuse by default. mlxcel has the same switch as MLXCEL_ALLOW_PRIVATE_MEDIA_URLS.",
-      "divergence": [
-        "Not accepted; MLXCEL_ALLOW_PRIVATE_MEDIA_URLS=1 does the same."
-      ],
+      "test": "src/cli/multimodal_compat_args_tests.rs::media_allow_private_urls_flag_is_accepted_and_inert_by_itself",
+      "notes": "Allows http(s) media URLs on local and private addresses, which both servers refuse by default. Accepted as a plain value-less flag and honored through the same process-wide switch as MLXCEL_ALLOW_PRIVATE_MEDIA_URLS (a separate mlxcel-only spelling of the same opt-in). LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS is resolved at runtime (apply_env_bindings, src/cli/multimodal_compat_args.rs) rather than as a clap env attribute, so it fires only on b10621's truthy set on/enabled/true/1 and ignores every other value instead of failing startup.",
+      "divergence": [],
       "rationale": null,
-      "mlxcel": null
+      "mlxcel": {
+        "accepted_spellings": [
+          "--media-allow-private-urls"
+        ],
+        "hidden": false,
+        "env": "LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS",
+        "env_binding": "runtime",
+        "env_test": "src/cli/multimodal_compat_args_tests.rs"
+      }
     },
     {
       "kind": "option",

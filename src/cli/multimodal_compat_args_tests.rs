@@ -343,3 +343,71 @@ fn an_explicit_command_line_half_wins_over_the_environment() {
     );
     assert_eq!(admission, MediaAdmission::Auto);
 }
+
+// ── --media-allow-private-urls (#4563) ─────────────────────────────────────
+
+#[test]
+fn media_allow_private_urls_flag_is_accepted_and_inert_by_itself() {
+    // The opt-in is honored through the process-wide media switch, so the
+    // flag itself has nothing to reject.
+    let mut a = args();
+    a.media_allow_private_urls = true;
+    assert!(a.allows_private_media_urls());
+    assert_eq!(a.rejection(), None);
+    assert_eq!(a.media_admission(), MediaAdmission::Auto);
+}
+
+#[test]
+fn media_allow_private_urls_is_off_unless_requested() {
+    assert!(!args().allows_private_media_urls());
+}
+
+#[test]
+fn llama_arg_media_allow_private_urls_resolves_through_b10621s_truthy_set() {
+    for value in ["on", "enabled", "true", "1"] {
+        let allowed = with_env(
+            &[("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS", Some(value))],
+            || {
+                let mut a = args();
+                a.apply_env_bindings().expect("a recognized value");
+                a.allows_private_media_urls()
+            },
+        );
+        assert!(allowed, "LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS={value}");
+    }
+}
+
+#[test]
+fn every_other_media_private_url_value_is_ignored_not_refused() {
+    // A plain value-less flag upstream: b10621's `is_truthy` set turns it on,
+    // and anything else leaves it off rather than failing startup.
+    for value in ["", "off", "disabled", "false", "0", "sometimes"] {
+        let outcome = with_env(
+            &[("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS", Some(value))],
+            || {
+                let mut a = args();
+                a.apply_env_bindings()
+                    .map(|()| a.allows_private_media_urls())
+            },
+        );
+        assert_eq!(
+            outcome,
+            Ok(false),
+            "LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS={value} must be ignored, not refused"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_media_allow_private_urls_flag_wins_over_an_off_environment() {
+    let allowed = with_env(
+        &[("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS", Some("off"))],
+        || {
+            let mut a = args();
+            a.media_allow_private_urls = true;
+            a.apply_env_bindings().expect("nothing to parse");
+            a.allows_private_media_urls()
+        },
+    );
+    assert!(allowed, "an explicit flag must win over the environment");
+}

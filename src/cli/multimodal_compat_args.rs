@@ -51,10 +51,16 @@
 //!   image-token batch to bound.
 //! - `--media-path` is implemented, with a confined root; see
 //!   [`crate::server::media_root`].
+//! - `--media-allow-private-urls` is **honored** through the process-wide
+//!   switch [`crate::server::media_net::configure_private_media_urls`], which
+//!   mlxcel already exposes as the `MLXCEL_ALLOW_PRIVATE_MEDIA_URLS` variable.
+//!   The flag is the b10621 spelling of the same opt-in and ORs into it; see
+//!   [`MultimodalCompatArgs::allows_private_media_urls`].
 //!
-//! Everything except `--media-path` is `hide = true`. Rendering the projector
-//! family in `--help` would imply that a GGUF `mmproj` file can be attached to
-//! an MLX checkpoint, which is the one thing this module exists to deny.
+//! Everything except `--media-path` and `--media-allow-private-urls` is
+//! `hide = true`. Rendering the projector family in `--help` would imply that
+//! a GGUF `mmproj` file can be attached to an MLX checkpoint, which is the one
+//! thing this module exists to deny.
 //!
 //! Used by: mlxcel serve, mlxcel-server.
 //!
@@ -216,6 +222,22 @@ pub struct MultimodalCompatArgs {
         help_heading = "Multimodal Options"
     )]
     pub media_path: Option<PathBuf>,
+
+    /// Allow `http(s)` media URLs that resolve to local or private addresses.
+    ///
+    /// Both servers refuse a media URL whose host resolves to a loopback,
+    /// link-local or private address by default. This is b10621's flag form of
+    /// the same opt-in mlxcel already reads from
+    /// `MLXCEL_ALLOW_PRIVATE_MEDIA_URLS`: either one enables it, and both feed
+    /// the same process-wide switch.
+    ///
+    /// `LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS` is honored at runtime
+    /// ([`Self::apply_env_bindings`]) rather than as a clap `env` attribute,
+    /// the same way `--reuse-port` binds `LLAMA_ARG_REUSE_PORT`: it fires only
+    /// on b10621's truthy set (`on`/`enabled`/`true`/`1`) and ignores every
+    /// other value instead of failing startup.
+    #[arg(long = "media-allow-private-urls", help_heading = "Multimodal Options")]
+    pub media_allow_private_urls: bool,
 }
 
 /// One rejected multimodal option, ready to render.
@@ -429,6 +451,11 @@ impl MultimodalCompatArgs {
     /// the shared [`env_bool_pair`] reproduces b10621's rules instead. Every
     /// value-taking option in this group is bound by clap directly.
     ///
+    /// `LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS` is a plain value-less flag upstream,
+    /// so it goes through [`env_flag`] like `--spec-draft-cpu-moe`: only
+    /// b10621's truthy set turns it on and every other value is ignored rather
+    /// than failing startup.
+    ///
     /// # Errors
     ///
     /// Returns the variable name and its value when b10621's `parse_bool_value`
@@ -465,7 +492,19 @@ impl MultimodalCompatArgs {
         if env_flag("LLAMA_ARG_MMPROJ_AUTO") {
             self.mmproj_auto = true;
         }
+        self.media_allow_private_urls |= env_flag("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS");
         Ok(())
+    }
+
+    /// True when the operator asked media fetches to reach private addresses.
+    ///
+    /// The `--media-allow-private-urls` flag and
+    /// `MLXCEL_ALLOW_PRIVATE_MEDIA_URLS` are two spellings of one opt-in:
+    /// either one enables it. The value is ORed into the process-wide switch by
+    /// both server entry points at startup.
+    #[must_use]
+    pub const fn allows_private_media_urls(&self) -> bool {
+        self.media_allow_private_urls
     }
 }
 
