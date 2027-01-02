@@ -148,7 +148,7 @@ directories are no longer read and can be deleted.
 
 Prerequisites:
 
-- Apple Silicon Mac.
+- Apple Silicon Mac with macOS 15 (Sequoia) or later, for the prebuilt binaries and for source builds.
 - Rust toolchain compatible with the Rust 2024 edition.
 - Xcode Command Line Tools (`xcode-select --install`).
 - Metal toolchain component.

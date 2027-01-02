@@ -25,8 +25,9 @@ All of these land in one `chore(release): prepare vX.Y.Z` commit on `main`.
 5. When the minor line changes, run `make reports-index` so the line that just shipped gets its `TECHNICAL_REPORTS/<X.Y>/README.md` index, and stage it with `git add -f`: `TECHNICAL_REPORTS/` is in `.gitignore`, so a plain `git add` skips it and `make verify-reports-index` still passes locally while CI's python tooling job fails.
 6. Make sure the GitHub milestone for the next line exists, and close the finished one after a stable release.
 7. Run the cheap gates (`make verify-versions`, `make verify-reports-index`, `python3 scripts/ci/check_binary_assets.py`, `cargo fmt --check`), commit, and push to `main`.
-8. Create an annotated tag (`git tag -a vX.Y.Z -m vX.Y.Z`) and push it.
-9. Create the GitHub release as a draft (`gh release create vX.Y.Z --draft --title vX.Y.Z --notes-file <notes>`, plus `--prerelease` for alpha, beta and rc). The notes use the H3 sections New Features, Improvements, Bug Fixes, CI/CD Improvements, Technical Details, Dependencies, Breaking Changes and Known Issues, with `None` for an empty section.
+8. Build macOS the way the release does, without uploading: `gh workflow run release.yml --ref main -f targets=macos`, and wait for it to pass. The nightly builds for the runner's own macOS version, so only this run compiles the Metal kernels for the minimum version that `MACOSX_DEPLOYMENT_TARGET` sets.
+9. Create an annotated tag (`git tag -a vX.Y.Z -m vX.Y.Z`) and push it.
+10. Create the GitHub release as a draft (`gh release create vX.Y.Z --draft --title vX.Y.Z --notes-file <notes>`, plus `--prerelease` for alpha, beta and rc). The notes use the H3 sections New Features, Improvements, Bug Fixes, CI/CD Improvements, Technical Details, Dependencies, Breaking Changes and Known Issues, with `None` for an empty section.
 
 ## Publishing
 

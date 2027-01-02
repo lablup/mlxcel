@@ -22,7 +22,7 @@ See [CHANGELOG.md](CHANGELOG.md#current-main-highlights) for what's new on `main
 
 ### Install on macOS
 
-The Homebrew formula installs the latest released `mlxcel` and `mlxcel-server` binaries on macOS Apple Silicon:
+The Homebrew formula installs the latest released `mlxcel` and `mlxcel-server` binaries on Apple Silicon Macs with macOS 15 or later:
 
 ```bash
 brew tap lablup/tap

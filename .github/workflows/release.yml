@@ -255,7 +255,9 @@ jobs:
       contents: write
 
     env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      # Also selects the Metal language version. 15.0 gives Metal 3.2, the
+      # first with the lambdas that MLX's svd_bidiagonal.metal uses.
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
       # Reverse-DNS base for the code signature identifiers. mlxcel is sealed
       # as $BUNDLE_ID and mlxcel-server as $BUNDLE_ID-server, the same
       # convention bssh uses (lablup/bssh#264).

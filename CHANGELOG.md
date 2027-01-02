@@ -148,6 +148,7 @@ See [Server features](docs/server-features.md) for the route and deployment map 
 
 ### Breaking Changes
 
+- Raised the minimum macOS version from 14 to 15, for the prebuilt binaries and for source builds. MLX's new SVD kernel needs Metal 3.2, which macOS 14 does not have. Stay on v0.10.0-rc.1 or earlier on macOS 14.
 - Returned one row per token from the native `/embedding` and `/embeddings` routes for multi-vector models, as llama-server does, instead of joining every token into one row. A client that splits `embedding[0]` itself must read the rows instead, or it sees only the first token. Pooled models and `/v1/embeddings` are unchanged. See [the migration note](docs/llama-server-compat.md#multi-vector-models-return-one-row-per-token-4529) (#4529).
 - Limited `--cors-origins localhost` to same-origin requests, and refused other cross-origin requests with 403 for any `--cors-origins` value but `*`, as llama-server v1.2.0 does. List a development server's origin explicitly. The default `*` and `--allowed-origins` are unchanged (#4566).
 - Kept reasoning from earlier turns in the prompt by default. `--reasoning-preserve` now reaches the names templates read, such as `preserve_thinking` and `clear_thinking`. Pass `--no-reasoning-preserve` for shorter multi-turn prompts (#4566).
