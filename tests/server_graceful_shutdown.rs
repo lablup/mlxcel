@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use common::{TestClusterSecretFile, repo_binary_path, repo_model_dir_any};
+use common::{TestClusterSecretFile, announced_base, repo_binary_path, repo_model_dir_any};
 
 /// Any small Qwen3 text checkpoint; the first one found is used.
 const MODELS: &[&str] = &["qwen3-0.6b-4bit", "qwen3-1.7b-4bit"];
@@ -79,9 +79,12 @@ impl<T: Read + Write> ReadWrite for T {}
 /// leaves it behind.
 struct Server {
     child: Child,
-    endpoint: Endpoint,
+    /// Where to connect; `None` until the server announces it (TCP `--port 0`).
+    endpoint: Option<Endpoint>,
     stdout: Option<JoinHandle<String>>,
     stderr: Option<JoinHandle<String>>,
+    /// What the server has written to stdout up to now.
+    stdout_so_far: Arc<Mutex<Vec<u8>>>,
     /// What the server has written to stderr up to now.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     stderr_so_far: Arc<Mutex<Vec<u8>>>,
@@ -95,13 +98,13 @@ struct Exited {
 }
 
 impl Server {
-    fn spawn(binary: &str, args: &[String], endpoint: Endpoint) -> Self {
+    fn spawn(binary: &str, args: &[String], endpoint: Option<Endpoint>) -> Self {
         let mut command = Command::new(repo_binary_path(binary));
         command.args(args);
         Self::spawn_command(command, endpoint)
     }
 
-    fn spawn_command(mut command: Command, endpoint: Endpoint) -> Self {
+    fn spawn_command(mut command: Command, endpoint: Option<Endpoint>) -> Self {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -109,16 +112,28 @@ impl Server {
             .unwrap_or_else(|err| panic!("spawn {command:?}: {err}"));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let stdout_so_far = Arc::default();
         let stderr_so_far = Arc::default();
         let mut server = Self {
             child,
             endpoint,
-            stdout: Some(read_all(stdout)),
+            stdout: Some(read_all_into(stdout, Arc::clone(&stdout_so_far))),
             stderr: Some(read_all_into(stderr, Arc::clone(&stderr_so_far))),
+            stdout_so_far,
             stderr_so_far,
         };
         server.wait_ready();
         server
+    }
+
+    /// The TCP endpoint the server announced on stdout, once it has bound.
+    fn announced_tcp(&self) -> Option<Endpoint> {
+        let buffer = self.stdout_so_far.lock().expect("stdout buffer");
+        let text = String::from_utf8_lossy(&buffer).into_owned();
+        drop(buffer);
+        let base = announced_base(&text)?;
+        let addr = base.strip_prefix("http://")?.to_string();
+        Some(Endpoint::Tcp(addr))
     }
 
     fn wait_ready(&mut self) {
@@ -127,6 +142,9 @@ impl Server {
             if let Some(status) = self.child.try_wait().expect("poll the server") {
                 let logs = self.collect_logs();
                 panic!("the server exited with {status} before it was ready\n{logs}");
+            }
+            if self.endpoint.is_none() {
+                self.endpoint = self.announced_tcp();
             }
             if self
                 .request("GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -146,7 +164,7 @@ impl Server {
 
     /// One request read to the end, or `None` when the server is unreachable.
     fn request(&self, raw: &str) -> Option<String> {
-        let mut stream = self.endpoint.connect().ok()?;
+        let mut stream = self.endpoint.as_ref()?.connect().ok()?;
         stream.write_all(raw.as_bytes()).ok()?;
         let mut reply = Vec::new();
         let _ = stream.read_to_end(&mut reply);
@@ -163,7 +181,12 @@ impl Server {
             "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let mut stream = self.endpoint.connect().expect("connect for the stream");
+        let mut stream = self
+            .endpoint
+            .as_ref()
+            .expect("connect for the stream")
+            .connect()
+            .expect("connect for the stream");
         stream.write_all(raw.as_bytes()).expect("send the request");
         let mut seen = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -235,6 +258,7 @@ impl Drop for Server {
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn read_all(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
     std::thread::spawn(move || {
         let mut text = String::new();
@@ -269,14 +293,10 @@ fn skip_without_model() -> Option<PathBuf> {
     Some(model_dir)
 }
 
-fn free_port() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
-    listener
-        .local_addr()
-        .expect("local addr")
-        .port()
-        .to_string()
-}
+/// Passed as `--decode-peers` by an idle prefill node that never connects.
+/// The address only has to parse, so a fixed port is enough: nothing ever
+/// dials it.
+const UNUSED_DECODE_PEER: &str = "127.0.0.1:9";
 
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -284,22 +304,17 @@ fn path_arg(path: &Path) -> String {
 
 /// Start a single-model `mlxcel-server` on a loopback port.
 fn single_model_server(model_dir: &Path, extra: &[&str]) -> Server {
-    let port = free_port();
     let mut args = vec![
         "-m".to_string(),
         path_arg(model_dir),
         "--host".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
-        port.clone(),
+        "0".to_string(),
         "--no-warmup".to_string(),
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
-    Server::spawn(
-        "mlxcel-server",
-        &args,
-        Endpoint::Tcp(format!("127.0.0.1:{port}")),
-    )
+    Server::spawn("mlxcel-server", &args, None)
 }
 
 /// Exited on its own with `code`: no signal death and no C++ runtime abort.
@@ -323,6 +338,33 @@ fn assert_logged(exited: &Exited, line: &str) {
         "missing {line:?} in the server output\n{}",
         exited.logs
     );
+}
+
+#[test]
+fn announced_base_reads_the_address_the_server_logged() {
+    let plain =
+        "2026-12-31T00:00:00Z  INFO server: Starting mlxcel server on http://127.0.0.1:51234\n";
+    assert_eq!(
+        announced_base(plain).as_deref(),
+        Some("http://127.0.0.1:51234")
+    );
+
+    // `--log-colors` wraps the level and the message in ANSI escapes, and the
+    // reset sequence trails the address on the same line.
+    let coloured = "\u{1b}[2m2026-12-31T00:00:00Z\u{1b}[0m\u{1b}[32m  INFO\u{1b}[0m \u{1b}[2mserver\u{1b}[0m\u{1b}[2m:\u{1b}[0m Starting mlxcel server on http://127.0.0.1:51234\u{1b}[0m\n";
+    assert_eq!(
+        announced_base(coloured).as_deref(),
+        Some("http://127.0.0.1:51234")
+    );
+
+    // A Unix socket listener logs `unix://<path>`: not a TCP base to poll.
+    let unix =
+        "2026-12-31T00:00:00Z  INFO server: Starting mlxcel server on unix:///tmp/mlx/s.sock\n";
+    assert_eq!(announced_base(unix), None);
+
+    // A log that never reached the bind line has no address to report.
+    let without = "2026-12-31T00:00:00Z  INFO server: loading model\n2026-12-31T00:00:01Z  WARN server: no warmup\n";
+    assert_eq!(announced_base(without), None);
 }
 
 #[test]
@@ -403,20 +445,19 @@ fn role_server(
     secret: &TestClusterSecretFile,
     extra: &[&str],
 ) -> Server {
-    let port = free_port();
     let mut args: Vec<String> = [
         "-m",
         &path_arg(model_dir),
         "--host",
         "127.0.0.1",
         "--port",
-        &port,
+        "0",
         "--decode-storage-backend",
         "paged",
         "--node-role",
         role,
         "--serving-bind",
-        &format!("127.0.0.1:{}", free_port()),
+        "127.0.0.1:0",
         "--cluster-secret-file",
         secret.path_arg(),
     ]
@@ -425,17 +466,10 @@ fn role_server(
     .collect();
     if role == "prefill" {
         // Nothing listens there: an idle prefill node never connects.
-        args.extend([
-            "--decode-peers".into(),
-            format!("127.0.0.1:{}", free_port()),
-        ]);
+        args.extend(["--decode-peers".into(), UNUSED_DECODE_PEER.into()]);
     }
     args.extend(extra.iter().map(|s| s.to_string()));
-    Server::spawn(
-        "mlxcel-server",
-        &args,
-        Endpoint::Tcp(format!("127.0.0.1:{port}")),
-    )
+    Server::spawn("mlxcel-server", &args, None)
 }
 
 fn assert_idle_role_exit(exited: &Exited) {
@@ -574,17 +608,16 @@ fn a_signal_during_a_kernel_compile_still_drains() {
     };
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let cache = tempfile::tempdir().expect("temp dir for the kernel cache");
-        let port = free_port();
         let mut command = Command::new(repo_binary_path("mlxcel-server"));
         command
             .arg("-m")
             .arg(&model_dir)
-            .args(["--host", "127.0.0.1", "--port", &port, "--no-warmup"])
+            .args(["--host", "127.0.0.1", "--port", "0", "--no-warmup"])
             // The drain waits for every kernel the request needs.
             .args(["--shutdown-timeout", "150"])
             .env("MLX_PTX_CACHE_DIR", cache.path())
             .env_remove("MLXCEL_QUIET_JIT");
-        let server = Server::spawn_command(command, Endpoint::Tcp(format!("127.0.0.1:{port}")));
+        let server = Server::spawn_command(command, None);
         let stderr = Arc::clone(&server.stderr_so_far);
         let compiling = || {
             let text = stderr.lock().expect("stderr buffer");
@@ -593,7 +626,12 @@ fn a_signal_during_a_kernel_compile_still_drains() {
         };
         assert!(!compiling(), "a kernel compiled before the first request");
 
-        let mut client = server.endpoint.connect().expect("connect");
+        let mut client = server
+            .endpoint
+            .as_ref()
+            .expect("server announced its endpoint")
+            .connect()
+            .expect("connect");
         let body = r#"{"model":"m","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#;
         let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
         let length = body.len();
@@ -633,21 +671,16 @@ fn router_mode_stops_on_sigterm_with_exit_code_zero() {
         ),
     )
     .expect("write preset");
-    let port = free_port();
     let args = [
         "--models-preset".to_string(),
         path_arg(&preset_path),
         "--host".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
-        port.clone(),
+        "0".to_string(),
         "--no-warmup".to_string(),
     ];
-    let server = Server::spawn(
-        "mlxcel-server",
-        &args,
-        Endpoint::Tcp(format!("127.0.0.1:{port}")),
-    );
+    let server = Server::spawn("mlxcel-server", &args, None);
     let exited = server.stop_with(libc::SIGTERM);
     assert_exit_code(&exited, 0);
     assert_logged(&exited, "shutdown signal received: SIGTERM");
@@ -659,7 +692,6 @@ fn mlxcel_serve_stops_on_sigterm_with_exit_code_zero() {
     let Some(model_dir) = skip_without_model() else {
         return;
     };
-    let port = free_port();
     let args = [
         "serve".to_string(),
         "-m".to_string(),
@@ -667,10 +699,10 @@ fn mlxcel_serve_stops_on_sigterm_with_exit_code_zero() {
         "--host".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
-        port.clone(),
+        "0".to_string(),
         "--no-warmup".to_string(),
     ];
-    let server = Server::spawn("mlxcel", &args, Endpoint::Tcp(format!("127.0.0.1:{port}")));
+    let server = Server::spawn("mlxcel", &args, None);
     let exited = server.stop_with(libc::SIGTERM);
     assert_exit_code(&exited, 0);
     assert_logged(&exited, "shutdown signal received: SIGTERM");
@@ -695,7 +727,7 @@ fn a_unix_socket_listener_removes_its_socket_file_on_sigterm() {
         path_arg(&socket),
         "--no-warmup".to_string(),
     ];
-    let server = Server::spawn("mlxcel-server", &args, Endpoint::Unix(socket.clone()));
+    let server = Server::spawn("mlxcel-server", &args, Some(Endpoint::Unix(socket.clone())));
     assert!(socket.exists(), "the server bound its socket");
     let exited = server.stop_with(libc::SIGTERM);
     assert_exit_code(&exited, 0);
